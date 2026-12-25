@@ -8196,7 +8196,8 @@
       return bytes;
     };
     const filesOver = (files, pieces) => arrayFrom(files, f => global.__mrt.makeBlob(takeBytes(pieces, f.size), f.type, f.name, f.lastModified, f.path));
-    if (!isWorker) global.__mrt.filesChosen = (el, files, data, dropped = false) => {
+    // `byDriver`: a driver gave them (runtime_control.js page.set_files), which is no user activation.
+    if (!isWorker) global.__mrt.filesChosen = (el, files, data, dropped = false, byDriver = false) => {
       const pieces = filePieces.get(data) || [];
       filePieces.delete(data);
       // (a piece that did not come: no file rather than a wrong one)
@@ -8204,10 +8205,10 @@
       if (files && sum(files, f => f.size) !== sum(pieces, p => p.length)) files = null;
       if (!isHTMLTag(el, "input") || typeOf(el) !== "file") return;
       const fire = (type, composed) => ownDispatch.call(el, trustEvent(new Event(type, { bubbles: true, composed })));
-      navigation.input++;
+      if (!byDriver) navigation.input++;
       try {
         if (!files) { fire("cancel", false); return; }
-        navigation.activatedAt = clockNow();
+        if (!byDriver) navigation.activatedAt = clockNow();
         const made = filesOver(files, pieces), whole = hasAttribute(el, "webkitdirectory");
         const chosen = !dropped ? made : made.filter((file, i) => (whole ? !files[i].folder : !files[i].path.includes("/")));
         dropFiles(el);
@@ -8215,7 +8216,7 @@
         if (dropped) keepFor(fileEntries, el, objectFreeze(makeEntries(made.map((file, i) => (files[i].folder ? files[i] : file)))));
         fire("input", true);
         fire("change", false);
-      } finally { navigation.input--; }
+      } finally { if (!byDriver) navigation.input--; }
     };
     const sanitizeColor = (el, v) => {
       const flags = (hasAttribute(el, "alpha") ? 1 : 0) + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? 2 : 0);
@@ -19641,6 +19642,9 @@
       else if (e.type === "click") activate(target, e, false, true);
       else if (e.type === "keypress") implicitSubmit(target, e, false);
     },
+    // (HTTP viewer control) the piece at `at` of the files the driver holds under the number `data`, as
+    // base64, once; null when it does not have it (page.set_files)
+    driverFilePiece: (data, at) => (env.httpViewer ? bridge("filePiece", { data, at }) : null),
     // (HTTP viewer control) where the page's session history is, which no web API tells: the
     // current entry, how many there are, whether the entries before and after are this document's
     // (go() traverses within it) or another's (go() loads it), and a navigation not yet started

@@ -540,7 +540,7 @@ class Headless(Service):
         async with self.client() as client:
             tools = {t.name for t in (await client.list_tools()).tools}
             self.assertEqual(tools, {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.read", "page.evaluate", "page.click",
-                                     "page.type", "page.key", "page.scroll", "page.navigate", "page.diagnostics", "page.clear_history",
+                                     "page.type", "page.key", "page.scroll", "page.set_files", "page.navigate", "page.diagnostics", "page.clear_history",
                                      "operation.status", "operation.cancel"})
             self.assertEqual((await self.ok(client, "runtime.list"))["runtimes"], [])
             opened = await self.ok(client, "runtime.open", url=self.base + "app.html", operation_id="open-app")

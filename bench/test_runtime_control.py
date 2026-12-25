@@ -14,14 +14,17 @@ from pathlib import Path
 import re
 import selectors
 import signal
+import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -81,6 +84,93 @@ class BrokerChecks(unittest.TestCase):
         self.rt.answer(events[0], '"a"')
         self.assertEqual(self.broker.status("a")["result"], {"kind": "value", "value": "a"})
         self.assertEqual(self.viewer.session, session)
+
+    def test_file_folders(self):
+        """page.set_files reads regular files of the given folders only, wherever a path or a link leads (task 7ea6d564)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp).resolve()
+            shared, other = top / "shared", top / "shared-not"
+            for folder in (shared / "sub", other):
+                folder.mkdir(parents=True)
+            (shared / "sub" / "a.TXT").write_bytes(b"one")
+            (shared / "b.tar.gz").write_bytes(b"")
+            (other / "secret").write_bytes(b"secret")
+            os.utime(shared / "sub" / "a.TXT", ns=(0, 1700000000123456789))
+            for name, to in (("in", "sub/a.TXT"), ("out", other / "secret"), ("dir-out", other), ("gone", "nothing"), ("gone-out", other / "nothing")):
+                (shared / name).symlink_to(to)
+            (top / "way-in").symlink_to(shared)
+            os.mkfifo(shared / "fifo")
+            (shared / "closed").write_bytes(b"x")
+            (shared / "closed").chmod(0)
+            folders = runtime_control.FileFolders([str(top / "way-in")])
+            files, data = folders.read([str(shared / "sub/a.TXT"), str(shared / "b.tar.gz"), str(top / "way-in/in"), str(other / "../shared/in")])
+            self.assertEqual(files[0], {"name": "a.TXT", "type": "text/plain", "lastModified": 1700000000123, "path": "", "size": 3})
+            self.assertEqual([(f["name"], f["type"], f["size"]) for f in files[1:]], [("b.tar.gz", "application/gzip", 0), ("in", "", 3), ("in", "", 3)])
+            self.assertEqual(bytes(data), b"oneoneone")
+
+            def refused(path, first=(str(shared / "in"),)):
+                with self.assertRaises(ControlError) as caught:
+                    folders.read([*first, str(path)])
+                self.assertEqual((caught.exception.phase, caught.exception.execution_state), ("admission", "not_started"))
+                return caught.exception.code, caught.exception.message.replace(str(path), "PATH", 1)
+            outside = refused(other / "secret")
+            self.assertEqual(outside, ("file_not_allowed", f"PATH is not in a folder given with --mcp-files: {shared}"))
+            for path in (other / "nothing", shared / "out", shared / "dir-out/secret", shared / "dir-out/nothing", shared / "gone-out",
+                         shared / "../shared-not/secret", "/etc/passwd", "/dev/null", "/"):
+                self.assertEqual(refused(path), outside, path)
+            for path in (shared, shared / "sub", shared / "fifo"):
+                self.assertEqual(refused(path), ("file_not_allowed", "PATH is not a regular file"))
+            self.assertEqual(refused(shared / "gone"), ("file_not_readable", "PATH cannot be read: No such file or directory"))
+            if os.getuid():
+                self.assertEqual(refused(shared / "closed"), ("file_not_readable", "PATH cannot be read: Permission denied"))
+            with patch.object(runtime_control, "MAX_CHOICE_BYTES", 5):
+                self.assertEqual(refused(shared / "sub/a.TXT")[0], "files_too_large")
+            # a folder on the way is replaced by a link after the check
+            real_open = os.open
+
+            def swap(path, *args, **kw):
+                (shared / "sub").rename(shared / "was")
+                (shared / "sub").symlink_to(other)
+                (other / "a.TXT").write_bytes(b"secret")
+                return real_open(path, *args, **kw)
+            with patch.object(runtime_control.os, "open", swap):
+                self.assertEqual(refused(shared / "sub/a.TXT", first=()), outside)
+            open_files = [os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd") if os.path.lexists(f"/proc/self/fd/{fd}")]
+            self.assertFalse([f for f in open_files if f.startswith(str(top))])
+
+    def test_set_files_holds_bytes_until_it_ends(self):
+        """One page.set_files at a time; its bytes go when it ends, is refused or is cancelled (task 7ea6d564)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f"
+            path.write_bytes(b"x" * (http_viewer.FILE_PIECE + 1))
+
+            def give(op_id, **kw):
+                return self.broker.act("page.set_files", op_id, self.runtime_id, "main", kw.pop("document_id", self.doc),
+                                       {"target": {"selector": "#f"}, "paths": [str(path)]}, **kw)
+
+            def refused(code, *args, **kw):
+                with self.assertRaises(ControlError) as caught:
+                    give(*args, **kw)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual((self.viewer.file_pieces, self.broker.files_busy), ({}, False))
+            refused("files_disabled", "off")
+            self.broker.file_folders = runtime_control.FileFolders([tmp])
+            refused("stale_document", "stale", document_id="d-nope")
+            refused("invalid_request", "late", timeout_ms=0)
+            op = give("a")
+            self.assertNotIn(tmp, op.source)
+            self.assertEqual(sorted((at, len(piece)) for (_, _, at), piece in self.viewer.file_pieces.items()), [(0, http_viewer.FILE_PIECE), (http_viewer.FILE_PIECE, 1)])
+            path.unlink()                               # (a repeat reads nothing)
+            self.assertIs(give("a"), op)
+            with self.assertRaises(ControlError) as caught:
+                give("b")
+            self.assertEqual(caught.exception.code, "queue_full")
+            self.broker.cancel("a")
+            self.assertEqual((op.state, self.viewer.file_pieces, self.broker.files_busy), ("cancelled", {}, False))
+            path.write_bytes(b"y")
+            op = give("c")
+            self.viewer.navigation_committed("http://example.test/2", 2)
+            self.assertEqual((op.error["code"], self.viewer.file_pieces, self.broker.files_busy), ("stale_document", {}, False))
 
     def test_page_needed(self):
         # (GAPS B432) the page-state read sent at readiness is no command
@@ -3441,6 +3531,144 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             [fromRoot.fullPath, (await call(fromRoot, 'file')).webkitRelativePath], await call(root, 'getFile', 'a.txt/x', {}), await call(docs, 'getFile', 'x', { create: true }),
             (await call(root, 'getDirectory', 'docs', {})) === docs];
     }"""
+
+    def test_set_files(self):
+        """page.set_files gives a file input files of an allowed folder, with input and change and no user
+        activation: a hidden input, one in a frame of the page's runtime, and one in a frame of another
+        origin (task 7ea6d564)."""
+        shared = self.root / "shared"
+        shared.mkdir()
+        big = bytes(range(256)) * 5000
+        for name, data in (("a.txt", b"one"), ("big.bin", big), ("empty", b"")):
+            (shared / name).write_bytes(data)
+            os.utime(shared / name, ns=(0, 1700000000000000000))
+        (self.root / "secret").write_bytes(b"secret")
+        a, large, empty = (str(shared / name) for name in ("a.txt", "big.bin", "empty"))
+        self.driver_env = {"VIEWER_MCP_FILES": json.dumps([str(shared)])}
+        info = self.open("framed.html")
+        info, child = self.wait_frame(info["runtime_id"])
+        in_child = {"frame": child["frame_id"]}
+        made = """() => {
+            document.body.insertAdjacentHTML('beforeend', `<form id="files" method="post" enctype="multipart/form-data" action="/second.html" target="to">
+                <input type="file" id="pick" name="f" multiple required style="display:none"></form><iframe name="to"></iframe>
+                <input type="file" id="one"><input type="file" id="off" disabled><input type="file" id="folder" webkitdirectory>
+                <input id="text"><iframe id="same" srcdoc="<input type=file id=inner>"></iframe>`);
+            window.seen = [];
+            window.watch = input => { for (const t of ['cancel', 'input', 'change']) input.addEventListener(t, e => seen.push([t, e.isTrusted, e.composed, input.value,
+                [...input.files].map(f => [f.name, f.type, f.size, f.lastModified, f.webkitRelativePath]), active(input)])); };
+            // (showPicker() needs user activation)
+            const active = input => { try { input.showPicker(); return true; } catch (e) { return e.name !== 'NotAllowedError'; } };
+            for (const id of ['pick', 'one']) watch(document.getElementById(id));
+        }"""
+        self.value(info, made, "made")
+        self.value(info, made, "made-child", **in_child)
+
+        def expected(*files):
+            value = "C:\\fakepath\\" + files[0][0]
+            files = [[name, kind, size, 1700000000000, ""] for name, kind, size in files]
+            return [["input", True, True, value, files, False], ["change", True, False, value, files, False]]
+        out = self.done(info, "page.set_files", "many", target={"selector": "#pick"}, paths=[a, large, empty])
+        self.assertEqual(out["files"], {"count": 3, "bytes": 3 + len(big)})
+        self.assertEqual(out["events"], [{"type": t, "target": "input#pick", "cancelled": False} for t in ("input", "change")])
+        self.assertIs(out["input"]["user_activation"], False)
+        self.assertEqual(self.value(info, "() => seen.splice(0)", "seen")["value"],
+                         expected(("a.txt", "text/plain", 3), ("big.bin", "application/octet-stream", len(big)), ("empty", "", 0)))
+        self.assertEqual(self.value(info, """async () => { const [a, b, c] = document.getElementById('pick').files, bytes = await b.bytes();
+            return [await a.text(), bytes.every((v, i) => v === i % 256), await c.text(), document.getElementById('pick').validity.valid]; }""", "bytes")["value"],
+            ["one", True, "", True])
+        # the page can send them
+        self.value(info, "() => document.getElementById('files').submit()", "submit")
+        end = time.monotonic() + 10
+        while not self.posted and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn(b'name="f"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\none\r\n', self.posted[0][2])
+        self.assertIn(big, self.posted[0][2])
+        # a frame of another origin; a same-origin frame, by a reference
+        self.done(info, "page.set_files", "child", target={"selector": "#one"}, paths=[a], **in_child)
+        self.assertEqual(self.value(info, "() => seen.splice(0)", "seen-child", **in_child)["value"], expected(("a.txt", "text/plain", 3)))
+        ref = self.value(info, "(_, context) => context.ref(document.getElementById('one'))", "ref")["value"]
+        self.done(info, "page.set_files", "by-ref", target={"node_ref": ref}, paths=[empty])
+        self.value(info, "() => { seen.length = 0; watch(document.getElementById('same').contentDocument.getElementById('inner')); }", "inner")
+        doc = self.ok("page.info", {"runtime_id": info["runtime_id"]})["frames"][0]["document_id"]
+        items = self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": doc})["items"]
+        frames = [self.ok("page.read", {"runtime_id": info["runtime_id"], "document_id": doc, "frame_ref": i["frame_ref"]})["items"]
+                  for i in items if i["type"] == "frame" and "frame_ref" in i]
+        ref = next(i["node_ref"] for found in frames for i in found if i.get("field") == "file")
+        self.done(info, "page.set_files", "inner-set", target={"node_ref": ref}, paths=[large])
+        self.assertEqual(self.value(info, "() => seen.splice(0)", "seen-inner")["value"], expected(("big.bin", "application/octet-stream", len(big))))
+        # refused, with nothing changed
+        for n, (code, target, paths) in enumerate([
+                ("file_not_allowed", "#one", [a, str(self.root / "secret")]), ("unsupported_target", "#one", [a, a]), ("target_disabled", "#off", [a]),
+                ("unsupported_target", "#folder", [a]), ("unsupported_target", "#text", [a]), ("target_not_found", "#none", [a]),
+                ("invalid_request", "#one", []), ("invalid_request", "#one", ["a.txt"])]):
+            error = self.fails(info, "page.set_files", f"no{n}", target={"selector": target}, paths=paths)
+            self.assertEqual((error["code"], error["execution_state"]), (code, "not_started"), error)
+        self.assertIn("page.set_files", self.fails(info, "page.click", "click", target={"selector": "#one"})["message"])
+        self.assertEqual(self.value(info, "() => [seen.length, document.getElementById('one').files[0].name]", "still")["value"], [0, "empty"])
+        # without the option
+        self.driver_env = {}
+        info = self.open("form.html")
+        error = self.fails(info, "page.set_files", "off", target={"selector": "#q"}, paths=[a])
+        self.assertEqual(error["code"], "files_disabled")
+        self.assertIn("--mcp-files", error["message"])
+
+    def test_set_files_interrupted(self):
+        """page.set_files checks the input again when the bytes are there, and a cancelled one leaves the page as
+        it was, able to take files again (task 7ea6d564)"""
+        shared = self.root / "shared"
+        shared.mkdir()
+        with open(shared / "large", "wb") as f:
+            f.truncate(http_viewer.MAX_CHOICE_BYTES)
+        with open(shared / "larger", "wb") as f:
+            f.truncate(http_viewer.MAX_CHOICE_BYTES + 1)
+        self.driver_env = {"VIEWER_MCP_FILES": json.dumps([str(shared)])}
+        info = self.open("form.html")
+        self.value(info, """() => { document.body.innerHTML = '<input type="file" id="f">'; window.seen = [];
+            window.f = document.getElementById('f'); for (const t of ['input', 'change', 'cancel']) f.addEventListener(t, () => seen.push(t)); }""", "made")
+        give = dict(target={"selector": "#f"}, paths=[str(shared / "large")])
+        self.assertEqual(self.fails(info, "page.set_files", "larger", target={"selector": "#f"}, paths=[str(shared / "larger")])["code"], "files_too_large")
+        self.act(info, "page.set_files", "disabled", wait=False, **give)
+        self.assertEqual(self.value(info, "() => { f.disabled = true; return seen.length; }", "disable")["value"], 0)
+        self.assertEqual(self.wait_state("disabled", ("failed", "done"))["error"]["code"], "target_disabled")
+        self.value(info, "() => { f.disabled = false; }", "enable")
+        self.act(info, "page.set_files", "cancelled", wait=False, **give)
+        self.assertEqual(self.value(info, "() => seen.length", "started")["value"], 0)
+        self.ok("operation.cancel", {"operation_id": "cancelled"})
+        self.assertEqual(self.wait_state("cancelled", ("failed", "done", "cancelled"))["state"], "cancelled")
+        self.assertEqual(self.value(info, "() => [seen, f.files.length]", "none")["value"], [[], 0])
+        self.assertEqual(self.done(info, "page.set_files", "whole", **give)["files"], {"count": 1, "bytes": http_viewer.MAX_CHOICE_BYTES})
+        self.assertEqual(self.value(info, "() => [seen, f.files[0].size]", "all")["value"], [["input", "change"], http_viewer.MAX_CHOICE_BYTES])
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_set_files_restricted(self):
+        """In a session limited to some origins the page gets files too, and can send them to an approved
+        origin only (task 7ea6d564)"""
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", "key", "-out", "cert"], cwd=self.root, capture_output=True, check=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(self.root / "cert", self.root / "key")
+        servers = []
+        for _ in range(2):
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            servers.append(f"https://localhost:{server.server_port}")
+        shared = self.root / "shared"
+        shared.mkdir()
+        (shared / "a").write_bytes(b"one")
+        self.driver_env = {"VIEWER_MCP_FILES": json.dumps([str(shared)]), "VIEWER_PROXY_RESOURCES": "1",
+                           "API_HTTPS_ORIGINS": json.dumps(servers[:1]), "API_CA": str(self.root / "cert")}
+        self.start()
+        info = self.ok("runtime.open", {"url": servers[0] + "/second.html"})
+        self.value(info, """() => { document.body.innerHTML = '<input type="file" id="f">'; }""", "made")
+        self.done(info, "page.set_files", "set", target={"selector": "#f"}, paths=[str(shared / "a")])
+        self.assertEqual(self.fails(info, "page.set_files", "not", target={"selector": "#f"}, paths=[str(self.root / "key")])["code"], "file_not_allowed")
+        sent = self.value(info, """async origins => { const out = [];
+            for (const o of origins) out.push(await fetch(o + '/second.html', { method: 'POST', mode: 'no-cors', body: document.getElementById('f').files[0] }).then(() => 'sent', e => e.name));
+            return out; }""", "send", args=servers)["value"]
+        self.assertEqual((sent, [body for _, _, body in self.posted]), (["sent", "TypeError"], [b"one"]))
 
     def test_click_submits_once(self):
         """form.submit() in a click's listener is dropped when the click submits the form too, and made

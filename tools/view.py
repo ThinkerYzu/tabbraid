@@ -105,6 +105,10 @@ def main():
                         help='with --mcp or --mcp-stdio: calls of the page.* tools keep a page with no viewer attached visible, '
                              'until 5 seconds after the last one, so it does not hibernate between them (docs/mcp.md); '
                              'off by default')
+    parser.add_argument('--mcp-files', type=Path, metavar='DIR', action='append', default=[],
+                        help='with --mcp or --mcp-stdio: let the page.set_files tool give a page files of this machine, only '
+                             'regular files in DIR and its subfolders; repeat it for more folders (docs/mcp.md); '
+                             'off by default')
     parser.add_argument('--browser-origins', metavar='JSON', help='restrict the session to an array of exact HTTPS origins; saved sign-ins and site data '
                              'are used only from a profile named with --profile')
     parser.add_argument('--check-browser-origins', action='store_true', help='validate the policy and print the supported version without launching')
@@ -128,6 +132,11 @@ def main():
         parser.error('--frame-ad-expanded needs --frame-ad-rules')
     if args.mcp_keep_visible and not args.mcp:
         parser.error('--mcp-keep-visible needs --mcp or --mcp-stdio')
+    if args.mcp_files and not args.mcp:
+        parser.error('--mcp-files needs --mcp or --mcp-stdio')
+    for folder in args.mcp_files:
+        if not folder.is_dir():
+            parser.error(f'--mcp-files: not a folder: {folder}')
     if args.url is None and not args.mcp:
         parser.error('a site URL is required (or --mcp / --mcp-stdio to start with no page)')
     if args.mcp:
@@ -198,6 +207,8 @@ def main():
                 env['VIEWER_MCP_STDIO'] = '1'
             if args.mcp_keep_visible:
                 env['VIEWER_MCP_KEEP_VISIBLE'] = '1'
+            if args.mcp_files:
+                env['VIEWER_MCP_FILES'] = json.dumps([str(folder.resolve()) for folder in args.mcp_files])
             if environment is not None:
                 env['API_ENV'] = str(environment)
             if ad_rules is not None:

@@ -53,6 +53,7 @@ MAX_STREAMS = 8
 MAX_CHOICE_BYTES = 64 * 1024 * 1024
 MAX_CHOICE_FILES = 4096
 MAX_CHOICES = 4
+FILE_PIECE = 512 * 1024     # one piece of the files a driver gives (hold_files), in bytes
 # The viewer's proxy-resources option (task 6ba8a, VIEWER_PROXY_RESOURCES=1): the copy loads every
 # display resource from this service, which fetches it through the API process. The kinds a
 # context's derived URL may name, and the derived entries kept (their whole answers count against
@@ -914,7 +915,22 @@ class Viewer:
     def file_piece(self, fid, req):
         """A runtime's `filePiece` op: the piece at `at` of its choice `data`, once, as base64."""
         with self.lock:
-            return {"ok": self.file_pieces.pop((fid, req.get("data"), req.get("at")), None)}
+            piece = self.file_pieces.pop((fid, req.get("data"), req.get("at")), None)
+        return {"ok": base64.b64encode(piece).decode() if isinstance(piece, memoryview) else piece}
+
+    def hold_files(self, fid, content):
+        """Hold `content`, the bytes of files a driver gives (page.set_files), for `file_piece`, in
+        pieces of FILE_PIECE: their number, as `data` of a person's choice."""
+        with self.lock:
+            self.choice_count += 1
+            view = memoryview(content)
+            for at in range(0, len(content), FILE_PIECE):
+                self.file_pieces[fid, self.choice_count, at] = view[at:at + FILE_PIECE]
+            return self.choice_count
+
+    def forget_files(self, number):
+        with self.lock:
+            self._forget_pieces(lambda fid, data, at: data == number)
 
     def _forget_pieces(self, forget):
         """Drop the pieces not fetched whose key (runtime, choice, offset) `forget` accepts (held lock)."""

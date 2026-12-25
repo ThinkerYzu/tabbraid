@@ -7,7 +7,7 @@
 //
 //   start(request)       compile `request.script` (a function expression), call it once as
 //                        fn(args, context) and answer with an envelope string
-//   act(request)         a basic action (click, type, key, scroll, navigate; below), its first step
+//   act(request)         a basic action (click, type, key, scroll, navigate, set_files; below), its first step
 //   poll(id)             the envelope of a pending evaluation once it has settled, or an action's
 //                        next step
 //   state()              the document's URL, title and session-history position, and how many
@@ -499,6 +499,7 @@
   const locationReload = ownLocation && findMember(ownLocation, "reload", "value");
   const locationHref = ownLocation && findMember(ownLocation, "href", "get");
   const historyPosition = mrt && mrt.historyPosition;
+  const driverFilePiece = mrt && mrt.driverFilePiece;
   const forgetEarlierDocuments = mrt && mrt.forgetEarlierDocuments;
   // What actions in window `win` use, taken before its scripts run
   function inputOf(win, members) {
@@ -510,6 +511,8 @@
     input.controlDefault = own && own.controlDefault;
     input.nativeInterface = own && own.nativeInterface;
     input.focusState = own && own.focusState;
+    input.filePiece = own && own.filePiece;
+    input.filesChosen = own && own.filesChosen;
     input.inputText = own && own.inputText;
     input.StaticRange = null;
     input.ctors = { __proto__: null, Event: win.Event, MouseEvent: win.MouseEvent, PointerEvent: win.PointerEvent || win.MouseEvent,
@@ -906,7 +909,9 @@
   function clickAction(run, params) {
     const el = resolveTarget(run, params.target);
     if (disabled(el)) throw makeError("target_disabled", nodeName(el) + " is disabled");
-    if (tag(el) === "select" || (tag(el) === "input" && inList(["file", "color", "date", "time", "datetime-local", "month", "week"], typeOf(el))))
+    if (tag(el) === "input" && typeOf(el) === "file")
+      throw makeError("unsupported_target", nodeName(el) + " opens a file picker, which actions do not drive; give it files with page.set_files");
+    if (tag(el) === "select" || (tag(el) === "input" && inList(["color", "date", "time", "datetime-local", "month", "week"], typeOf(el))))
       throw makeError("unsupported_target", nodeName(el) + " opens a browser picker, which actions do not drive; set it with page.evaluate");
     const button = params.button === undefined ? "left" : params.button;
     if (!hasOwn(BUTTONS, button)) throw makeError("invalid_request", "button must be left, middle or right");
@@ -1226,6 +1231,44 @@
     return null;
   }
 
+  // ---- files ----
+
+  // Give a file input files, whose bytes the driver holds in pieces of `params.piece`: a step for each
+  // piece, then one that sets them. The input may be hidden, as most are behind a page's own button.
+  function setFilesAction(run, params) {
+    const el = resolveTarget(run, params.target), files = params.files, data = params.data;
+    const check = () => {
+      if (tag(el) !== "input" || typeOf(el) !== "file") throw makeError("unsupported_target", nodeName(el) + " is not a file input");
+      if (disabled(el)) throw makeError("target_disabled", nodeName(el) + " is disabled");
+      if (has(el, "webkitdirectory")) throw makeError("unsupported_target", nodeName(el) + " takes a folder, which page.set_files does not give");
+      if (files.length > 1 && !has(el, "multiple")) throw makeError("unsupported_target", nodeName(el) + " takes one file, not " + files.length);
+    };
+    check();
+    run.target = el;
+    const input = on;
+    run.cleanups[0] = () => call(input.filePiece, undefined, data, null);
+    let at = 0;
+    const next = () => {
+      if (at < params.size) {
+        const piece = call(driverFilePiece, undefined, data, at);
+        if (typeof piece !== "string") throw makeError("execution_unknown", "the files' bytes are no longer there");
+        call(input.filePiece, undefined, data, piece);
+        at += params.piece;
+        return next;
+      }
+      // (the page may have changed the input meanwhile)
+      check();
+      run.dispatched = true;
+      run.files = { count: files.length, bytes: params.size };
+      call(input.filesChosen, undefined, el, files, data, false, true);
+      const name = nodeName(el);
+      run.log[0] = { type: "input", target: name, cancelled: false };
+      run.log[1] = { type: "change", target: name, cancelled: false };
+      return null;
+    };
+    return next();
+  }
+
   // ---- navigation ----
 
   const position = () => (historyPosition ? call(historyPosition, mrt) : null);
@@ -1291,6 +1334,7 @@
     if (run.action === "type" || run.action === "key") out.edits = run.edits;
     if (run.defaultAction) out.default_action = run.defaultAction;
     if (run.scroll) out.scroll = run.scroll;
+    if (run.files) out.files = run.files;
     if (run.navigation) out.navigation = run.navigation;
     const pos = position();
     if (pos && pos.pending) out.navigation_pending = pos.pending;
@@ -1298,7 +1342,7 @@
     out.page = pageState();
     return out;
   }
-  const ACTIONS = { click: clickAction, type: typeAction, key: keyAction, scroll: scrollAction, navigate: navigateAction };
+  const ACTIONS = { click: clickAction, type: typeAction, key: keyAction, scroll: scrollAction, navigate: navigateAction, set_files: setFilesAction };
   // Run one step of `entry`'s action, in its target's place; settles it when the action ends or fails
   function step(id, entry, fn) {
     within(entry.run.place, () => stepHere(id, entry, fn));
@@ -1338,6 +1382,7 @@
     const entry = { settled: false, envelope: null, cleanups: [], controller: null, cancelled: false, next: null,
                     run: { action: request.action, log: [], logDropped: 0, dispatched: false, edits: 0, typed: 0, button: 0,
                            modifiers: { ctrl: false, shift: false, alt: false, meta: false }, target: null, place: home } };
+    entry.run.cleanups = entry.cleanups;
     pending[id] = entry;
     pendingCount++;
     step(id, entry, () => ACTIONS[request.action](entry.run, params));

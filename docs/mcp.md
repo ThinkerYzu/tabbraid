@@ -86,6 +86,29 @@ Add `--mcp-keep-visible` to `--mcp` or `--mcp-stdio` to keep the page visible wh
 - While a viewer is attached, its browser tab decides: if that tab is hidden, so is the page.
 - The option is off by default, and a launcher without it refuses it as an unknown argument.
 
+## Give a page files
+
+An agent can fill a page's file input with files of the machine TabBraid runs on, but only from folders you name. Without a folder, the `page.set_files` tool answers `files_disabled`.
+
+```sh
+~/.local/share/mini-runtime/mcp-venv/bin/python tools/view.py --mcp --mcp-files ~/uploads
+```
+
+Repeat `--mcp-files DIR` for more folders. It needs `--mcp` or `--mcp-stdio`, and works in a [restricted session](viewer.md#restricted-browser-sessions) too, where the page can send the files only to the approved origins.
+
+**Name only folders whose every file any page the agent opens may have.** Text on a page can mislead an agent into uploading something else than you asked for. A folder made for uploads is safest; your home folder is not.
+
+```json
+{"name": "page.set_files", "arguments": {"runtime_id": "r-…", "document_id": "d-…", "operation_id": "upload-1",
+ "target": {"selector": "input[type=file]"}, "paths": ["/home/me/uploads/report.pdf"]}}
+```
+
+- **What it can read.** Regular files in the folders and their subfolders. Symbolic links are followed first, and what counts is where the file really is: a link to a file outside is `file_not_allowed`. The answer for a path outside is the same whether or not something is there. A hard link counts as a file of the folder it is in.
+- **What the page gets.** The files' names, types, dates and contents, never their paths, with an `input` and a `change` event, as when a person chooses them. They replace the files the input had. The page gets no user activation.
+- **The input.** It can be hidden, as it often is behind a page's own upload button; `page.read` does not list a hidden one, so use a `selector`, or a reference from `context.ref` in `page.evaluate`. A disabled input is `target_disabled`. Several files for an input without `multiple`, and an input that takes a folder (`webkitdirectory`), are `unsupported_target`.
+- **An input in no document cannot be reached.** Some pages make one only when their upload button is clicked. A person at the viewer can use such a button.
+- **Limits.** 64 MB and 4096 files a call (`files_too_large`), and one call at a time (`queue_full`). All of the files are given, or none.
+
 ## Media in a page without a viewer
 
 The viewer's browser decides which media types play. With no viewer attached, the first page that asks holds your command for about 5 seconds, in case a viewer is opening, and then hears that nothing plays. Later pages do not wait. To play media, open the viewer at the `VIEWER_URL` that the launcher printed before or while you open the page. If you open it later, reload the page. [Details](viewer.md#media-type-queries-before-a-viewer)
@@ -170,6 +193,7 @@ Every page tool takes `runtime_id`, `frame_id` (default `main`) and the frame's 
 | `page.read` | The document as a person sees it: text, links, buttons, form fields and child frames in page order, without running any script of yours ([below](#reading-a-page)) |
 | `page.evaluate` | Call a JavaScript function expression as `fn(args, context)` in the page and await its Promise ([details](viewer.md#runtime-control)) |
 | `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate` | Basic input through the runtime's own event and default-action path, with or without a viewer tab ([details](viewer.md#runtime-control)) |
+| `page.set_files` | Give a file input files from the folders named with `--mcp-files` ([above](#give-a-page-files)) |
 | `page.diagnostics` | The page's console errors and warnings, uncaught errors, unhandled rejections and failed requests, of the page and its frames, oldest first, 100 at a time ([below](#page-diagnostics)) |
 | `page.clear_history` | Drop what is left of the documents before the current one: history, sessionStorage, diagnostics, kept outcomes and open windows ([below](#clearing-what-earlier-documents-left)) |
 | `operation.status` | An operation's state and kept outcome; `unknown` after eviction (32 outcomes, 5 minutes) |
@@ -213,7 +237,7 @@ Members that do not apply are left out; `required` is always there for a field, 
 
 - **Values.** An input that nobody has set has the value its `value` property gives, not its `value` attribute as written: `<input type=date value=bad>` has `""`, and `<input type=range>` has `"50"`. Text typed into a number or email input is given as typed.
 - **Passwords.** A password field has `filled`, true or false, and never its value. The same goes for a field with `autocomplete` `current-password` or `new-password`, which a "show password" button may have turned into a text field. Text the page itself shows or copies elsewhere, such as a password written into a paragraph, is page text like any other.
-- **References.** Each link, button and field has a `node_ref` for the `target` of `page.click`, `page.type` and `page.key`, also inside open shadow trees. The document keeps its latest 1,024 references, and one call gives at most 500. What those tools refuse, they still refuse: `page.click` on a `<select>` is `unsupported_target`.
+- **References.** Each link, button and field has a `node_ref` for the `target` of `page.click`, `page.type` and `page.key`, also inside open shadow trees. The document keeps its latest 1,024 references, and one call gives at most 500. What those tools refuse, they still refuse: `page.click` on a `<select>` is `unsupported_target`. `page.set_files` takes a file input's reference.
 - **What counts as visible.** Elements that are not displayed, or whose `visibility` is hidden, are left out, as is the content of a closed `<details>`. Text that is covered, transparent, off screen or clipped is included. Not included: images other than their alternative text inside a link or button, CSS generated text, canvas content and closed shadow trees.
 - **Page code does not run.** Getters, methods and built-ins the page replaced are neither called nor believed.
 
@@ -246,7 +270,7 @@ The links, buttons and fields in a frame read by `frame_ref` have a `node_ref` t
 | | |
 |---|---|
 | Counts | `page.evaluate`, and `broker.execute` of the [control interface](viewer.md#runtime-control). They count once admitted, also when the script is still queued, was cancelled before it ran, or failed |
-| Does not count | `page.read`, `page.click`, `page.type`, `page.key`, `page.scroll`, `page.navigate`, `page.diagnostics`; a script refused before admission (`stale_document`, `invalid_request`, `queue_full`); repeating an `operation_id` whose outcome is still kept |
+| Does not count | `page.read`, `page.click`, `page.type`, `page.key`, `page.scroll`, `page.set_files`, `page.navigate`, `page.diagnostics`; a script refused before admission (`stale_document`, `invalid_request`, `queue_full`); repeating an `operation_id` whose outcome is still kept |
 | Stays true | When the URL changes within the document (a fragment, `history.pushState`), when the frame navigates or is removed, and when a navigation fails |
 | Becomes false | When another document replaces the main one, also by `page.navigate` with `reload`, `back` or `forward`, except in the cases below; and in a new runtime |
 
@@ -317,7 +341,7 @@ A successful call returns the outcome as `structuredContent`, with the same JSON
  "operation_id": "…", "runtime_id": "…", "frame_id": "main", "document_id": "…", "state": "failed"}
 ```
 
-`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `clear_incomplete`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
+`execution_state` says whether any of the operation ran: `not_started`, `started` (it may have changed the page), `unknown`, or `runtime_terminated` (the runtime was killed; its page state is gone). Codes include `invalid_request`, `operation_conflict`, `clear_incomplete`, `runtime_not_found`, `runtime_exists`, `frame_not_found`, `stale_document`, `document_changed`, `target_not_found`, `ambiguous_target`, `target_not_visible`, `target_obscured`, `unsupported_value`, `result_too_large`, `script_error`, `stale_node`, `stale_cursor`, `focus_lost`, `files_disabled`, `file_not_allowed`, `file_not_readable`, `files_too_large`, `deadline_exceeded`, `cancelled`, `queue_full`, `navigation_failed`, `navigation_refused`, `no_history_entry`, `runtime_exited` and `execution_unknown`. Wrong credentials, hosts and malformed protocol messages are HTTP or protocol errors, not tool results.
 
 A JavaScript string can hold half of a surrogate pair (`'\ud800'`), which UTF-8 cannot encode. In every tool's result or error, each such half arrives as U+FFFD (�). The page keeps its own string. To get the exact code units, return them as numbers from `page.evaluate`, for example with `charCodeAt`.
 

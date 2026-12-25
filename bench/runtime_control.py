@@ -43,6 +43,10 @@ SYNC_TURN_S: a synchronous turn that long is cancelled the same way. A runtime t
 runtimes; its operations then end with execution_state "runtime_terminated". Nothing is reopened or
 replayed.
 
+page.set_files gives a file input files of this machine (`FileFolders`): only from the folders the
+service was started with, none by default. The service reads them before the action is admitted; the
+action's steps then fetch the bytes in the pieces of http_viewer.py's `hold_files`.
+
 Locks: `Broker.lock` may be held while taking `Viewer.lock`, never the reverse; the viewer calls
 its observer (this module) only outside its own lock.
 """
@@ -51,11 +55,15 @@ from contextlib import contextmanager
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import secrets
+import stat
 import threading
 import time
 from urllib.parse import quote, urljoin, urlsplit
+
+from http_viewer import FILE_PIECE, MAX_CHOICE_BYTES, MAX_CHOICE_FILES
 
 # Bounds (DESIGN "Bounds, authentication and evidence")
 MAX_QUEUED = 64                     # operations admitted and not finished, async ones excepted
@@ -98,7 +106,8 @@ HELPER_CODES = ("script_error", "unsupported_value", "result_too_large", "stale_
 # the operations that run a caller's own code: page.evaluate and broker.execute (page.info's `injected`)
 SCRIPT_TOOLS = ("evaluate", "execute")
 # the basic actions (DESIGN "Basic interaction semantics"): tool -> the helper's action name
-ACTIONS = {"page.click": "click", "page.type": "type", "page.key": "key", "page.scroll": "scroll", "page.navigate": "navigate"}
+ACTIONS = {"page.click": "click", "page.type": "type", "page.key": "key", "page.scroll": "scroll", "page.navigate": "navigate",
+           "page.set_files": "set_files"}
 HELPER_TOOLS = ("evaluate", "page.read") + tuple(ACTIONS)
 MAX_TYPE = 1024                     # page.type's text, in characters
 READ_CHARS = 20000                  # page.read: characters of items in one answer, encoded, by default
@@ -169,7 +178,8 @@ def http_url(value):
 IDENTITY_KEYS = ("operation_id", "runtime_id", "frame_id", "document_id", "timeout_ms", "wait")
 ACTION_KEYS = {"page.click": {"target", "button", "modifiers"}, "page.type": {"target", "text"},
                "page.key": {"key", "modifiers", "target"}, "page.scroll": {"target", "to", "by"},
-               "page.navigate": {"action", "url"}}
+               "page.navigate": {"action", "url"}, "page.set_files": {"target", "paths"}}
+MAX_PATH = 4096                     # one path of page.set_files, in characters
 
 
 def action_params(tool, frame_id, params):
@@ -182,7 +192,7 @@ def action_params(tool, frame_id, params):
     if extra:
         bad(f"{tool} does not take {', '.join(sorted(extra))}")
     target = params.get("target")
-    if target is not None or tool in ("page.click", "page.type"):
+    if target is not None or tool in ("page.click", "page.type", "page.set_files"):
         if not isinstance(target, dict) or len(target) != 1 or not set(target) <= {"selector", "node_ref"} \
                 or not isinstance(next(iter(target.values())), str) or not 1 <= len(next(iter(target.values()))) <= 4096:
             bad("target must be {\"selector\": css} or {\"node_ref\": ref}")
@@ -200,6 +210,11 @@ def action_params(tool, frame_id, params):
         pair = params.get(given[0]) if len(given) == 1 else None
         if not isinstance(pair, list) or len(pair) != 2 or any(type(n) not in (int, float) or n != n or n in (float("inf"), float("-inf")) for n in pair):
             bad("give exactly one of to: [x, y] and by: [dx, dy], finite numbers")
+    if tool == "page.set_files":
+        paths = params.get("paths")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_CHOICE_FILES or any(
+                not isinstance(p, str) or not 1 <= len(p) <= MAX_PATH or "\0" in p or not os.path.isabs(p) for p in paths):
+            bad(f"paths must be a list of 1 to {MAX_CHOICE_FILES} absolute paths")
     if tool == "page.navigate":
         if frame_id != "main":
             bad("only the main frame navigates")
@@ -211,6 +226,78 @@ def action_params(tool, frame_id, params):
         elif "url" in params:
             bad("url is only for goto")
     return params
+
+
+class FileFolders:
+    """The folders whose files page.set_files may give a page (tools/view.py --mcp-files).
+
+    A caller may be misled by the page it reads, so a path decides nothing by itself: what counts is
+    where the file is once every symbolic link is followed. An answer about a path outside the folders
+    is the same whether or not something is there."""
+
+    def __init__(self, folders=()):
+        self.folders = [os.path.realpath(folder) for folder in folders]
+
+    def _holds(self, real):
+        return any(os.path.commonpath([folder, real]) == folder for folder in self.folders)
+
+    def _open(self, path):
+        """A descriptor of the regular file at `path`, and its status.
+
+        Checked before it is opened, because opening a device can do something, and again on the
+        descriptor, because a link or a folder can be replaced in between."""
+        outside = ControlError("file_not_allowed", f"{path} is not in a folder given with --mcp-files: {', '.join(self.folders)}")
+        real = os.path.realpath(path)
+        if not self._holds(real):
+            raise outside
+        fd = None
+        try:
+            if not stat.S_ISREG(os.lstat(real).st_mode):
+                raise ControlError("file_not_allowed", f"{path} is not a regular file")
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
+                raise ControlError("file_not_allowed", f"{path} is not a regular file")
+            if not self._holds(os.readlink(f"/proc/self/fd/{fd}")):
+                raise outside
+            return fd, status
+        except BaseException as e:
+            if fd is not None:
+                os.close(fd)
+            if isinstance(e, OSError):
+                raise ControlError("file_not_readable", f"{path} cannot be read: {e.strerror}") from None
+            raise
+
+    def read(self, paths):
+        """The files at `paths` as bridge.js filesChosen takes them ({name, type, lastModified, path,
+        size}), and their bytes in a row. All of them, or a ControlError."""
+        if not self.folders:
+            raise ControlError("files_disabled", "this service gives pages no files: start TabBraid with --mcp-files DIR to allow those in DIR")
+        files, data = [], bytearray()
+        for path in paths:
+            fd, status = self._open(path)
+            with open(fd, "rb") as f:
+                left = MAX_CHOICE_BYTES - len(data)
+                try:
+                    content = f.read(left + 1) if status.st_size <= left else None
+                except OSError as e:
+                    raise ControlError("file_not_readable", f"{path} cannot be read: {e.strerror}") from None
+            if content is None or len(content) > left:
+                raise ControlError("files_too_large", f"the files are larger than {MAX_CHOICE_BYTES // 1048576} MB together")
+            data += content
+            name = os.path.basename(path)
+            files.append({"name": name, "type": file_type(name), "lastModified": status.st_mtime_ns // 1000000, "path": "",
+                          "size": len(content)})
+        return files, data
+
+
+def file_type(name):
+    """The MIME type of a file by its name's extension, "" when it is not known, as a browser gives it."""
+    if not mimetypes.inited:
+        mimetypes.init()
+    ext = os.path.splitext(name)[1].lower()
+    packed = {".gz": "application/gzip", ".bz2": "application/x-bzip2", ".xz": "application/x-xz"}
+    return packed.get(ext) or mimetypes.types_map.get(ext, "")
 
 
 def absolute_url(base, href):
@@ -262,6 +349,7 @@ class Operation:
         self.error = None
         self.finished = None
         self.done = threading.Event()
+        self.release = None         # (page.set_files) lets go of the files' bytes; called as it finishes
         self.bytes = len(source or "") + len(poll or "")
 
     def outcome(self):
@@ -368,6 +456,8 @@ class Broker:
         self.probes = {}            # record id -> Document, page-state reads sent and not answered
         self.drains = {}            # record id -> Document, diagnostics hand-overs sent and not answered
         self.clears = {}            # record id -> Document, page.clear_history's records sent and not answered
+        self.file_folders = FileFolders()   # what page.set_files may read; the driver sets it
+        self.files_busy = False     # a page.set_files reads files or has not finished: one at a time, for the memory
         self.diag = Diagnostics()   # the slot's runtime's page.diagnostics records
         self.retained = OrderedDict()   # operation id -> Operation, finished
         self.retained_bytes = 0
@@ -760,15 +850,48 @@ class Broker:
         """Admit a basic action (`tool`, one of ACTIONS) with its validated `params`: run by
         runtime_control.js in the frame's document as input, one step per input task."""
         params = action_params(tool, frame_id, params)
+        fp = fingerprint(tool, {"runtime_id": runtime_id, "frame_id": frame_id, "document_id": document_id,
+                                "params": params, "timeout_ms": timeout_ms})
+        target = (runtime_id, frame_id, document_id)
+        if tool == "page.set_files":
+            return self._set_files(op_id, fp, target, params, timeout_ms)
+        return self._admit_action(tool, op_id, fp, target, params, timeout_ms)
+
+    def _set_files(self, op_id, fp, target, params, timeout_ms):
+        """Read page.set_files' files and admit the action, which gets their names and the number their
+        bytes are held under. The page never sees a path. A repeated operation reads nothing."""
+        with self.lock:
+            existing = self._repeated(op_id, fp)
+            if existing is not None:
+                return existing
+            doc = self._target(*target)
+            if self.files_busy:
+                raise ControlError("queue_full", "another page.set_files is not finished; retry later")
+            self.files_busy = True
+            viewer = self.slot["viewer"]
+        data = None
+
+        def release():
+            if data is not None:
+                viewer.forget_files(data)
+            self.files_busy = False
+        try:
+            files, content = self.file_folders.read(params["paths"])
+            data = viewer.hold_files(doc.fid, content)
+            return self._admit_action("page.set_files", op_id, fp, target, {
+                "target": params["target"], "files": files, "data": data, "size": len(content), "piece": FILE_PIECE}, timeout_ms, release)
+        except BaseException:
+            release()
+            raise
+
+    def _admit_action(self, tool, op_id, fp, target, params, timeout_ms, release=None):
         encoded = json.dumps(params, separators=(",", ":"))
         ident = opaque("a-")
         request = {"id": ident, "operation": op_id, "action": ACTIONS[tool], "params": encoded}
         source = HELPER_GUARD + "return __mrtControl.act(" + json.dumps(request) + ");"
         poll = HELPER_GUARD + "return __mrtControl.poll(" + json.dumps(ident) + ");"
         cancel = HELPER_GUARD + "return __mrtControl.cancel(" + json.dumps(ident) + ", 'cancelled');"
-        fp = fingerprint(tool, {"runtime_id": runtime_id, "frame_id": frame_id, "document_id": document_id,
-                                "params": params, "timeout_ms": timeout_ms})
-        return self._admit(op_id, tool, fp, (runtime_id, frame_id, document_id), source, poll, timeout_ms, MAX_RESULT + 4096, cancel)
+        return self._admit(op_id, tool, fp, target, source, poll, timeout_ms, MAX_RESULT + 4096, cancel, release)
 
     def read(self, runtime_id, frame_id, document_id, cursor=None, frame_ref=None, max_chars=None, timeout_ms=None):
         """Admit page.read: the frame's document's content from the start, or on from `cursor` (a
@@ -1101,20 +1224,27 @@ class Broker:
         if type(captured) is int:
             doc.diag_captured = doc.diag_drained = captured
 
-    def _admit(self, op_id, tool, fp, target, source, poll, timeout_ms, limit, cancel_source):
-        runtime_id, frame_id, document_id = target
+    def _repeated(self, op_id, fp):
+        """(under the lock) the operation `op_id` already names, or None; one with other arguments is
+        a conflict."""
         if not isinstance(op_id, str) or not 1 <= len(op_id) <= 128:
             raise ControlError("invalid_request", "operation_id must be a string of 1 to 128 characters")
+        existing = self.ops.get(op_id) or self.retained.get(op_id)
+        if existing is not None:
+            if existing.fingerprint != fp:
+                raise ControlError("operation_conflict", "operation_id was used with other arguments")
+            self.stats["deduplicated"] += 1
+        return existing
+
+    def _admit(self, op_id, tool, fp, target, source, poll, timeout_ms, limit, cancel_source, release=None):
+        runtime_id, frame_id, document_id = target
         if timeout_ms is None:
             timeout_ms = DEADLINE_MS
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= MAX_DEADLINE_MS:
             raise ControlError("invalid_request", f"timeout_ms must be an integer from 1 to {MAX_DEADLINE_MS}")
         with self.lock:
-            existing = self.ops.get(op_id) or self.retained.get(op_id)
+            existing = self._repeated(op_id, fp)
             if existing is not None:
-                if existing.fingerprint != fp:
-                    raise ControlError("operation_conflict", "operation_id was used with other arguments")
-                self.stats["deduplicated"] += 1
                 return existing
             doc = self._target(runtime_id, frame_id, document_id)
             active = [o for o in self.ops.values() if o.state in ("queued", "running")]
@@ -1124,6 +1254,7 @@ class Broker:
             if len(active) >= MAX_QUEUED or sum(o.bytes for o in active) + op.bytes > MAX_QUEUED_BYTES or (poll is not None and len(asynchronous) >= MAX_AWAITING):
                 self.stats["rejected_full"] += 1
                 raise ControlError("queue_full", "too many operations are pending; retry later")
+            op.release = release
             self.ops[op_id] = op
             self.stats["admitted"] += 1
             if tool in SCRIPT_TOOLS:
@@ -1234,6 +1365,9 @@ class Broker:
             if record is not None:
                 self.records.pop(record["id"], None)
         op.record = op.ack = None
+        if op.release is not None:
+            op.release()
+            op.release = None
         self.ops.pop(op.id, None)
         op.bytes += len(json.dumps(op.result)) if op.result is not None else 0
         # (page.read changes nothing, so nobody needs its outcome again: the page's text does not stay

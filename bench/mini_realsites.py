@@ -104,6 +104,8 @@ VIEWER_MCP_STDIO=1  with VIEWER_HTTP: serve MCP over the client's pipes (tools/v
 VIEWER_MCP_KEEP_VISIBLE=1  with VIEWER_MCP or VIEWER_MCP_STDIO: page.* tool calls keep a page with no viewer
                     attached visible, until 5 s after the last one (task d71c6, tools/view.py
                     --mcp-keep-visible). Off without it: such a page hibernates between the calls.
+VIEWER_MCP_FILES=JSON  with runtime control: an array of the folders whose files page.set_files may give
+                    a page (tools/view.py --mcp-files). None without it.
 VIEWER_FRONTEND=asgi  serve the viewer on the ASGI frontend (bench/viewer_asgi.py) without MCP, for
                     checks; the standard library's serves it otherwise.
 VIEWER_PARENT_ORIGIN=ORIGIN  allow this exact HTTP(S) origin to embed the viewer for transport=parent.
@@ -5860,6 +5862,7 @@ if CONTROL_ENABLED:
     else:
         service = http_viewer.Service(VIEWER_HTTP, http_viewer.Viewer.idle())
         app = runtime_control.Application(service, None if VIEWER_MCP_STDIO else VIEWER_CONTROL)
+    app.broker.file_folders = runtime_control.FileFolders(json.loads(os.environ.get("VIEWER_MCP_FILES", "[]")))
     service.start(on_signal=app.stop)
     print(f"VIEWER_URL {service.url}", flush=True)
     if VIEWER_MCP:

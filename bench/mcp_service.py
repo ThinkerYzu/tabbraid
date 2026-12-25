@@ -41,6 +41,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 
 import runtime_control
+from http_viewer import MAX_CHOICE_BYTES, MAX_CHOICE_FILES
 from runtime_control import ACTIONS, ControlError, OperationFailed
 
 VERSION = "1"
@@ -67,6 +68,8 @@ TARGET = {"type": "object", "description": "Exactly one element: a CSS selector 
                                            "page.read (also one in a frame read by frame_ref) or context.ref", "minProperties": 1, "maxProperties": 1, "additionalProperties": False,
           "properties": {"selector": {"type": "string", "minLength": 1, "maxLength": 4096},
                          "node_ref": {"type": "string", "minLength": 1, "maxLength": 4096}}}
+PATHS = {"type": "array", "minItems": 1, "maxItems": MAX_CHOICE_FILES, "items": {"type": "string", "minLength": 1, "maxLength": runtime_control.MAX_PATH},
+         "description": "Absolute paths of regular files on the machine TabBraid runs on"}
 MODIFIERS = {"type": "array", "items": {"enum": ["ctrl", "shift", "alt", "meta"]}, "uniqueItems": True}
 PAIR = {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
 
@@ -158,6 +161,13 @@ TOOLS = {
     "page.scroll": ("Scroll the document, or a scroll-container target, to [x, y] or by [dx, dy]; returns the offsets before "
                     "and after.", dict(document_tool({"target": TARGET, "to": PAIR, "by": PAIR}),
                                        oneOf=[{"required": ["to"]}, {"required": ["by"]}]), OUTCOME, MUTATING),
+    "page.set_files": ("Set the files of a file input to files of the machine TabBraid runs on, as if a person had chosen them: the "
+                       "page gets input and change events, but no user activation. Only regular files in the folders given with "
+                       "--mcp-files when TabBraid was started, after following symbolic links; files_disabled when none was "
+                       f"given. At most {MAX_CHOICE_BYTES // 1048576} MB and {MAX_CHOICE_FILES} files. The input may be hidden, as "
+                       "behind a page's own upload button, but not disabled, and a folder input (webkitdirectory) is refused. "
+                       "Give only files the user wants this site to have.",
+                       document_tool({"target": TARGET, "paths": PATHS}, ("target", "paths")), OUTCOME, MUTATING),
     "page.navigate": ("Navigate the main frame: goto a URL, reload, back or forward. Returns the new document_id once the new "
                       "document is ready (as runtime.open), or the same one for a navigation within the document.",
                       document_tool({"action": {"enum": ["goto", "reload", "back", "forward"]},
@@ -217,7 +227,7 @@ TOOLS = {
 
 INSTRUCTIONS = ("Controls one mini-runtime page. Open one with runtime.open (or find it with runtime.list), read frame and "
                 "document ids with page.info, read the page with page.read, then use page.evaluate for custom "
-                "inspection, waiting and scripted interaction, page.click/type/key/scroll/navigate for basic input, and page.diagnostics for the page's "
+                "inspection, waiting and scripted interaction, page.click/type/key/scroll/navigate for basic input, page.set_files for a file input, and page.diagnostics for the page's "
                 "errors and failed requests. Every page tool needs the current document_id; mutating tools need a fresh "
                 "operation_id. A person can watch the same page at the viewer URL. Discover child tabs by reading "
                 "mini-runtime://viewer/windows or subscribing to its changes.")

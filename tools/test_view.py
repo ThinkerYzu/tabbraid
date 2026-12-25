@@ -199,7 +199,8 @@ document.getElementById('state').textContent = JSON.stringify({visits, cookie, s
 
     def test_invalid_arguments_do_not_create_profiles(self):
         for args in ([], ['file:///tmp/page'], ['https://'], ['example.com'], ['http://localhost:bad/'],
-                     [self.url, '--port', '-1'], [self.url, '--port', '65536'], [self.url, '--mcp-keep-visible']):
+                     [self.url, '--port', '-1'], [self.url, '--port', '65536'], [self.url, '--mcp-keep-visible'],
+                     [self.url, '--mcp-files', str(self.root)], ['--mcp-stdio', '--mcp-files', str(self.root / 'none')]):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, '-S', str(ROOT / 'tools/view.py'), *args],
                                         cwd=self.root, env=self.env, capture_output=True, text=True, timeout=5)

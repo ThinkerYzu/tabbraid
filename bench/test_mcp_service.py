@@ -37,7 +37,7 @@ from test_runtime_control import FIXTURES
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOLS = {"runtime.list", "runtime.open", "runtime.close", "page.info", "page.read", "page.evaluate", "page.click", "page.type", "page.key",
-         "page.scroll", "page.navigate", "page.diagnostics", "page.clear_history", "operation.status", "operation.cancel"}
+         "page.scroll", "page.set_files", "page.navigate", "page.diagnostics", "page.clear_history", "operation.status", "operation.cancel"}
 MODERN = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", "MCP-Protocol-Version": "2026-07-28"}
 
 
@@ -704,6 +704,28 @@ class Endpoint(Driver):
         """How often the page's runtimes have hibernated, by their logs"""
         return sum(log.read_text(errors="replace").count("hibernated at") for log in (self.root / "logs").glob("page*.log"))
 
+    def test_set_files(self):
+        """page.set_files through an MCP client: files of the named folder reach the page, others do not (task 7ea6d564)"""
+        shared = self.root / "shared"
+        shared.mkdir()
+        (shared / "a.txt").write_text("one")
+        self.start(VIEWER_MCP_FILES=json.dumps([str(shared)]))
+        asyncio.run(self.set_files(shared))
+
+    async def set_files(self, shared):
+        async with self.client() as client:
+            info = await self.ok(client, "runtime.open", url=self.base + "second.html", operation_id="open")
+            page = {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"]}
+            await self.ok(client, "page.evaluate", **page, operation_id="made", script="() => { document.body.innerHTML = '<input type=file id=f>'; }")
+            give = dict(page, target={"selector": "#f"})
+            out = await self.ok(client, "page.set_files", **give, operation_id="set", paths=[str(shared / "a.txt")])
+            self.assertEqual(out["result"]["value"]["files"], {"count": 1, "bytes": 3})
+            await self.fails(client, "page.set_files", "file_not_allowed", **give, operation_id="outside", paths=[str(self.root / "token")])
+            await self.fails(client, "page.set_files", "invalid_request", **give, operation_id="none", paths=[])
+            got = await self.ok(client, "page.evaluate", **page, operation_id="read",
+                                script="async () => { const [f] = document.getElementById('f').files; return [f.name, await f.text()]; }")
+            self.assertEqual(got["result"]["value"], ["a.txt", "one"])
+
     def test_page_tools_keep_page_visible(self):
         """Task d71c6: with VIEWER_MCP_KEEP_VISIBLE and no viewer, a navigated page stays visible
         while page tools are called, a call longer than the lease included, and hides once idle"""
@@ -838,6 +860,32 @@ class Launcher(unittest.TestCase):
                         proc.kill()
                         proc.wait()
                     proc.stdout.close()
+
+    def test_files_option(self):
+        """Task 7ea6d564: the folders of --mcp-files reach the driver, also in a session limited with
+        --browser-origins; an inherited variable does not"""
+        for origins in ([], ["--browser-origins", "[]"]):
+            for option in (True, False):
+                with self.subTest(option=option, origins=origins), tempfile.TemporaryDirectory(prefix="mrt-mcp-view-") as tmp:
+                    tmp = Path(tmp)
+                    (tmp / "shared").mkdir()
+                    (tmp / "link").symlink_to("shared")
+                    cmd = [sys.executable, str(ROOT / "tools/view.py"), "--mcp", "--profile", str(tmp / "profile"), *origins]
+                    proc = subprocess.Popen(cmd + ["--mcp-files", str(tmp / "link"), "--mcp-files", str(tmp)] * option,
+                                            env=dict(self.env(tmp), VIEWER_MCP_FILES='["/"]'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    try:
+                        while not (line := proc.stdout.readline()).startswith("MCP "):
+                            self.assertTrue(line, "the service did not start")
+                        env = dict(e.split(b"=", 1) for e in Path(f"/proc/{proc.pid}/environ").read_bytes().split(b"\0") if b"=" in e)
+                        self.assertEqual(json.loads(env.get(b"VIEWER_MCP_FILES", b"[]")), [str(tmp.resolve() / "shared"), str(tmp.resolve())] * option)
+                        self.assertEqual(env.get(b"API_HTTPS_ORIGINS"), b"[]" if origins else None)
+                        proc.send_signal(signal.SIGINT)
+                        self.assertEqual(proc.wait(timeout=30), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        proc.stdout.close()
 
     def test_missing_packages(self):
         """A Python without the MCP packages: --mcp says what to install; a URL-only run does not care"""
