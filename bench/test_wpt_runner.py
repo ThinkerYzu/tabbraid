@@ -113,6 +113,15 @@ class WptRunner(unittest.TestCase):
             self.assertEqual((r["status"], len(passed(r))), ("OK", count or len(r["subtests"])), r)
             self.assertTrue(r["subtests"], r)
 
+    def test_driver_keys(self):
+        """The driver's Enter fires the change of what it typed before the form is submitted, and its
+        Enter and Space click the focused button, box, summary or link (B568, task c4221c7f)."""
+        for url, count in (("/mrt-tests/driver-keys.html", 13), ("/uievents/interface/keyboard-click-event.html", 4),
+                           ("/html/semantics/forms/the-button-element/button-activate-keyup-prevented.html", 1),
+                           ("/html/semantics/interactive-elements/the-details-element/details-keyboard-activation.html", 1)):
+            r = self.run_test(url)
+            self.assertEqual((r["status"], len(passed(r)), len(r["subtests"])), ("OK", count, count), r)
+
     def test_https(self):
         """An .https. file loads over https with wptserve's own certificate (API_CA)."""
         r = self.run_test("/dom/nodes/Document-createEvent.https.html")

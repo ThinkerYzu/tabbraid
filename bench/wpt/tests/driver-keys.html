@@ -1,0 +1,108 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>c4221c7f: the driver's Enter fires change before it submits, and its Enter and Space click what has the focus</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-actions.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<div id=box></div>
+<script>
+const ENTER = "\uE007", SPACE = " ";
+const TYPES = ["keydown", "keypress", "input", "keyup", "change", "click", "submit", "blur"];
+const byId = id => document.getElementById(id);
+// The events in a form with `html` while `act` runs, as "type id"; "!" marks an untrusted one
+async function eventsOf(html, act, types = TYPES) {
+  const box = byId("box"), seen = [];
+  box.innerHTML = `<form id=f>${html}</form>`;
+  const form = box.firstChild;
+  for (const type of types) form.addEventListener(type, e => {
+    if (type === "submit") e.preventDefault();
+    seen.push(`${type} ${e.target.id}${e.isTrusted ? "" : "!"}`);
+  }, true);
+  await act(form);
+  return seen;
+}
+const send = (id, keys) => test_driver.send_keys(byId(id), keys);
+const NO_KEYS = ["change", "click", "submit", "blur"];
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<input id=t><button id=b>go</button>", () => send("t", "a" + ENTER)),
+    ["keydown t", "keypress t", "input t", "keyup t", "keydown t", "keypress t", "change t", "click b", "submit f", "keyup t"]);
+}, "Enter after typing: change, then the default button's click and the submission");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<input id=t>", async () => { await send("t", "a" + ENTER); await send("t", ENTER); }, NO_KEYS),
+    ["change t", "submit f", "submit f"]);
+}, "a second Enter fires no second change");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<input id=t>", async form => {
+    form.t.addEventListener("input", () => { form.t.value = ""; });
+    await send("t", "a" + ENTER);
+  }, NO_KEYS), ["submit f"]);
+}, "no change when the value is the old one again");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<input id=t>", async form => {
+    form.t.addEventListener("keypress", e => { if (e.key === "Enter") e.preventDefault(); });
+    await send("t", "a" + ENTER);
+    form.t.blur();
+  }, NO_KEYS), ["change t", "blur t"]);
+}, "a canceled Enter fires no change; the blur does, before its event");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<textarea id=t></textarea><input id=u>", async () => { await send("t", "a"); byId("u").focus(); }, NO_KEYS),
+    ["change t", "blur t"]);
+}, "a textarea's change when another field takes the focus");
+
+for (const [name, html] of [["<button>", "<button id=b>go</button>"], ["<input type=submit>", "<input type=submit id=b>"]])
+  promise_test(async () => {
+    assert_array_equals(await eventsOf(html, () => send("b", ENTER)), ["keydown b", "keypress b", "click b", "submit f", "keyup b"]);
+    assert_array_equals(await eventsOf(html, () => send("b", SPACE)), ["keydown b", "keypress b", "keyup b", "click b", "submit f"]);
+  }, `Enter's keypress and Space's keyup click a focused ${name}`);
+
+promise_test(async () => {
+  for (const type of ["checkbox", "radio"]) {
+    let checked;
+    assert_array_equals(await eventsOf(`<input type=${type} id=c>`, async () => { await send("c", SPACE); checked = byId("c").checked; }, ["input", ...NO_KEYS]),
+      ["click c", "input c", "change c"], type);
+    assert_true(checked, type);
+  }
+}, "Space checks a checkbox and a radio");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<input type=checkbox id=c><button id=b>go</button>", () => send("c", ENTER), NO_KEYS), ["click b", "submit f"]);
+  assert_false(byId("c").checked);
+}, "Enter in a checkbox submits its form");
+
+promise_test(async () => {
+  for (const type of ["keydown", "keyup"])
+    assert_array_equals(await eventsOf("<button id=b>go</button>", async form => {
+      form.b.addEventListener(type, e => e.preventDefault());
+      await send("b", SPACE);
+    }, NO_KEYS), [], type);
+}, "a canceled keydown or keyup of Space clicks nothing");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<button id=b>go</button><button id=d type=button>no</button>", async form => {
+    form.b.addEventListener("keydown", () => form.d.focus());
+    await send("b", SPACE);
+  }, NO_KEYS), ["blur b"]);
+}, "Space clicks nothing when its keydown moved the focus");
+
+promise_test(async () => {
+  const link = "<a id=a href='#there'>link</a>";
+  assert_array_equals(await eventsOf(link, () => send("a", SPACE), NO_KEYS), []);
+  assert_equals(location.hash, "");
+  assert_array_equals(await eventsOf(link, () => send("a", ENTER), NO_KEYS), ["click a"]);
+  assert_equals(location.hash, "#there");
+}, "Enter follows a focused link, Space does not");
+
+promise_test(async () => {
+  assert_array_equals(await eventsOf("<button id=b>go</button>", async form => {
+    form.b.focus();
+    await new test_driver.Actions().keyDown(ENTER).keyUp(ENTER).keyDown(SPACE).keyUp(SPACE).send();
+  }, NO_KEYS), ["click b", "submit f", "click b", "submit f"]);
+}, "key actions click it too");
+</script>

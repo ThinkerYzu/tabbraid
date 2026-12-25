@@ -6710,6 +6710,7 @@
   const moveFocus = to => {
     const from = focusedElement();
     const old = from !== global.document.body ? from : null;
+    if (old) commitTyped(old);
     focus.element = to;
     focus.seq++;
     if (old) { fireFocus(old, "blur", to); fireFocus(old, "focusout", to); }
@@ -11652,18 +11653,25 @@
   const isImplicitField = el => isHTMLElement(el) && el.localName === "input" && IMPLICIT_TYPES.has(typeOf(el));
   function implicitSubmit(el, e, user = true, tabClicks = false) {
     if (isWorker || e.defaultPrevented || e.key !== "Enter" || !isImplicitField(el)) return;
+    submitFromField(el, user, tabClicks);
+  }
+  function submitFromField(el, user, tabClicks) {
     const form = formOwner(el);
     if (!form) return;
     const controls = arrayFrom(global.document.querySelectorAll("input, button")).filter(c => formOwner(c) === form);
     const button = controls.find(isSubmitButton);
     if (button) {
       if (tabClicks || hasAttribute(button, "disabled")) return;
-      const click = trustEvent(newClick(null, eventInterfaces.MouseEvent.MOZ_SOURCE_KEYBOARD));
-      button.dispatchEvent(click);
-      activate(button, click, user, true);
+      keyClick(button, user);
     } else if (controls.filter(c => c.localName === "input" && IMPLICIT_TYPES.has(typeOf(c))).length <= 1) {
       submitForm(form, null, { request: true, user });
     }
+  }
+  // A key's click at `el`: trusted, with no pointer and no position, then what it activates
+  function keyClick(el, user = true) {
+    const click = trustEvent(newClick(null, eventInterfaces.MouseEvent.MOZ_SOURCE_KEYBOARD));
+    el.dispatchEvent(click);
+    activate(el, click, user, true);
   }
   // A form control that is disabled (Gecko's IsDisabled): its disabled attribute, or a disabled
   // fieldset it is in, outside that fieldset's first legend
@@ -11838,12 +11846,17 @@
     clickDispatch.call(control, click);
     activate(control, click, false, true);
   }
+  // The details whose summary this <summary> is, or null
+  function summaryDetails(summary) {
+    const details = summary.parentElement;
+    if (!details || !isHTMLElement(details) || details.localName !== "details") return null;
+    return arrayFrom(details.children).find(c => isHTMLElement(c) && c.localName === "summary") === summary ? details : null;
+  }
   // A summary's activation behavior: toggle its details when it is their first summary child (the
   // details' summary), then queue the details' toggle event
   function activateSummary(summary, path) {
-    const details = summary.parentElement;
-    if (!details || !isHTMLElement(details) || details.localName !== "details") return;
-    if (arrayFrom(details.children).find(c => isHTMLElement(c) && c.localName === "summary") !== summary) return;
+    const details = summaryDetails(summary);
+    if (!details) return;
     if (startsInInteractive(path, summary)) return;
     const wasOpen = hasAttribute(details, "open");
     if (wasOpen) deleteAttribute(details, "open");
@@ -17673,12 +17686,14 @@
     target.dispatchEvent(e);
     if (e.defaultPrevented) {
       canceledLabelControl = labelled;
+      if (ev.driver === true && ev.type === "keyup" && ev.fields.key === " ") spaceHeld = null;
       return;
     }
     // the default actions the tab cancelled or could not make (DESIGN "Top-level navigation in the
     // HTTP viewer"): a submit the page let through is the form's submission; a click follows a link,
     // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly.
-    // The WPT runner's input (ev.driver) has no tab at all: both are made here (B520)
+    // The WPT runner's input (ev.driver) has no tab at all: both are made here (B520), and so is what
+    // a key does at the focused element (B568)
     if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true });
     else if (ev.type === "reset" && target.localName === "form") resetFormControls(target);
     else if (ev.type === "click") {
@@ -17692,8 +17707,8 @@
     else if (ev.type === "keypress" && env.httpViewer) {
       if (enterKey && enterKey.field === target) enterKey.submits = true;
       implicitSubmit(target, e, true, true);
-    } else if (ev.type === "keypress" && ev.driver === true) implicitSubmit(target, e);
-    else if (ev.type === "keydown" && e.key === "Escape") closeRequest();
+    } else if (ev.type === "keydown" && e.key === "Escape") closeRequest();
+    else if (ev.driver === true && ev.iface === "KeyboardEvent") driverKeyDefault(target, ev.type, ev.fields.key);
   }
   // A close request (PresShell's Escape keydown the page did not cancel, Document::ProcessCloseRequest):
   // the topmost close watcher, the modal dialog opened last, is asked to close (requestClose: a
@@ -17732,6 +17747,60 @@
     navigation.input++;
     try { fireInputDefault(target, e, ev); } finally { navigation.input--; }
     if (ev.after) ev.after(e);
+  }
+  // The field the driver last typed in and its value before that, { field, value }, until its change
+  // event is due; null when there is none (Gecko's mFocusedValue and mUserChangedSinceFocus).
+  let typedField = null;
+  function beforeTyping(el) {
+    if (!typedField || typedField.field !== el) typedField = { field: el, value: controlValue(el) };
+  }
+  // Fires the change event `el` owes for what the driver typed in it, if its value is still another
+  // one (HTMLInputElement::FireChangeEventIfNeeded): on Enter in it, and before it loses the focus.
+  function commitTyped(el) {
+    if (!typedField || typedField.field !== el) return;
+    const before = typedField.value;
+    typedField = null;
+    if (controlValue(el) !== before) el.dispatchEvent(trustEvent(new Event("change", { bubbles: true })));
+  }
+  const controlValue = el => domCall(el.localName === "input" ? DOM_OWN.inputValue : DOM_OWN.textareaValue, el);
+  // The element the driver's Space is held down at, which its keyup clicks
+  // (Gecko's HTML_ELEMENT_ACTIVE_FOR_KEYBOARD), or null
+  let spaceHeld = null;
+  // What Firefox does after a key event of the driver's that the page did not cancel.
+  //
+  // Enter's keypress or Space's keyup clicks a focused button or summary, and Space's a checkbox or
+  // radio (nsGenericHTMLElement::HandleKeyboardActivation); Enter follows the link the event is in
+  // (Element::PostHandleEventForLinks), and in a field or box submits the form, after the field's
+  // change (HTMLInputElement::PostHandleEvent). Space needs its keydown at the same element,
+  // uncanceled; a canceled keypress does not stop it.
+  const KEY_CLICKED_INPUTS = new Set(["button", "reset", "submit", "file", "image", "color"]);
+  function driverKeyDefault(target, type, key) {
+    if (key !== "Enter" && key !== " ") return;
+    const box = isBox(target);
+    const clicked = isHTMLElement(target) && (target.localName === "button" || (target.localName === "input" && KEY_CLICKED_INPUTS.has(typeOf(target))) ||
+      (target.localName === "summary" && summaryDetails(target)));
+    if (clicked || (box && key === " ")) {
+      if (focusedElement() !== target || isDisabledControl(target)) {
+        if (type === "keyup") spaceHeld = null;
+        return;
+      }
+      if (key === "Enter") { if (type === "keypress") keyClick(target); }
+      else if (type === "keydown") spaceHeld = target;
+      else if (type === "keyup") {
+        const held = spaceHeld === target;
+        spaceHeld = null;
+        if (held) keyClick(target);
+      }
+      return;
+    }
+    if (type !== "keypress" || key !== "Enter") return;
+    if (box || isImplicitField(target)) {
+      if (isDisabledControl(target)) return;
+      commitTyped(target);
+      submitFromField(target, true, false);
+      return;
+    }
+    for (let n = target; n; n = flatParent(n)) if (isLink(n)) return keyClick(n);
   }
   const DRIVER_INTERFACES = new Set(["Event", "UIEvent", "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent", "TouchEvent", "InputEvent"]);
   // WebDriver's normalized key values for the keys a test names by code point (keys "" on)
@@ -17984,6 +18053,7 @@
           recs.push(record("beforeinput", "InputEvent", element, edit, { skip: () => prevented, after: e => {
             if (e.defaultPrevented) { prevented = true; return; }
             const isInput = element.localName === "input", v = isInput ? global.__mrt.inputText(element) : element.value, ranged = typeof element.selectionStart === "number";
+            beforeTyping(element);
             const start = ranged ? element.selectionStart : v.length, end = ranged ? element.selectionEnd : v.length;
             const typed = v.slice(0, start) + f.key + v.slice(end);
             if (isInput) global.__mrt.inputText(element, typed);
