@@ -1657,6 +1657,7 @@ bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html
 bench/bridge-cases/form-target.html
 bench/bridge-cases/form-values.html
+mrt-dom/src/dimension.rs
 mrt-dom/src/forms.rs
 bench/wpt/tests/dom-final-fixes.html
 bench/wpt/tests/beforeunload-coercion-event.html
@@ -1853,6 +1854,9 @@ bench/bridge-cases/frame-navigation-order.case.json
 bench/bridge-cases/frame-navigation-sites.html
 bench/bridge-cases/frame-navigation-sites.case.json
 bench/bridge-cases/frame-navigation-order.js
+bench/bridge-cases/dimension-attributes.html
+bench/bridge-cases/dimension-attributes.case.json
+bench/bridge-cases/dimension-attributes.firefox.json
 bench/bridge-cases/image-attributes.html
 bench/bridge-cases/image-attributes.case.json
 bench/bridge-cases/image-attributes.firefox.json

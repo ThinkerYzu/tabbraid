@@ -583,6 +583,7 @@ impl<'a> TElement for H<'a> {
     where
         V: Push<ApplicableDeclarationBlock>,
     {
+        use mrt_dom::HtmlDimension;
         use style::values::generics::{length::Size, NonNegative};
         use style::values::specified::{LengthPercentage, NoCalcLength};
 
@@ -614,32 +615,10 @@ impl<'a> TElement for H<'a> {
             }
             Some(digits.parse::<u32>().unwrap_or(u32::MAX).min(1_000_000))
         }
-        // HTML's rules for parsing dimension values, as CSS (Gecko: nsAttrValue::ParseHTMLDimension and
-        // nsGenericHTMLElement::MapDimensionAttributeInto): digits after white space, a fraction, and a
-        // percent sign; whatever follows is ignored. An integer part over i32 is no value.
-        fn html_dimension(value: &str) -> Option<String> {
-            let v = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-            let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            let (whole, mut rest) = v.split_at(digits(v));
-            let whole: i32 = whole.parse().ok()?;
-            let mut fraction = "";
-            if let Some(after) = rest.strip_prefix('.') {
-                (fraction, rest) = after.split_at(digits(after));
-            }
-            let fraction = if fraction.is_empty() { "0" } else { fraction };
-            let unit = if rest.starts_with('%') { "%" } else { "px" };
-            Some(format!("{whole}.{fraction}{unit}"))
-        }
-        let size = |value: &str, keep: &dyn Fn(f32) -> bool| -> Option<LengthPercentage> {
-            if let Some(v) = value.strip_suffix("px") {
-                return Some(LengthPercentage::Length(NoCalcLength::from_px(v.parse().ok()?)));
-            }
-            if let Some(v) = value.strip_suffix('%') {
-                let v: f32 = v.parse().ok()?;
-                return Some(LengthPercentage::Percentage(style::values::specified::NoCalcPercentage::new(v / 100.0)));
-            }
-            let v: f32 = value.parse().ok().filter(|v| keep(*v))?;
-            Some(LengthPercentage::Length(NoCalcLength::from_px(v)))
+        // A dimension attribute as a CSS length or percentage (Gecko: MapDimensionAttributeInto).
+        let length_percentage = |d: HtmlDimension| match d {
+            HtmlDimension::Integer(v) | HtmlDimension::Pixels(v) => LengthPercentage::Length(NoCalcLength::from_px(v as f32)),
+            HtmlDimension::Percent(v) => LengthPercentage::Percentage(style::values::specified::NoCalcPercentage::new(v as f32 / 100.0)),
         };
         fn color(value: &str) -> Option<(u8, u8, u8)> {
             let v = value.strip_prefix('#')?;
@@ -671,7 +650,11 @@ impl<'a> TElement for H<'a> {
             let value = self.t().dom.attr_value(a);
             // Gecko: nsGenericHTMLElement::MapImageMarginAttributeInto
             if maps_image_margin && a.ns == 0 && (&**name == "hspace" || &**name == "vspace") {
-                if let Some(d) = html_dimension(value) {
+                if let Some(d) = mrt_dom::parse_html_dimension(value) {
+                    let d = match d {
+                        HtmlDimension::Integer(v) | HtmlDimension::Pixels(v) => format!("{v}px"),
+                        HtmlDimension::Percent(v) => format!("{v}%"),
+                    };
                     let (start, end) = if &**name == "hspace" { ("left", "right") } else { ("top", "bottom") };
                     push_css(&format!("margin-{start}:{d};margin-{end}:{d}"));
                 }
@@ -700,12 +683,26 @@ impl<'a> TElement for H<'a> {
                         "bottom" | "baseline" => push_css("alignment-baseline:baseline"),
                         _ => {}
                     }
-                } else if *tag == local_name!("table") {
+                } else if is_html && *tag == local_name!("table") {
                     // Gecko: nsGenericHTMLElement::MapTableHAlignAttributeInto
                     match lower.as_str() {
-                        "center" | "middle" => push_css("margin-left:auto;margin-right:auto"),
+                        "center" => push_css("margin-left:auto;margin-right:auto"),
                         "left" => push_css("float:left"),
                         "right" => push_css("float:right"),
+                        _ => {}
+                    }
+                } else if is_html && *tag == local_name!("hr") {
+                    // Gecko: HTMLHRElement::MapAttributesIntoRule (align)
+                    match lower.as_str() {
+                        "left" => push_css("margin-left:0;margin-right:auto"),
+                        "right" => push_css("margin-left:auto;margin-right:0"),
+                        "center" => push_css("margin-left:auto;margin-right:auto"),
+                        _ => {}
+                    }
+                } else if is_html && *tag == local_name!("caption") {
+                    // Gecko: HTMLTableCaptionElement::MapAttributesIntoRule
+                    match lower.as_str() {
+                        v @ ("top" | "bottom") => push_css(&format!("caption-side:{v}")),
                         _ => {}
                     }
                 } else if maps_div_align || maps_cell_align {
@@ -751,32 +748,41 @@ impl<'a> TElement for H<'a> {
             if *name == local_name!("nowrap") && [local_name!("td"), local_name!("th")].contains(tag) {
                 push_css("text-wrap-mode:nowrap");
             }
-            // https://html.spec.whatwg.org/multipage/rendering.html#dimRendering
-            if *name == local_name!("width") && [local_name!("table"), local_name!("col"), local_name!("tr"), local_name!("td"), local_name!("th"), local_name!("hr")].contains(tag) {
-                let is_table = *tag == local_name!("table");
-                if let Some(w) = size(value, &|v| !is_table || v != 0.0) {
-                    push(PropertyDeclaration::Width(Size::LengthPercentage(NonNegative(w))));
-                }
-            }
-            if *name == local_name!("height") && [local_name!("table"), local_name!("thead"), local_name!("tbody"), local_name!("tfoot"), local_name!("tr"), local_name!("td"), local_name!("th")].contains(tag) {
-                if let Some(h) = size(value, &|_| true) {
-                    push(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(h))));
-                }
-            }
-            // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-            // (Gecko: nsGenericHTMLElement::MapImageSizeAttributesInto): the width and height attributes of
-            // embedded content are the CSS width and height. The aspect ratio the attributes give
-            // (`aspect-ratio: auto w / h`) is not applied.
-            if (*name == local_name!("width") || *name == local_name!("height"))
-                && ([local_name!("img"), local_name!("iframe"), local_name!("embed"), local_name!("object"), local_name!("video"), local_name!("canvas")].contains(tag)
-                    || is_image_input())
-            {
-                if let Some(d) = size(value, &|v| v >= 0.0) {
-                    if *name == local_name!("width") {
-                        push(PropertyDeclaration::Width(Size::LengthPercentage(NonNegative(d))));
-                    } else {
-                        push(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(d))));
-                    }
+            // The width and height attributes that are the CSS width and height (Gecko:
+            // nsGenericHTMLElement::MapWidthAttributeInto, MapHeightAttributeInto and
+            // MapImageSizeAttributesInto, called from each element's MapAttributesIntoRule).
+            //
+            // Zero is no value for a cell and for a table's width (ParseNonzeroHTMLDimension), and a row group
+            // takes only an integer (HTMLTableSectionElement::MapAttributesIntoRule). The aspect ratio that some
+            // of the elements take from the two attributes (`aspect-ratio: auto w / h`) is not a hint here:
+            // nsImageFrame reads it from the attributes.
+            if is_html && a.ns == 0 && (*name == local_name!("width") || *name == local_name!("height")) {
+                let is_width = *name == local_name!("width");
+                let maps = match &**tag {
+                    "table" | "td" | "th" | "img" | "iframe" | "embed" | "object" | "video" | "marquee" => true,
+                    "col" | "colgroup" | "hr" => is_width,
+                    "tr" | "thead" | "tbody" | "tfoot" => !is_width,
+                    "input" => is_image_input(),
+                    _ => false,
+                };
+                let takes = |d: HtmlDimension| match &**tag {
+                    "td" | "th" => !d.is_zero(),
+                    "table" => !is_width || !d.is_zero(),
+                    "thead" | "tbody" | "tfoot" => matches!(d, HtmlDimension::Integer(_)),
+                    _ => true,
+                };
+                let d = if maps {
+                    mrt_dom::parse_html_dimension(value).filter(|&d| takes(d)).map(length_percentage)
+                } else if &**tag == "canvas" {
+                    // Gecko maps no CSS size here: the frame takes the canvas's own size, an integer. There
+                    // is no such frame yet (GAPS B110).
+                    html_uint(value).map(|n| LengthPercentage::Length(NoCalcLength::from_px(n as f32)))
+                } else {
+                    None
+                };
+                if let Some(d) = d {
+                    let d = Size::LengthPercentage(NonNegative(d));
+                    push(if is_width { PropertyDeclaration::Width(d) } else { PropertyDeclaration::Height(d) });
                 }
             }
             // Gecko: SVGSVGElement (mapped attributes `width` and `height` of the outer <svg>, SVG 2 section on

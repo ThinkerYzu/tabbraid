@@ -164,9 +164,10 @@ impl nsImageFrameData {
     // attributes when both are numbers and not percentages.
     fn MappedAspectRatio(aFrameConstructor: &nsCSSFrameConstructor, aElement: ContentId) -> AspectRatio {
         let number = |aName: &str| -> Option<f32> {
-            let value = aFrameConstructor.GetAttr(aElement, aName)?.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-            let end = value.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(value.len());
-            if value[end..].starts_with('%') { None } else { value[..end].parse().ok() }
+            match mrt_style::mrt_dom::parse_html_dimension(aFrameConstructor.GetAttr(aElement, aName)?)? {
+                mrt_style::mrt_dom::HtmlDimension::Integer(v) | mrt_style::mrt_dom::HtmlDimension::Pixels(v) => Some(v as f32),
+                mrt_style::mrt_dom::HtmlDimension::Percent(_) => None,
+            }
         };
         match (number("width"), number("height")) {
             (Some(w), Some(h)) => AspectRatio::FromSize__float_float_UseBoxSizing(w, h, UseBoxSizing::No),

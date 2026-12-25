@@ -658,6 +658,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_dimension_attributes(self):
+        """Task 656d923b (B563): width and height by HTML's dimension rules, and align on hr, caption and table, as
+        in Firefox 162 (dimension-attributes.firefox.json, the log of compare_bridge.py dimension-attributes)."""
+        name = "dimension-attributes.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("dimension-attributes")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "dimension-attributes.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/dimension-attributes.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_reaction_order(self):
         """Task e61f1 (B465): the order of custom element reactions, and the mutation records, when innerHTML
         and its neighbours replace custom elements, as in release Firefox (reaction-order.firefox.json, the

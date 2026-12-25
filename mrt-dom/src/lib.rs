@@ -1,6 +1,7 @@
 //! The arena DOM: a page's tree kept in a few flat arrays, with 32-bit node ids instead of pointers.
 //! Firefox's HTML parser builds it through the `MrtSink` callbacks in `sink.rs`.
 
+mod dimension;
 pub mod encoding;
 mod forms;
 mod images;
@@ -8,6 +9,7 @@ mod lang;
 pub mod loaded;
 mod sink;
 mod xml;
+pub use dimension::{parse_html_dimension, HtmlDimension};
 pub use forms::*;
 pub use images::ImageState;
 pub use lang::lang_matches;

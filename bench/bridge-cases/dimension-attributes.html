@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The width and height attributes, and align on hr, caption and table (GAPS B563)</title>
+<!-- Computed values are read in a container that is not displayed, so that they are the mapped ones and not
+     the sizes of the boxes. The width of a <marquee> without one, -moz-available, is read as auto: the
+     runtime's Stylo does not have that keyword. -->
+<style>body { margin: 0; width: 400px; font: 20px/40px monospace } #css * { width: 11px; height: 12px } #css hr { margin: 3px } #css caption { caption-side: top }</style>
+<div id="hidden" style="display: none"></div>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root"), hidden = document.getElementById("hidden");
+const r = v => Math.round(v * 2) / 2;
+const make = (tag, attrs = {}, ns) => { const e = ns ? document.createElementNS(ns, tag) : document.createElement(tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+const size = e => { const s = getComputedStyle(e); return `${s.width} ${s.height}`.replace("-moz-available", "auto"); };
+const VALUES = ["200", "007", "   00523   ", "\t\n5", "200.25", "200.", "200in", "200px", "200 %", "200abc", "200%", "200%abc", "20.5%", "200.%", "20.25e2", "1.2.3", "0.5", "0", "0.0", "0%", "0px",
+  "-0", "-200", "-200%", "+200", "+-200", ".", ".5", ".5%", "", " ", "abc", "100000", "2147483648", "\u00a05"];
+const TAGS = ["table", "td", "th", "tr", "thead", "tbody", "tfoot", "col", "colgroup", "caption", "hr", "img", "iframe", "embed", "object", "video", "marquee", "audio", "div", "p", "pre", "button", "textarea", "li"];
+
+// every value, on one element of each parse: any zero, none for a cell, none for the width of a table
+for (const tag of ["img", "td", "table", "hr", "marquee"]) {
+  for (const v of VALUES) { const e = make(tag, { width: v, height: v }); hidden.append(e); L.push(`${tag} ${JSON.stringify(v)}: ${size(e)}`); }
+}
+// which elements map which of the two, and whether they take a zero
+for (const tag of TAGS) {
+  const got = ["30", "40%", "0", " 7x", "8.5"].map(v => { const e = make(tag, { width: v, height: v }); hidden.append(e); return size(e); });
+  L.push(`${tag}: ${got.join(", ")}`);
+}
+for (const type of ["image", "text", "submit"]) { const e = make("input", { type, width: "30x", height: "40%" }); hidden.append(e); L.push(`input ${type}: ${size(e)}`); }
+for (const tag of ["table", "img", "hr", "caption"]) {
+  const e = make(tag, { width: 30, height: 30, align: "right" }, "http://www.w3.org/2000/svg"); hidden.append(e); const s = getComputedStyle(e);
+  L.push(`svg ${tag}: ${size(e)} ${s.captionSide} ${s.marginLeft} ${s.float}`);
+}
+{ const e = make("img"); e.setAttributeNS("urn:x", "x:width", "30"); hidden.append(e); L.push(`x:width: ${size(e)}`); }
+
+// align
+const ALIGN = ["left", "right", "center", "middle", "justify", "top", "bottom", "RIGHT", "Bottom", "left ", " right", "", "bogus"];
+for (const v of ALIGN) {
+  const h = make("hr", { align: v }), t = make("table", { align: v }), c = make("caption", { align: v }), s = getComputedStyle(h), ts = getComputedStyle(t), cs = getComputedStyle(c);
+  hidden.append(h, t); t.append(c);
+  L.push(`align=${JSON.stringify(v)}: hr ${s.marginLeft} ${s.marginRight} ${s.textAlign}; table ${ts.float} ${ts.marginLeft} ${ts.marginRight}; caption ${cs.captionSide} ${cs.textAlign} ${cs.marginLeft}`);
+}
+
+// the boxes
+const box = e => { const b = e.getBoundingClientRect(), p = root.getBoundingClientRect(); return `${r(b.left - p.left)} ${r(b.width)}`; };
+for (const v of ["left", "right", "center", "middle", ""]) {
+  const h = make("hr", { align: v, width: "100abc" }), p = make("hr", { align: v, width: "50 %" }), q = make("hr", { align: v, width: "50%" }), t = make("table", { align: v, width: " 120" });
+  root.replaceChildren(h, p, q, t);
+  L.push(`box align=${v}: hr ${box(h)}, ${box(p)}, ${box(q)}; table ${box(t)}`);
+}
+for (const v of ["top", "bottom", "left", ""]) {
+  root.innerHTML = `<table cellpadding=0 cellspacing=0 width=200><caption align="${v}">c</caption><tr height=" 50x"><td width="25%">a<td height=0>b</table>`;
+  const c = root.querySelector("caption").getBoundingClientRect(), tr = root.querySelector("tr").getBoundingClientRect();
+  L.push(`box caption ${v}: ${c.top < tr.top ? "above" : "below"} row ${r(tr.width)}x${r(tr.height)} cells ${[...root.querySelectorAll("td")].map(e => r(e.getBoundingClientRect().width))}`);
+}
+root.innerHTML = `<table cellpadding=0 cellspacing=0><colgroup width="60abc"><col><col width=" 90"></colgroup><tr><td><td></table>`;
+L.push(`box cols: ${[...root.querySelectorAll("td")].map(e => r(e.getBoundingClientRect().width))}`);
+
+// author CSS wins over the attributes
+{ const d = make("div", { id: "css" }); d.innerHTML = `<hr width=50 align=right><table width=50 height=50><caption align=bottom></table>`; hidden.append(d);
+  const h = getComputedStyle(d.firstChild); L.push(`css: ${size(d.firstChild)} ${h.marginLeft} ${h.marginRight}; ${size(d.lastChild)} ${getComputedStyle(d.querySelector("caption")).captionSide}`); }
+
+// changes by script
+{ const h = make("hr"); root.replaceChildren(h); const say = what => L.push(`${what}: ${box(h)}`);
+  say("hr made"); h.width = "80px"; say("width"); h.align = "right"; say("right"); h.align = "left"; say("left"); h.setAttribute("width", "-5"); say("bad width"); h.removeAttribute("align"); h.width = "25%"; say("align removed"); }
+{ root.innerHTML = "<table><caption>c</caption><tr><td>a</table>"; const c = root.querySelector("caption"), where = () => c.getBoundingClientRect().top < root.querySelector("tr").getBoundingClientRect().top ? "above" : "below";
+  const got = [where()]; c.align = "bottom"; got.push(where()); c.align = "bogus"; got.push(where()); c.align = "BOTTOM"; got.push(where()); c.removeAttribute("align"); got.push(where()); L.push(`caption changes: ${got}`); }
+{ const e = make("input", { width: "30x", height: 20 }), got = [e.type + " " + getComputedStyle(e).width]; hidden.append(e); e.type = "image"; got.push(size(e)); L.push(`input to image: ${got[1]}`); }
+L.push("end");
+</script>
