@@ -1796,10 +1796,16 @@ mod linux {
                 if (picked.files !== transfer.files || transfer.files.length !== 2 || !(transfer instanceof DataTransfer) || transfer.items.length !== 3 ||
                     transfer.items[1] !== transferItem || transferItem.getAsFile() !== sent[0] || transfer.types !== lists.transferTypes ||
                     transfer.types.join() !== "text/plain,Files" || transfer.getData("text") !== "carried") fail("DataTransfer");
-                transfer.items.remove(1);
-                if (picked.files.length !== 1 || picked.files[0].name !== "two.txt" || picked.value !== "C:\\fakepath\\one.txt") fail("a restored DataTransfer changed");
-                picked.value = "";
-                if (picked.files.length !== 0 || !picked.validity.valueMissing) fail("an input's files dropped");
+                // (the checks run again on a page saved after them, so they leave everything as it was)
+                const added = transfer.items.add(new File([], "three.txt"));
+                if (picked.files.length !== 3 || picked.files[2] !== added.getAsFile() || new FormData(pickedForm).getAll("picked").length !== 1) fail("a restored DataTransfer changed");
+                transfer.items.remove(3);
+                if (picked.files.length !== 2 || 2 in picked.files || transfer.items.length !== 3) fail("a restored DataTransfer changed back");
+                lists.transferTypes = transfer.types;
+                const copy = picked.cloneNode();
+                if (copy.files.length !== 1 || copy.files[0] !== sent[0]) fail("a copy's files");
+                copy.value = "";
+                if (copy.files.length !== 0 || !copy.validity.valueMissing || picked.validity.valueMissing) fail("an input's files dropped");
                 picked.remove();
                 if (output.value !== "now" || output.defaultValue !== "first") fail("output value " + output.value + " " + output.defaultValue);
                 if (select.selectedIndex !== 2 || select.value !== "three" || lists.options.selectedIndex !== 2 ||
