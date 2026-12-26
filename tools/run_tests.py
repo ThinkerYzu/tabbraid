@@ -21,6 +21,8 @@ A test that ends without a result (a crash, --timeout, a failed setUpClass) fail
 cannot be loaded, as FILE.File.cannot_be_loaded. The exit status is 1
 when a test failed twice, 2 when the run is not valid (nothing selected, interrupted, or the build or
 the tests changed meanwhile), else 0; unreliable tests alone give 0, and are named at the end.
+If TASKTREE_FAILED or TASKTREE_UNRELIABLE names a file, the names of the tests that failed twice, or of
+the unreliable ones, are written there, one per line.
 
 --browser needs FIREFOX_BIN and a Python with marionette_driver (Firefox's ./mach python). Marionette
 always listens on port 2828, so each of these tests gets a network of its own (unshare); without that
@@ -454,6 +456,9 @@ def report(run, tests, seconds, problems):
         f"{len(groups.get(g, []))} {g}" for g in ("passed", "failed twice", "unreliable", "skipped", "not run", "not run again")
         if g in groups or g in ("passed", "failed twice", "unreliable")))
     say(f"Results: {run.logs / 'results.json'}")
+    for variable, group in (("TASKTREE_FAILED", "failed twice"), ("TASKTREE_UNRELIABLE", "unreliable")):
+        if os.environ.get(variable):
+            Path(os.environ[variable]).write_text("".join(f"{t.id}\n" for t in groups.get(group, [])))
     return 2 if problems else 1 if "failed twice" in groups else 0
 
 
