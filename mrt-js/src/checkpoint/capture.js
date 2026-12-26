@@ -4100,7 +4100,8 @@
     // Each window's session history (task 0f663), through its bridge.js's historyState: the document's
     // URL, the entries (URL, the state's encoding or null, the scroll offset saved when it was left,
     // whether it is another document's, whether script made or changed it, and what the Navigation API
-    // shows of it, each null when it has none: key, id, the navigation state's encoding), the current index and scrollRestoration, and `made`: null, or
+    // shows of it, each null when it has none: key, id, the navigation state's encoding; and what a frame's earlier
+    // document is loaded again from, or null: task b7b43553), the current index and scrollRestoration, and `made`: null, or
     // the object made of the current state (task 3902e96d), a value because the page may hold it
     // (history.state) or have changed it. null when the window
     // has no bridge or its entries were never made (its URL is then the one the bridge loaded at).
@@ -4129,7 +4130,7 @@
         if (offsets && !offsets.every(Number.isFinite)) throw new Error("session history entry");
         const encoded = own(entry, "state");
         if (encoded !== null && !(typeof encoded === "string" && encoded.length <= limits.string)) throw new Error("session history state");
-        const shown = ["key", "id", "nav"].map(name => own(entry, name) ?? null);
+        const shown = ["key", "id", "nav", "doc"].map(name => own(entry, name) ?? null);
         if (!shown.every(v => v === null || (typeof v === "string" && v.length <= limits.string))) throw new Error("session history entry");
         list.push([href, encoded, offsets, own(entry, "other") === true, own(entry, "rewritten") === true, ...shown]);
       }

@@ -4959,6 +4959,9 @@ mod linux {
             // (task ca4e1c66) a key that is no string, and a navigation state that is no JSON
             rejects("/graph/history/entries/4/5", json!(1), false);
             rejects("/graph/history/entries/4/7", json!("{"), false);
+            // (task b7b43553) an earlier document of a frame on an entry of this one, and one that is no JSON
+            rejects("/graph/history/entries/4/8", json!("http://localhost:8000 {}"), false);
+            rejects("/graph/history/entries/0/8", json!("http://localhost:8000 {"), false);
             rejects("/graph/history/entries/1/2", json!([0]), false);
             rejects("/graph/history/entries/2/1", json!(1), false);
             rejects("/graph/history/entries/2/1", json!("{"), false);

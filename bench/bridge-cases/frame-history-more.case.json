@@ -1,0 +1,9 @@
+{
+  "about": "more of frame-history: traversals with beforeunload, other navigations, a 204 and a removed frame, srcdoc, about:blank and a POST's answer, another origin of the site, fields, and frames that navigate before their load or the page's has ended",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}&page={page}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 9
+}

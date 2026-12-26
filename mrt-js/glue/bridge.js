@@ -973,6 +973,7 @@
   // Location navigation without user activation, or a form submitted in this window, before then
   // is a replace (nsDocShell.cpp MaybeConvertToReplaceLoad and GetLoadTypeForFormSubmission)
   const completelyLoaded = () => readyState === "complete" && !loadDispatching;
+  if (!isWorker) objectAssign(global.__mrt, { completelyLoaded, documentURL: () => pageURL.href });
   // what blocks it now, by what it is (__mrt.onloadBlockers, for looking into a site)
   const onloadBlockers = new Set();
   // the unblocking of what started after the load event: nothing (task 9f3f1: capture.js knows it by
@@ -12423,6 +12424,10 @@
   // Its place in `entries` holds the page's current entry again, the same object, so that going between
   // the two changes nothing of the page. `frames` says for each place which document each such frame has:
   // {the driver's number for the frame: its number for the document}. This runtime never gets their URLs.
+  //
+  // A frame's window of this runtime keeps the entries of the frame's earlier documents too (GAPS B673), in a
+  // list of its own. They are marked `other`, and `doc` tells what each is loaded again from (leftDocument).
+  // When the frame's next document gets a window of its own, the list goes there (frameEntered).
   // `told`: the current place and the length as the driver was last told them (tellTabHistory).
   // `ofFrame`: this is such a frame's own runtime, whose entries are a part of the tab's history.
   const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null, frames: null, told: "",
@@ -12580,6 +12585,7 @@
     state: currentState,
     go(delta = 0, browser = false) {
       delta = mathTrunc(Number(delta)) || 0;
+      if (isFrameWindow && delta !== 0 && traverseFrameFurther(delta)) return;
       // (first the entries, which set the index when they are made: this may be the page's first use of them)
       const known = historyEntries(), to = historyState.index + delta;
       // (beyond a frame document's own entries, of pushState and fragments, are the tab's)
@@ -12683,14 +12689,15 @@
   // This window's session history for a persistent checkpoint (src/checkpoint, task 0f663). The
   // writer reads the document's URL and the entries through historyState. The loader calls
   // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other,
-  // rewritten, key, id, nav]: `rewritten` as applyEntry set it)
+  // rewritten, key, id, nav, doc]: `rewritten` as applyEntry set it, `doc` of a frame's earlier document)
   // and `made`, the current state's object, already made, as historyState has it. A restored page's
   // entries come from its image, so the driver's env.navigation history for the restored document is
   // not used. Throws on entries this document could not have made: the current entry must be one of
   // this document's, at `url`, and each of its entries must be of its origin.
   // (what frames of other sites added is not saved: the entries are as when the page is left)
   // This frame's document is left for another of its origin at `url`: what its pageswap event's activation tells
-  global.__mrt.frameActivation = (type, url) => (type === "reload" ? { type, entry: historyEntries()[historyState.index] }
+  // (`to`: the id of the entry a traversal goes to)
+  global.__mrt.frameActivation = (type, url, to) => (type === "reload" || type === "traverse" ? { type, entry: historyEntries().find(entry => entry.id === to) ?? historyEntries()[historyState.index] }
     : { type, url, key: type === "replace" ? entryKey(historyEntries()[historyState.index]) : undefined });
   // The entry of the document that this frame's next one follows, [url, key, id, nav], and the navigation
   // state that navigate() or reload() gave the one at `url`, or null
@@ -12699,18 +12706,68 @@
     return { itself: coming !== null && coming[0] === url, from: entry === null ? null : [pageURL.href, entryKey(entry), entryId(entry), entry.nav ?? null],
       state: coming !== null && coming[0] === url ? coming[1] : null };
   };
-  // The current entry and navigation.activation of a frame's new document: `type` is its load's
-  // (performance.navigation.type), `left` what frameLeft gave of a document of its origin, else null. The
-  // first document of a frame has no activation, unless the empty one there navigated itself.
-  const frameEntered = (type, left) => {
-    const how = type === 1 ? "reload" : type === 255 || left === null || left.from === null ? "replace" : "push";
-    inboundActivation = left !== null && left.from === null && !left.itself ? null : jsonStringify({ type: how, from: left && left.from });
-    // (the window's entry was the earlier document's, with its state)
-    const [, key, id, nav] = (left !== null && left.from) || [], entry = { url: pageURL.href, state: null };
-    if (how !== "push" && key !== undefined) entry.key = key;
-    if (how === "reload" && id !== undefined) entry.id = id;
-    entry.nav = left !== null && left.state !== null ? left.state : how === "reload" ? nav ?? null : null;
-    historyEntries()[historyState.index] = entry;
+  // What this frame's document is loaded again from when the frame goes back to it: its origin, a space, and
+  // JSON. Its entries all have this text, and no other document's have it, as `id` is of one of them.
+  const leftDocument = () => {
+    const { referrer, controls, srcdoc, answer } = jsonParse(global.__mrt.windowStates());
+    return `${global.origin} ${jsonStringify({ id: entryId(historyEntries()[historyState.index]), referrer, controls, srcdoc, answer, base: blankBase,
+      scrollRestoration: historyState.scrollRestoration })}`;
+  };
+  // Whether the Navigation API may tell this document of `entry`: one of its own, or of a document of its
+  // origin (the driver gives an entry of another origin no key)
+  const ofThisOrigin = entry => !entry.other || (entry.key !== undefined && (entry.doc === undefined || entry.doc.startsWith(`${global.origin} `)));
+  // This frame's entries as its document is left, for the next one's frameEntered: {entries, index}, or null
+  // when the window had no document yet.
+  global.__mrt.leftFrameHistory = () => {
+    if (!global.__mrt.holdsDocument()) return null;
+    const known = historyEntries(), doc = leftDocument();
+    const entries = known.map(entry => {
+      if (entry.other) return entry;
+      entryKey(entry);
+      entryId(entry);
+      return objectAssign({}, entry, { other: true, doc });
+    });
+    return { entries, index: historyState.index };
+  };
+  // (nsSHistory's limit, browser.sessionhistory.max_entries)
+  const MAX_FRAME_ENTRIES = 50;
+  // The entries and navigation.activation of a frame's new document. `facts` is frameFacts': `type`, its
+  // load's (performance.navigation.type; 2: a traversal, to the entry with the id `to`); `replaces`, whether
+  // it takes the current entry's place; `left`, what frameLeft gave of a document of its origin, else null;
+  // `past`, what leftFrameHistory gave. The first document of a frame has no activation, unless the empty
+  // one there navigated itself.
+  const frameEntered = ({ type = 0, replaces = false, left = null, past = null, to = null }) => {
+    const entries = past === null ? [] : past.entries.map(entry => objectAssign({}, entry));
+    let index = past === null ? 0 : past.index;
+    const target = type === 2 ? entries.findIndex(entry => entry.id === to) : -1;
+    // (a traversal whose entry was dropped while its document loaded adds one)
+    const how = past === null ? "replace" : type === 1 ? "reload" : target >= 0 ? "traverse" : type === 255 || replaces ? "replace" : "push";
+    inboundActivation = past === null && (left === null || !left.itself) ? null : jsonStringify({ type: how, from: left && left.from });
+    const before = entries[index], entry = { url: pageURL.href, state: null, nav: left !== null && left.state !== null ? left.state : null };
+    let scrollRestoration = "auto";
+    if (how === "traverse" || how === "reload") {
+      if (how === "traverse") index = target;
+      const same = entries[index], { key, id, state, doc } = same;
+      objectAssign(entry, { key, id, nav: entry.nav ?? same.nav ?? null });
+      // (a reload's comes with the controls' states; an about:blank document gets none back, as encodeState has it)
+      if (how === "traverse" && !/^about:blank([?#]|$)/i.test(entry.url)) entry.state = state;
+      // (the entries that pushState and fragments made in this document are its own again)
+      for (const own of entries) {
+        if (own.doc !== doc) continue;
+        delete own.other;
+        delete own.doc;
+      }
+      ({ scrollRestoration } = jsonParse(doc.slice(doc.indexOf(" ") + 1)));
+    } else if (how === "push") {
+      index++;
+      entries.length = index;
+      if (index === MAX_FRAME_ENTRIES) { entries.shift(); index--; }
+    } else if (before !== undefined) entry.key = before.key;
+    entries[index] = entry;
+    historyState.entries = entries;
+    historyState.frames = entries.map(() => ({}));
+    historyState.index = index;
+    historyState.scrollRestoration = scrollRestoration;
     historyState.made = null;
   };
   global.__mrt.historyState = () => [pageURL.href, historyState.entries === null ? historyState :
@@ -12721,7 +12778,7 @@
         (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
       throw new TypeError("restoreHistory: bad entries");
     }
-    const restored = entries.map(([u, state, scroll, other, rewritten, key, id, nav]) => {
+    const restored = entries.map(([u, state, scroll, other, rewritten, key, id, nav, doc]) => {
       if (!other && parseURL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
       const entry = { url: u, state };
       if (scroll) entry.scroll = [scroll[0], scroll[1]];
@@ -12730,6 +12787,7 @@
       if (key !== null) entry.key = key;
       if (id !== null) entry.id = id;
       if (nav !== null) entry.nav = nav;
+      if (doc !== null) entry.doc = doc;
       return entry;
     });
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
@@ -12746,7 +12804,7 @@
   // window.navigation is a view of this window's session entries (historyState), made when the page
   // first reads it: until then nothing here runs, and no navigation asks it anything. Its list has
   // the entries of this origin next to the current one, on both sides: this document's, and those of
-  // other documents that the driver gave a key (mini_realsites.py navigation_entries). An entry gets
+  // other documents (ofThisOrigin; the page's come from the driver, mini_realsites.py navigation_entries). An entry gets
   // its `key`, `id` and navigation state (`nav`, encoded as `state` is, null for none) when they are
   // first needed; a new document at the same place keeps the key.
   //
@@ -12857,7 +12915,7 @@
     // (a place that only a frame of another site added has the same entry again)
     const visibleEntries = () => {
       const all = historyEntries(), at = historyState.index, current = all[at];
-      const visible = entry => entry !== undefined && (!entry.other || entry.key !== undefined);
+      const visible = entry => entry !== undefined && ofThisOrigin(entry);
       let first = at, last = at;
       while (visible(all[first - 1])) first--;
       while (visible(all[last + 1])) last++;
@@ -13621,10 +13679,11 @@
   // (null: not known); page: pageNavigation, of a link or form whose methods are the page's window's)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
-    // frame element loads (B427), its reload, and those of a frame its target names (B462); no
-    // traversal, no _parent, _top or new window: GAPS B52)
+    // frame element loads (B427), its reload, a traversal (B673), and those of a frame its target names
+    // (B462); no _parent, _top or new window: GAPS B52)
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (isWorker) return refuse();
+    if (isFrameWindow && opts.traverse !== undefined) return startFrameTraversal(opts.delta, u);
     let url;
     // (what an about:blank document gets as its base URL; a reload keeps the document's)
     const base = opts.blankBase !== undefined ? opts.blankBase : opts.reload ? blankBase : opts.source ? opts.source.base : opts.base ?? documentBase();
@@ -13634,7 +13693,6 @@
       if (opts.link || __mrtWindows(5, global)) return;
       throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
     }
-    if (!navigable && url.protocol !== "javascript:" && opts.traverse !== undefined) return refuse();
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();
     const named = target && target !== "_self" && target !== "_top" && target !== "_parent" && rawTarget !== contextNames.byWindow.get(global);
@@ -13689,7 +13747,7 @@
     // navigation whose caller has no transient user activation (LocationBase::Navigate's
     // NeedsCompletelyLoadedDocument, MaybeConvertToReplaceLoad), a form submitted into this window
     // (GetLoadTypeForFormSubmission); not a hyperlink
-    if (!opts.replace && !opts.reload && opts.traverse === undefined && !completelyLoaded()) {
+    if (!opts.replace && !opts.reload && opts.traverse === undefined && (!completelyLoaded() || inFrameLoadEvent())) {
       const activated = opts.activated ?? (navigation.input > 0 || userActive());
       const ownWindow = !rawTarget || target === "_self" || (!isFrameWindow && (target === "_top" || target === "_parent"));
       if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
@@ -13722,6 +13780,8 @@
       const owner = opts.frame || frameOwner(), waiting = navigation.pending;
       // (a reload stops no form that has not started, as in Firefox)
       if (opts.reload && owner && waiting && waiting.form && waiting.turn === owner.mrt.frameTurn(owner.el)) return;
+      // (nor does anything stop a traversal, as in the page's window: startPageNavigation)
+      if (pendingFrameTraversal(owner) !== null) return;
       const turn = owner ? owner.mrt.takeFrameTurn(owner.el) : undefined;
       // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
@@ -13729,10 +13789,10 @@
       navigationBox.coming = [url.href, api ? api.nav : null];
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form, base,
         // (performance.navigation.type: a link's or form's is 0 also when it replaces the entry)
-        type: opts.reload ? 1 : opts.replace && !opts.link && !opts.form ? 255 : 0,
+        type: opts.reload ? 1 : opts.replace && !opts.link && !opts.form ? 255 : 0, replaces: !!opts.replace,
         // (a sandboxed window's says so too for its own location: another window's, `opts.referrer`, goes as
-        // the element's own src does, as if the parent had set it)
-        request: opts.initiator || opts.link || opts.form || (sandboxedOrigin && !opts.reload && opts.referrer === undefined) ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
+        // the element's own src does, as if the parent had set it; navigate()'s comes from its own window)
+        request: opts.initiator || opts.link || opts.form || (api && !opts.reload) || (sandboxedOrigin && !opts.reload && opts.referrer === undefined) ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       if (asks !== null) startEvents.set(navigation.pending, asks);
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -13754,6 +13814,30 @@
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}), ...(api ? { state: api.nav } : {}), ...(opts.browser ? { browser: true } : {}) };
     if (asks !== null) startEvents.set(nav, asks);
     if (nav.link) queueNavigationStep(nav); else startPageNavigation(nav);
+  }
+  // ---- a frame's window going to the entry of another document (GAPS B673) ----
+  //
+  // The traversal that waits for its task in this frame's window, or null: navigation.pending with `delta`,
+  // unless another navigation of the frame took its turn
+  function pendingFrameTraversal(owner = frameOwner()) {
+    const { pending } = navigation;
+    return owner !== null && pending !== null && pending.delta !== undefined && pending.turn === owner.mrt.frameTurn(owner.el) ? pending : null;
+  }
+  // The traversal by `delta` to an entry of another document, at `url`. It ends a navigation of the frame
+  // that has not loaded yet, and its task finds the entry, counted from the one there is then.
+  function startFrameTraversal(delta, url) {
+    const owner = frameOwner();
+    if (owner === null) { report("console", "warn", ["navigation is not supported:", url]); return; }
+    navigation.pending = { frame: url, delta, turn: owner.mrt.takeFrameTurn(owner.el), type: 2 };
+    queueNavigation();
+  }
+  // history.go(delta) after another call that has not started: both count, if there is an entry that far.
+  // False when no traversal waits.
+  function traverseFrameFurther(delta) {
+    const pending = pendingFrameTraversal();
+    if (pending === null) return false;
+    if (historyEntries()[historyState.index + pending.delta + delta] !== undefined) pending.delta += delta;
+    return true;
   }
   // The navigate event's details of a clicked link's step or a form's navigation, until its task fires the event
   const startEvents = new WeakMap();
@@ -13944,6 +14028,11 @@
       return mrt ? { el, mrt } : null;
     } catch (e) { return null; }
   }
+  // Whether this frame's element gets its load event now: the frame's document has not completely loaded then
+  function inFrameLoadEvent() {
+    const owner = isFrameWindow ? frameOwner() : null;
+    return owner !== null && owner.mrt.firesFrameLoad(owner.el);
+  }
   // Ends the submission this frame's window is loading, if its element is of this runtime
   function endOwnSubmission() {
     const owner = frameOwner();
@@ -14118,6 +14207,12 @@
         nav.url = historyEntries()[nav.traverse].url;
       }
     }
+    if (nav.frame !== undefined && nav.delta !== undefined) {
+      nav.traverse = historyState.index + nav.delta;
+      const entry = historyEntries()[nav.traverse];
+      if (entry === undefined || !entry.other) return historyImpl.traverse(nav.delta, false);
+      nav.frame = entry.url;
+    }
     if (!startAsks(nav)) return;
     // (no "Leave page?" prompt: a canceled beforeunload stops the navigation, and the viewer says so)
     // (a reload whose user agreed to send the form again had its beforeunload before the question)
@@ -14131,7 +14226,7 @@
         return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
       }
       if (nav.reload && nav.frame !== undefined && reloadSendsForm()) return askToSendForm(nav.frame);
-      if (target !== null && target.key !== undefined &&
+      if (target !== null && ofThisOrigin(target) &&
           !navigateAsks({ type: "traverse", url: target.url, user: !!nav.browser, browser: !!nav.browser, entry: target })) return;
     }
     // a frame's window: the frame element in its parent's window loads the URL, which blocks the
@@ -14149,15 +14244,19 @@
       // HTTP(S) and data: URLs are fetched or opened as a src's; other schemes are not loaded)
       // A reload loads the document again in a new window, which gets this one's controls' states
       const blank = /^about:blank([?#]|$)/i.test(nav.frame), srcdoc = nav.reload && /^about:srcdoc([?#]|$)/i.test(nav.frame);
-      if (!parentMrt || !parentMrt.loadFrame || !(blank || srcdoc || /^(https?|data):/i.test(nav.frame)))
+      if (!parentMrt || !parentMrt.loadFrame || !(blank || srcdoc || nav.traverse !== undefined || /^(https?|data):/i.test(nav.frame)))
         return report("console", "warn", ["navigation is not supported:", nav.frame]);
+      if (nav.traverse !== undefined) {
+        parentMrt.loadFrameEntry(el, historyEntries()[nav.traverse], parentMrt.blockOnload("frame " + nav.frame));
+        return;
+      }
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
         parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
           parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend }, nav.base, nav.type);
         return;
       }
-      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base, nav.type);
+      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base, nav.type, false, nav.replaces);
       return;
     }
     // the copy gets the document as it is now, before this runtime waits for the new one: the
@@ -22584,7 +22683,7 @@
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
       startNavigationTiming(pageURL.href, facts);
-      frameEntered(facts.type ?? 0, facts.left ?? null);
+      frameEntered(facts);
       answerRedirected = !!answer && answer.endsWith(" redirected");
       documentAnswer = answer ? answer.replace(" redirected", "") + " " + withoutFragment(pageURL.href) : null;
       readyState = "loading";
@@ -22965,11 +23064,11 @@
     // False, with nothing changed, while a navigation of this document is about to start.
     forgetEarlierDocuments() {
       if (navigationWaits()) return false;
+      const entries = historyEntries(), { index } = historyState;
+      historyState.entries = [objectAssign({}, entries[index], { was: null })];
+      historyState.frames = [historyState.frames[index]];
+      historyState.index = 0;
       if (!isFrameWindow) {
-        const entries = historyEntries();
-        historyState.entries = [objectAssign({}, entries[historyState.index], { was: null })];
-        historyState.frames = [historyState.frames[historyState.index]];
-        historyState.index = 0;
         tellTabHistory();
         documentReferrer = "";
       }
@@ -23176,20 +23275,25 @@
     try { sameOrigin = origin !== "null" && win.origin === origin; } catch (e) {}
     const load = frameLoads.get(el) || {}, { type = 0, facts } = load, left = sameOrigin && !(facts && facts.crossed);
     if (left) load.left = win.__mrt.frameLeft(url);
-    const how = type === 1 ? "reload" : type === 255 ? "replace" : "push";
-    return win.__mrt.pageSwap(!again && sameOrigin, left ? win.__mrt.frameActivation(how, url) : null);
+    const how = type === 1 ? "reload" : type === 2 ? "traverse" : type === 255 || load.replaces ? "replace" : "push";
+    const captured = win.__mrt.pageSwap(!again && sameOrigin, left ? win.__mrt.frameActivation(how, url, load.to) : null);
+    // (after the event, whose listeners may change the entry)
+    load.past = win.__mrt.leftFrameHistory();
+    return captured;
   };
   // What a response `r` of the API process says for the navigation entry of its document, `length` bytes long
   const responseFacts = (r, length) => ({ status: r.status, contentType: headerOf(r.headers, "content-type").split(";")[0].trim().toLowerCase(),
     redirects: r.crossOriginRedirect ? 0 : r.redirects ?? (r.redirected ? 1 : 0), decoded: length, encoded: r.encodedLength ?? length, crossed: !!r.crossOriginRedirect });
   // For the navigation entries of each frame's documents: the `type` of the load that goes on, its
-  // response's `facts`, and the `origin` of the document that a server sent before, if the frame has it
+  // response's `facts`, and the `origin` of the document that a server sent before, if the frame has it.
+  // Also what frameEntered takes: `replaces`, `to`, and `left` and `past` from leaveFrameDocument. Before a
+  // load of the element's attributes, `replaces` is what frameNavigationStarts found.
   const frameLoads = new WeakMap();
   // startNavigationTiming's facts for the document at `url` that frame element `el` gets now
   const frameFacts = global.__mrt.frameFacts = (el, url) => {
     const load = frameLoads.get(el) || {}, facts = load.facts || {}, origin = /^https?:/i.test(url) ? parseURL(url).origin : null;
     frameLoads.set(el, { origin });
-    return objectAssign({}, facts, { type: load.type || 0, left: load.left ?? null, unloads: origin !== null && load.origin === origin && !facts.crossed });
+    return objectAssign({}, facts, { type: load.type || 0, replaces: !!load.replaces, to: load.to ?? null, left: load.left ?? null, past: load.past ?? null, unloads: origin !== null && load.origin === origin && !facts.crossed });
   };
   const loadFrameHere = global.__mrt.loadFrame;
   const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
@@ -23214,8 +23318,10 @@
   // element's own src
   // `base`: an about:blank document's base URL, null for this document's
   // `type`: performance.navigation.type for the document
+  // `request.to`: the id of the history entry that the frame goes to (loadFrameEntry)
   // `attributes`: the navigation is the frame element's own, whose sandbox startFrameNavigation read
-  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null, type = 0, attributes = false) => {
+  // `replaces`: the document takes the current history entry's place
+  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null, type = 0, attributes = false, replaces = false) => {
     if (!attributes) readFrameSandbox(el);
     // (first of all the document the frame has stops loading, whose error events may navigate or remove
     // the frame)
@@ -23226,10 +23332,10 @@
       if (global.__mrt.frameTurn(el) === turn && frameWindowOf(el) === before) stays();
       done();
     };
-    const load = { type, origin: (frameLoads.get(el) || {}).origin };
+    const load = { type, replaces, origin: (frameLoads.get(el) || {}).origin };
     frameLoads.set(el, load);
     let submission, unblock = loaded;
-    if (request) ({ submission, ...request } = request);
+    if (request) ({ submission, to: load.to, ...request } = request);
     frameSubmission(el, submission);
     // (at the answer; at the latest when the load ends)
     const answered = () => { if (submission) submission.end(); };
@@ -23346,7 +23452,7 @@
   // keeps naming it for the next Back.
   global.__mrt.loadAttributeFrame = (el, html, url, unblock) => {
     const kept = keptFrameOf(el);
-    if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock, undefined, null, 0, true); return; }
+    if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock, undefined, null, 0, true, replacesEntry(el, html, url)); return; }
     const key = formControlNative(16, el);
     dropKeptFrame(el);
     if (kept.remote !== undefined) {
@@ -23363,12 +23469,48 @@
       return;
     }
     if (kept.answer) keptFrames[key] = kept;
+    loadKeptDocument(el, kept, unblock, undefined, null, 0, true);
+  };
+  // Loads a document that frame element `el` had: `kept` has its URL, the referrer, a srcdoc's text, the form's
+  // answer it was, and the states. `to`: the id of its history entry, if the frame's own list has it.
+  function loadKeptDocument(el, kept, unblock, to, base, type, attributes) {
     reloadedFrames.set(el, { url: kept.url, controls: kept.controls, state: kept.state, traversed: true });
     const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
-    global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
-      fetched ? { method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
-        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined, null, 0, true);
+    global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc ?? readAttribute(el, "srcdoc") ?? "" : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
+      fetched ? { to, method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
+        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : to === undefined ? undefined : { to }, base, type, attributes);
+  }
+  // Loads the document of `entry`, one of the entries that the window of frame element `el` has of the
+  // frame's earlier documents (GAPS B673)
+  global.__mrt.loadFrameEntry = (el, { url, id, doc }, unblock) => {
+    const { base, ...kept } = jsonParse(doc.slice(doc.indexOf(" ") + 1));
+    loadKeptDocument(el, { ...kept, url }, unblock, id, base, 2, false);
   };
+  // The attributes of frame element `el` start a navigation (prelude.js's startFrameNavigation). Its document
+  // replaces the current history entry if this document or the frame's is still loading, also in the frame's
+  // load event (nsDocShell::MaybeHandleSubframeHistory).
+  global.__mrt.frameNavigationStarts = el => {
+    const win = crossFrameOf.has(el) ? null : frameWindowOf(el), load = frameLoads.get(el) || {};
+    if (!win || !win.__mrt) return;
+    load.replaces = !completelyLoaded() || (win.__mrt.holdsDocument() && (!!load.firing || !win.__mrt.completelyLoaded()));
+    frameLoads.set(el, load);
+  };
+  // The frame element's load event, after its window's (`firing`: for frameNavigationStarts)
+  global.__mrt.frameLoadEvent = el => {
+    const load = frameLoads.get(el) || {};
+    frameLoads.set(el, load);
+    load.firing = true;
+    try { el.dispatchEvent(trustEvent(new Event("load"))); } finally { load.firing = false; }
+  };
+  global.__mrt.firesFrameLoad = el => !!(frameLoads.get(el) || {}).firing;
+  // Whether the document at `url` that those attributes load takes the current entry's place: also when the
+  // frame has a document of that URL
+  function replacesEntry(el, html, url) {
+    const win = crossFrameOf.has(el) ? null : frameWindowOf(el);
+    let same = false;
+    try { same = html === null && !!win && resolve(url, pageURL.href) === win.__mrt.documentURL(); } catch (e) {}
+    return same || !!(frameLoads.get(el) || {}).replaces;
+  }
   // The value of header `name`, in lower case, of a response's `headers`; "" when it has none
   function headerOf(headers, name) {
     return ((headers || []).find(([k]) => k.toLowerCase() === name) || [, ""])[1];
@@ -23412,7 +23554,7 @@
     win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base, frameFacts(el, url));
     if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
-      if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
+      if (!stopped) global.__mrt.frameLoadEvent(el);
       unblock();
     }, frameStatesFor(el, url));
   }
@@ -23765,7 +23907,7 @@
     win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r), null, frameFacts(el, r.url));
     if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
-      if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
+      if (!stopped) global.__mrt.frameLoadEvent(el);
       unblock();
     }, frameStatesFor(el, r.url));
   }

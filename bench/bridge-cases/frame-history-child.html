@@ -1,0 +1,7 @@
+<!doctype html>
+<!-- A document of a frame in frame-history.html, which reads it, or asks it by message when it is of another origin. -->
+<html><head><meta charset="utf-8"><title>child</title></head>
+<body><a id="link">link</a><form id="form"><input name="q" value="1"></form><input id="field">
+<div style="height: 2000px"></div><p id="part">part</p><div style="height: 2000px"></div>
+<script>addEventListener("message", e => { parent.postMessage({ said: String((0, eval)(e.data)) }, "*"); });</script>
+</body></html>

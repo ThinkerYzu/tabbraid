@@ -3778,6 +3778,7 @@
   // loadAttributeFrame); a later navigation of the attributes or of the frame's window drops that one.
   function startFrameNavigation(el, nav, trigger, base) {
     if (global.__mrt.readFrameSandbox) global.__mrt.readFrameSandbox(el);
+    if (global.__mrt.frameNavigationStarts) global.__mrt.frameNavigationStarts(el);
     const initial = trigger === "insert";
     let url = nav.url;
     if (nav.kind === "url") {
@@ -4081,7 +4082,7 @@
     win.__mrt.runDocument(stopped => {
       if (!stopped) {
         imageDocumentSized(doc);
-        el.dispatchEvent(trustEvent(new Event("load")));
+        global.__mrt.frameLoadEvent(el);
       }
       unblock();
     }, global.__mrt.frameStatesFor ? global.__mrt.frameStatesFor(el, url) : undefined);

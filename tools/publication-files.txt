@@ -2121,6 +2121,12 @@ bench/bridge-cases/frame-fallback-base.html
 bench/bridge-cases/frame-first-close.html
 bench/bridge-cases/frame-form-child.html
 bench/bridge-cases/frame-form.html
+bench/bridge-cases/frame-history-child.html
+bench/bridge-cases/frame-history-more.case.json
+bench/bridge-cases/frame-history-more.html
+bench/bridge-cases/frame-history.case.json
+bench/bridge-cases/frame-history.html
+bench/bridge-cases/frame-history.js
 bench/bridge-cases/frame-identity-child.html
 bench/bridge-cases/frame-identity.html
 bench/bridge-cases/frame-loading-child.html
