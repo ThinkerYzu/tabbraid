@@ -1,0 +1,5 @@
+{
+  "about": "the checks of idb-blocked-origin-frames on the Firefox bridge route, where each of the frames has an <iframe> of its own in the bridge tab (bf66fcf2)",
+  "url_suffix": "?other={other}",
+  "probe_every": 14
+}

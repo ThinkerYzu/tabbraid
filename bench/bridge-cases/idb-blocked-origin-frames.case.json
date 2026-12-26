@@ -1,0 +1,6 @@
+{
+  "about": "frames of one other origin hold the database of each other's IndexedDB open or delete, for another origin of the page's site and for another site, in the native store (bf66fcf2)",
+  "url_suffix": "?other={other}",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}

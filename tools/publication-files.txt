@@ -2181,6 +2181,12 @@ bench/bridge-cases/idb-blocked-frame-bridge.html
 bench/bridge-cases/idb-blocked-frame.case.json
 bench/bridge-cases/idb-blocked-frame.html
 bench/bridge-cases/idb-blocked-frame.js
+bench/bridge-cases/idb-blocked-origin-frames-bridge.case.json
+bench/bridge-cases/idb-blocked-origin-frames-bridge.html
+bench/bridge-cases/idb-blocked-origin-frames-child.html
+bench/bridge-cases/idb-blocked-origin-frames.case.json
+bench/bridge-cases/idb-blocked-origin-frames.html
+bench/bridge-cases/idb-blocked-origin-frames.js
 bench/bridge-cases/idb-blocked-worker-bridge.case.json
 bench/bridge-cases/idb-blocked-worker-bridge.html
 bench/bridge-cases/idb-blocked-worker-page.js

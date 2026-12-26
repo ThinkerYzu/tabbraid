@@ -28,6 +28,54 @@ const S = globalThis.__mrtIdb || (globalThis.__mrtIdb = { next: Date.now() * 100
 if (!S.answers) S.answers = new Map();
 // The open and delete requests whose `blocked` waits for the runtime's windows: settleBlocked()
 if (!S.blocked) S.blocked = new Set();
+// Each window of the tab runs this in a sandbox of its own, with its own S: a runtime's window of another
+// origin than the page's has an <iframe> of its own. Firefox's connections of such windows still block each
+// other's requests, so a window asks the others of its origin what became of theirs.
+//
+// The question and the answer are events with JSON in them, dispatched at the other window: that is
+// synchronous, and needs nothing of the other sandbox but its listener. Firefox partitions storage by the
+// top-level site, so the windows of one origin in the tab share their databases.
+const ASK = "mrt-idb-ask", ANSWER = "mrt-idb-answer";
+if (!S.listens) {
+  S.listens = true;
+  window.addEventListener(ASK, ev => {
+    window.dispatchEvent(new window.CustomEvent(ANSWER, { detail: JSON.stringify(answerHere(JSON.parse(ev.detail))) }));
+  });
+}
+// This window's answer: a list for every question.
+function answerHere({ about, name }) {
+  const connections = [...S.objs.values()].filter(o => "told" in o);
+  const told = connections.filter(d => d.told && d.name === name);
+  switch (about) {
+    // the connections to `name` that got a versionchange event
+    case "told": return told.map(d => ({ order: d.order, told: d.told, closed: d.closed }));
+    // the request that sent those events is settled
+    case "settled": for (const d of told) d.told = null; return [];
+    // the clients that have events to fetch and were not named before
+    case "due": {
+      const due = S.events.filter(ev => !ev.named);
+      for (const ev of due) ev.named = true;
+      return due.map(ev => ev.client);
+    }
+    // the places of the connections in the order they were made
+    case "orders": return connections.map(d => d.order);
+  }
+}
+// The answers of every window of this origin in the tab, this one's first, in one list. The runtime's
+// <iframe>s are all children of the tab's own window (mini_realsites.py Frames). One that has not used
+// IndexedDB does not listen.
+function askWindows(question) {
+  const answers = answerHere(question), top = window.top;
+  for (const w of [top, ...Array.from({ length: top.length }, (_, i) => top[i])]) {
+    if (w === window) continue;
+    try { if (!w.document) continue; } catch (e) { continue; } // another origin's
+    const hear = ev => { answers.push(...JSON.parse(ev.detail)); };
+    w.addEventListener(ANSWER, hear);
+    w.dispatchEvent(new w.CustomEvent(ASK, { detail: JSON.stringify(question) }));
+    w.removeEventListener(ANSWER, hear);
+  }
+  return answers;
+}
 const put = o => { const id = S.next++; S.objs.set(id, o); return id; };
 const get = id => {
   const o = S.objs.get(id);
@@ -86,9 +134,10 @@ const indexInfo = i => ({ name: i.name, keyPath: keyPath(i.keyPath), unique: i.u
 const dbInfo = (db, id) => ({ id, name: db.name, version: db.version, stores: list(db.objectStoreNames).filter(n => n !== TEMP_STORE) });
 
 // `told`: what became of a versionchange event Firefox fired at the connection: "waiting" until the runtime's
-// window has run it, then "open", or "closed" when the event closed the connection; else null
+// window has run it, then "open", or "closed" when the event closed the connection; else null.
+// `order`: its place among the connections of all windows, in the order they were made
 function watchDatabase(db) {
-  const rec = { db, client: req.client, name: db.name, closed: false, told: null }, id = put(rec);
+  const rec = { db, client: req.client, name: db.name, closed: false, told: null, order: Math.max(0, ...askWindows({ about: "orders" })) + 1 }, id = put(rec);
   db.onversionchange = ev => {
     rec.told = "waiting";
     S.events.push({ client: rec.client, db: id, type: "versionchange", oldVersion: ev.oldVersion, newVersion: ev.newVersion });
@@ -100,13 +149,14 @@ function watchDatabase(db) {
 // runtime's window runs the event later. So the request gets its `blocked` state once every connection to its
 // database that was told has run the event, and only when the last of them (in the order they were made) left it
 // open: when a close is the last report, Gecko sends no `blocked` (idb.rs settle_blocked has the rule).
+// The connections can be other windows', whose reports do not come here: nextState looks again.
 function settleBlocked() {
   for (const o of S.blocked) {
-    const told = [...S.objs.values()].filter(d => d.told && d.name === o.name);
+    const told = askWindows({ about: "told", name: o.name }).sort((a, b) => a.order - b.order);
     if (told.some(d => d.told === "waiting")) continue;
     const last = told.filter(d => d.told === "closed" || !d.closed).pop();
     if (last && last.told === "open") o.push(o.blocked);
-    for (const d of told) d.told = null;
+    askWindows({ about: "settled", name: o.name });
     o.blocked = null;
     S.blocked.delete(o);
   }
@@ -139,10 +189,11 @@ function takeEvents() {
   S.events = S.events.filter(ev => ev.client !== req.client);
   return own;
 }
+// The other windows are asked only for an open or a delete, which their connections can hold up: the runtime
+// asks for its state until it is answered.
 function takeOthers() {
-  const due = S.events.filter(ev => !ev.named);
-  for (const ev of due) ev.named = true;
-  return [...new Set(due.map(ev => ev.client))];
+  const question = { about: "due" };
+  return [...new Set(["open", "deleteDatabase", "openWait"].includes(req.call) ? askWindows(question) : answerHere(question))];
 }
 
 // A transaction kept open until the runtime commits or aborts it.
@@ -304,6 +355,7 @@ function watchOpen(r, name, isDelete) {
 }
 async function nextState(id, ms) {
   const o = get(id);
+  if (o.blocked) settleBlocked();
   await within(ms, () => o.states.length > 0 || o.blocked);
   if (o.states.length) return o.states.shift();
   // the windows run their versionchange events soon: asked again from 10 ms on

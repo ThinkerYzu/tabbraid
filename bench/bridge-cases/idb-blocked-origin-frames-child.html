@@ -1,0 +1,104 @@
+<!doctype html><meta charset="utf-8"><title>holds a connection, or asks</title>
+<script>
+// A frame of idb-blocked-origin-frames.js. The one that asks runs the checks; each sibling holds its
+// connections with its own indexedDB and is idle otherwise.
+const P = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+const HOLD = 1500;
+// a connection of this window; `closes`: whether it closes on versionchange
+async function hold(who, name, closes, order) {
+  const r = indexedDB.open(name, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("s");
+  const db = await P(r);
+  db.onversionchange = ev => {
+    order.push(who + " versionchange " + ev.oldVersion + " " + ev.newVersion);
+    if (closes) db.close();
+  };
+  return db;
+}
+// The siblings, reached with storage events: `remote(who).hold` is as `hold`, called in that sibling. What it
+// tells comes later than it happened. (Messages that the page passes on would go between two runtimes, which
+// take turns: that made the checks slower than HOLD on a busy machine.)
+let me = null;
+const tell = message => localStorage.setItem("mrt-idb-frames", JSON.stringify({ ...message, at: me + next++ }));
+const held = new Map(), waiting = new Map();
+let next = 1;
+const remote = to => ({
+  // resolves when all that the sibling told before has come
+  caughtUp: () => new Promise(resolve => {
+    const id = next++;
+    waiting.set(id, { connected: resolve });
+    tell({ to, caughtUp: id });
+  }),
+  hold: (who, name, closes, order) => new Promise(resolve => {
+    const id = next++;
+    waiting.set(id, { order, connected: () => resolve({ close: () => tell({ to, close: id }) }) });
+    tell({ to, id, who, name, closes });
+  }),
+});
+addEventListener("storage", async ev => {
+  const data = ev.key === "mrt-idb-frames" && ev.newValue ? JSON.parse(ev.newValue) : {};
+  if (data.to !== me) return;
+  if (data.caughtUp) tell({ to: "asks", connected: data.caughtUp });
+  else if (data.close) held.get(data.close).close();
+  else if (data.connected) waiting.get(data.connected).connected();
+  else if (data.told) waiting.get(data.told).order.push(data.text);
+  else {
+    const seen = { push: text => tell({ to: "asks", told: data.id, text }) };
+    held.set(data.id, await hold(data.who, data.name, data.closes, seen));
+    tell({ to: "asks", connected: data.id });
+  }
+});
+const upgrade = name => indexedDB.open(name, 2), remove = name => indexedDB.deleteDatabase(name);
+// `holders`: [who, window, closes on versionchange], in the order they connect; `release` ends the hold of
+// those that stay open
+async function check(label, make, release, ...holders) {
+  const name = "mrt-blocked-origin-" + label, order = [], kept = [];
+  await P(remove(name));
+  for (const [who, win, closes] of holders) {
+    const db = await win.hold(who, name, closes, order);
+    if (!closes) kept.push(db);
+  }
+  const request = make(name);
+  request.onblocked = ev => order.push("blocked " + ev.oldVersion + " " + ev.newVersion);
+  request.onupgradeneeded = () => order.push("upgradeneeded");
+  if (kept.length) setTimeout(() => { order.push("release"); release(kept); }, HOLD);
+  const result = await P(request);
+  order.push("success");
+  if (result) result.close();
+  for (const [, win] of holders) if (win.caughtUp) await win.caughtUp();
+  // (which window's versionchange comes first is not what this checks)
+  const first = order.filter(s => s.includes("versionchange")).sort();
+  const text = [...first, ...order.filter(s => !s.includes("versionchange"))].join(", ");
+  const inOrder = direct ? ": " + order.slice(0, first.length).every(s => s.includes("versionchange")) : "";
+  lines.push(label + ": " + text + inOrder);
+}
+const lines = [];
+let direct = false; // whether the siblings are called, not sent messages
+const close = kept => { for (const db of kept) db.close(); };
+addEventListener("message", async ev => {
+  me = ev.data.me;
+  if (me !== "asks") return;
+  try {
+    const { siblings } = ev.data;
+    direct = !!siblings;
+    const one = direct ? parent[siblings.one] : remote("one"), two = direct ? parent[siblings.two] : remote("two");
+    await Promise.all([
+      check("open-keeps", upgrade, close, ["one", one, false]),
+      check("open-closes", upgrade, close, ["one", one, true]),
+      check("delete-keeps", remove, close, ["one", one, false]),
+      check("delete-closes", remove, close, ["one", one, true]),
+      check("own-closes-other-keeps", upgrade, close, ["own", window, true], ["one", one, false]),
+      check("own-keeps-other-closes", upgrade, close, ["own", window, false], ["one", one, true]),
+      check("other-keeps-own-closes", upgrade, close, ["one", one, false], ["own", window, true]),
+      check("two-others", upgrade, close, ["one", one, true], ["two", two, false]),
+      check("all-close", remove, close, ["own", window, true], ["one", one, true], ["two", two, true]),
+    ]);
+    // the frame that holds the connection is removed: the connection closes with it
+    if (ev.data.removes) await check("removed", upgrade, () => {
+      two.caughtUp = null; // it answers no more
+      parent.postMessage({ remove: true }, "*");
+    }, ["two", two, false]);
+  } catch (e) { lines.push("uncaught " + e.name + " " + e.message); }
+  parent.postMessage({ lines }, "*");
+});
+</script>
