@@ -374,6 +374,7 @@ onload = () => setTimeout(tick, 20);
 # each with its count. Each side logs what it got.
 TOP = """<!doctype html><p>top</p><iframe id=f src="http://127.0.0.1:{port}/frame.html"></iframe><script>
 let sent = 0; const f = document.getElementById('f');
+addEventListener('load', () => setTimeout(() => history.pushState(1, '')));
 addEventListener('message', e => console.log('TOP got ' + e.data.count + ' ask ' + e.data.ask + ' ' + (e.source === f.contentWindow)));
 // a channel whose second port goes to the frame once it loaded: the frame answers over it too
 const ch = new MessageChannel();
@@ -386,6 +387,7 @@ let n = 0, port = null;{hold}
 addEventListener('message', e => {
   if (e.ports.length) { port = e.ports[0]; return; }
   n++; console.log('FRAME n ' + n + ' ask ' + e.data.ask); parent.postMessage({ count: n, ask: e.data.ask }, '*');
+  console.log('FRAME history ' + history.length);
   if (port) port.postMessage({ count: n });
 });
 </script>"""
@@ -466,6 +468,9 @@ class Driver(unittest.TestCase):
         self.assertIn(f"FRAME n {first_n - 1} ask {first_ask - 1}", frame)
         self.assertEqual([int(g[2]) for g in got], list(range(first_n, first_n + len(got))))
         self.assertEqual([int(g[4]) for g in got], list(range(first_ask, first_ask + len(got))))
+        # (GAPS B616) the frame sees the length of the tab's history, which the page's runtime keeps
+        for lines in (frame, frame2):
+            self.assertEqual([l for l in lines if l.startswith("FRAME history ")][-1:], ["FRAME history 2"], lines[-10:])
         # the page gets the answers, each from its frame's WindowProxy
         answers = [l.split() for l in top2 if l.startswith("TOP got ")]
         self.assertTrue(answers and all(a[-1] == "true" for a in answers), top2[-5:])

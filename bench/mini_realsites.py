@@ -3864,6 +3864,10 @@ class Frames:
             thread = threading.Thread(target=self.serve_frame, args=(rt,), name=f"frame{fid}", daemon=True)
             self.threads.append(thread)
             thread.start()
+        if manifest["frames"]:
+            # (this driver does not know the tab's history yet: Runtime.tab_at)
+            with self.serving:
+                self.page.queue.append({"kind": "tabHistory", "do": "tell", "time": 0})
         # (task 5f15f) the root windows: each frame the driver routes to a runtime other than its own
         with self.serving:
             by_id = {r.id: r for r in self.runtimes}

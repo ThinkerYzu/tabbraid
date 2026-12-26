@@ -12073,8 +12073,9 @@
   // Its place in `entries` holds the page's current entry again, the same object, so that going between
   // the two changes nothing of the page. `frames` says for each place which document each such frame has:
   // {the driver's number for the frame: its number for the document}. This runtime never gets their URLs.
+  // `told`: the current place and the length as the driver was last told them (tellTabHistory).
   // `ofFrame`: this is such a frame's own runtime, whose entries are a part of the tab's history.
-  const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null, frames: null,
+  const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null, frames: null, told: "",
     ofFrame: !isWorker && !isFrameWindow && !!env.navigation && !!env.navigation.ofFrame };
   const saveHistoryScroll = () => {
     historyEntries()[historyState.index].scroll = [rootScroll.x, rootScroll.y];
@@ -12112,12 +12113,11 @@
   };
   // Tell the driver the current place in the tab's history and its length, for history.length in the
   // frames of other sites. Only the page's own runtime does, once such a frame opens (`first`).
-  let toldHistory = "";
   const tellTabHistory = first => {
     if (isWorker || isFrameWindow || isFrameRuntime || !env.httpViewer || !(first || shared.crossFrames)) return;
     const length = historyEntries().length, told = `${historyState.index} ${length}`;
-    if (told === toldHistory) return;
-    toldHistory = told;
+    if (told === historyState.told) return;
+    historyState.told = told;
     bridge("tabHistory", { at: historyState.index, length });
   };
   if (!isWorker && !isFrameWindow) shared.tellTabHistory = tellTabHistory;
@@ -12136,10 +12136,11 @@
   };
   // What a frame of another site did to the tab's history, as the driver tells the page's runtime:
   // `push` (it left document `was` for `doc`), `at` (it has `doc` at the current place), `drop` (the frames
-  // `slots` are gone), or `go` (it called history.go(delta)).
+  // `slots` are gone), or `go` (it called history.go(delta)); `tell`: a driver that restored a checkpoint asks.
   const frameHistoryChanged = m => {
     const entries = historyEntries(), { frames, index } = historyState;
     if (m.do === "go") { historyImpl.go(m.delta); return; }
+    if (m.do === "tell") { tellTabHistory(true); return; }
     if (m.do === "drop") {
       historyState.frames = frames.map(docs => objectFromEntries(objectEntries(docs).filter(([slot]) => !m.slots.includes(+slot))));
       const sameDocs = (a, b) => objectKeys(a).length === objectKeys(b).length && objectKeys(a).every(slot => a[slot] === b[slot]);

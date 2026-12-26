@@ -6073,6 +6073,28 @@ onmessage = e => {{
             self.assertEqual(browser.execute_script('return getComputedStyle(document.getElementById("child-state")).color'), "rgb(200, 30, 30)")
             browser.find_element("id", "child-send").click()
             reached([], "got", f'remote http://127.0.0.1:{port} {{"clicks":1,"trusted":true,"own":true}}')
+            # (GAPS B616) the toolbar's Back and Forward go through the frame's documents; the page stays. A
+            # click in each reaches the document shown: it counts from 1 in one that was loaded again
+            for button, other in (("back", "forward"), ("forward", "back")):
+                browser.switch_to_frame()
+                self.until(lambda: browser.execute_script("return !document.getElementById(arguments[0]).disabled", script_args=(button,)))
+                self.assertTrue(browser.execute_script("return document.getElementById(arguments[0]).disabled", script_args=(other,)))
+                into("remote")
+                browser.find_element("id", "child-send").click()
+                reached([], "got", f'remote http://127.0.0.1:{port} {{"clicks":2,"trusted":true,"own":true}}')
+                browser.switch_to_frame()
+                browser.find_element("id", button).click()
+                self.until(lambda: browser.execute_script("return document.getElementById(arguments[0]).disabled && !document.getElementById(arguments[1]).disabled",
+                                                          script_args=(button, other)))
+                def clicked():
+                    try:
+                        into("remote")
+                        browser.find_element("id", "child-send").click()
+                        into()
+                        return text("got").endswith('{"clicks":1,"trusted":true,"own":true}')
+                    except Exception:
+                        return False
+                self.until(clicked)
         finally:
             firefox_exit.close(browser)
         self.call("stop", {})
