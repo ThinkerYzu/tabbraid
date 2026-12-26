@@ -10,6 +10,7 @@ pub mod computed;
 pub mod restyle;
 pub mod animations;
 pub mod keyframes;
+pub mod base_url;
 pub mod background;
 mod color_attribute;
 
@@ -196,10 +197,13 @@ pub struct Tree {
     ns_atoms: Vec<Namespace>,
     pub guard: SharedRwLock,
     pub snapshots: SnapshotMap,
+    /// The document's base URL (`sync_base`), for the CSS that the tree parses itself.
     pub url_data: UrlExtraData,
+    /// The text `url_data` was made from.
+    base: std::sync::Arc<str>,
     /// The parsed `style=""` blocks by their text, kept between style builds (a text no element has
     /// any more is dropped by `sync_tables`).
-    style_blocks: HashMap<String, ServoArc<Locked<PropertyDeclarationBlock>>>,
+    style_blocks: HashMap<String, StyleBlocks>,
     /// A slot was made for an element older than others with slots (adopted from another document):
     /// the side tables sorted by slot need sorting.
     slots_out_of_order: bool,
@@ -208,6 +212,10 @@ pub struct Tree {
     /// `ShadowRoot::mServoStyles`). `TShadowRoot::style_data` reads it.
     pub shadow_styles: HashMap<NodeId, style::author_styles::AuthorStyles<DocumentStyleSheet>>,
 }
+
+/// The parsed blocks of one `style=""` text: one for each base URL it was parsed with (base_url.rs), or
+/// a single one, with None, for a text that means the same with any.
+type StyleBlocks = Vec<(Option<std::sync::Arc<str>>, ServoArc<Locked<PropertyDeclarationBlock>>)>;
 
 pub struct StyleDom {
     pub tree: Tree,
@@ -450,7 +458,6 @@ impl Tree {
         let mut ns_atoms: Vec<Namespace> = mrt_dom::FIXED_NAMESPACES.iter().map(|&u| Namespace::from(u)).collect();
         ns_atoms.resize(mrt_dom::NS_FIRST_DYNAMIC as usize, Namespace::default());
         ns_atoms.extend(dom.namespaces.iter().map(|&n| Namespace::from(dom.names.get(n))));
-        let url_data = UrlExtraData(ServoArc::new(url::Url::parse("data:text/css;charset=utf-8;base64,").unwrap()));
         Tree {
             dom,
             doc,
@@ -464,7 +471,8 @@ impl Tree {
             ns_atoms,
             guard,
             snapshots: SnapshotMap::new(),
-            url_data,
+            url_data: base_url::url_data(""),
+            base: Default::default(),
             style_blocks: HashMap::new(),
             slots_out_of_order: false,
             shadow_styles: HashMap::new(),
@@ -487,6 +495,7 @@ impl Tree {
     /// new names, and the `id` and `style=""` tables of every element, the parsed blocks kept by text.
     pub fn sync_tables(&mut self) {
         self.sync_names();
+        self.sync_base();
         let dom = &self.dom;
         let quirks = quirks_of(dom.document_mode(self.doc));
         let first_new = self.slot_of.len();
@@ -508,7 +517,9 @@ impl Tree {
         self.id_atoms.clear();
         self.style_attrs.clear();
         let mut blocks = std::mem::take(&mut self.style_blocks);
-        let mut used: HashMap<String, ServoArc<Locked<PropertyDeclarationBlock>>> = HashMap::new();
+        // whether every attribute has the document's base URL
+        let one_base = dom.bases.attributes.is_empty();
+        let mut used: HashMap<String, StyleBlocks> = HashMap::new();
         for id in 0..dom.nodes.len() as NodeId {
             let slot = self.slot_of[id as usize];
             if slot == u32::MAX {
@@ -520,11 +531,30 @@ impl Tree {
                     "style" => {
                         let text = dom.attr_value(a);
                         let block = match used.get(text) {
-                            Some(b) => b.clone(),
-                            None => {
-                                let b = blocks.remove(text).unwrap_or_else(|| ServoArc::new(self.guard.wrap(parse_style_attribute(text, &self.url_data, None, quirks, CssRuleType::Style))));
-                                used.insert(text.to_string(), b.clone());
-                                b
+                            // (with one base URL, a text has one block)
+                            Some(blocks) if one_base => blocks[0].1.clone(),
+                            in_use => {
+                                // (the entry moves from one map to the other: a page can have thousands of texts)
+                                let moved = if one_base { blocks.remove_entry(text) } else { None };
+                                let known = in_use.or_else(|| moved.as_ref().map(|(_, b)| b)).or_else(|| blocks.get(text));
+                                let base = known
+                                    .map_or_else(|| base_url::depends_on_base(text), |blocks| blocks[0].0.is_some())
+                                    .then(|| base_url::attribute_base(dom, id, text, &self.base));
+                                let find = |blocks: &StyleBlocks| blocks.iter().find(|(of, _)| of.as_ref() == base).map(|(_, b)| b.clone());
+                                let found = in_use.and_then(find);
+                                let is_in_use = found.is_some();
+                                let block = found
+                                    .or_else(|| moved.as_ref().and_then(|(_, b)| find(b)))
+                                    .or_else(|| blocks.get(text).and_then(find))
+                                    .unwrap_or_else(|| self.parse_style_block(text, base.map(|b| &**b), quirks));
+                                if let Some((text, mut blocks)) = moved {
+                                    blocks.clear();
+                                    blocks.push((base.cloned(), block.clone()));
+                                    used.insert(text, blocks);
+                                } else if !is_in_use {
+                                    used.entry(text.to_string()).or_default().push((base.cloned(), block.clone()));
+                                }
+                                block
                             }
                         };
                         self.style_attrs.push((slot, block));
@@ -548,15 +578,36 @@ impl Tree {
             let Some(slot) = self.slot_index(node) else { continue };
             let id = self.dom.get_attribute(node, "id").map(Atom::from);
             set_in_table(&mut self.id_atoms, slot, id);
-            let block = self.dom.get_attribute(node, "style").map(|text| match self.style_blocks.get(text) {
-                Some(b) => b.clone(),
-                None => {
+            let block = self.dom.get_attribute(node, "style").map(|text| {
+                let base = base_url::depends_on_base(text).then(|| base_url::attribute_base(&self.dom, node, text, &self.base));
+                match self.style_blocks.get(text).and_then(|b| b.iter().find(|(of, _)| of.as_ref() == base)) {
+                    Some((_, b)) => b.clone(),
                     // (not kept in `style_blocks`: a script that writes many values would fill it)
-                    ServoArc::new(self.guard.wrap(parse_style_attribute(text, &self.url_data, None, quirks, CssRuleType::Style)))
+                    None => self.parse_style_block(text, base.map(|b| &**b), quirks),
                 }
             });
             set_in_table(&mut self.style_attrs, slot, block);
         }
+    }
+
+    /// Take the document's base URL as it is now (base_url.rs) for what is parsed from here on.
+    fn sync_base(&mut self) {
+        let base = base_url::of_document(&self.dom, self.doc);
+        if base != self.base {
+            self.url_data = base_url::url_data(&base);
+            self.base = base;
+        }
+    }
+
+    /// Stylo's form of `base`.
+    fn url_data_of(&self, base: &str) -> UrlExtraData {
+        if *base == *self.base { self.url_data.clone() } else { base_url::url_data(base) }
+    }
+
+    /// The declarations of a `style=""` value; `base` is None for one that means the same with any.
+    fn parse_style_block(&self, text: &str, base: Option<&str>, quirks: QuirksMode) -> ServoArc<Locked<PropertyDeclarationBlock>> {
+        let url_data = base.map_or_else(|| self.url_data.clone(), |base| self.url_data_of(base));
+        ServoArc::new(self.guard.wrap(parse_style_attribute(text, &url_data, None, quirks, CssRuleType::Style)))
     }
 
     /// The compatibility mode of the document styled.
@@ -871,6 +922,7 @@ impl StyleDom {
     pub fn attach_dom_unchanged(&mut self, dom: Dom) {
         self.tree.dom = dom;
         self.tree.sync_names();
+        self.tree.sync_base();
     }
 
     /// Take the DOM out (the runtime changes it between style builds); the style data stays.
@@ -1009,7 +1061,8 @@ impl StyleDom {
         }
         let sheet = &self.tree.dom.constructed_sheets[id as usize];
         let (css, ops, media) = (sheet.text.clone(), sheet.ops.clone(), (!sheet.media.is_empty()).then(|| sheet.media.clone()));
-        let (sheet, errors) = self.cached_sheet(sheet_key_text(&css, &ops), Origin::Author, media.clone(), |tree| tree.make_sheet_with_ops(&css, &ops, true, media.as_deref()));
+        let base = base_url::constructed_base(&self.tree.dom, self.tree.doc, id);
+        let (sheet, errors) = self.cached_sheet(sheet_key_text(&css, &ops), Origin::Author, media.clone(), &base, |tree| tree.make_sheet_with_ops(&css, &ops, true, media.as_deref(), &base));
         self.parse_errors.push((format!("constructed sheet {id}"), errors));
         parsed.insert(id, sheet.clone());
         sheet
@@ -1075,22 +1128,23 @@ impl StyleDom {
             (dom.children(id).filter(|&c| dom.node(c).kind == Kind::Text).map(|c| dom.text_of(c)).collect::<String>().into(), format!("<style> #{id}"))
         };
         let media = dom.sheet_media(id);
+        let base = base_url::sheet_base(dom, self.tree.doc, id);
         // the changes a script made to its rules, replayed over the text
         let ops = dom.owner_sheet(id).map(|s| s.ops.clone()).unwrap_or_default();
         let (sheet, errors) = if ops.is_empty() {
-            self.cached_sheet(css.clone(), Origin::Author, media.clone(), |tree| tree.make_sheet(&css, Origin::Author, media.as_deref()))
+            self.cached_sheet(css.clone(), Origin::Author, media.clone(), &base, |tree| tree.make_sheet(&css, Origin::Author, media.as_deref(), &base))
         } else {
-            self.cached_sheet(sheet_key_text(&css, &ops), Origin::Author, media.clone(), |tree| tree.make_sheet_with_ops(&css, &ops, false, media.as_deref()))
+            self.cached_sheet(sheet_key_text(&css, &ops), Origin::Author, media.clone(), &base, |tree| tree.make_sheet_with_ops(&css, &ops, false, media.as_deref(), &base))
         };
         self.parse_errors.push((name, errors));
         sheet
     }
 
-    /// The sheet for (text, origin, media) from the cache, or `parse`d now and kept. A parsed sheet is
+    /// The sheet for (text, origin, media, base URL) from the cache, or `parse`d now and kept. A parsed sheet is
     /// never changed here (a sheet the CSSOM changed comes as the text of its new rules), so a sheet
-    /// of the same text, origin and media is the same sheet.
-    fn cached_sheet(&mut self, text: std::sync::Arc<str>, origin: Origin, media: Option<String>, parse: impl FnOnce(&Tree) -> (DocumentStyleSheet, usize)) -> (DocumentStyleSheet, usize) {
-        let key = SheetKey { text, origin: origin as u8, media, quirks: self.tree.mode() };
+    /// of the same text, origin, media and base URL is the same sheet.
+    fn cached_sheet(&mut self, text: std::sync::Arc<str>, origin: Origin, media: Option<String>, base: &std::sync::Arc<str>, parse: impl FnOnce(&Tree) -> (DocumentStyleSheet, usize)) -> (DocumentStyleSheet, usize) {
+        let key = SheetKey { text, origin: origin as u8, media, quirks: self.tree.mode(), base: base.clone() };
         let cache = &mut self.sheet_cache;
         // (on a hit, `used` takes the cached key, whose text is the cached entry's: the caller's
         // text is a new copy of the sheet's, which `used` would otherwise keep beside it, 4 MB on
@@ -1654,10 +1708,10 @@ impl Tree {
         }
     }
 
-    /// A sheet parsed from `css`; `media` is its owner's `media` attribute, parsed as Gecko's
+    /// A sheet parsed from `css`, whose relative URLs are resolved against `base`; `media` is its owner's `media` attribute, parsed as Gecko's
     /// Servo_MediaList_SetText parses it (author origin, no quirks, no error reporting).
-    fn make_sheet(&self, css: &str, origin: Origin, media: Option<&str>) -> (DocumentStyleSheet, usize) {
-        self.make_sheet_with_lock(css, origin, media, &self.guard)
+    fn make_sheet(&self, css: &str, origin: Origin, media: Option<&str>, base: &str) -> (DocumentStyleSheet, usize) {
+        self.make_sheet_with_lock(css, origin, media, &self.guard, base)
     }
 
     /// A sheet's media list from its text (None: no list).
@@ -1683,21 +1737,21 @@ impl Tree {
     }
 
     /// An author sheet from `css` changed by a script's CSSOM calls (`ops`), as `cssom::parse_with_ops`.
-    fn make_sheet_with_ops(&self, css: &str, ops: &[mrt_dom::RuleOp], constructed: bool, media: Option<&str>) -> (DocumentStyleSheet, usize) {
+    fn make_sheet_with_ops(&self, css: &str, ops: &[mrt_dom::RuleOp], constructed: bool, media: Option<&str>, base: &str) -> (DocumentStyleSheet, usize) {
         let errors = ErrorCount::default();
-        let contents = cssom::parse_with_ops(css, ops, self.url_data.clone(), &self.guard, Some(&errors), self.mode(), constructed);
+        let contents = cssom::parse_with_ops(css, ops, self.url_data_of(base), &self.guard, Some(&errors), self.mode(), constructed);
         let media = self.media_list(media);
         let sheet = Stylesheet { contents: self.guard.wrap(contents), shared_lock: self.guard.clone(), media: ServoArc::new(self.guard.wrap(media)), disabled: Default::default() };
         (DocumentStyleSheet(ServoArc::new(sheet)), errors.0.load(Relaxed))
     }
 
     /// As `make_sheet`, guarded by `lock` (the user-agent sheets' is the process's, UA_LOCK).
-    fn make_sheet_with_lock(&self, css: &str, origin: Origin, media: Option<&str>, lock: &SharedRwLock) -> (DocumentStyleSheet, usize) {
+    fn make_sheet_with_lock(&self, css: &str, origin: Origin, media: Option<&str>, lock: &SharedRwLock, base: &str) -> (DocumentStyleSheet, usize) {
         let errors = ErrorCount::default();
         let media = self.media_list(media);
         let sheet = DocumentStyleSheet(ServoArc::new(Stylesheet::from_str(
             css,
-            self.url_data.clone(),
+            self.url_data_of(base),
             origin,
             ServoArc::new(lock.wrap(media)),
             lock.clone(),
@@ -2006,6 +2060,7 @@ struct SheetKey {
     origin: u8,
     media: Option<String>,
     quirks: i32,
+    base: std::sync::Arc<str>,
 }
 
 /// The lock of the user-agent sheets, shared by every page of the process (Gecko: the global
@@ -2023,7 +2078,7 @@ fn ua_sheets_for<'a>(tree: &Tree, sheets: impl Iterator<Item = &'a (&'static str
         .unwrap()
         .entry(tree.mode())
         .or_insert_with(|| sheets.map(|&(name, css)| {
-            let (sheet, errors) = tree.make_sheet_with_lock(&patch_ua_sheet(css), Origin::UserAgent, None, &UA_LOCK);
+            let (sheet, errors) = tree.make_sheet_with_lock(&patch_ua_sheet(css), Origin::UserAgent, None, &UA_LOCK, "");
             (name, sheet, errors)
         }).collect())
         .clone()

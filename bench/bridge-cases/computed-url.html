@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<!-- Relative url() values of getComputedStyle (B546). -->
+<html><head><meta charset="utf-8"><title>computed-url</title>
+<style id="early">.early { background-image: url(early.png) } .late { background-image: url(early.png) }</style>
+<base href="/first/">
+<style id="late">.late { background-image: url(late.png) }</style>
+<style id="main">
+.sheet { background-image: url(a.png) }
+.quoted { background-image: url("b c.png") }
+.var { --image: url(v.png); background-image: var(--image) }
+.usevar { background-image: var(--from-link, url(fallback.png)) }
+.set { background-image: image-set("s1.png" 1x, url(s2.png) 2x) }
+.several { background: url(1.png), linear-gradient(red, blue), url(/2.png) no-repeat }
+.before::before { content: url(before.png) }
+.list { list-style-image: url(list.png) }
+.cursor { cursor: url(c.cur) 1 2, url(d.cur), pointer }
+.fragment { clip-path: url(#c); mask-image: url(#m), url(m.svg#n) }
+.border { border-image-source: url(border.png) }
+.inherit { background-image: inherit }
+@media all { @supports (display: block) { .nested { background-image: url(nested.png); & .deep { background-image: url(deep.png) } } } }
+@keyframes k { from, to { background-image: url(k.png) } }
+.anim { animation: k 100s }
+</style></head>
+<body><p class="early" id="p-early">early</p><p class="late" id="p-late">late</p>
+<p id="attr" style="background-image: url(attr.png)">attribute</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here");
+  const ascii = s => String(s).replaceAll(location.origin, "").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const value = (el, p = "background-image", pseudo) => ascii(el.ownerDocument.defaultView.getComputedStyle(el, pseudo).getPropertyValue(p));
+  const add = (name, f) => { let v; try { v = f(); } catch (e) { v = "throws " + e.name; } log.push(name + ": " + v); };
+  const make = (cls, style, parent = here) => {
+    const el = parent.ownerDocument.createElement("p");
+    if (cls) el.className = cls;
+    if (style !== undefined) el.setAttribute("style", style);
+    parent.append(el);
+    return el;
+  };
+  const image = u => "background-image: url(" + u + ")";
+  const sheet = (text, parent = document.head) => { const s = parent.ownerDocument.createElement("style"); s.textContent = text; parent.append(s); return s; };
+  const link = css => new Promise(resolve => {
+    const l = document.createElement("link");
+    l.rel = "stylesheet";
+    l.href = "/h?type=text/css&body64=" + encodeURIComponent(btoa(css));
+    l.onload = l.onerror = () => resolve(l);
+    document.head.append(l);
+  });
+
+  // a <base> between two sheets
+  add("sheet before the <base>", () => value(document.getElementById("p-early")));
+  add("sheet after the <base>", () => value(document.getElementById("p-late")));
+  add("parsed attribute", () => value(document.getElementById("attr")));
+
+  // where a url() can be
+  for (const cls of ["sheet", "quoted", "var", "usevar", "set", "several", "border:border-image-source", "list:list-style-image", "cursor:cursor", "fragment:clip-path", "fragment:mask-image", "nested", "anim"]) {
+    const [c, p] = cls.split(":");
+    add(c + " " + (p || ""), () => value(make(c), p));
+  }
+  add("::before", () => value(make("before"), "content", "::before"));
+  add("deep", () => { const el = make("nested"); return value(make("deep", undefined, el)); });
+  add("custom property", () => value(make("var"), "--image"));
+  add("shorthand", () => value(make("several"), "background"));
+  add("inherited", () => value(make("inherit", undefined, make("sheet"))));
+
+  // URLs
+  for (const u of ["", "''", "' '", "a.png", "' a.png '", "#f", "'#'", "'?q'", "../up.png", "/root.png", "//h.example/a", "'http://['", "'http://h.example:99999/'", "HTTP://H.example/a", "'a b'",
+    "data:image/gif;base64,R0lGODlhAQABAAAAACw=", "data:,x#f", "about:blank", "about:invalid", "foo:bar", "'/a\\\"b\\\\c(d)'", "'\u00e9?\u00e9#\u00e9'", "a\\62.png"]) {
+    add("style url(" + ascii(u) + ")", () => value(make("", image(u))));
+  }
+  for (const p of ["clip-path", "mask-image", "cursor", "list-style-image", "-webkit-mask-image", "marker-start", "fill"]) for (const u of ["#f", "x.svg#f", "''", "'http://['"]) {
+    add(p + " url(" + u + ")", () => value(make("", p + ": url(" + u + ")" + (p === "cursor" ? ", auto" : "")), p));
+  }
+
+  // the texts stay as written
+  const attr = make("", image("w.png"));
+  add("style.backgroundImage", () => attr.style.backgroundImage);
+  add("style.cssText", () => attr.style.cssText);
+  add("getAttribute", () => attr.getAttribute("style"));
+  add("cssText", () => document.getElementById("main").sheet.cssRules[0].cssText);
+  add("rule.style", () => document.getElementById("main").sheet.cssRules[0].style.backgroundImage);
+  attr.style.color = "red";
+  add("another property set", () => value(attr) + " " + attr.style.cssText);
+  attr.style.backgroundImage = "url(x.png)";
+  add("style.backgroundImage set", () => value(attr) + " " + attr.style.backgroundImage);
+
+  // a linked sheet's own URL
+  const l = await link(".link { background-image: url(l.png) } .linkvar { --from-link: url(lv.png) } .linkfrag { clip-path: url(#lf) }");
+  add("link", () => value(make("link")));
+  add("link's fragment", () => value(make("linkfrag"), "clip-path"));
+  add("link's variable in another sheet", () => value(make("usevar linkvar")));
+  add("link's variable in style", () => value(make("linkvar", "background-image: var(--from-link)")));
+  add("same text in <style>", () => { sheet(".same { background-image: url(same.png) }"); return value(make("same")); });
+  await link(".same { background-image: url(same.png) }");
+  add("same text in a link", () => value(make("same")));
+  l.sheet.insertRule(".inserted { background-image: url(ins.png) }", 0);
+  add("insertRule in a link", () => value(make("inserted")) + " " + l.sheet.cssRules[0].cssText);
+  l.sheet.cssRules[1].style.backgroundImage = "url(edit.png)";
+  add("rule.style set in a link", () => value(make("link")) + " " + l.sheet.cssRules[1].cssText);
+  document.getElementById("main").sheet.insertRule(".inserted2 { background-image: url(ins.png) }", 0);
+  add("insertRule in <style>", () => value(make("inserted2")));
+
+  // constructed sheets
+  const made = new CSSStyleSheet(), based = new CSSStyleSheet({ baseURL: "/based/dir/" });
+  made.replaceSync(".made { background-image: url(m.png) }");
+  based.replaceSync(".based { background-image: url(m.png) }");
+  document.adoptedStyleSheets = [made, based];
+  add("constructed", () => value(make("made")));
+  add("constructed with baseURL", () => value(make("based")));
+  for (const u of ["rel/", "http://[", ""]) add("constructed with baseURL " + u, () => {
+    const s = new CSSStyleSheet({ baseURL: u });
+    s.replaceSync(".u { background-image: url(m.png) }");
+    document.adoptedStyleSheets = [made, based, s];
+    return value(make("u"));
+  });
+
+  // a shadow tree
+  const root = make().attachShadow({ mode: "open" });
+  root.innerHTML = "<style>i { background-image: url(shadow.png) }</style><i></i><b style='background-image: url(shadowattr.png)'></b>";
+  add("shadow sheet", () => value(root.querySelector("i")));
+  add("shadow attribute", () => value(root.querySelector("b")));
+
+  // a base URL that changes: what is parsed keeps its own
+  const page = location.href, base = document.querySelector("base");
+  const old = make("sheet"), oldAttr = make("", image("t.png")), unread = make("", image("unread.png")), oldSheet = sheet(".old { background-image: url(o.png) }");
+  // (another text each time: Firefox shares the parse of equal texts, also after a pushState)
+  let count = 0;
+  const all = () => [value(old), value(oldAttr), value(make("sheet")), value(make("old")), value(make("made")), value(make("", image("t.png") + "; order: " + ++count))].join(" ");
+  add("before", all);
+  const unreadSheet = sheet(".unread { background-image: url(u.png) }");
+  base.href = "/second/";
+  add("base changed", all);
+  add("base changed, unread attribute", () => value(unread));
+  add("base changed, unread sheet", () => value(make("unread")));
+  add("base changed, clone", () => { const c = oldAttr.cloneNode(); here.append(c); return value(c); });
+  add("base changed, same text set", () => { oldAttr.setAttribute("style", image("t.png")); return value(oldAttr); });
+  add("base changed, new text", () => { oldAttr.setAttribute("style", image("t2.png")); return value(oldAttr); });
+  add("base changed, first text again", () => { oldAttr.setAttribute("style", image("t.png")); return value(oldAttr); });
+  add("base changed, insertRule", () => { oldSheet.sheet.insertRule(".oldins { background-image: url(oi.png) }"); return value(make("oldins")) + " " + value(make("old")); });
+  add("base changed, sheet's text", () => { oldSheet.textContent += " "; return value(make("old")); });
+  add("base changed, sheet moved", () => { document.head.append(unreadSheet); return value(make("unread")); });
+  add("base changed, replaceSync", () => { made.replaceSync(".made { background-image: url(m2.png) }"); return value(make("made")); });
+  base.remove();
+  add("base removed", all);
+  const wrapped = document.createElement("div");
+  wrapped.innerHTML = "<base href='/wrapped/'>";
+  here.append(wrapped);
+  add("base in a subtree", all);
+  wrapped.remove();
+  const pushed = make("", image("pushed.png"));
+  history.pushState(null, "", "/elsewhere/deep/page");
+  add("pushState", all);
+  add("pushState, unread attribute", () => value(pushed));
+  add("pushState, link", () => value(make("link")));
+  add("pushState, new sheet", () => { sheet(".new { background-image: url(n.png), url('?q'), url('#h') }"); return value(make("new")); });
+  history.replaceState(null, "", page);
+
+  // frames
+  for (const how of ["about:blank", "srcdoc", "loaded"]) {
+    const f = document.createElement("iframe");
+    const html = "<style>p { background-image: url(fs.png) }</style><p>x</p><p style='background-image: url(fa.png)'>y</p>";
+    if (how === "about:blank") { here.append(f); f.contentDocument.body.innerHTML = html; }
+    else await new Promise(resolve => { f.onload = resolve; if (how === "srcdoc") f.srcdoc = html; else f.src = "/h?type=text/html&body64=" + encodeURIComponent(btoa(html)); here.append(f); });
+    const doc = f.contentDocument;
+    for (const [i, p] of [...doc.querySelectorAll("p")].entries()) add(how + " frame " + i, () => value(p));
+    if (how === "loaded") add("adopted from the frame", () => { const p = doc.querySelectorAll("p")[1]; here.append(p); return value(p); });
+  }
+  window.__done = true;
+})().catch(e => { window.__log.push("FAILED " + e + " " + e.stack); window.__done = true; });
+</script></body></html>

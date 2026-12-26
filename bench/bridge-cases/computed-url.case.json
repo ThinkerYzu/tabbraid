@@ -1,0 +1,4 @@
+{
+  "about": "relative url() values in getComputedStyle, absolute as in Firefox (GAPS B546): of <style>, linked and constructed sheets and style attributes, fragments, empty and invalid URLs, a base URL that changes, rules a script changed, and the texts that stay as written",
+  "doc": true
+}

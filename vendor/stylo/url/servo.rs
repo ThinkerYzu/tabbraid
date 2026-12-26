@@ -138,9 +138,9 @@ impl CssUrl {
 
 impl PartialEq for CssUrl {
     fn eq(&self, other: &Self) -> bool {
-        // TODO(emilio): maybe we care about equality of the specified values if
-        // present? Seems not.
-        self.resolved == other.resolved
+        // As Gecko's. With `resolved` alone, two URLs that do not resolve were equal, so that
+        // `style.backgroundImage` kept the first of them.
+        self.original == other.original && self.resolved == other.resolved
     }
 }
 
@@ -174,62 +174,39 @@ pub type SpecifiedUrl = CssUrl;
 impl ToComputedValue for SpecifiedUrl {
     type ComputedValue = ComputedUrl;
 
-    // If we can't resolve the URL from the specified one, we fall back to the original
-    // but still return it as a ComputedUrl::Invalid
     fn to_computed_value(&self, _: &Context) -> Self::ComputedValue {
-        match self.resolved {
-            Some(ref url) => ComputedUrl::Valid(url.clone()),
-            None => match self.original {
-                Some(ref url) => ComputedUrl::Invalid(url.clone()),
-                None => {
-                    unreachable!("Found specified url with neither resolved or original URI!");
-                },
-            },
-        }
+        ComputedUrl(self.clone())
     }
 
     fn from_computed_value(computed: &ComputedUrl) -> Self {
-        let data = match *computed {
-            ComputedUrl::Valid(ref url) => CssUrlData {
-                original: None,
-                resolved: Some(url.clone()),
-            },
-            ComputedUrl::Invalid(ref url) => CssUrlData {
-                original: Some(url.clone()),
-                resolved: None,
-            },
-        };
-        CssUrl(Arc::new(data))
+        computed.0.clone()
     }
 }
 
-/// The computed value of a CSS `url()`, resolved relative to the stylesheet URL.
+/// The computed value of a CSS `url()`: the specified one, which serializes as its resolved URL.
+///
+/// It keeps the original text, as Gecko's does: that is what a URL of only a fragment gives, and
+/// what a shorthand gives, which is serialized from specified values.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
-pub enum ComputedUrl {
-    /// The `url()` was invalid or it wasn't specified by the user.
-    Invalid(#[ignore_malloc_size_of = "Arc"] Arc<String>),
-    /// The resolved `url()` relative to the stylesheet URL.
-    Valid(#[ignore_malloc_size_of = "Arc"] Arc<Url>),
-}
+pub struct ComputedUrl(pub SpecifiedUrl);
 
 impl ComputedUrl {
     /// Returns the resolved url if it was valid.
     pub fn url(&self) -> Option<&Arc<Url>> {
-        match *self {
-            ComputedUrl::Valid(ref url) => Some(url),
-            _ => None,
-        }
+        self.0.url()
     }
 }
 
 impl ToCss for ComputedUrl {
+    // Gecko: Gecko_GetComputedURLSpec
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
     where
         W: Write,
     {
-        let string = match *self {
-            ComputedUrl::Valid(ref url) => url.as_str(),
-            ComputedUrl::Invalid(ref invalid_string) => invalid_string,
+        let string = match (&self.0.original, &self.0.resolved) {
+            (Some(original), _) if original.is_empty() || original.starts_with('#') => &**original,
+            (_, Some(url)) => url.as_str(),
+            (_, None) => "about:invalid",
         };
 
         dest.write_str("url(")?;

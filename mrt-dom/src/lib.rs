@@ -1,6 +1,7 @@
 //! The arena DOM: a page's tree kept in a few flat arrays, with 32-bit node ids instead of pointers.
 //! Firefox's HTML parser builds it through the `MrtSink` callbacks in `sink.rs`.
 
+mod bases;
 mod dimension;
 pub mod encoding;
 mod forms;
@@ -9,6 +10,7 @@ mod lang;
 pub mod loaded;
 mod sink;
 mod xml;
+pub use bases::BaseUrls;
 pub use dimension::{parse_html_dimension, parse_html_integer, parse_legacy_font_size, HtmlDimension};
 pub use forms::*;
 pub use images::ImageState;
@@ -459,6 +461,9 @@ pub struct Dom {
     /// element, its href as written, and what that resolved to when it was set; None for one that gives
     /// no base URL. Not saved either.
     pub base_urls: HashMap<NodeId, (NodeId, String, Option<String>)>,
+    /// What the relative URLs of style sheets and `style` attributes are resolved against (bases.rs,
+    /// GAPS B546). Page state, kept through hibernation.
+    pub bases: BaseUrls,
     /// The content type of each document whose type the `CT_*` bits do not name: a loaded image,
     /// text or media document's (its response's MIME type essence). Kept through hibernation.
     pub document_content_types: HashMap<NodeId, Box<str>>,
@@ -644,6 +649,7 @@ impl Dom {
             content_languages: HashMap::new(),
             background_urls: HashMap::new(),
             base_urls: HashMap::new(),
+            bases: BaseUrls::default(),
             document_content_types: HashMap::new(),
             template_owners: HashMap::new(),
             radio_groups: RadioGroups::default(),
@@ -1999,16 +2005,19 @@ impl Dom {
         (copy, values)
     }
 
-    /// Give a clone the background URLs of its original, whatever the base URL is now: a cloned
+    /// Give a clone the background URLs and the `style` base URLs of its original, whatever the base URL is now: a cloned
     /// attribute keeps its parsed value (nsAttrValue).
     fn copy_background_urls(&mut self, original: NodeId, copy: NodeId, deep: bool) {
-        if self.background_urls.is_empty() {
+        if self.background_urls.is_empty() && self.bases.attributes.is_empty() {
             return;
         }
         let mut pairs = vec![(original, copy)];
         while let Some((from, to)) = pairs.pop() {
             if let Some(url) = self.background_urls.get(&from).cloned() {
                 self.background_urls.insert(to, url);
+            }
+            if let Some(base) = self.bases.attributes.get(&from).cloned() {
+                self.bases.attributes.insert(to, base);
             }
             if deep {
                 pairs.extend(self.children(from).zip(self.children(to)));
@@ -2705,6 +2714,8 @@ impl Dom {
             u32s(&mut out, doc);
             string(&mut out, language);
         }
+        // the base URLs of sheets and style attributes (format 18)
+        self.save_bases(&mut out);
         out
     }
 
@@ -2920,6 +2931,7 @@ impl Dom {
                 return None;
             }
         }
+        let bases = BaseUrls::read(&mut r, &nodes, nsheets)?;
         // an owner is its own owner
         if template_owners.values().any(|o| template_owners.get(o) != Some(o)) {
             return None;
@@ -2990,7 +3002,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -3096,7 +3108,8 @@ impl Dom {
                 + self.parser_forms.owners.capacity() * 9
                 + self.custom_states.values().map(|v| v.iter().map(|s| s.len() + 16).sum::<usize>() + 40).sum::<usize>()
                 + self.image_states.capacity() * 17
-                + self.background_urls.values().map(|(v, u)| v.len() + u.as_ref().map_or(0, |u| u.len()) + 64).sum::<usize>(),
+                + self.background_urls.values().map(|(v, u)| v.len() + u.as_ref().map_or(0, |u| u.len()) + 64).sum::<usize>()
+                + self.bases.heap_bytes(),
         }
     }
 }
@@ -3111,7 +3124,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM17";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM18";
 
 struct Reader<'a> {
     b: &'a [u8],

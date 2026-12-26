@@ -48,6 +48,7 @@ changes switch Gecko's own code on, they do not reimplement it.
 | `properties/longhands.toml` | `-moz-tab-size` is an alias of `tab-size` in the Servo build too, as in Firefox (tab-hibernation task 24ffe52d, GAPS B610) |
 | `shared_lock.rs` | `Locked::is_read_with` says whether a guard is for the lock of the data. mrt-style reads `@keyframes` of the page's and of the browser's sheets, which have different locks, to give `getKeyframes()` (tab-hibernation task 676e794f, GAPS B612) |
 | `stylesheets/view_transition_rule.rs` | `types` in `@view-transition` refuses a name that starts with `-ua-`, as Firefox 162 does (tab-hibernation task f2ecbc2d, GAPS B611). mrt-style turns the rule on with its pref, `dom.viewTransitions.cross-document.enabled` |
+| `url/servo.rs`, `values/computed/image.rs` | `ComputedUrl` keeps the specified URL and serializes as Gecko's (tab-hibernation task 3d6b73f9, GAPS B546): a URL of only a fragment and an empty one as written, one that does not resolve as `about:invalid`, all others resolved; a shorthand gives them as written. `CssUrl`'s equality compares the text too: two URLs that did not resolve were equal, so setting `style.backgroundImage` from one relative URL to another did nothing. A computed `Image` is 16 bytes now, as in Gecko, not 24 |
 
 To see every change: `diff -r ~/.cargo/registry/src/index.crates.io-*/stylo-0.22.0 vendor/stylo` (and `stylo_atoms-0.22.0` against `vendor/stylo_atoms`).
 

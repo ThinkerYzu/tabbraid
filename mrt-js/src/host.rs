@@ -69,7 +69,7 @@ pub struct Host {
     pub link_sheets: HashMap<NodeId, Arc<str>>,
     /// The URL of each document with a window and the base URL it inherits ("" for none), by
     /// document, as bridge.js gives them (`mrt_dom_document_url`): what a `background` attribute is
-    /// resolved against (GAPS B511, B543). A restored window gives them again.
+    /// resolved against, and the URLs of its styles (GAPS B511, B543, B546). A restored window gives them again.
     document_urls: HashMap<NodeId, (String, String)>,
     /// The parsed rules of the sheets a script changed through the CSSOM (insertRule, deleteRule), by
     /// sheet (`SheetKey`): Gecko keeps a StyleSheet's parsed rules, and so insertRule parses one rule.
@@ -167,6 +167,7 @@ impl mrt_style::mrt_dom::ParserObserver for ParserNotifier {
         let h = unsafe { &mut *self.host };
         let parent = h.dom.node(node).parent;
         h.sheets_moved(parent, node);
+        h.base_element_changed(node);
         form_state_changed(h, node, parent);
         h.restyle(node, |r, d| r.content_inserted(d, node));
         h.frame_op(node, FrameOp::Inserted(node));
@@ -630,6 +631,7 @@ impl Host {
         let (frame, viewport) = (shell.frame, shell.viewport);
         self.window_closed(old);
         self.document_urls.remove(&old);
+        self.dom.bases.documents.remove(&old);
         let mut shell = PresShell::new(frame, viewport);
         shell.resize_size = None;
         shell.awaits_first_size = true;
@@ -664,7 +666,18 @@ impl Host {
     /// An attribute of element `id` changed: the attributes that make a `<style>` a new sheet
     /// (HTMLStyleElement::AfterSetAttr: `title`, `media`, `type`) or a link load again
     /// (HTMLLinkElement::AfterSetAttr; bridge.js loads it, `mrt_dom_link_sheet`).
+    /// So does another `style` text or `<base href>` for its base URL (`mrt_dom::BaseUrls`).
     fn sheet_attribute_changed(&mut self, id: NodeId, name: &str) {
+        match name {
+            "href" => self.base_element_changed(id),
+            // (the same text set again is not parsed again)
+            "style" => {
+                if self.dom.bases.attributes.get(&id).is_some_and(|(text, _)| self.dom.get_attribute(id, "style") != Some(&**text)) {
+                    self.dom.bases.attributes.remove(&id);
+                }
+            }
+            _ => {}
+        }
         let replaces = match self.dom.tag(id) {
             "style" => matches!(name, "title" | "media" | "type"),
             "link" => matches!(name, "href" | "rel" | "title" | "media" | "type" | "disabled" | "crossorigin"),
@@ -729,6 +742,7 @@ impl Host {
     /// and bridge.js's next `sheet` is a new object.
     fn sheet_replaced(&mut self, owner: NodeId) {
         self.dom.drop_owner_sheet(owner);
+        self.dom.bases.styles.remove(&owner);
         self.cssom.remove(&SheetKey::Owner(owner));
         if let Some(g) = self.sheet_generations.get_mut(&owner) {
             *g += 1;
@@ -742,7 +756,7 @@ impl Host {
         if parent != NONE && self.dom.node(parent).kind == Kind::Element && self.dom.tag(parent) == "style" {
             self.sheet_replaced(parent);
         }
-        if self.sheet_generations.is_empty() && self.dom.owner_sheets.is_empty() {
+        if self.sheet_generations.is_empty() && self.dom.owner_sheets.is_empty() && self.dom.bases.styles.is_empty() {
             return;
         }
         let inside = |dom: &Dom, mut n: NodeId| {
@@ -754,7 +768,7 @@ impl Host {
             }
             false
         };
-        let mut owners: Vec<NodeId> = self.sheet_generations.keys().chain(self.dom.owner_sheets.keys()).copied().filter(|&o| inside(&self.dom, o)).collect();
+        let mut owners: Vec<NodeId> = self.sheet_generations.keys().chain(self.dom.owner_sheets.keys()).chain(self.dom.bases.styles.keys()).copied().filter(|&o| inside(&self.dom, o)).collect();
         owners.sort();
         owners.dedup();
         for owner in owners {
@@ -929,7 +943,8 @@ impl Host {
             self.stale_reads += 1;
         } else if stale {
             self.flushes += 1;
-            self.resolve_backgrounds(doc);
+            self.update_base(doc);
+            mrt_style::background::resolve_backgrounds(&mut self.dom, doc);
             let shell = self.shells.get_mut(&doc).unwrap();
             // the DOM goes to the layout thread for the flush and comes back with the boxes (nothing
             // else runs meanwhile); the frames read it while they are built and reflowed
@@ -1016,8 +1031,11 @@ impl Host {
                 _ => {}
             }
         }
+        if background || !parsed.is_empty() {
+            self.update_base(doc);
+        }
         if background {
-            self.resolve_backgrounds(doc);
+            mrt_style::background::resolve_backgrounds(&mut self.dom, doc);
         }
         if parsed.is_empty() {
             return;
@@ -1027,10 +1045,27 @@ impl Host {
         }
     }
 
-    /// The `background` attributes set in `doc` since the last call, resolved against its base URL now.
-    fn resolve_backgrounds(&mut self, doc: NodeId) {
-        let (url, inherited) = self.document_urls.get(&doc).map_or(("about:blank", ""), |(u, i)| (u, i));
-        mrt_style::background::resolve_backgrounds(&mut self.dom, doc, url, inherited);
+    /// `doc`'s base URL, for the URLs of its styles, as its URL and its `<base>` elements give it now.
+    fn update_base(&mut self, doc: NodeId) {
+        if let Some((url, inherited)) = self.document_urls.get(&doc) {
+            mrt_style::base_url::update_base(&mut self.dom, doc, url, inherited);
+        }
+    }
+
+    /// `node` was inserted, is out of the tree again or has another href: a `<base>`, or one in its
+    /// subtree, can change its document's base URL.
+    fn base_element_changed(&mut self, node: NodeId) {
+        // (few documents have a <base>, so few subtrees are searched)
+        if self.dom.names.find("base").is_none() {
+            return;
+        }
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            if self.dom.is_html_element(n, "base") {
+                return self.update_base(self.dom.node_document(node));
+            }
+            stack.extend(self.dom.children(n));
+        }
     }
 
     /// After a flush of `parent`: each frame document whose frame element is in it gets the size the
@@ -3012,9 +3047,11 @@ extern "C" fn mrt_dom_insert(h: *mut c_void, parent: u32, child: u32, before: u3
                 h.mirror_touch(old_parent);
             }
             form_state_will_change(h, child, parent, None);
+            h.dom.keep_style_bases(child, h.dom.node_document(parent));
             h.dom.insert_child(parent, child, before);
             h.mirror_touch(parent);
             h.sheets_moved(parent, child);
+            h.base_element_changed(child);
             h.restyle(child, |r, d| r.content_inserted(d, child));
             // (a fragment's children were inserted one by one: each is its own op)
             if h.dom.node(child).kind != Kind::Fragment {
@@ -3050,6 +3087,7 @@ extern "C" fn mrt_dom_remove(h: *mut c_void, parent: u32, child: u32) -> i32 {
         h.sheets_moved(parent, child);
     }
     let removed = h.dom.remove_child(parent, child);
+    h.base_element_changed(child);
     h.mirror_touch(parent);
     h.changed();
     removed as i32
@@ -3779,8 +3817,10 @@ extern "C" fn mrt_dom_link_sheet(h: *mut c_void, id: u32, url: *const c_char, ur
             }
         };
         h.link_sheets.insert(id, sheet);
+        h.dom.bases.links.insert(id, url.into());
     } else {
         h.link_sheets.remove(&id);
+        h.dom.bases.links.remove(&id);
     }
     // (a load makes a new sheet; what script did to the old one goes)
     h.sheet_replaced(id);
@@ -4205,7 +4245,7 @@ extern "C" fn mrt_dom_set_sheet(h: *mut c_void, id: u32, s: *const c_char, len: 
 /// or ""), 6 replaceSync(`text`) on a constructed sheet, "", 7 a new constructed sheet
 /// with media list `text`, disabled when `n` is 1, its id. 8 reads/edits a rule declaration using
 /// a form-encoded path/name/value and `n`'s operation/importance flags. 9 a link's sheet text as
-/// loaded, "" once script changed its rules. A refused operation answers
+/// loaded, "" once script changed its rules. 10 a new constructed sheet's base URL, `text`. A refused operation answers
 /// "!" and the DOMException's name. The result string goes to `out`.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *const c_char, len: usize, n: f64, out: *mut *const c_char, out_len: *mut usize) {
@@ -4320,6 +4360,11 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
             let SheetKey::Owner(id) = key else { return h.give(String::new(), out, out_len) };
             let edited = h.dom.owner_sheet(id).is_some_and(|s| !s.ops.is_empty());
             if edited || !h.dom.is_linked_sheet_owner(id) { String::new() } else { h.link_sheets.get(&id).map_or("", |s| s).to_string() }
+        }
+        10 => {
+            let SheetKey::Constructed(id) = key else { return h.give(String::new(), out, out_len) };
+            h.dom.bases.constructed.insert(id, text.into());
+            String::new()
         }
         _ => String::new(),
     };
@@ -4839,6 +4884,7 @@ extern "C" fn mrt_dom_template_owner_host(h: *mut c_void, doc: u32) -> u32 {
 extern "C" fn mrt_dom_adopt(h: *mut c_void, id: u32, doc: u32) {
     let h = unsafe { host(h) };
     if valid(h, id) && valid(h, doc) {
+        h.dom.keep_style_bases(id, doc);
         h.dom.adopt(id, doc);
     }
 }
@@ -5082,7 +5128,7 @@ extern "C" fn mrt_dom_window_document_changed(h: *mut c_void, old_doc: u32, doc:
 }
 
 /// The URL of document `doc` is `url` and the base URL it inherits `inherited` from now on
-/// (`Host::document_urls`): the background attributes set before keep the old ones.
+/// (`Host::document_urls`): the sheets and the style and background attributes from before keep the old one.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char, url_len: usize, inherited: *const c_char, inherited_len: usize) {
     let h = unsafe { host(h) };
@@ -5093,12 +5139,10 @@ extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char,
     if h.document_urls.get(&doc) == Some(&urls) {
         return;
     }
-    if let Some((url, inherited)) = h.document_urls.get(&doc) {
-        // (its <base href> too, which keeps the URL it resolved to)
-        mrt_style::background::document_base(&mut h.dom, doc, url, inherited);
-        h.resolve_backgrounds(doc);
-    }
+    // (with the old one first: a <base href> set since the last flush keeps the URL it resolves to)
+    h.update_base(doc);
     h.document_urls.insert(doc, urls);
+    h.update_base(doc);
 }
 
 /// A frame window closed: its document's layout goes.

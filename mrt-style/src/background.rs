@@ -12,17 +12,18 @@ pub(crate) fn maps_background(dom: &Dom, id: NodeId) -> bool {
 }
 
 /// Resolve the `background` attributes of `doc`'s elements that were set since the last call, into
-/// `Dom::background_urls`. `document_url` and `inherited` are `document_base`'s.
+/// `Dom::background_urls`.
 ///
-/// Call it before the document is styled, and before its URL changes: Gecko resolves the URL when the
-/// attribute is set (nsGenericHTMLElement::ParseBackgroundAttribute), and a base URL that changes later
-/// does not move it. A document with no such attribute costs one lookup of the name.
-pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str, inherited: &str) {
+/// Call it before the document is styled, after `base_url::update_base`, which calls it before the base
+/// URL changes: Gecko resolves the URL when the attribute is set
+/// (nsGenericHTMLElement::ParseBackgroundAttribute), and a base URL that changes later does not move it.
+/// A document with no such attribute costs one lookup of the name.
+pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId) {
     let Some(name) = dom.names.find("background") else { return };
     let value_of = |dom: &Dom, id: NodeId| dom.attrs_of(id).iter().find(|a| a.ns == 0 && a.name == name).map(|a| dom.attr_value(a).to_string());
     let mut urls = std::mem::take(&mut dom.background_urls);
     urls.retain(|&id, _| value_of(dom, id).is_some());
-    let mut base = None;
+    let base = Url::parse(&crate::base_url::of_document(dom, doc)).ok();
     for id in 0..dom.nodes.len() as NodeId {
         if id == NONE || !maps_background(dom, id) || dom.node_document(id) != doc {
             continue;
@@ -31,7 +32,6 @@ pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str, inher
         if urls.get(&id).is_some_and(|(written, _)| *written == value) {
             continue;
         }
-        let base = base.get_or_insert_with(|| document_base(dom, doc, document_url, inherited));
         // (Gecko maps an empty attribute to nothing)
         let url = if value.is_empty() { None } else { resolve(dom, doc, &value, base.as_ref()) };
         urls.insert(id, (value, url.map(String::from)));
@@ -69,6 +69,11 @@ pub fn document_base(dom: &mut Dom, doc: NodeId, document_url: &str, inherited: 
 
 /// The document's first `<base>` with an href, in tree order, and that href.
 fn first_base(dom: &Dom, doc: NodeId) -> Option<(NodeId, String)> {
+    // (most documents have none, and this runs at each flush: the tree is walked only for one that does)
+    let name = dom.names.find("base")?;
+    if !dom.nodes.iter().any(|n| n.name == name && n.kind == Kind::Element && n.parent != NONE) {
+        return None;
+    }
     let mut stack: Vec<NodeId> = vec![doc];
     while let Some(id) = stack.pop() {
         if dom.node(id).kind == Kind::Element && dom.node(id).ns == NS_HTML && dom.tag(id) == "base" {
@@ -103,6 +108,7 @@ fn resolve(dom: &Dom, doc: NodeId, spec: &str, base: Option<&Url>) -> Option<Url
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base_url::update_base;
     use mrt_dom::DOCUMENT;
 
     #[test]
@@ -111,15 +117,19 @@ mod tests {
         let find = |dom: &Dom, tag: &str| (0..dom.nodes.len() as NodeId).find(|&i| i != NONE && dom.node(i).kind == Kind::Element && dom.tag(i) == tag).unwrap();
         let url = |dom: &Dom, id: NodeId| dom.background_urls.get(&id).and_then(|(_, url)| url.clone());
         dom.set_encoding_label(DOCUMENT, "windows-1252");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/x/page", "");
+        update_base(&mut dom, DOCUMENT, "http://h.example/x/page", "");
+        resolve_backgrounds(&mut dom, DOCUMENT);
         let body = find(&dom, "body");
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/x/a.png?%E9"));
         assert_eq!(url(&dom, find(&dom, "table")), None);
         assert_eq!(url(&dom, find(&dom, "td")), None);
         // another document URL moves only what is set after it
+        dom.set_attribute(find(&dom, "table"), "background", "t.png");
+        update_base(&mut dom, DOCUMENT, "http://h.example/y/page", "");
         dom.set_attribute(find(&dom, "td"), "background", "b.png");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page", "");
+        resolve_backgrounds(&mut dom, DOCUMENT);
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/x/a.png?%E9"));
+        assert_eq!(url(&dom, find(&dom, "table")).as_deref(), Some("http://h.example/x/t.png"));
         assert_eq!(url(&dom, find(&dom, "td")).as_deref(), Some("http://h.example/y/b.png"));
         // a clone has the original's
         let copy = dom.clone_node(body, true);
@@ -128,12 +138,14 @@ mod tests {
         let base = dom.create_element("base");
         dom.set_attribute(base, "href", "in/");
         dom.insert_child(find(&dom, "head"), base, NONE);
-        document_base(&mut dom, DOCUMENT, "http://h.example/y/page", "");
+        update_base(&mut dom, DOCUMENT, "http://h.example/y/page", "");
         dom.set_attribute(body, "background", "c.png");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/z/page", "");
+        update_base(&mut dom, DOCUMENT, "http://h.example/z/page", "");
+        resolve_backgrounds(&mut dom, DOCUMENT);
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/y/in/c.png"));
         dom.remove_attribute(body, "background");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page", "");
+        update_base(&mut dom, DOCUMENT, "http://h.example/y/page", "");
+        resolve_backgrounds(&mut dom, DOCUMENT);
         assert_eq!(url(&dom, body), None);
     }
 

@@ -48,10 +48,7 @@ impl ToTyped for Image {
 }
 
 // Images should remain small, see https://github.com/servo/servo/pull/18430
-#[cfg(feature = "gecko")]
 size_of_test!(Image, 16);
-#[cfg(feature = "servo")]
-size_of_test!(Image, 24);
 
 /// Computed values for a CSS gradient.
 /// <https://drafts.csswg.org/css-images/#gradients>

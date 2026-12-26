@@ -4854,7 +4854,7 @@
   // <style> or <link> is page state in the arena (SPEC decision 13): its rules once changed, and
   // `disabled`. CSSStyleRule.style edits reach the same parsed rules and arena operation log.
   // Other rule setters and CSSGroupingRule mutation remain GAPS B117.
-  const CSSOM = { generation: 0, rules: 1, insert: 2, remove: 3, setDisabled: 4, disabled: 5, replace: 6, create: 7, declaration: 8, sourceText: 9 };
+  const CSSOM = { generation: 0, rules: 1, insert: 2, remove: 3, setDisabled: 4, disabled: 5, replace: 6, create: 7, declaration: 8, sourceText: 9, setBase: 10 };
   // how many times script changed the rules of each <style> or <link>'s sheet, for the bridge tab's
   // copy of the document (mirrorFlush), which takes the rules again when the count moves
   const cssomEdits = new WeakMap();
@@ -5163,8 +5163,17 @@
         options = options || {};
         this._owner = null;
         this._constructed = true;
+        // (Gecko's own option, resolved against the document's base URL, as CreateConstructedSheet does)
+        let base = documentBase();
+        if (options.baseURL !== undefined) {
+          const written = toUSVString(options.baseURL);
+          try { base = parseURL(written, base).href; } catch (e) {
+            throw new DOMException("CSSStyleSheet constructor: Constructed style sheets must have a valid base URL", "NotAllowedError");
+          }
+        }
         this._mediaText = options.media !== undefined ? String(options.media && options.media.mediaText !== undefined ? options.media.mediaText : options.media) : "";
         this._id = Number(__mrtCssom(CSSOM.create, 0, this._mediaText, options.disabled ? 1 : 0));
+        __mrtCssom(CSSOM.setBase, this._id, base);
         this._target = this._id;
         this._rules = [];
       }
