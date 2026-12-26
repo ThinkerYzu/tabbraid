@@ -2489,6 +2489,7 @@ tools/application.py
 tools/heap-image/format3-small.bin
 tools/test_application.py
 tools/test_browser_origins.py
+tools/test_clang.py
 bench/bridge-cases/base64-text-worker.js
 bench/bridge-cases/base64-text.case.json
 bench/bridge-cases/base64-text.html

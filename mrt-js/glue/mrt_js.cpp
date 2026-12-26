@@ -5866,7 +5866,7 @@ NATIVE(Global_mrtEncode) {
 
 // ---- base64 and UTF-8 (window.btoa and atob, TextEncoder) ----
 
-static const char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 // each character's value; 255 for one outside the alphabet
 struct Base64DecodeTable {
   uint8_t mValues[256];

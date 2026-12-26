@@ -19,6 +19,8 @@ python3 tools/run_tests.py test_view test_http_viewer.Protocol
 
 `tools/run_tests.py` gives each test a process and a temporary folder of its own, runs the checks that measure time afterwards, only a few at once and the most sensitive one at a time, and runs each failed test again alone. It reports tests that failed twice, and apart from them tests that failed and then passed (unreliable, not a pass). If `TASKTREE_FAILED` or `TASKTREE_UNRELIABLE` names a file, it writes the names of the one or the other group there, one per line. `--browser` adds the tests that drive Firefox, `--mcp-python` names the Python for the MCP suite, and `--help` explains the rest. A new test that fails when an answer is slow belongs in its `TIMING` list; the comments there say when it also belongs in `WAITING` or `ALONE`.
 
+On Linux, `tools/test_clang.py` checks that Clang accepts `mrt-js/glue/mrt_js.cpp`: the release wheel, macOS and Android are built with Clang, which refuses some code that GCC accepts. It uses `clang++-18`, else `clang++`, or the compiler that `CLANGXX` names, and needs an engine built from source: `MRT_JS_OBJDIR`, from the environment or `.cargo/config.toml`. Without these it is skipped.
+
 Each file also runs by itself:
 
 ```sh
