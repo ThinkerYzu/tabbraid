@@ -12171,21 +12171,26 @@
     global.__mrt.activateWindow();
     const origin = global.origin;
     for (const win of openWindows()) {
-      if (win === global) continue;
-      if (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global))) win.__mrt.activateWindow();
+      const mrt = win === global ? null : mrtOf(win);
+      if (mrt && (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global)))) mrt.activateWindow();
     }
   }
   // Takes the transient user activation from every window of the tab in this runtime
   // (WindowContext::ConsumeTransientUserGestureActivation). Without one it does nothing.
   function consumeActivation() {
-    if (userActive()) for (const win of openWindows()) win.__mrt.deactivateWindow();
+    if (userActive()) for (const win of openWindows()) mrtOf(win)?.deactivateWindow();
+  }
+  // The __mrt of a window of this runtime, or null when `win` is or leads to a window of another one: an
+  // embedder's proxy, or what openWindows still has of a frame whose document went there. Those throw.
+  function mrtOf(win) {
+    try { return win.__mrt || null; } catch (e) { return null; }
   }
   // Whether window `win` is a frame, at any depth, of window `outer`
   function isInside(win, outer) {
     for (let at = win; ;) {
       const up = __mrtWindows(11, at, false), parent = up && (viewTargets.get(up) || up);
-      // (the top is its own parent; an embedder in another runtime is none of openWindows)
-      if (!parent || parent === at || crossOriginWindowsHeld.has(parent)) return false;
+      // (the top is its own parent)
+      if (!parent || parent === at || !mrtOf(parent)) return false;
       if (parent === outer) return true;
       at = parent;
     }

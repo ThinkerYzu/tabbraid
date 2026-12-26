@@ -2550,6 +2550,11 @@ request.onsuccess = async () => {
             page = "refs.html?source#fragment"
         if self._testMethodName == "test_user_activation_frames":
             source, page = self.root, "activation.html"
+            (source / "activation-far.html").write_text("""<!doctype html><p id=far-out></p>
+<iframe id=deep srcdoc="<button id=in-deep onclick='parent.tell()'>deep</button>"></iframe><script>
+const of = w => (w.navigator.userActivation.isActive ? "A" : "-") + (w.navigator.userActivation.hasBeenActive ? "H" : "-");
+function tell() { document.getElementById("far-out").textContent = of(window) + " " + of(deep.contentWindow); }
+</script>""")
             (source / "activation.html").write_text("""<!doctype html><button id=use>use</button><input id=date type=date><p id=out></p>
 <iframe id=same srcdoc="<button id=in-same onclick='parent.tell(1)'>same</button><iframe srcdoc=inner></iframe>"></iframe>
 <iframe id=other src="data:text/html,<button id=in-other onclick='parent.postMessage(1, `*`)'>other</button><script>onmessage = e => { const a = navigator.userActivation; e.ports[0].postMessage([a.isActive, a.hasBeenActive]); }</script>"></iframe><script>
@@ -2562,6 +2567,7 @@ function tell() {
 }
 onmessage = tell;
 onkeydown = tell;
+document.body.append(Object.assign(document.createElement("iframe"), { id: "far", src: `http://127.0.0.1:${location.port}/activation-far.html` }));
 use.onclick = () => { date.showPicker(); tell(); };
 </script>""")
         if self._testMethodName.startswith("test_frame_flood_"):
@@ -3699,20 +3705,26 @@ onmessage = e => {{
     def test_user_activation_frames(self):
         """Which windows an input in a frame activates (GAPS B570), as Firefox 162 does: the frame's, those
         around it and those of its origin below it; Shift activates none, and showPicker() uses it up in all.
-        Each state is the page, its same-origin frame, the frame in that one and a data: URL's frame."""
+        Each state is the page, its same-origin frame, the frame in that one and a data: URL's frame. The page
+        also has a frame of another site, in a runtime of its own, with a frame in it (B645)."""
         session, batches = self.snapshot()
-        batches, el = self.collect(session, lambda e: {"in-same", "in-other", "use"} <= e.keys(), batches, limit=30)
+        batches, el = self.collect(session, lambda e: {"in-same", "in-other", "in-deep", "use"} <= e.keys(), batches, limit=30)
         steps = [("keydown", "use", None, "-- -- -- --"), ("click", "in-same", "same", "AH AH AH --"),
                  ("click", "use", None, "-H -H -H --"), ("click", "in-other", "other", "AH -H -H AH")]
-        for task, (kind, target, outer, _) in enumerate(steps, 1):
+        def send(task, kind, target, outer):
             i = el[target]["i"]
             self.call("input", {"session": session, "ack": batches[-1]["seq"], "events": [{
                 "type": kind, "iface": "KeyboardEvent" if kind == "keydown" else "MouseEvent", "target": i, "active": i,
                 "task": task, "bubbles": True, "cancelable": True, "composed": True, "scroll": [0, 0],
                 "fields": {"key": "Shift"} if kind == "keydown" else {"button": 0}, **({"outerActive": el[outer]["i"]} if outer else {})}]})
+        for task, (kind, target, outer, _) in enumerate(steps, 1):
+            send(task, kind, target, outer)
             wanted = ",".join(state for *_, state in steps[:task])
             batches, el = self.collect(session, lambda e: len(self.text(e["out"])) >= len(wanted), batches)
             self.assertEqual(self.text(el["out"]), wanted, f"{kind} in {target}")
+        send(len(steps) + 1, "click", "in-deep", "far")
+        batches, el = self.collect(session, lambda e: self.text(e["far-out"]), batches)
+        self.assertEqual(self.text(el["far-out"]), "AH AH")
 
     def frame_top_navigation(self, outer="f"):
         """GAPS B443: wait until the frame's unactivated top navigation was refused, click its
