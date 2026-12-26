@@ -1,0 +1,80 @@
+<!doctype html>
+<!-- A form whose action does not parse, or whose method is dialog outside a dialog, against release Firefox:
+     bench/compare_bridge.py form-bad-action (GAPS B544). Only form.submit() throws. Loaded from ws_echo.py,
+     as form-moved is (form-bad-action.case.json). -->
+<html><head><meta charset="utf-8"><title>form-bad-action</title></head><body><p>form bad action</p>
+<script>
+// (a wrong navigation can load this page in a frame)
+if (parent === window) (async function () {
+  const log = window.__log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const BAD = "http://a b/";
+  let title = "";
+  const note = text => log.push(title + ": " + text);
+  const describe = e => {
+    const own = Object.prototype.toString.call(e);
+    // (the location names this page's lines, the same on both sides, but its URL has the port)
+    return [own, e.name, "0x" + (e.result >>> 0).toString(16), JSON.stringify(e.message), "code " + e.code, "instanceof Error " + (e instanceof Error),
+            "DOMException " + (e instanceof DOMException), String(e).replace(/ {2}location.*/, "")].join(" | ");
+  };
+  const attempt = f => { try { note("returned " + f()); } catch (e) { note("threw " + describe(e)); } };
+  addEventListener("error", e => note("window error " + (e.error ? e.error.name : e.message)));
+  addEventListener("unhandledrejection", e => note("rejection"));
+
+  const box = document.body.appendChild(document.createElement("div"));
+  // a form of `doc`'s body: its events are noted
+  const make = (action, { attributes = "", controls = "", doc = document } = {}) => {
+    const d = doc.createElement("div");
+    d.innerHTML = `<form target="nothing" ${attributes}><input name="n" value="1">${controls}</form>`;
+    const form = d.firstChild;
+    if (action !== null) form.setAttribute("action", action);
+    (doc === document ? box : doc.body).appendChild(form);
+    for (const type of ["submit", "formdata"]) form.addEventListener(type, () => note(type + " event"));
+    return form;
+  };
+  const target = document.body.appendChild(document.createElement("iframe"));
+  target.name = "nothing";
+  const BUTTON = '<button name="s" value="B">go</button>';
+  const run = async (name, f) => { title = name; await f(); await sleep(60); };
+
+  // every way to submit
+  await run("submit()", () => attempt(() => make(BAD).submit()));
+  await run("submit(), post", () => attempt(() => make(BAD, { attributes: 'method="post"' }).submit()));
+  await run("requestSubmit()", () => attempt(() => make(BAD).requestSubmit()));
+  await run("requestSubmit(button)", () => attempt(() => { const f = make(BAD, { controls: BUTTON }); f.requestSubmit(f.querySelector("button")); }));
+  await run("button.click()", () => attempt(() => make(BAD, { controls: BUTTON }).querySelector("button").click()));
+  await run("formaction, click", () => attempt(() => { const b = make("/frame", { controls: BUTTON }).querySelector("button"); b.setAttribute("formaction", BAD); b.click(); }));
+  await run("a submit event", () => attempt(() => make(BAD).dispatchEvent(new Event("submit", { cancelable: true }))));
+  await run("submit() in a submit listener", () => attempt(() => { const f = make(BAD); f.addEventListener("submit", e => { e.preventDefault(); attempt(() => f.submit()); }); f.requestSubmit(); }));
+  await run("submit() in a click listener", () => attempt(() => { const f = make(BAD, { controls: BUTTON }), b = f.querySelector("button"); b.addEventListener("click", e => { e.preventDefault(); attempt(() => f.submit()); }); b.click(); }));
+  await run("submit() not caught in a listener", () => attempt(() => { const f = make(BAD); f.addEventListener("submit", e => { e.preventDefault(); f.submit(); }); f.requestSubmit(); }));
+  await run("submit() twice", () => { const f = make(BAD); attempt(() => f.submit()); attempt(() => f.submit()); });
+  await run("not in a document", () => attempt(() => { const f = make(BAD); f.remove(); f.submit(); }));
+  await run("removed by formdata", () => attempt(() => { const f = make(BAD); f.addEventListener("formdata", () => f.remove()); f.submit(); }));
+  await run("corrected by formdata", () => attempt(() => { const f = make(BAD); f.addEventListener("formdata", () => f.setAttribute("action", "about:blank#x")); f.submit(); }));
+  await run("submit() in formdata", () => attempt(() => { const f = make(BAD); f.addEventListener("formdata", () => attempt(() => f.submit())); f.submit(); }));
+  await run("method dialog", () => attempt(() => make(BAD, { attributes: 'method="dialog"' }).submit()));
+  await run("method dialog, requestSubmit()", () => attempt(() => make(BAD, { attributes: 'method="dialog"' }).requestSubmit()));
+
+  // the form in a frame's document, and the exception's realm
+  const frame = document.body.appendChild(document.createElement("iframe"));
+  const realm = e => (Object.getPrototypeOf(Object.getPrototypeOf(e)) === Object.prototype ? "page" : "frame");
+  const thrown = f => { try { f(); note("returned"); } catch (e) { note("threw " + e.name + " of the " + realm(e)); } };
+  await run("in a frame, the page's form", () => thrown(() => frame.contentDocument.body.appendChild(make(BAD)).submit()));
+  await run("in a frame, the frame's form", () => thrown(() => make(BAD, { doc: frame.contentDocument }).submit()));
+  await run("in the page, the frame's submit()", () => thrown(() => frame.contentWindow.HTMLFormElement.prototype.submit.call(make(BAD))));
+
+  // which actions
+  for (const action of ["http://", "http://[1", "http://a:99999/", "https://%", "//a b/", "", " ", "nosuchscheme:x", "javascript:void 0"])
+    await run("action " + JSON.stringify(action), () => attempt(() => make(action).submit()));
+  // a bad base is none
+  const base = document.head.appendChild(document.createElement("base"));
+  base.setAttribute("href", BAD);
+  await run("a bad base", () => attempt(() => make("frame").submit()));
+  base.remove();
+
+  title = "end";
+  note("the page is " + (document.querySelector("p") ? "here" : "gone"));
+  log.push("done");
+})();
+</script></body></html>

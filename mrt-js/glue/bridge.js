@@ -13098,7 +13098,8 @@
   // Form submission (HTMLFormElement::SubmitSubmission): `request` is requestSubmit's path (validity,
   // then the submit event, trusted however the submission started: HTMLFormElement::MaybeSubmit),
   // else form.submit()'s or a submit event that was not canceled. `fired`: that event was a trusted
-  // one, which the caller dispatched
+  // one, which the caller dispatched. Returns why the submission could not be built (sendForm), which
+  // only form.submit() throws
   function submitForm(form, submitter, { request, user, fired = false }) {
     // (a form in no document submits nothing and fires no submit event: MaybeSubmit's and DoSubmit's
     // GetComposedDoc check), nor one submitted by a listener of its own formdata event
@@ -13111,7 +13112,7 @@
       if (request && !realmMember(form, "HTMLFormElement.fireSubmit")(form, submitter)) return;
       // (Gecko builds the submission in the event's PostHandleEvent, with the form still marked)
       submitEvents.add(form);
-      try { buildSubmission(form, submitter, user); } finally { submitEvents.delete(form); }
+      try { return buildSubmission(form, submitter, user); } finally { submitEvents.delete(form); }
     } finally { firingForms.delete(form); }
   }
   // The submission itself, after the events (HTMLFormElement::DoSubmit): the form's entries, with its
@@ -13126,7 +13127,7 @@
     if (!form.isConnected) return;
     // (its listeners may have moved it to another document; one with no window navigates nothing)
     const steps = stepsOf(form);
-    if (steps) steps.sendForm(form, submitter, { user, encoding, entries, page: pageNavigation });
+    if (steps) return steps.sendForm(form, submitter, { user, encoding, entries, page: pageNavigation });
   }
   // The validity check and the submit event, in the window that made the form: whether to submit
   function fireSubmit(form, submitter) {
@@ -13139,7 +13140,9 @@
       return reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))]);
     } finally { submitEvents.delete(form); }
   }
-  // The submission of `entries`, by the URL, base and target of this window's document, which has the form
+  // The submission of `entries`, by the URL, base and target of this window's document, which has the form.
+  // Returns undefined, or geckoException's arguments for the error with which Gecko's BuildSubmission
+  // fails (GAPS B544): the caller makes the exception, in the window whose submit() was called
   function sendForm(form, submitter, { user, encoding, entries, page }) {
     const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
     const action = attr("action", "formaction") || pageURL.href;
@@ -13152,8 +13155,15 @@
       target = base ? readAttribute(base, "target") : "";
     }
     let url;
+    if (method === "dialog") {
+      // (not form.closest: a control can have that name)
+      let dialog = form;
+      do dialog = reflectApply(nodeParent, dialog, []); while (dialog && !(isHTMLElement(dialog) && dialog.localName === "dialog"));
+      if (!dialog) return ["NS_ERROR_FAILURE", 0x80004005, "Failure"];
+    }
     // (the action's own query is in the document's encoding, whatever accept-charset says: GetActionURL)
-    try { url = parseURL(resolveInDocument(action, documentBase(), form.ownerDocument)); } catch (e) { return; }
+    try { url = parseURL(resolveInDocument(action, documentBase(), form.ownerDocument)); }
+    catch (e) { return ["NS_ERROR_MALFORMED_URI", 0x804b000a, "The URI is malformed"]; }
     if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
@@ -13229,7 +13239,10 @@
       // @PIECE forms-submit
       const def = lazyDef, defM = lazyDefM;
       defM("HTMLFormElement", "reset", function reset() { resetForm(this, true); });
-      defM("HTMLFormElement", "submit", function submit() { submitForm(this, null, { request: false, user: false }); });
+      defM("HTMLFormElement", "submit", function submit() {
+            const failure = submitForm(this, null, { request: false, user: false });
+            if (failure) throw geckoException(...failure);
+          });
       defM("HTMLFormElement", "requestSubmit", function requestSubmit(submitter) {
             if (submitter !== undefined && submitter !== null) {
               if (!isSubmitButton(submitter)) throw new TypeError("HTMLFormElement.requestSubmit: The submitter is not a submit button.");

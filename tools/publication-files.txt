@@ -1768,6 +1768,8 @@ bench/bridge-cases/form-encoding.case.json
 bench/bridge-cases/form-in-table.case.json
 bench/bridge-cases/form-owner.case.json
 bench/bridge-cases/form-resubmit.case.json
+bench/bridge-cases/form-bad-action.case.json
+bench/bridge-cases/form-bad-action.html
 bench/bridge-cases/form-moved.case.json
 bench/bridge-cases/form-moved.html
 bench/bridge-cases/form-target.case.json

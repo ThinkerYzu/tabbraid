@@ -3967,6 +3967,24 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.value(info, "() => { put('top', '_top'); document.getElementById('near').contentDocument.forms[0].submit(); }", "put-top")
         self.wait_info(info, lambda i: i["url"].endswith("/slow?n=top"))
 
+    def test_submit_with_a_bad_action_throws(self):
+        """form.submit() throws Gecko's Exception for an action that does not parse and for method=dialog
+        outside a dialog; requestSubmit() and clicks do not (GAPS B544)."""
+        info = self.open("form.html")
+        self.assertEqual(self.value(info, """() => {
+            const attempt = (attributes, act) => {
+                document.body.insertAdjacentHTML('beforeend', `<form ${attributes}><button>x</button></form>`);
+                const form = document.body.lastElementChild;
+                try { return String(act(form)); } catch (e) { return `${e} ${e.name} ${e.result}`.replace(/  location.*"  data/, '  data'); }
+            };
+            const bad = 'action="http://a b/"';
+            return [attempt(bad, f => f.submit()), attempt('method="dialog"', f => f.submit()),
+                    attempt(bad, f => f.requestSubmit()), attempt(bad, f => f.lastChild.click())];
+        }""", "submits")["value"], [
+            '[Exception... "The URI is malformed"  nsresult: "0x804b000a (NS_ERROR_MALFORMED_URI)"  data: no] NS_ERROR_MALFORMED_URI 2152398858',
+            '[Exception... "Failure"  nsresult: "0x80004005 (NS_ERROR_FAILURE)"  data: no] NS_ERROR_FAILURE 2147500037',
+            "undefined", "undefined"])
+
     def test_control_values_across_windows(self):
         """A same-origin frame's members find the value, default value and selection of the page's controls,
         and the page's those a frame's members set; a reset by either drops them (GAPS B538)."""

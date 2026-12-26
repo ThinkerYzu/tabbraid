@@ -1,0 +1,8 @@
+{
+  "about": "a form whose action does not parse, or whose method is dialog outside a dialog (GAPS B544): submit() throws Gecko's Exception, requestSubmit(), clicks and events do not",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 16
+}
