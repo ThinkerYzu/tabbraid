@@ -2038,7 +2038,7 @@ class Headless(Service):
             own.srcdoc = `<script>parent.own.remove();${close}`;
             window.own = own;
             const docs = Object.keys(logs).map(name => () => frames[name].contentDocument);
-            const state = () => [Object.values(logs).map(log => log.join()), docs.map(doc => { const d = doc(); return d && d.readyState; })];
+            const state = () => [Object.values(logs).map(log => log.join()), docs.map(doc => { const d = doc(); return d && d.readyState + (d.getElementById('next') ? ' next' : ''); })];
             const act = () => {
               for (const name of ['removed', 'waits', 'around']) { frames[name].remove(); logs[name].push('removed'); }
               for (const name of ['all', 'nested']) { frames[name].removeAttribute('srcdoc'); frames[name].src = '/s/next.html?' + name; }
@@ -2077,8 +2077,8 @@ class Headless(Service):
                 await asyncio.sleep(0.5)
                 await until_same(["complete", "complete", None, None, None])
                 held["next"].set()
-                await until_same(["complete", "complete", None, None, None])
-                self.assertTrue(await self.value_of(client, rid, doc, "() => ['all', 'nested'].every(name => frames[name].contentDocument.getElementById('next'))"))
+                # (the old documents are complete too: " next" tells the new ones from them)
+                await until_same(["complete next", "complete next", None, None, None])
                 self.assertEqual(await self.value_of(client, rid, doc, "() => [own.isConnected, document.readyState]"), [False, "complete"])
         self.run_async(flow())
 
