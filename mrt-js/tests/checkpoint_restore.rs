@@ -1740,14 +1740,31 @@ mod linux {
 
     /// The clicks fixture (task 7d843) on a bridge page: its clicks made, and the form's answer loaded.
     fn clicks_fixture() -> Page {
-        let mut page = Page::new(Dom::parse(CLICKS_HTML));
+        // (the bridge URL's own origin, which a reloaded frame's new window has: task d9459)
+        let global = mrt_js::GlobalOptions { origin: "http://localhost:8000".into(), ..mrt_js::GlobalOptions::localhost() };
+        let mut page = Page::with_global(Dom::parse(CLICKS_HTML), &global);
         page.enable_bridge();
         assert!(page.load_bridge(BRIDGE_URL), "bridge.js threw");
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(CLICKS, "clicks.js"));
         wait_for(&mut page, "clicksFixture.answered()");
+        load_answers(&mut page);
         page
+    }
+
+    /// Load the clicks fixture's three POST answers (task d9459), with the history entries they are for.
+    fn load_answers(page: &mut Page) {
+        for (script, loads) in [
+            ("fx.load(['redirected', 'rewritten', 'stale'])", true),
+            ("fx.replaceState('rewritten', null); fx.replaceState('stale', { n: 1 })", false),
+            ("fx.load(['stale'])", true),
+        ] {
+            assert!(page.eval(&format!("{{ const fx = clicksFixture; {script}; }}"), "clicks-answers"), "{script}");
+            if loads {
+                wait_for(page, "clicksFixture.loaded()");
+            }
+        }
     }
 
     /// Check the clicks fixture on a page: the frame's document, the kept events dispatched again, and
@@ -1755,6 +1772,10 @@ mod linux {
     fn verify_clicks(page: &mut Page) {
         assert!(page.eval(CLICKS_CHECK, "checkpoint-clicks-verify"), "clicks check failed");
         wait_for(page, "clicksFixture.answered()");
+        // (task d9459) each POST answer is reloaded as its frame's state says, then loaded again
+        assert!(page.eval("clicksFixture.reload()", "clicks-reload"), "clicks reload");
+        wait_for(page, "clicksFixture.loaded()");
+        load_answers(page);
     }
 
     /// Check the collections fixture on a page: [SameObject] identity and expandos, live lists that
@@ -1906,9 +1927,17 @@ mod linux {
                 let body = &request["url"].as_str().unwrap()["data:text/html,".len()..];
                 json!({ "ok": { "status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": body } })
             }
-            // (task 7d843) the clicks fixture's form answer, a document in its frame
-            (Some("fetch"), Some("start")) if request["url"].as_str().is_some_and(|url| url.starts_with("http://localhost:8000/answer.html?")) =>
-                json!({ "ok": { "status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": "<p>answer</p>", "ms": 0 } }),
+            // (task 7d843) the clicks fixture's form answers, documents in its frames; (task d9459) those
+            // to a POST have an id, and one came after a redirect
+            (Some("fetch"), Some("start")) if request["url"].as_str().is_some_and(|url| url.starts_with("http://localhost:8000/answer.html?")) => {
+                let mut ok = json!({ "status": 200, "url": request["url"], "referrer": "http://localhost:8000/",
+                    "headers": [["content-type", "text/html"]], "body": "<p>answer</p>", "ms": 0 });
+                if request["method"] == "POST" {
+                    ok["postedAnswer"] = json!("7");
+                    ok["redirected"] = json!(request["url"].as_str().unwrap().ends_with("?redirected"));
+                }
+                json!({ "ok": ok })
+            }
             (Some("fetch"), Some("start" | "poll")) => json!({ "ok": { "job": 1 } }),
             (Some("ws"), Some("open")) => json!({ "ok": { "id": 1, "url": request["url"], "events": [] } }),
             (Some("ws"), Some("poll")) => json!({ "ok": {} }),
@@ -4824,6 +4853,12 @@ mod linux {
             rejects("/graph/history/url", json!("http://localhost:8000/elsewhere"), false);
             rejects("/graph/history/scrollRestoration", json!("smooth"), false);
             rejects("/graph/history/entries/4/3", json!(true), false);
+            // (task d9459) a mark that is no boolean, and two entries marked as the stale one
+            rejects("/graph/history/entries/4/4", json!(1), false);
+            let mut entries = history["entries"].clone();
+            entries[3][5] = json!(true);
+            entries[4][5] = json!(true);
+            rejects("/graph/history/entries", entries, false);
             rejects("/graph/history/entries/1/2", json!([0]), false);
             rejects("/graph/history/entries/2/1", json!(1), false);
             rejects("/graph/history/entries/2/1", json!("{"), false);

@@ -11425,28 +11425,33 @@
   define(global, "history", pageHistory);
   // This window's session history for a persistent checkpoint (src/checkpoint, task 0f663). The
   // writer reads the document's URL and the entries through historyState. The loader calls
-  // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other])
+  // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other,
+  // rewritten, stale]: `rewritten` as setEntry set it, `stale` for the staleEntry, at most one)
   // and `made`, the current state's object, already made, as historyState has it. A restored page's
   // entries come from its image, so the driver's env.navigation history for the restored document is
   // not used. Throws on entries this document could not have made: the current entry must be one of
   // this document's, at `url`, and each of its entries must be of its origin.
-  global.__mrt.historyState = () => [pageURL.href, historyState];
+  global.__mrt.historyState = () => [pageURL.href, historyState, staleEntry];
   global.__mrt.restoreHistory = (url, index, scrollRestoration, entries, made) => {
     const current = parseURL(url);
     if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
         (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
       throw new TypeError("restoreHistory: bad entries");
     }
-    const restored = entries.map(([u, state, scroll, other]) => {
+    let stale = null;
+    const restored = entries.map(([u, state, scroll, other, rewritten, isStale]) => {
       if (!other && parseURL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
       const entry = { url: u, state };
       if (scroll) entry.scroll = [scroll[0], scroll[1]];
       if (other) entry.other = true;
+      if (rewritten) entry.rewritten = true;
+      if (isStale) stale = entry;
       return entry;
     });
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
     setPageURL(current);
     historyState.entries = restored;
+    staleEntry = stale;
     historyState.made = made;
     historyState.index = index;
     historyState.scrollRestoration = scrollRestoration;

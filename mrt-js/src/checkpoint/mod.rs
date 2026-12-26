@@ -64,7 +64,7 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 38;
+pub const FORMAT_VERSION: u64 = 39;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 46;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -867,6 +867,11 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js documentSource", "save"),
     // (task b2333) the id and URL of a form's answer, when the document is one
     ("bridge.js documentAnswer", "save"),
+    // (task d9459) whether that answer came after a redirect; the document's referrer
+    ("bridge.js answerRedirected", "save"),
+    ("bridge.js documentReferrer", "save"),
+    // (task d9459) the history entry an earlier document of the window left, marked in its entries
+    ("bridge.js staleEntry", "history"),
 ];
 
 /// The slots of a frame window that a save writes even when they equal the window's baseline (task
@@ -4871,7 +4876,8 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }
         // The session history (task 0f663): null, or the document's URL, the current index, the scroll
         // restoration mode, the entries [url, the state's encoding as JSON or null, scroll offsets or
-        // null, another document's], the current one this document's at its URL, and null or the
+        // null, another document's, rewritten by script, the stale one], the current one this
+        // document's at its URL, and null or the
         // object made of the current state, which has an encoding unless that is null. (bridge.js's restoreHistory checks the origins.)
         match &state["history"] {
             Value::Null => {}
@@ -4887,8 +4893,8 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     return Err(invalid());
                 };
                 for entry in entries {
-                    let entry = entry.as_array().filter(|e| e.len() == 4).ok_or_else(invalid)?;
-                    if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3].is_boolean() {
+                    let entry = entry.as_array().filter(|e| e.len() == 6).ok_or_else(invalid)?;
+                    if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3..].iter().all(Value::is_boolean) {
                         return Err(invalid());
                     }
                     if !entry[1].is_null() && !entry[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES && serde_json::from_str::<Value>(s).is_ok()) {
@@ -4899,6 +4905,9 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                         Value::Array(offsets) if offsets.len() == 2 && offsets.iter().all(Value::is_number) => {}
                         _ => return Err(invalid()),
                     }
+                }
+                if entries.iter().filter(|e| e[5] == true).count() > 1 {
+                    return Err(invalid());
                 }
                 let current = entries.get(index).and_then(Value::as_array).ok_or_else(invalid)?;
                 if current[0].as_str() != Some(url) || current[3] != json!(false) {

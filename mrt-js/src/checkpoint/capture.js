@@ -4062,7 +4062,8 @@
     });
     // Each window's session history (task 0f663), through its bridge.js's historyState: the document's
     // URL, the entries (URL, the state's encoding or null, the scroll offset saved when it was left,
-    // whether it is another document's), the current index and scrollRestoration, and `made`: null, or
+    // whether it is another document's, whether script made or changed it, whether it is bridge.js's
+    // staleEntry: task d9459), the current index and scrollRestoration, and `made`: null, or
     // the object made of the current state (task 3902e96d), a value because the page may hold it
     // (history.state) or have changed it. null when the window
     // has no bridge or its entries were never made (its URL is then the one the bridge loaded at).
@@ -4072,7 +4073,7 @@
       const hook = mrt instanceof Debugger.Object ? own(mrt, "historyState") : undefined;
       if (!(hook instanceof Debugger.Object && hook.callable && hook.script && isRuntimeScript(hook.script))) continue;
       const pair = debuggee(hook.unsafeDereference()());
-      const url = own(pair, "0"), state = own(pair, "1");
+      const url = own(pair, "0"), state = own(pair, "1"), stale = own(pair, "2");
       const entries = own(state, "entries");
       if (entries === null) continue;
       const index = own(state, "index"), scrollRestoration = own(state, "scrollRestoration");
@@ -4091,7 +4092,7 @@
         if (offsets && !offsets.every(Number.isFinite)) throw new Error("session history entry");
         const encoded = own(entry, "state");
         if (encoded !== null && !(typeof encoded === "string" && encoded.length <= limits.string)) throw new Error("session history state");
-        list.push([href, encoded, offsets, own(entry, "other") === true]);
+        list.push([href, encoded, offsets, own(entry, "other") === true, own(entry, "rewritten") === true, entry === stale]);
       }
       // (a frame window keeps its entries when its document changes: its current entry is then
       // another document's URL, which no restore can give it)
