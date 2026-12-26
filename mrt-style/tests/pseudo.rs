@@ -190,3 +190,22 @@ fn keyframes_of_a_css_animation() {
     assert_eq!(rows, [r#"0 ease replace [("left", "3px")]"#, r#"0.5 ease add [("left", "5px")]"#, r#"1 linear auto [("left", "9px")]"#]);
     assert!(sd.css_animation_keyframes(find(&sd, "p"), None, "b").is_none());
 }
+
+#[test]
+fn the_last_view_transition_rule_in_effect_decides_for_the_document() {
+    // B611: whether a navigation from or to the document makes a view transition, and its types.
+    for (css, want) in [
+        ("p { color: red }", None),
+        ("@view-transition { navigation: auto }", Some(vec![])),
+        ("@view-transition { types: a b; navigation: auto }", Some(vec!["a", "b"])),
+        ("@view-transition { types: a -ua-b; navigation: auto }", Some(vec![])),
+        ("@view-transition { types: a }", None),
+        ("@view-transition { navigation: auto } @view-transition { navigation: none }", None),
+        ("@view-transition { navigation: none } @view-transition { navigation: auto; types: c }", Some(vec!["c"])),
+        ("@view-transition { navigation: auto } @media print { @view-transition { navigation: none } }", Some(vec![])),
+        ("@view-transition { navigation: auto } @layer q { @view-transition { navigation: none } }", Some(vec![])),
+    ] {
+        let types = styled("<p>x</p>", css).view_transition_rule();
+        assert_eq!(types, want.map(|types: Vec<&str>| types.into_iter().map(String::from).collect::<Vec<_>>()), "{css}");
+    }
+}

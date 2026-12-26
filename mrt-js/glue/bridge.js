@@ -16453,7 +16453,7 @@
       sendPageEvent("PageRevealEvent", "pagereveal", transition);
       if (transition !== null) viewTransitionBox.activate(transition);
     };
-    const waitForReveal = () => { reveals.docs.push({ win: global, run: pageReveal }); };
+    const waitForReveal = () => { reveals.docs.push({ win: global, wanted: () => !pageRevealed, run: pageReveal }); };
     const reveals = share("reveals", () => ({ docs: [], at: -1 }));
     waitForReveal();
     // The document is left for another one, which has come: its pageswap event. Returns what its view

@@ -415,8 +415,9 @@
   // Gecko's Document::PerformPendingViewTransitionOperations, and hidden()), and those whose animation
   // frames wait for a transition's update callback (Document::RenderingSuppressedForViewTransitions).
   const viewTransitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
-  // The windows with a document that no animation frame has shown yet (bridge.js: each entry's run(),
-  // Gecko's Document::Reveal), and when the tick that reveals them runs (-1: none queued)
+  // The windows with a document that no animation frame has shown yet (bridge.js: each entry's
+  // wanted(), false in a restored page that was shown before, and run(), Gecko's Document::Reveal), and
+  // when the tick that reveals them runs (-1: none queued)
   const reveals = share("reveals", () => ({ docs: [], at: -1 }));
   // a frame window's own `resize` listener or handler: its size changes are looked for at each tick
   const watchResize = (target, type) => {
@@ -1324,7 +1325,7 @@
     for (const d of reveals.docs.splice(0)) if (!windowClosed(d.win)) d.run();
   }
   function nextDueTimer() {
-    if (reveals.docs.length > 0 && reveals.at < 0 && !visibility.background) {
+    if (reveals.at < 0 && !visibility.background && reveals.docs.some(d => d.wanted())) {
       let at = clock.now + 16;
       for (const t of timers.values()) if (t.frame && t.at < at) at = t.at;
       reveals.at = at;
@@ -4460,6 +4461,8 @@
     setClock(ms) {
       const to = Number(ms) || 0;
       if (to > clockNow()) { clock.realFrom -= to - clock.now; clock.now = to; }
+      // (a restored page's running animations started before `to`: their timeline is never behind them)
+      clock.taskAt = mathMax(clock.taskAt, to);
     },
     // the bridge request just answered kept the global waiting `ms` (bridge.js bridge): not the page's time
     bridgeTime(ms) { clock.blocked += mathMax(0, ms); },

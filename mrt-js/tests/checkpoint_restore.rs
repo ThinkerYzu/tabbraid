@@ -1744,6 +1744,8 @@ mod linux {
         assert!(page.eval(CLICKS, "clicks.js"));
         wait_for(&mut page, "clicksFixture.answered()");
         load_answers(&mut page);
+        // (the frames' new documents have a first animation frame to come, for their pagereveal events)
+        run_queued(&mut page);
         page
     }
 
@@ -3137,6 +3139,8 @@ mod linux {
         }
         if page.eval_number("typeof clicksFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
             verify_clicks(page);
+            // (the documents it loaded in frames have a first animation frame to come)
+            run_queued(page);
             page.checkpoint_fixture_census().expect("minor GC census");
             verify_clicks(page);
             if let Some(path) = recapture {
