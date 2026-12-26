@@ -112,6 +112,18 @@ class WebKit:
         self.call("POST", "/actions", {"actions": [{"type": "wheel", "id": "wheel", "actions": [
             {"type": "scroll", "x": int(at[0]), "y": int(at[1]), "deltaX": 0, "deltaY": down, "duration": 0}]}]})
 
+    def pixels(self, points):
+        """The colors on the screen at points of the current window, as [red, green, blue]"""
+        shot = self.call("GET", "/screenshot")
+        return self.call("POST", "/execute/async", {"script": """const [shot, points, done] = arguments;
+            const bytes = Uint8Array.from(atob(shot), c => c.charCodeAt(0));
+            createImageBitmap(new Blob([bytes], {type: "image/png"})).then(image => {
+              const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext("2d");
+              ctx.drawImage(image, 0, 0);
+              const scale = image.width / innerWidth;
+              done(points.map(([x, y]) => Array.from(ctx.getImageData(Math.floor(x * scale), Math.floor(y * scale), 1, 1).data).slice(0, 3)));
+            }, error => done(String(error)));""", "args": [shot, points]})
+
 
 class Nodes:
     """Specs of the page's nodes, as the runtime's mirror sends them"""
@@ -233,12 +245,12 @@ class Base(unittest.TestCase):
     def status(self):
         return self.browser.script('return document.getElementById("status").textContent')
 
-    def show(self, html, quirks=False):
+    def show(self, html, quirks=False, more=()):
         """Publish the page's document to the viewer that attaches, and wait until it takes input"""
         old = getattr(self, "session", None)
         self.session = self.until(lambda: self.viewer.session != old and self.viewer.session, "the viewer did not attach")
         self.viewer.wait({"now": 0, "busy": True})
-        self.viewer.publish([["mode", 2 if quirks else 0], ["c", 0, [html]]], self.session)
+        self.viewer.publish([["mode", 2 if quirks else 0], ["c", 0, [html]], *more], self.session)
         self.until(lambda: self.status().startswith("Connected"), lambda: "not connected: " + self.status())
 
     def middle(self, name, *path):
@@ -350,6 +362,79 @@ class Input(Base):
         self.browser.frame(0)
         self.show(html)
         self.check_input(ids, (20, 20))
+
+
+@unittest.skipIf(MISSING, "missing: " + ", ".join(MISSING))
+@unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive WebKitGTK")
+class Canvas2D(Base):
+    """The page's 2d canvases (canvas2d.js), judged from what is on the screen"""
+
+    RED, GREEN, BLUE, WHITE = [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]
+
+    def colors(self, name, *path, at=((0.25, 0.5), (0.75, 0.5))):
+        """The colors on the screen at places in an element, given as parts of its width and height"""
+        points = self.browser.script(FIND + """const r = doc.getElementById(arguments[1]).getBoundingClientRect();
+            return arguments[2].map(([a, b]) => [x + r.x + r.width * a, y + r.y + r.height * b]);""", list(path), name, at)
+        return self.browser.pixels(points)
+
+    def shows(self, want, name, *path, **more):
+        seen = []
+
+        def check():
+            seen[:] = self.colors(name, *path, **more)
+            return seen == want
+        self.until(check, lambda: f"{name} shows {seen}, not {want}; the viewer: {self.status()}", 5)
+
+    def page(self):
+        nodes = Nodes()
+        canvas = lambda name: nodes.el("canvas", [("id", name), ("width", "80"), ("height", "40")], [nodes.text("no canvas")])
+        html = nodes.document(canvas("top"), canvas("plain"), nodes.frame("standards", canvas("in-standards")), nodes.frame("quirks", canvas("in-quirks"), quirks=True))
+        return nodes.ids, html
+
+    @staticmethod
+    def fill(left, right, width=80, height=40):
+        """Commands that start a canvas anew and fill its two halves"""
+        return [["$r", width, height, None], ["=", "fillStyle", left], ["fillRect", 0, 0, width / 2, height],
+                ["=", "fillStyle", right], ["fillRect", width / 2, 0, width / 2, height]]
+
+    # one yellow pixel
+    IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4/5/hPwAH/QL+ppTFtAAAAABJRU5ErkJggg=="
+
+    def test_browser_canvas_image(self):
+        """An image that comes with the page is drawn, also when WebKit has it from the visit before"""
+        # (WebKit then says that it is complete before its load event)
+        for turn in range(3):
+            with self.subTest(turn=turn):
+                ids, html = self.page()
+                self.browser.navigate(self.service.url)
+                self.show(html, more=[["c2di", "image", {"b64": self.IMAGE, "type": "image/png"}],
+                                      ["c2d", [[ids["top"], self.fill("#f00", "#0f0") + [["drawImage", {"$i": "image"}, 0, 0, 40, 40]]]]]])
+                self.shows([[255, 255, 0], self.GREEN], "top")
+
+    def test_browser_canvas(self):
+        """Canvases of the page and of its frames: drawn with the page, live, after a resize and in a new viewer"""
+        ids, html = self.page()
+        names = {"top": (), "in-standards": ("standards",), "in-quirks": ("quirks",)}
+        for turn in range(2):
+            with self.subTest(turn=turn):
+                self.browser.navigate(self.service.url)
+                self.show(html, more=[["c2d", [[ids[name], self.fill("#f00", "#0f0")] for name in names]]])
+                for name, path in names.items():
+                    self.until(lambda: self.browser.script(FIND + "return !!doc?.getElementById(arguments[1])", list(path), name), name + " was not shown")
+                    self.shows([self.RED, self.GREEN], name, *path)
+                self.shows([self.WHITE, self.WHITE], "plain")
+                # drawn on top of what is there, from another canvas that is not in the page
+                self.viewer.publish([["c2d", [[9000, self.fill("#00f", "#00f", 40, 40)], *([ids[name], [["drawImage", {"$c": 9000}, 40, 0]]] for name in names)]]])
+                for name, path in names.items():
+                    self.shows([self.RED, self.BLUE], name, *path)
+                # another width, which clears the copy's canvas, first without a new picture
+                wide = [["id", "top"], ["width", "160"], ["height", "40"]]
+                self.viewer.publish([["a", ids["top"], wide]])
+                self.until(lambda: self.browser.script(FIND + "return doc.getElementById('top').getBoundingClientRect().width", []) == 160, "not resized")
+                self.shows([self.RED, self.BLUE], "top")
+                self.viewer.publish([["c2d", [[ids["top"], self.fill("#0f0", "#f00", 160, 40)]]]])
+                self.shows([self.GREEN, self.RED], "top")
+                self.assertTrue(self.status().startswith("Connected"), self.status())
 
 
 @unittest.skipIf(MISSING, "missing: " + ", ".join(MISSING))

@@ -708,7 +708,8 @@ let gpu, c2d;
 // The runtime's 2d canvases (canvas2d.js, B242): a new viewer or snapshot gets every canvas again
 function newCanvas2D() {
   c2d?.dispose();
-  c2d = createMrtCanvas2D(frame.contentWindow);
+  // (a <canvas> is shown as one only where the copy may run script: allowListeners)
+  c2d = createMrtCanvas2D(frame.contentWindow, id => nodes.get(id), frame.sandbox.contains("allow-scripts"));
 }
 // (for drivers and tests: what the viewer's 2d executor has run)
 window.mrtCanvas2DStats = () => c2d ? Object.assign({canvases: c2d.canvases.size}, c2d.stats) : null;

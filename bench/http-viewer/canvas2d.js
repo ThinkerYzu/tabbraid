@@ -3,7 +3,11 @@
 // canvas, by its mirror node id. Batches run in order; a batch first waits for the images it draws
 // (defined by "c2di" ops: a URL this browser loads, or a runtime blob's bytes).
 //
-// The copy is a sandboxed frame with scripting disabled, where a <canvas> renders its fallback
+// Where the copy's sandbox lets it run script (WebKit: viewer.js allowListeners), its <canvas> elements
+// are shown as canvases, so the picture is drawn on the copy's own <canvas> (`paints`), once per
+// animation frame.
+//
+// Elsewhere the copy is a sandboxed frame with scripting disabled, where a <canvas> renders its fallback
 // content, never a bitmap (HTML's "being rendered" rule; Gecko builds no canvas frame then). So the
 // copy's <canvas> shows this executor's canvas as a -moz-element() background (Gecko paints a
 // canvas's bitmap there without a frame), registered with the copy's mozSetImageElement, and a rule
@@ -12,6 +16,8 @@
 // Gecko invalidates a canvas only through its own frame (HTMLCanvasElement::InvalidateCanvasContent),
 // so a -moz-element() of it is not repainted when it is drawn: each canvas drawn since the last
 // animation frame is registered again (repaint), which makes its references paint it anew.
+// Only Gecko has -moz-element(). In another browser with scripting disabled (Chromium) the <canvas> has
+// its size and stays empty.
 //
 // A command: ["=", attribute, value], ["$r", width, height, state or null] (a reset point: the bitmap
 // cleared and the context's state reset, then the state given set again: saved states, then the
@@ -19,7 +25,10 @@
 // Arguments: {$n} a number JSON cannot hold, {$u} undefined, {$p: segments} a Path2D, {$i: key} an
 // image, {$c: id} another canvas, {$g, a, s} a gradient, {$pt, r} a pattern, {$d: [w, h, base64]}
 // ImageData. A command that throws is counted and skipped, as the page's call did not throw.
-globalThis.createMrtCanvas2D = function(W) {
+//
+// W: the copy's window. nodeOf(id): the copy's node of a mirror node id. paints: the copy shows its
+// <canvas> elements as canvases.
+globalThis.createMrtCanvas2D = function(W, nodeOf, paints) {
 const S = {canvases: new Map(), images: new Map(), queue: Promise.resolve(), disposed: false, sheets: new Map(),
            shown: new Map(), dirty: new Set(), frame: 0,
            stats: {batches: 0, commands: 0, throws: 0, images: 0, imageErrors: 0}};
@@ -108,14 +117,29 @@ function reset(canvas, ctx, w, h, state) {
   for (const saved of state[0]) { setState(ctx, saved); ctx.save(); }
   setState(ctx, state[1]);
 }
-// The shown canvases drawn since the last animation frame, registered again (see the top)
+// Draw a canvas's picture on the copy's own <canvas>, which has none after its width or height is set
+function paint(id, canvas) {
+  const node = nodeOf(id);
+  if (!canvas?.width || !canvas.height || node?.localName !== "canvas" || !node.width || !node.height) return;
+  const ctx = node.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, node.width, node.height);
+  // (scaled if the two sizes differ, while a batch with the new size waits for its images)
+  ctx.drawImage(canvas, 0, 0, node.width, node.height);
+}
+function changed(id) {
+  S.dirty.add(id);
+  if (!S.frame) S.frame = requestAnimationFrame(repaint);
+}
+// The shown canvases drawn since the last animation frame, painted or registered again (see the top)
 function repaint() {
   S.frame = 0;
   if (S.disposed) return;
   for (const id of S.dirty) {
     const canvas = S.canvases.get(id);
+    if (paints) { paint(id, canvas); continue; }
     for (const doc of S.shown.get(id) || []) {
-      if (!doc.defaultView) continue;
+      if (!doc.defaultView || !doc.mozSetImageElement) continue;
       doc.mozSetImageElement("mrt-c2d-" + id, null);
       doc.mozSetImageElement("mrt-c2d-" + id, canvas);
     }
@@ -128,10 +152,7 @@ function run(id, cmds) {
     return;
   }
   // (a canvas another one draws from is not shown itself; its copy into the shown one marks that)
-  if (S.shown.has(id)) {
-    S.dirty.add(id);
-    if (!S.frame) S.frame = requestAnimationFrame(repaint);
-  }
+  if (paints || S.shown.has(id)) changed(id);
   const canvas = canvasFor(id, true), ctx = canvas.getContext("2d");
   if (!ctx) return;
   for (const cmd of cmds) {
@@ -162,10 +183,12 @@ return {
   // The copy's <canvas> of runtime canvas `id` shows its picture (see the top). Called when the
   // mirror builds the element and when its attributes change.
   show(id, node) {
+    if (paints) { changed(id); return; }
     const doc = node.ownerDocument, name = "mrt-c2d-" + id;
     // (a frame document still being built has no window: shown once it is in its frame)
     if (!doc.defaultView) return;
-    doc.mozSetImageElement(name, canvasFor(id, true));
+    const element = typeof doc.mozSetImageElement === "function";
+    if (element) doc.mozSetImageElement(name, canvasFor(id, true));
     let docs = S.shown.get(id);
     if (!docs) S.shown.set(id, docs = new Set());
     docs.add(doc);
@@ -175,9 +198,9 @@ return {
       return m && Number(m[1]) <= 0x7fffffff ? Number(m[1]) : fallback;
     };
     const w = dim("width", 300), h = dim("height", 150), sel = `canvas[data-mrt-c2d="${id}"]`;
-    const rule = `:where(${sel}) { display: inline-block; width: ${w}px; aspect-ratio: ${w} / ${Math.max(h, 0)}; }` +
+    const rule = `:where(${sel}) { display: inline-block; width: ${w}px; aspect-ratio: ${w} / ${Math.max(h, 0)}; }` + (!element ? "" :
       `${sel} { background-image: -moz-element(#${name}) !important; background-size: 100% 100% !important;` +
-      ` background-repeat: no-repeat !important; background-origin: content-box !important; background-clip: content-box !important; }`;
+      ` background-repeat: no-repeat !important; background-origin: content-box !important; background-clip: content-box !important; }`);
     let state = S.sheets.get(doc);
     if (!state) {
       const sheet = new doc.defaultView.CSSStyleSheet();
@@ -196,7 +219,8 @@ return {
     S.stats.batches++;
     const keys = imagesOf(batches.map(b => b[1]), new Set());
     const waits = [];
-    for (const key of keys) { const e = S.images.get(key); if (e && !e.img?.complete) waits.push(e.ready); }
+    // (`ok`, not the image's `complete`, which WebKit can set before the load event that sets `ok`)
+    for (const key of keys) { const e = S.images.get(key); if (e && !e.ok) waits.push(e.ready); }
     const go = () => { if (!S.disposed) for (const [id, cmds] of batches) run(id, cmds); };
     if (!waits.length) S.queue = S.queue.then(go);
     else S.queue = S.queue.then(() => Promise.all(waits)).then(go);
