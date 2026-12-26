@@ -1,0 +1,4 @@
+{
+  "about": "CSS animations that a script canceled or that finished, after changes of the page's sheets, a shadow tree's sheets, the element's animation properties and its display: which start again, and their events (GAPS B668)",
+  "probe_every": 8
+}

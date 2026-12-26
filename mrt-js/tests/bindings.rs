@@ -2287,6 +2287,39 @@ fn css_animation_order_checks() -> usize {
     usize::from(!ok)
 }
 
+/// A CSS animation that a script canceled (B668, d8d0fe9e) stays canceled, with one cancel event, when all
+/// style data is dropped (a new sheet in a shadow tree, a hibernation) and when its timing changes; it starts
+/// again once the style has not named it for a while.
+fn css_canceled_animation_checks() -> usize {
+    let html = r#"<!doctype html><style>
+    div { position: relative; left: 1px }
+    @keyframes a { from, to { left: 10px } }
+    #e { animation: a 10s }
+    </style><div id=e></div><div id=h></div>
+    <script>
+    var log = [];
+    const e = document.getElementById("e"), now = () => log.push(e.getAnimations().length + " " + getComputedStyle(e).left);
+    for (const type of ["animationstart", "animationcancel"]) e.addEventListener(type, x => log.push(type.slice(9)));
+    setTimeout(() => { now(); e.getAnimations()[0].cancel(); document.getElementById("h").attachShadow({ mode: "open" }).innerHTML = "<style>p { color: red }</style>"; now(); }, 100);
+    setTimeout(() => { e.style.animationDuration = "20s"; now(); }, 300);
+    setTimeout(now, 700);
+    setTimeout(() => { e.style.animationName = "none"; now(); e.style.animationName = "a"; now(); }, 900);
+    </script>"#;
+    let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
+    page.run_scripts("css canceled animation");
+    run_timers_on_set_clock(&mut page, 500);
+    page.hibernate();
+    page.wake();
+    run_timers_on_set_clock(&mut page, 1_500);
+    page.eval("console.log(log.join(' ; '))", "check");
+    let want = "start ; 1 10px ; 0 1px ; cancel ; 0 1px ; 0 1px ; 0 1px ; 1 10px ; start";
+    let ok = page.errors() == 0 && page.console() == [want];
+    println!("{} a CSS animation that a script canceled", if ok { "ok  " } else { "FAIL" });
+    if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }
+    usize::from(!ok)
+}
+
 /// Refresh ticks leave animations of compositor-animatable properties unstyled (task 10302,
 /// Gecko's throttled animations): over 800 ms of ticks such a page is flushed only at its events'
 /// ticks and its own reads, not at each of the 50 ticks, while its reads and events still see the
@@ -2329,7 +2362,7 @@ fn main() {
     let failures = std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(|| {
-            let mut failures = global_checks() + real_clock_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + css_animation_order_checks() + throttled_animation_checks();
+            let mut failures = global_checks() + real_clock_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + css_animation_order_checks() + css_canceled_animation_checks() + throttled_animation_checks();
             for (name, body, want) in CASES {
                 let (got, errors) = run_case(body);
                 let ok = errors == 0 && got.iter().map(String::as_str).eq(want.iter().copied());

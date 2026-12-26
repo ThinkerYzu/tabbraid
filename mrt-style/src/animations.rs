@@ -190,7 +190,8 @@ impl StyleDom {
     /// After a `resolve` (Servo's do_post_reflow_update): the animations of an element that is
     /// no longer rendered in the document (removed, `display: none` or in such a subtree) are
     /// canceled, as Gecko's are (Servo's layout cancels them there);
-    /// canceled ones are reported and dropped, new transitions reported (`transitionrun`).
+    /// canceled ones are reported and dropped (one that script canceled stays, idle), new transitions
+    /// reported (`transitionrun`).
     pub fn finish_animations(&mut self) {
         let now = self.sheet_cache.animation_time;
         let animations = self.sheet_cache.animations.clone();
@@ -218,7 +219,13 @@ impl StyleDom {
                 }
             }
             set.clear_canceled_animations();
+            // (one that script canceled stays: Animation::state)
             for animation in set.animations.iter_mut() {
+                if let AnimationState::Idle { reported } = &mut animation.state {
+                    if !std::mem::replace(reported, true) {
+                        events.push(("animationcancel", animation.name.to_string(), animation_elapsed(animation, "animationcancel", now)));
+                    }
+                }
                 animation.is_new = false;
             }
             for transition in set.transitions.iter_mut() {
@@ -300,7 +307,8 @@ impl StyleDom {
 
     /// The document's animations and transitions, for `getAnimations()`: by element in node
     /// order, its transitions first, then its animations in the order of `animation-name`, the
-    /// element's own before its pseudo-elements'. Finished ones without an effect are left out.
+    /// element's own before its pseudo-elements'. Idle ones and finished ones without an effect are
+    /// left out.
     pub fn animation_list(&self) -> Vec<AnimationInfo> {
         let now = self.sheet_cache.animation_time;
         let sets = self.sheet_cache.animations.sets.read();
@@ -325,7 +333,7 @@ impl StyleDom {
                     transition_values: Some([&t.property_animation.from, &t.property_animation.to].map(keyframe_text)) });
             }
             for a in &set.animations {
-                if a.state == AnimationState::Canceled || a.is_finished_without_fill() {
+                if matches!(a.state, AnimationState::Canceled | AnimationState::Idle { .. }) || a.is_finished_without_fill() {
                     continue;
                 }
                 let start = (a.started_at - a.delay - iteration_of(&a.iteration_state) * a.duration) * 1000.0;
@@ -355,7 +363,7 @@ impl StyleDom {
             }
             set.dirty = true;
             if info.css_animation {
-                set.cancel_animations(|a| *a.name.to_string() == info.name);
+                set.cancel_animation_from_script(&info.name);
             } else if let Some(t) = set.transitions.iter_mut().find(|t| t.state != AnimationState::Canceled && t.property_animation.property_id().name() == info.name) {
                 t.state = AnimationState::Canceled;
             }

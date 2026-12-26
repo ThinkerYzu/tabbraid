@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>canceled-animation</title>
+<!-- B668 (task d8d0fe9e): a CSS animation that a script canceled, or that finished, stays so when sheets, styles or
+     shadow trees change. Logged lines are compared with Firefox. -->
+<style>
+.box { height: 20px; width: 100px; position: relative; left: 0px }
+.b::before { content: "x"; animation: move 10s }
+@keyframes move { from, to { left: 11px } }
+@keyframes other { from, to { left: 22px } }
+</style>
+<style id="extra"></style>
+<div id="place"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s), place = document.getElementById("place"), extra = document.getElementById("extra");
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const make = (animation, cls = "box") => { place.textContent = ""; const e = document.createElement("div"); e.className = cls; e.style.animation = animation; place.append(e); return e; };
+const events = [];
+for (const type of ["animationstart", "animationend", "animationcancel"]) document.addEventListener(type, e => events.push(`${type} ${e.animationName}${e.pseudoElement}`));
+const seen = () => events.splice(0).sort().join(", ") || "none";
+const names = e => e.getAnimations({ subtree: true }).map(a => a.animationName + (a.effect.pseudoElement || "")).join(" ") || "none";
+const state = e => `${names(e)} ${getComputedStyle(e).left}`;
+const cancel = (e, name = "move") => { const a = e.getAnimations({ subtree: true }).find(a => a.animationName === name); a.cancel(); return a; };
+const shadow = css => { const h = document.createElement("div"); place.append(h); h.attachShadow({ mode: "open" }).innerHTML = `<style>${css}</style><p>x</p>`; return h; };
+const step = async (what, e, change) => { change(); const now = state(e); await wait(150); log(`${what}: ${now}, then ${state(e)}, ${seen()}`); };
+addEventListener("load", async () => {
+  // Each change, to an element whose animation a script canceled and whose event was seen
+  const changes = {
+    "shadow root": () => shadow("p { color: red }"),
+    "shadow root with the same name": () => shadow("@keyframes move { from, to { left: 33px } }"),
+    "page sheet": () => { extra.textContent = ".unused { color: red }"; },
+    "page keyframes": () => { extra.textContent = "@keyframes move { from, to { left: 44px } }"; },
+    "longer": e => { e.style.animationDuration = "20s"; },
+    "delay": e => { e.style.animationDelay = "-5s"; },
+    "paused": e => { e.style.animationPlayState = "paused"; },
+    "one more": e => { e.style.animation = "move 10s, other 10s"; },
+    "other class": e => { e.className = "box c"; },
+    "removed and named again": e => { e.style.animation = "none"; getComputedStyle(e).left; e.style.animation = "move 10s"; },
+    "hidden and shown": e => { e.style.display = "none"; getComputedStyle(e).left; e.style.display = ""; },
+  };
+  for (const [what, change] of Object.entries(changes)) {
+    const e = make("move 10s"); await wait(100); seen();
+    const a = cancel(e); log(`canceled: ${state(e)} ${a.playState}`); await wait(100); log(`canceled: ${seen()}`);
+    await step(what, e, () => change(e));
+    log(`the object: ${a.playState} ${e.getAnimations()[0] === a}`);
+    extra.textContent = "";
+  }
+  // The change in the same task as cancel()
+  for (const what of ["shadow root", "page keyframes", "longer", "removed and named again"]) {
+    const e = make("move 10s"); await wait(100); seen();
+    await step(`${what} at once`, e, () => { cancel(e); changes[what](e); });
+    extra.textContent = "";
+  }
+  // One of two, a finished one, one that fills, and a pseudo-element's
+  let e = make("move 10s, other 10s"); await wait(100); seen();
+  await step("one of two", e, () => { cancel(e, "other"); }); await step("one of two, shadow root", e, () => shadow("p {}"));
+  await step("turned", e, () => { e.style.animation = "other 10s, move 10s"; }); await step("only the canceled one", e, () => { e.style.animation = "other 10s"; });
+  await step("without", e, () => { e.style.animation = ""; }); await step("again", e, () => { e.style.animation = "other 10s"; });
+  e = make("move 50ms"); await wait(150); seen(); await step("finished, shadow root", e, () => shadow("p {}"));
+  e = make("move 50ms forwards"); await wait(150); seen(); await step("filling, shadow root", e, () => shadow("p {}"));
+  await step("filling, canceled", e, () => { cancel(e); }); await step("filling, canceled, shadow root", e, () => shadow("p {}"));
+  e = make("", "box b"); await wait(100); seen();
+  await step("::before", e, () => { cancel(e); }); await step("::before, shadow root", e, () => shadow("p {}"));
+  await step("::before, removed", e, () => { e.className = "box"; }); await step("::before, again", e, () => { e.className = "box b"; });
+  // Inside a shadow tree whose own sheets change
+  const h = shadow(".box { position: relative; left: 0px; animation: in 10s } @keyframes in { from, to { left: 55px } }"), i = document.createElement("div");
+  i.className = "box"; h.shadowRoot.append(i); await wait(100);
+  i.getAnimations()[0].cancel(); log(`in a shadow tree: ${state(i)}`);
+  const more = document.createElement("style"); more.textContent = "@keyframes in { from, to { left: 66px } }"; h.shadowRoot.append(more);
+  log(`in a shadow tree, another sheet: ${state(i)}`); await wait(100); log(`in a shadow tree, another sheet: ${state(i)}`);
+  log("end");
+});
+</script>

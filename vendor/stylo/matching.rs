@@ -749,22 +749,12 @@ trait PrivateMatchMethods: TElement {
                 PseudoElementResolution::IfApplicable,
             );
 
-            // mrt: an update only because the sheets changed (tab-hibernation B621, 74779114)
-            let only_rules_changed = shared_context
-                .traversal_flags
-                .contains(TraversalFlags::ForCSSRuleChanges)
-                && old_values.as_ref().is_some_and(|old| {
-                    old.get_ui().animations_equals(new_values.get_ui())
-                        && old.clone_display() != Display::None
-                });
-
             // mrt: what a keyframe lacks comes from the style without the animations' values
             let base_style = resolver.style_without_animations(new_values);
             animation_set.update_animations_for_new_style::<Self>(
                 *self,
                 &shared_context,
                 base_style.as_ref().unwrap_or(new_values),
-                only_rules_changed,
                 &mut resolver,
             );
         }

@@ -31,6 +31,8 @@ bench/bridge-cases/blob-workers.html
 bench/bridge-cases/blob.html
 bench/bridge-cases/botguard-reads.html
 bench/bridge-cases/bridge-recovery.html
+bench/bridge-cases/canceled-animation.case.json
+bench/bridge-cases/canceled-animation.html
 bench/bridge-cases/canvas2d.html
 bench/bridge-cases/class-strings.html
 bench/bridge-cases/clone-controls.html

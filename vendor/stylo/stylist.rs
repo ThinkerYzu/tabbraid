@@ -1825,10 +1825,10 @@ impl Stylist {
         self.lookup_element_dependent_at_rule(element, |data| data.animations.get(name))
     }
 
-    /// mrt: the names of the `@keyframes` rules in the document's author sheets, as of the last
-    /// flush (tab-hibernation B621, 74779114).
-    pub fn author_keyframes_names(&self) -> impl Iterator<Item = &Atom> {
-        self.cascade_data.author.animations.0.keys()
+    /// mrt: whether the document's author sheets have `@keyframes` rules, as of the last flush
+    /// (tab-hibernation B621, 74779114).
+    pub fn has_author_keyframes(&self) -> bool {
+        self.cascade_data.author.animations.0.keys().next().is_some()
     }
 
     /// Returns the last @view-transition rule

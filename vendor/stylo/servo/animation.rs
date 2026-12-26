@@ -102,6 +102,13 @@ pub enum AnimationState {
     Finished,
     /// This animation has been canceled.
     Canceled,
+    /// mrt: script canceled this CSS animation, which the style still names. It has no effect, and
+    /// stays in the set so that no style update starts it again, as an idle one stays in Gecko's
+    /// collection (tab-hibernation B668, d8d0fe9e).
+    Idle {
+        /// Whether its `animationcancel` has been reported, or it needs none.
+        reported: bool,
+    },
 }
 
 impl AnimationState {
@@ -719,7 +726,7 @@ impl Animation {
             AnimationState::Finished => return true,
             AnimationState::Paused(progress) => progress,
             AnimationState::Running => (time - self.started_at) / self.duration,
-            AnimationState::Pending | AnimationState::Canceled => return false,
+            AnimationState::Pending | AnimationState::Canceled | AnimationState::Idle { .. } => return false,
         };
 
         progress >= self.current_iteration_end_progress()
@@ -770,7 +777,7 @@ impl Animation {
                     self.state = Paused(progress);
                 },
                 // mrt: a finished one too (tab-hibernation B622, 81920e92)
-                Finished | Canceled | Pending | Running => {
+                Finished | Canceled | Idle { .. } | Pending | Running => {
                     // Re-advance iterations from a fresh iteration state.
                     let new_starting_progress = (now - self.started_at) / self.duration;
                     match self.iteration_state {
@@ -908,7 +915,7 @@ impl Animation {
                 (now - self.started_at) / self.duration
             },
             AnimationState::Paused(progress) => progress,
-            AnimationState::Canceled => return,
+            AnimationState::Canceled | AnimationState::Idle { .. } => return,
         };
 
         if progress < 0.
@@ -1252,8 +1259,8 @@ impl ElementAnimationSet {
         self.cancel_active_transitions();
     }
 
-    /// mrt: cancels the animations that `is_canceled` picks. A finished one is dropped at once,
-    /// because only a canceled one is reported (`animationcancel`), as in Gecko's
+    /// mrt: cancels the animations that `is_canceled` picks. One that has no `animationcancel` to
+    /// report, because it had finished or script had canceled it, is dropped at once, as in Gecko's
     /// CSSAnimation::QueueEvents.
     pub fn cancel_animations(&mut self, is_canceled: impl Fn(&Animation) -> bool) {
         let mut changed = false;
@@ -1262,11 +1269,34 @@ impl ElementAnimationSet {
                 return true;
             }
             changed = true;
-            let had_finished = animation.state == AnimationState::Finished;
+            let nothing_to_report = matches!(
+                animation.state,
+                AnimationState::Finished | AnimationState::Idle { reported: true }
+            );
             animation.state = AnimationState::Canceled;
-            !had_finished
+            !nothing_to_report
         });
         self.dirty |= changed;
+    }
+
+    /// mrt: cancels the CSS animation called `name` for script (`Animation.cancel()`). It stays in
+    /// the set, idle, until the style no longer names it.
+    pub fn cancel_animation_from_script(&mut self, name: &str) {
+        for animation in self.animations.iter_mut() {
+            if *animation.name != *name
+                || matches!(
+                    animation.state,
+                    AnimationState::Canceled | AnimationState::Idle { .. }
+                )
+            {
+                continue;
+            }
+            animation.state = AnimationState::Idle {
+                reported: animation.state == AnimationState::Finished,
+            };
+            animation.drop_values();
+            self.dirty = true;
+        }
     }
 
     fn cancel_active_transitions(&mut self) {
@@ -1354,16 +1384,11 @@ impl ElementAnimationSet {
 
     /// Update our animations given a new style, canceling or starting new animations
     /// when appropriate.
-    ///
-    /// mrt: `only_rules_changed` says that the style names the same animations as before, so only
-    /// their `@keyframes` rules can have changed. An animation that is not in the set then was
-    /// canceled by script (Gecko keeps it, idle), and must not start again.
     pub fn update_animations_for_new_style<E>(
         &mut self,
         element: E,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
-        only_rules_changed: bool,
         resolver: &mut StyleResolverForElement<E>,
     ) where
         E: TElement,
@@ -1374,7 +1399,7 @@ impl ElementAnimationSet {
                 || context.stylist.lookup_keyframes(&animation.name, element).is_none()
         });
 
-        maybe_start_animations(element, &context, &new_style, only_rules_changed, self, resolver);
+        maybe_start_animations(element, &context, &new_style, self, resolver);
 
         // mrt: in the order of animation-name, which is the composite order: a later one wins, and
         // getAnimations() gives them so (Gecko's BuildAnimations; tab-hibernation B622, 81920e92)
@@ -1745,10 +1770,6 @@ pub struct DocumentAnimationSet {
     /// The `ElementAnimationSet`s that this set contains.
     #[ignore_malloc_size_of = "Arc is hard"]
     pub sets: Arc<RwLock<FxHashMap<AnimationSetKey, ElementAnimationSet>>>,
-    /// mrt: for a traversal with `TraversalFlags::ForCSSRuleChanges`, the names that had no
-    /// `@keyframes` rule before the change (tab-hibernation B621, 74779114).
-    #[ignore_malloc_size_of = "Atoms"]
-    pub new_keyframes: std::collections::HashSet<Atom>,
 }
 
 impl DocumentAnimationSet {
@@ -1898,7 +1919,6 @@ pub fn maybe_start_animations<E>(
     element: E,
     context: &SharedStyleContext,
     new_style: &Arc<ComputedValues>,
-    only_rules_changed: bool,
     animation_state: &mut ElementAnimationSet,
     resolver: &mut StyleResolverForElement<E>,
 ) where
@@ -1923,12 +1943,11 @@ pub fn maybe_start_animations<E>(
 
         debug!("maybe_start_animations: animation {} found", name);
 
-        if only_rules_changed
-            && !context.animations.new_keyframes.contains(name)
-            && !animation_state.animations.iter().any(|animation| {
-                animation.name == *name && animation.state != AnimationState::Canceled
-            })
-        {
+        // mrt: one that script canceled stays idle whatever changes, as in Gecko's
+        // UpdateOldAnimationPropertiesWithNew
+        if animation_state.animations.iter().any(|animation| {
+            animation.name == *name && matches!(animation.state, AnimationState::Idle { .. })
+        }) {
             continue;
         }
 
