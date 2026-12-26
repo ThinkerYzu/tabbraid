@@ -1128,6 +1128,7 @@
         saved.kind === "workerItem" ? g.__mrt.workerItemTask(cells[saved.worker], saved.item) :
         saved.kind === "windowMessage" ? g.__mrt.windowMessageTask(saved.message, saved.origins[0], saved.origins[1], value(saved.caller)) :
         saved.kind === "portMessage" ? realmOf(records[saved.port]).__mrt.portMessageTask(cells[saved.port], saved.message) :
+        saved.kind === "portDelivery" ? realmOf(records[saved.port]).__mrt.portDeliveryTask(cells[saved.port]) :
         // (task 64af4) a message of another runtime, routed again when it runs
         saved.kind === "frameMessage" ? g.__mrt.frameMessageTask(saved.message, saved.arrived) :
         saved.kind === "framePort" ? g.__mrt.framePortTask(saved.message) :
@@ -1170,7 +1171,7 @@
         saved.kind === "blobRead" ? g.__mrt.savedTask("blobRead", value(saved.blobRead[0]), saved.blobRead[1], value(saved.blobRead[2]), saved.blobRead[3]) :
         value(saved.callback),
       idle: saved.kind === "idle" && saved.idle, idleTimeout: saved.kind === "idle" && !saved.idle,
-    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
+    }]).map(([id, saved]) => [id, ["workerMessage", "workerItem", "windowMessage", "portMessage", "portDelivery", "frameMessage", "framePort", "idle", "intersections", "webTask", "webTaskDelay",
       "animationFinish", "animationEvent", "event", "settle", "call", "image", "toggle", "selectionchange", "readerStep", "blobRead",
       "storage", "navigate", "insertedModule", "frameLoad", "sourceBufferAppend", "sourceBufferRemove", "permission", "writtenLoad", "moduleRun"].includes(saved.kind) ? { ...saved, kind: "runtime" } : saved]));
   // (task 64af4) each window's frames whose documents run in other runtimes, under the driver's ids
@@ -1191,11 +1192,6 @@
   for (const id of graph.portsOut) globalThis.__mrt.setPortShippedOut(id);
   // (task 64af4) the ports whose other end is in another runtime
   for (const id of graph.remotePorts) globalThis.__mrt.setRemotePort(id);
-  // The ports' deliveries (task 5da5c): a started port with messages queued gets its next delivery task
-  // again, after the saved timers.
-  eachRecord((entry, id) => {
-    if (entry.port && entry.port[3] && !entry.port[4]) realmOf(entry).__mrt.resumePort(cells[id]);
-  });
   // The window's blob: URLs (task e39c6), in the process's table.
   for (const [url, bytes, type, origin, name, lastModified] of graph.blobURLs) natives.blobURL(url, bytes, type, origin, name, lastModified);
   // The tab's sessionStorage (task 0f662).

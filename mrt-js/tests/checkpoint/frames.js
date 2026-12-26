@@ -88,6 +88,17 @@ globalThis.framesFixture = (() => {
     const transfer = new DataTransfer();
     transfer.items.add(new File(["one"], "one.txt", { type: "text/plain", lastModified: 5 }));
     fixture.waiting.port2.postMessage(transfer.files);
+    // (task e991ef19) messages to two started ports, the second port's first, then a timer that is
+    // due before the save (frames_fixture moves the clock): the messages were posted before it was due
+    fixture.order = [];
+    fixture.ordered = ["a", "b"].map(name => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = e => fixture.order.push(name + ":" + e.data);
+      return channel;
+    });
+    setTimeout(() => fixture.order.push("timer"), 200);
+    fixture.ordered[1].port2.postMessage("first");
+    fixture.ordered[0].port2.postMessage("second");
   };
   return fixture;
 })();

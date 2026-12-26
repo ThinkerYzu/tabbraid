@@ -64,7 +64,7 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 39;
+pub const FORMAT_VERSION: u64 = 40;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
 pub const REGISTRY_VERSION: u64 = 47;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
@@ -5331,6 +5331,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     let next = timers.get("next").and_then(Value::as_u64).filter(|&n| n >= 1 && n <= 1 << 53).ok_or_else(invalid)?;
     let list = timers.get("list").and_then(Value::as_array).filter(|l| l.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut last = 0;
+    let mut deliveries = HashSet::new();
     for item in list {
         let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(invalid)?;
         let id = pair[0].as_u64().filter(|&id| id > last && id < next).ok_or_else(invalid)?;
@@ -5381,6 +5382,17 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 let port = reference(&saved["port"], &|t| t == types::OBJECT)?;
                 let message = saved["message"].as_str().filter(|m| m.len() <= MAX_STRING_BYTES).and_then(|m| serde_json::from_str::<Value>(m).ok());
                 if !no_callback || records[port].get("port").is_none() || !message.is_some_and(|m| m.is_object()) || saved["every"] != 0 {
+                    return Err(invalid());
+                }
+            }
+            // (task e991ef19) a started port's next delivery: the port, which has a message, once each
+            Some("portDelivery") => {
+                let port = reference(&saved["port"], &|t| t == types::OBJECT)?;
+                let state = records[port].get("port").ok_or_else(invalid)?;
+                let empty = state[2].as_str().and_then(|m| serde_json::from_str::<Vec<Value>>(m).ok()).is_none_or(|m| m.is_empty());
+                if !no_callback || state[3] != true || state[4] != false || empty || !deliveries.insert(port)
+                    || saved["every"] != 0 || saved["timeout"] != false
+                {
                     return Err(invalid());
                 }
             }

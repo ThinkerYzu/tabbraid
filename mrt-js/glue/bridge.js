@@ -8120,16 +8120,19 @@
   };
   // the ports of a received envelope, made in this realm
   const receivePorts = env => ((env && env.t) || []).map(rec => makePort({ id: rec.id, other: rec.other, messages: rec.held.slice() }));
+  // The task that delivers the next message of port `portSt`. (The name portSt is the persistent
+  // checkpoint's, which saves the task in its place in the queue: portDeliveryTask.)
+  const portDelivery = portSt => () => {
+    portSt.running = false;
+    if (portSt.shipped || portSt.messages.length === 0) return;
+    portSt.deliver(portSt.messages.shift());
+    dispatchPort(portSt);
+  };
   // MessagePort::Dispatch: one message a task, once enabled
   const dispatchPort = portSt => {
     if (!portSt.enabled || portSt.running || portSt.shipped || portSt.messages.length === 0) return;
     portSt.running = true;
-    portSt.queueTask(() => {
-      portSt.running = false;
-      if (portSt.shipped || portSt.messages.length === 0) return;
-      portSt.deliver(portSt.messages.shift());
-      dispatchPort(portSt);
-    });
+    portSt.queueTask(portDelivery(portSt));
   };
   // a message or a close ({c}) for a port of this thread; one for a port sent on meanwhile follows it
   const enqueuePort = (st, msg) => {
@@ -8359,7 +8362,7 @@
   // ports (null for anything that is no channel of this window's), and why the ports cannot be saved
   // (a message waiting for a port on its way, a port of another runtime or of a worker; null when
   // none); for the loader, a port made again with its state (one that was shipped is dead and not
-  // registered), its delivery resumed, and a channel's ports. Run no page code.
+  // registered), its delivery task, and a channel's ports. Run no page code.
   // (task 355af) the Worker hooks of a persistent checkpoint, which the workers piece sets when it is
   // made: a Worker's state, and a Worker made again (bridge.js's workers piece, attachWorker)
   // (an object: the piece is a function of its own, given the top level's names)
@@ -8435,11 +8438,13 @@
       st.enabled = enabled;
       return port;
     },
-    // (after the saved timers are queued again: a started port with messages queued had its delivery
-    // task queued, which is queued again now)
-    resumePort(v) {
+    // the delivery task of a started port with messages queued, which the loader puts back in the
+    // queue with the saved timers
+    portDeliveryTask(v) {
       const st = isPort(v) ? portStates.get(v) : undefined;
-      if (st) dispatchPort(st);
+      if (!st || !st.enabled || st.running || st.shipped || st.messages.length === 0) throw new TypeError("checkpoint port delivery");
+      st.running = true;
+      return portDelivery(st);
     },
     makeChannel(channel, port1, port2) {
       if (channel === null || typeof channel !== "object" || channelPorts.has(channel) || !isPort(port1) || !isPort(port2)) {

@@ -1066,6 +1066,14 @@ mod linux {
         // (the window message with the port, then the messages: their delivery waits for the save)
         run_queued(&mut page);
         assert!(page.eval("framesFixture.post();", "frames.js"));
+        // (task e991ef19) a message from another thread on its way to the first of the two ports, whose
+        // own message is not delivered yet; then the clock past the timer set with them
+        assert!(page.eval(
+            "{ const port = framesFixture.ordered[0].port1, [message] = JSON.parse(__mrt.portState(port)[2]);\
+             __mrt.queueAt(__mrt.portMessageTask(port, JSON.stringify(message)), __mrt.clockNow());\
+             __mrt.setClock(__mrt.clockNow() + 1000); }",
+            "driver"
+        ));
         page
     }
 
@@ -1667,6 +1675,10 @@ mod linux {
         // there, not waited for
         // (the first animation frame of the windows, saved before it, comes before that)
         run_queued(page);
+        // (task e991ef19) the two ports' messages in the order they were posted, before the timer that
+        // came due since; the message from another thread is taken before the timer, and delivered by
+        // a task queued then, after it
+        assert_eq!(page.eval_string("framesFixture.order.join()", "checkpoint-frames-verify"), "b:first,a:second,timer,a:second");
         let due = page.eval_number("__mrt.nextTimerTime()", "driver");
         let set = |i: u32| format!("framesFixture.timerSet[{i}] + 600000");
         let (from, to) = (page.eval_number(&set(0), "driver"), page.eval_number(&set(1), "driver"));
@@ -3564,6 +3576,8 @@ mod linux {
         let frames_cycles = || {
             let first = dir.0.join("frames.json");
             let next = dir.0.join("frames-next.json");
+            // (task e991ef19) the page without a save first: a restore must keep its order
+            assert_eq!(run_driven("check-bridge-frames", &first, None).trim(), "[0,0,0,0]");
             let line = run_driven("capture-bridge-frames", &first, None);
             let [saved, bytes, ..]: [usize; 4] = serde_json::from_str(line.trim()).unwrap();
             let restored = run_driven("restore", &first, Some(&next));
@@ -3585,14 +3599,22 @@ mod linux {
             // (task 355af) the three window messages waiting, one to the frame
             let messages: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "windowMessage").collect();
             assert_eq!((messages.len(), messages.iter().filter(|t| t[1]["realm"] == 1).count()), (3, 1), "window messages");
-            // four live ports, one in the frame's realm, and the page's port2 shipped to the frame (its
-            // channel keeps the dead object); two channels; the started port's message queued
+            // eight live ports, one in the frame's realm, and the page's port2 shipped to the frame (its
+            // channel keeps the dead object); four channels; the started ports' messages queued
             let ports: Vec<&Value> = records.iter().filter(|r| r.get("port").is_some()).collect();
-            assert_eq!(ports.len(), 5, "ports");
+            assert_eq!(ports.len(), 9, "ports");
             assert_eq!(ports.iter().filter(|r| r["port"][4] == true).count(), 1, "shipped port");
             assert_eq!(ports.iter().filter(|r| r["realm"] == 1).count(), 1, "the frame's port");
-            assert_eq!(records.iter().filter(|r| r.get("channel").is_some()).count(), 2, "channels");
+            assert_eq!(records.iter().filter(|r| r.get("channel").is_some()).count(), 4, "channels");
             assert!(ports.iter().any(|r| r["port"][3] == true && r["port"][2].as_str().unwrap().contains("hello")), "queued message");
+            // (task e991ef19) the three deliveries waiting, each a timer with its place in the queue: the
+            // two ports' in the order of the posts, which is not the order of their records
+            let mut deliveries: Vec<&Value> = timers.iter().filter(|t| t[1]["kind"] == "portDelivery").collect();
+            deliveries.sort_by_key(|t| t[1]["order"].as_u64());
+            let to: Vec<usize> = deliveries.iter().map(|t| t[1]["port"].as_u64().unwrap() as usize).collect();
+            let text = |id: usize| records[id]["port"][2].as_str().unwrap();
+            assert!(to.len() == 3 && text(to[0]).contains("hello") && text(to[1]).contains("first") && text(to[2]).contains("second"), "deliveries");
+            assert!(to[1] > to[2], "the ports' records are in the order of the posts too: {to:?}");
             println!("fresh-process frames checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // Changed frame windows and realms are refused.
             let changed = |pointer: &str, value: Value| {
@@ -3641,6 +3663,13 @@ mod linux {
             let message = timers.iter().position(|t| t[1]["kind"] == "windowMessage").unwrap();
             assert_eq!(changed(&format!("/graph/timers/list/{message}/1/caller"), json!(["i", ["%Object.prototype%"]])), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{message}/1/message"), json!("\"x\"")), "invalid graph");
+            // (task e991ef19) a delivery for an object that is no port, for a port not started, and two
+            // for one port
+            let delivery = timers.iter().position(|t| t[1]["kind"] == "portDelivery" && t[1]["port"] == to[0]).unwrap();
+            let stopped = *live.iter().find(|&&id| records[id]["port"][3] == false && text(id) != "[]").unwrap();
+            for port in [page_object, stopped, to[1]] {
+                assert_eq!(changed(&format!("/graph/timers/list/{delivery}/1/port"), json!(port)), "invalid graph");
+            }
             // (task 355af) a window's closed flag that is no boolean
             assert_eq!(changed("/windows/2/closed", json!(1)), "invalid image");
             // the frames swapped: each window's bootstrap hash is checked against the window made
@@ -5515,6 +5544,13 @@ mod linux {
                 drop(page);
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
+            }
+            Some("check-bridge-frames") => {
+                let mut page = frames_fixture();
+                verify_frames(&mut page, true);
+                drop(page);
+                mrt_js::shutdown();
+                println!("[0,0,0,0]");
             }
             Some("capture-bridge-frames") => {
                 let mut page = frames_fixture();

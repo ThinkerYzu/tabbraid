@@ -2924,15 +2924,26 @@
     // refresh driver's tick is the runtime's, made again when a frame is wanted. A request in flight
     // refuses the page as its busy rule; any other task of the runtime's is returned in `runtimeTasks`
     // and refuses the page after the runtime check (which names live connections first).
-    // A port's delivery task (bridge.js dispatchPort's), queued while a started port has messages: its
-    // closure's `st` is a port's state, whose port is saved with them.
-    function isPortDelivery(callback) {
+    // A port's delivery task (bridge.js portDelivery), queued while a started port has messages: its
+    // closure's `portSt` is the state of a port, which is saved with them. Fills `saved` and returns
+    // true for one; the kind stays null if there is nothing left to deliver (the port was sent on).
+    // The task that brings a message from another thread holds a `portSt` too, and the message as
+    // `portMessage`: that one is workerTask's.
+    function portDelivery(callback, saved) {
       if (!(callback instanceof Debugger.Object) || !callback.script || !isRuntimeScript(callback.script) || !callback.environment) return false;
       const scope = callback.environment.find("portSt");
-      const st = scope && scope.getVariable("portSt");
+      if (!scope || callback.environment.find("portMessage")) return false;
+      const st = scope.getVariable("portSt");
       const port = st instanceof Debugger.Object ? own(st, "port") : undefined;
-      return port instanceof Debugger.Object && own(st, "running") === true && !!portHooks.state && portHooks.state(port.unsafeDereference()) !== null &&
-        ids.has(port);
+      if (!(port instanceof Debugger.Object) || own(st, "running") !== true || !portHooks.state || !ids.has(port)) return false;
+      const state = portHooks.state(port.unsafeDereference());
+      if (state === null) return false;
+      const [, , messages, , , shipped] = Array.from(state);
+      if (!shipped && messages !== "[]") {
+        saved.kind = "portDelivery";
+        saved.port = ids.get(port);
+      }
+      return true;
     }
     // (task 355af) A task carrying a message between the page and a worker: in a worker, the task of a
     // message from its parent (bridge.js workerMessageTask: `workerMessage`, the envelope's JSON); on the
@@ -3561,9 +3572,9 @@
         } else if (!field("page") && native && native.kind === "abortTimeout" && field("timeout") === true && !field("idleTimeout")) {
           saved.kind = "native";
           saved.signal = signalRef(native.signal, "AbortSignal.timeout signal");
-        } else if (isPortDelivery(callback)) {
-          // a started port's next delivery (task 5da5c): its port record queues it again
-          continue;
+        } else if (portDelivery(callback, saved)) {
+          // a started port's next delivery (task 5da5c), in its place in the queue (task e991ef19)
+          if (saved.kind === null) continue;
         } else if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) &&
                    callback.name === "intersectionDelivery" && !spec.worker) {
           // a document's IntersectionObserver entries queued for delivery (task 80601): its task
