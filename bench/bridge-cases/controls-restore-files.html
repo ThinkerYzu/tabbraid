@@ -43,8 +43,7 @@ addEventListener("load", () => setTimeout(async () => {
     $("totext").files = $("one").files; $("totext").type = "text";
     $("tofile").type = "file"; $("tofile").files = $("one").files;
     const inner = $("frame").contentDocument.getElementById("inner"); inner.files = $("one").files;
-    // (after an idle moment: runtime.open waits for one)
-    setTimeout(() => location.reload(), 300);
+    location.reload();
   } else if (load === 1) {
     $("frame").contentDocument.getElementById("inner").files = list(new File(["in a frame"], "inner", { lastModified: 4 }));
     $("none").files = list(new File(["later"], "later", { lastModified: 9 }));

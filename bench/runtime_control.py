@@ -579,6 +579,8 @@ class Broker:
             doc.ready = True
             if fid is None:
                 self.slot.update(pid=pid, url=viewer.page_url)
+                if self.slot["state"] == "starting":    # (the first document left before its first wait)
+                    self.slot["state"] = "ready"
                 doc.injected = self._injection_outlives(old, made_by_page)
                 self.loading_injected = False
             # a page.navigate waiting for this document: done, with the new identity

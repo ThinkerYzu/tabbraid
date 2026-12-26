@@ -361,6 +361,18 @@ class BrokerChecks(unittest.TestCase):
             self.execute("old", document_id=self.doc)
         self.execute("new", document_id=new)
 
+    def test_replaced_before_the_first_wait(self):
+        """The runtime is ready with the document that replaced the first one before that ever waited, but
+        not with a frame's (task 106b0210)."""
+        self.broker.runtime_ended()
+        self.runtime_id = self.broker.runtime_opening("http://example.test/")
+        self.broker.runtime_started(self.viewer, None)
+        self.broker.frame_added(7)
+        self.broker.document_replaced(7)
+        self.assertEqual(self.broker.info(self.runtime_id)["state"], "starting")
+        self.viewer.navigation_committed("http://example.test/next", 4242)
+        self.assertEqual(self.broker.info(self.runtime_id)["state"], "ready")
+
     def test_frames(self):
         self.viewer.add_frame(7)
         frame = self.broker.frame_id(7)
@@ -1094,6 +1106,23 @@ class Service(unittest.TestCase):
         self.assertEqual(failed["error"]["code"], "runtime_exited")
         self.assertEqual(self.ok("runtime.list")["previous"]["state"], "failed")
         self.assertEqual(self.ok("runtime.open", {"url": self.base + "second.html"})["state"], "ready")
+
+    def test_open_a_page_that_goes_on_while_it_loads(self):
+        """runtime.open returns with the document that a page reloads or leaves for before its first idle
+        moment (task 106b0210)."""
+        (self.root / "site" / "again.html").write_text("""<!doctype html><title>first</title><script>
+if (sessionStorage.again) document.title = 'again';
+else { sessionStorage.again = 1; location.reload(); }
+</script>""")
+        (self.root / "site" / "leaves.html").write_text("<!doctype html><script>location.href = 'second.html';</script>")
+        self.start()
+        for page, end, title in (("again.html", "again.html", "again"), ("leaves.html", "second.html", "second")):
+            with self.subTest(page):
+                info = self.ok("runtime.open", {"url": self.base + page})
+                self.assertEqual((info["state"], info["url"]), ("ready", self.base + end))
+                self.assertEqual(self.run_js(info, "return JSON.stringify(document.title)", page)["result"]["result"]["value"], title)
+                self.assertEqual(self.ok("runtime.list")["runtimes"][0]["state"], "ready")
+                self.ok("runtime.close", {"runtime_id": info["runtime_id"]})
 
     @staticmethod
     def free_port():
