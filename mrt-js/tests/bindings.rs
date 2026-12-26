@@ -1876,11 +1876,17 @@ setTimeout(() => { for (const k of Object.keys(out).sort()) console.log(k, out[k
     ),
 ];
 
+/// Load a page with `body` and return its console lines and its count of errors. Does what
+/// `Page::finish_loading` does, but on a clock the test sets (`stop_clock`), so that timers a few ms
+/// apart keep their order on a busy machine; `real_clock_checks` runs `finish_loading` itself.
 fn run_case(body: &str) -> (Vec<String>, usize) {
     let html = format!("<!doctype html><html><head><title>t</title></head><body>{body}</body></html>");
     let mut page = Page::new(Dom::parse(&html));
+    stop_clock(&mut page);
     page.run_scripts("case");
-    page.finish_loading(10_000);
+    page.eval("__mrt.fireLoadEvents()", "driver");
+    run_timers_on_set_clock(&mut page, 10_000);
+    page.trim();
     (page.console().to_vec(), page.errors())
 }
 
@@ -1933,15 +1939,33 @@ fn global_checks() -> usize {
     failures
 }
 
-/// Whether a log line matches the one wanted on the real clock (task 8586b): word by word, a number
-/// (with or without a leading `@`) within `tol` of the one wanted, any other word the same.
-fn close_line(got: &str, want: &str, tol: f64) -> bool {
-    let (g, w): (Vec<&str>, Vec<&str>) = (got.split_whitespace().collect(), want.split_whitespace().collect());
-    g.len() == w.len()
-        && g.iter().zip(&w).all(|(g, w)| match (g.trim_start_matches('@').parse::<f64>(), w.trim_start_matches('@').parse::<f64>()) {
-            (Ok(a), Ok(b)) => g.starts_with('@') == w.starts_with('@') && (a - b).abs() <= tol,
-            _ => g == w,
-        })
+/// `Page::finish_loading` on the real clock: `Page::run_timers_stepwise` sleeps until each timer is
+/// due, runs them in the order of their times, and leaves the one past the limit. A busy machine only
+/// makes timers late, so no timer may be early, but any may be late. Returns the failures.
+fn real_clock_checks() -> usize {
+    let html = r#"<!doctype html><html><body><script>
+    var log = [], early = [];
+    const at = ms => { const from = performance.now(); setTimeout(() => { log.push(ms); if (performance.now() - from < ms - 1) early.push(ms); }, ms); };
+    at(60000);
+    at(300);
+    at(100);
+    window.addEventListener("load", () => log.push("load"));
+    </script></body></html>"#;
+    let started = std::time::Instant::now();
+    let mut page = Page::new(Dom::parse(html));
+    page.run_scripts("real clock");
+    page.finish_loading(30_000);
+    let took = started.elapsed().as_millis();
+    page.eval("console.log(log.join(' '), '; early:', early.join(' '))", "check");
+    let want = "load 100 300 ; early: ";
+    // (at least 300 ms, less the clock's rounding; the upper limit shows only that nothing waited for
+    // the timer at 60 s)
+    let ok = page.errors() == 0 && page.console() == [want] && (290..50_000).contains(&took);
+    println!("{} timers on the real clock", if ok { "ok  " } else { "FAIL" });
+    if !ok {
+        println!("  want: {want:?} after 300 ms or more\n  got:  {:?} after {took} ms (errors: {})", page.console(), page.errors());
+    }
+    usize::from(!ok)
 }
 
 /// A page hibernated at 100 ms is a background tab (SPEC decision 22, GAPS B79): its document gets
@@ -1965,17 +1989,16 @@ fn hibernation_checks() -> usize {
     setTimeout(() => log.push(`${document.visibilityState} ${document.hidden} @${performance.now()}`), 100);
     </script></body></html>"#;
     let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
     page.run_scripts("hibernation");
-    // (on the real clock the timers count from when the script ran, a few ms in: up to 102 ms after
-    // it the timeout at 100 ms runs, and the animation frame asked for at 90 ms, at 106, does not)
-    let ran_at = page.eval_number("__mrt.clockNow()", "check");
-    page.run_timers_stepwise((ran_at + 102.0) as u32, 50_000);
+    // (the timeout at 100 ms runs, and the animation frame asked for at 90 ms, at 106, does not)
+    run_timers_on_set_clock(&mut page, 100);
     page.hibernate();
-    page.run_timers_stepwise(5_000, 50_000);
+    run_timers_on_set_clock(&mut page, 5_000);
     page.eval("console.log(log.join(' ; '))", "check");
     let want = "A @50 ; visible false @100 ; vis hidden true true false @100 ; vis at window ; iv @1100 ; t0 @1100 ; \
                 iv @2100 ; B @2100 ; iv @3100 ; C @3100 ; iv @4100";
-    let ok = page.errors() == 0 && page.console().len() == 1 && close_line(&page.console()[0], want, 40.0);
+    let ok = page.errors() == 0 && page.console() == [want];
     println!("{} hibernation: a background tab", if ok { "ok  " } else { "FAIL" });
     if !ok {
         println!("  want: {want:?}\n  got:  {:?} (errors: {})", page.console(), page.errors());
@@ -2020,19 +2043,19 @@ fn wake_checks() -> usize {
     setTimeout(at("late"), 2300);
     </script></body></html>"#;
     let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
     page.run_scripts("wake");
-    page.run_timers_stepwise(100, 50_000);
+    run_timers_on_set_clock(&mut page, 100);
     page.hibernate();
-    page.run_timers_stepwise(2_500, 50_000);
+    run_timers_on_set_clock(&mut page, 2_500);
     page.eval("console.log('woken @' + performance.now())", "check");
     page.wake();
-    page.run_timers_stepwise(3_600, 50_000);
+    run_timers_on_set_clock(&mut page, 3_600);
     page.eval("console.log(log.join(' ; '))", "check");
     // (the page has no timer before 100 ms, so its clock is at 0 when it hibernates: batches at 1,000
     // and 2,000; the timeout due at 2,300 waits for the gate at 3,000 and runs at its own time once woken)
-    let want = ["woken @2000".to_string(), "vis hidden true @0 ; iv @1000 ; iv @2000 ; vis visible false @2000 ; raf @2016 ; late @2300 ; iv @2700 ; iv @3400".to_string()];
-    let console = page.console();
-    let ok = page.errors() == 0 && console.len() == 2 && close_line(&console[0], &want[0], 40.0) && close_line(&console[1], &want[1], 40.0);
+    let want = ["woken @2000", "vis hidden true @0 ; iv @1000 ; iv @2000 ; vis visible false @2000 ; raf @2016 ; late @2300 ; iv @2700 ; iv @3400"];
+    let ok = page.errors() == 0 && page.console() == want;
     println!("{} hibernation: woken", if ok { "ok  " } else { "FAIL" });
     if !ok {
         println!("  want: {want:?}\n  got:  {:?} (errors: {})", page.console(), page.errors());
@@ -2091,8 +2114,9 @@ fn transition_completion_checks() -> usize {
     setTimeout(()=>{ boxes[1].style.opacity = '.5';  }, 30);
     </script>"#;
     let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
     page.run_scripts("transitions");
-    page.run_timers_stepwise(200, 50_000);
+    run_timers_on_set_clock(&mut page, 200);
     page.eval("console.log(early, JSON.stringify(events))", "check");
     let want = "true [[\"done\",\"opacity\",50,true,true],[\"replace\",\"opacity\",50,true,true]]";
     let ok = page.errors() == 0 && page.console() == [want];
@@ -2238,7 +2262,7 @@ fn main() {
     let failures = std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(|| {
-            let mut failures = global_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + throttled_animation_checks();
+            let mut failures = global_checks() + real_clock_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + throttled_animation_checks();
             for (name, body, want) in CASES {
                 let (got, errors) = run_case(body);
                 let ok = errors == 0 && got.iter().map(String::as_str).eq(want.iter().copied());
