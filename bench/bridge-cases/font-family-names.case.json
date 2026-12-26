@@ -1,0 +1,3 @@
+{
+  "about": "which font family names have quotes when serialized (GAPS B619): strings and identifiers, escapes, spaces, digits, keywords and generic names, as computed and specified style, in the font shorthand, cssText, style rules, @font-face, FontFace and the face of a <font>"
+}

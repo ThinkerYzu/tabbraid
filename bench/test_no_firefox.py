@@ -729,6 +729,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_font_family_names(self):
+        """Task 26a7de81 (B619): which font family names have quotes when serialized, as in Firefox 162
+        (font-family-names.firefox.json, the log of compare_bridge.py font-family-names)."""
+        name = "font-family-names.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("font-family-names")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "font-family-names.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/font-family-names.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_font_attributes_quirks(self):
         """Task 3d6b0e14 (B609): the size and color of a <font> in quirks mode, as in Firefox 162
         (font-attributes-quirks.firefox.json, the log of compare_bridge.py font-attributes-quirks)."""

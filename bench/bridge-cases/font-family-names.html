@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The quotes of a font family name (GAPS B619)</title>
+<style id="sheet"></style>
+<p id="p">a</p>
+<div id="none" style="display: none"><p id="q">a</p></div>
+<script>
+const L = window.__log = [], $ = id => document.getElementById(id), p = $("p"), q = $("q");
+
+// The generic name math is left out: the runtime does not know it (its own gap).
+// Each value as specified and computed style; "refused" when the declaration is dropped.
+const NAMES = [
+  // strings and identifiers
+  "'Aaa Bbb'", '"Aaa Bbb"', "Aaa Bbb", "  Aaa   Bbb  ", "'Ccc'", "Ccc", "'Times New Roman', \"Ccc\", serif", "'a-b_c'", "a-b_c", "'-a'", "'--a'", "'-'", "-a", "'_'", "'été'", "été", "'老鼠 x'",
+  // spaces
+  "'a  b'", "' a'", "'a '", "''", "' '", "a\\ b", "a\\  b", "\\ a", "a\\ ", "'a\\9 b'", "'a\\a b'",
+  // digits and other characters
+  "'1x'", "\\31 x", "'a 1'", "a \\31", "'a1'", "'a -1'", "a -\\31", "'-1'", "'a.b'", "a\\.b", "'a,b'", "'a/b'", "'a\"b'", "\"a'b\"", "'a\\\\b'", "'a(b)'", "'@a'", "'a!'",
+  // keywords and generic names
+  "'inherit'", "'INHERIT'", "'initial'", "'unset'", "'revert'", "'revert-layer'", "'revert-rule'", "'default'", "'none'", "'auto'", "'serif'", "'Sans-Serif'", "'monospace'", "'cursive'", "'fantasy'", "'system-ui'", "'emoji'", "'ui-serif'", "'-moz-fixed'", "'-moz-emoji'", "'-webkit-body'", "'inherit a'", "'serif a'", "'a serif'",
+  "serif", "Serif", "system-ui", "emoji", "ui-serif", "-moz-fixed", "default", "inherit a", "a inherit", "initial a", "default a", "a default", "serif a", "a serif", "a, inherit", "a, default", "default, a", "a, revert-layer", "a, revert-rule", "revert-layer a", "inherit inherit", "inherit 'a'", "'a' b", "a 1",
+];
+for (const v of NAMES) {
+  p.style.cssText = q.style.cssText = ""; p.style.fontFamily = q.style.fontFamily = v;
+  const spec = p.style.fontFamily, comp = getComputedStyle(p).fontFamily, none = getComputedStyle(q).fontFamily;
+  L.push(`${JSON.stringify(v)}: ${spec === "" ? "refused" : `${JSON.stringify(spec)}${comp === spec ? "" : " computed " + JSON.stringify(comp)}`}${none === comp ? "" : " none " + JSON.stringify(none)}`);
+}
+
+// The other ways to write and read one
+const SOME = ["'Aaa Bbb'", "'Ccc', serif", "'1x'", "\\31 x", "'a  b'", "'serif'", "'inherit'"];
+for (const v of SOME) {
+  p.style.cssText = `font: italic 12px/2 ${v}`;
+  L.push(`font ${v}: ${p.style.font} | ${p.style.cssText} | ${p.getAttribute("style")} | ${getComputedStyle(p).font}`);
+  p.setAttribute("style", `font-family: ${v}`);
+  L.push(`attribute ${v}: ${p.style.fontFamily} | ${p.style.cssText} | ${p.getAttribute("style")} | ${p.style.getPropertyValue("font-family")} | ${getComputedStyle(p).getPropertyValue("font-family")}`);
+  p.removeAttribute("style");
+  $("sheet").textContent = `#p { font-family: ${v} } @font-face { font-family: ${v}; src: local(${v}) }`;
+  L.push(`rules ${v}: ${[...$("sheet").sheet.cssRules].map(r => r.cssText.replace(/\n\s*/g, " ")).join(" | ")} | ${getComputedStyle(p).fontFamily}`);
+  $("sheet").textContent = "";
+  L.push(`supports ${v}: ${CSS.supports("font-family", v)}`);
+  const f = document.createElement("font"); f.face = v; p.append(f); L.push(`face ${v}: ${getComputedStyle(f).fontFamily}`); f.remove();
+}
+for (const v of ["Aaa Bbb", "'Aaa Bbb'", "Ccc", "1x", "a/b", "a  b", "serif", "'serif'", "inherit", "a, b", ""]) {
+  const f = new FontFace(v, "local(x)"); f.loaded.catch(() => {});
+  L.push(`FontFace ${JSON.stringify(v)}: ${JSON.stringify(f.family)} ${f.status}`);
+}
+$("sheet").textContent = "@font-face { font-family: x; src: local(Aaa Bbb), local('Ccc'), local(\\31 x) }";
+L.push(`local: ${$("sheet").sheet.cssRules[0].cssText.replace(/\n\s*/g, " ")}`);
+
+// One name written in two ways is one value
+p.style.fontFamily = "'Aaa Bbb'"; q.style.fontFamily = "Aaa Bbb";
+L.push(`same: ${getComputedStyle(p).fontFamily === getComputedStyle(q).fontFamily}`);
+L.push("end");
+</script>
