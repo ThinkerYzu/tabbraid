@@ -1413,6 +1413,32 @@ class Evaluate(Service):
             log = self.value(info, "() => window.__log || null", f"log{time.monotonic()}").get("value")
         self.assertEqual("\n".join(log or []), firefox_log("keepalive-count"))
 
+    def test_sandboxed_frames(self):
+        """A frame whose sandbox attribute lacks allow-same-origin has an opaque origin, and so have the
+        frames in it (task 4771f7a6): bridge-cases/frame-sandbox*.html give Firefox's logs, for a src of the
+        page's origin, of its site and of another site, for srcdoc, and for the attribute and the document changed."""
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        for path in (HERE / "bridge-cases").glob("frame-sandbox*"):
+            (self.root / "site" / path.name.removesuffix(".in")).write_text(path.read_text().replace("@OTHER_PORT@", str(other.server_port)))
+        self.maxDiff = None
+        self.start()
+        # (what differs without a sandbox too: the document.domain of an about:srcdoc document; and the
+        # scripts of a frame without allow-scripts, which still run)
+        known = re.compile(r"srcdoc \[(null|allow-scripts allow-same-origin)\] domain |scripts \[")
+        for name in ("frame-sandbox", "frame-sandbox-srcdoc", "frame-sandbox-same-site", "frame-sandbox-site", "frame-sandbox-changes"):
+            with self.subTest(name):
+                info = self.ok("runtime.open", {"url": f"http://localhost:{self.server.server_port}/{name}.html"})
+                end, log = time.monotonic() + 60, None
+                while (log is None or log[-1:] != ["done"]) and time.monotonic() < end:
+                    time.sleep(0.2)
+                    log = self.value(info, "() => window.__log || null", f"log{time.monotonic()}").get("value")
+                self.ok("runtime.close", {"runtime_id": info["runtime_id"]})
+                self.assertEqual("\n".join(line for line in log or [] if not known.match(line)),
+                                 "\n".join(line for line in firefox_log(name).split("\n") if not known.match(line)))
+
     def test_filling_a_select(self):
         """2400 options added to a select on the page, each way well inside one turn (1 s): the time
         grew with the cube of their number (task 3f2d6). Then empty it and set its value."""

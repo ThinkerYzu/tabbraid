@@ -265,6 +265,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js waitingFailures", "rebuild"),
     ("prelude.js frameStates", "nodes"),
     ("prelude.js frameTurns", "nodes"),
+    // (task 4771f7a6) whether the frame's document, or the one it loads, is sandboxed to an opaque origin
+    ("bridge.js frameSandboxes", "nodes"),
     // (a link's or script's task that waits is refused as a runtime task, so a save finds none counted)
     ("prelude.js frameLinks", "nodes"),
     ("prelude.js frameScripts", "nodes"),
@@ -933,6 +935,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     // whether an ancestor is of another site (setBridgeContext)
     ("bridge.js bridgeContext", "save"),
     ("bridge.js foreignAncestor", "save"),
+    // (task 4771f7a6) whether the document is sandboxed without allow-same-origin
+    ("bridge.js sandboxedOrigin", "save"),
     // (task 7b897) whether the document came with Cache-Control: no-store
     ("bridge.js documentNoStore", "save"),
     // (task 06cc7) an about:srcdoc document's text when its element's attribute has another

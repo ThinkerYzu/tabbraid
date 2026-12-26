@@ -3892,6 +3892,8 @@ static MrtJs::FrameWindow* OpenWindowOfFrame(uint32_t aFrame);
 static bool CreateFrameWindow(JSContext* cx, uint32_t aFrame);
 static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* name, const JS::HandleValueArray& args);
 
+static void TellFrameInserted(JSContext* cx, uint32_t aFrame, JS::HandleObject aParent, JS::HandleValue aElement);
+
 // The window of one frame element, made as FramesInserted makes it, unless it has one or is not
 // in a window's document.
 static void FrameInserted(JSContext* cx, uint32_t aFrame) {
@@ -3899,7 +3901,7 @@ static void FrameInserted(JSContext* cx, uint32_t aFrame) {
   if (!CreateFrameWindow(cx, aFrame)) return;
   JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aFrame)));
   JS::RootedValue el(cx);
-  if (parent && Wrap(cx, aFrame, &el)) CallWindowHook(cx, parent, "frameInserted", JS::HandleValueArray(el));
+  if (parent && Wrap(cx, aFrame, &el)) TellFrameInserted(cx, aFrame, parent, el);
 }
 
 // The deferred frames that the post-connection steps did not reach (in a
@@ -8095,8 +8097,18 @@ static const JSFunctionSpec kConsoleFns[] = {
 // No import maps, no module preloading; JavaScript and JSON modules only. A script element's integrity
 // is checked where its module is fetched (__mrt.fetchModule).
 
-static std::string ModuleMapKey(const std::string& aURI, JS::ModuleType aType) {
-  return std::to_string(uint32_t(aType)) + " " + aURI;
+// The current window's key of a module in the map. The map is the runtime's, for all its windows: those of
+// one origin share a compartment and its modules, while a window of another origin, or of an opaque one,
+// needs records of its own, because the engine links no module to one of another compartment. A record
+// keeps its compartment alive, so that the address names no other one later.
+static std::string ModuleMapKey(JSContext* cx, const std::string& aURI, JS::ModuleType aType) {
+  std::string key = std::to_string(uint32_t(aType)) + " " + aURI;
+  JSObject* global = JS::CurrentGlobalOrNull(cx);
+  JSObject* page = tJs->global ? tJs->global->get() : nullptr;
+  if (global && page && JS::GetCompartment(global) != JS::GetCompartment(page)) {
+    key += "\n" + std::to_string(uintptr_t(JS::GetCompartment(global)));
+  }
+  return key;
 }
 
 // ModuleLoadRequest, the part a request needs while it is handled: what kind of load it is, its
@@ -8223,7 +8235,7 @@ class MOZ_RAII FailedModulesScope {
           !ArgUTF8(cx, type, kind)) {
         return false;
       }
-      tJs->modules.mFailedModules.insert(ModuleMapKey(uri, kind == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript));
+      tJs->modules.mFailedModules.insert(ModuleMapKey(cx, uri, kind == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript));
     }
     return true;
   }
@@ -8322,7 +8334,7 @@ static void PrefetchImportGroup(JSContext* cx, const std::vector<std::unique_ptr
   uint32_t n = 0;
   for (auto& p : aGroup) {
     if (!list) break;
-    std::string key = ModuleMapKey(p->mURI, p->mModuleType);
+    std::string key = ModuleMapKey(cx, p->mURI, p->mModuleType);
     if (loader.mFetchedModules.count(key) || loader.mFailedModules.count(key)) continue;
     JS::RootedValue url(cx), type(cx);
     if (!NewString(cx, p->mURI.data(), p->mURI.size(), &url)) break;
@@ -8421,7 +8433,7 @@ static bool OnLoadRequestedModulesRejected(JSContext* cx, JS::HandleValue aHostD
 // and compiled and put in the map. Afterwards mModuleScript is null when the fetch failed.
 static void StartModuleLoad(JSContext* cx, ModuleLoadRequest* aRequest) {
   ModuleLoader& loader = tJs->modules;
-  std::string key = ModuleMapKey(aRequest->mURI, aRequest->mModuleType);
+  std::string key = ModuleMapKey(cx, aRequest->mURI, aRequest->mModuleType);
   // (failed first: a script that started later may have loaded it since)
   bool failed = loader.mFailedModules.count(key);
   auto it = loader.mFetchedModules.find(key);
@@ -8867,7 +8879,7 @@ NATIVE(Global_mrtModuleImports) {
     JS::RootedString text(cx, args[2].toString());
     ms = CreateModuleScript(cx, inlineScript, text, url, url, moduleType, withCredentials);
   } else {
-    if (!JS::ToBoolean(args.get(3)) && !loader.mFetchedModules.count(ModuleMapKey(url, moduleType))) {
+    if (!JS::ToBoolean(args.get(3)) && !loader.mFetchedModules.count(ModuleMapKey(cx, url, moduleType))) {
       args.rval().setNull();
       return true;
     }
@@ -12279,13 +12291,32 @@ static JSObject* CreateWindowGlobal(JSContext* cx, uint32_t aFrame, uint32_t aDo
   return global;
 }
 
-// A frame's window: its initial about:blank, of its parent's origin.
+// Whether frame element `aFrame` is an iframe with a sandbox attribute without allow-same-origin: its
+// documents get opaque origins (bridge.js's sandboxesOrigin, which also looks at the windows above).
+static bool SandboxesOrigin(uint32_t aFrame) {
+  const char* s;
+  size_t len;
+  if (!IsIFrameElement(aFrame) || !mrt_dom_get_attr_ns(tJs->host, aFrame, "", 0, "sandbox", 7, &s, &len)) return false;
+  static constexpr std::string_view kSpaces = "\t\n\f\r ", kToken = "allow-same-origin";
+  std::string_view tokens(s, len);
+  while (true) {
+    size_t start = tokens.find_first_not_of(kSpaces);
+    if (start == std::string_view::npos) return true;
+    tokens.remove_prefix(start);
+    std::string_view token = tokens.substr(0, tokens.find_first_of(kSpaces));
+    if (token.size() == kToken.size() && strncasecmp(token.data(), kToken.data(), kToken.size()) == 0) return false;
+    tokens.remove_prefix(token.size());
+  }
+}
+
+// A frame's window: its initial about:blank, of its parent's origin, or of an opaque one if the frame
+// is sandboxed so (a sandboxed parent's origin is opaque already).
 static bool CreateFrameWindow(JSContext* cx, uint32_t aFrame) {
   MrtJs* js = tJs;
   JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(js->host, aFrame)));
   if (!parent) return true;
   auto* principal = static_cast<MrtPrincipals*>(JS::GetRealmPrincipals(JS::GetObjectRealmOrNull(parent)));
-  std::string origin = principal ? principal->origin : std::string("null");
+  std::string origin = principal && !SandboxesOrigin(aFrame) ? principal->origin : std::string("null");
   bool isolated = false;
   {
     JSAutoRealm ar(cx, parent);
@@ -12360,6 +12391,17 @@ static void MediaSrcChanged(uint32_t aElement) {
   CallWindowHook(cx, global, "mediaSrcChanged", JS::HandleValueArray(el));
 }
 
+// Tells the window `aParent` that its frame element `aFrame` (`aElement`) was inserted and has its first
+// window. That window reads its name off the element (bridge.js, contextNames), which one of an opaque
+// origin cannot reach, so the parent gives it the name.
+static void TellFrameInserted(JSContext* cx, uint32_t aFrame, JS::HandleObject aParent, JS::HandleValue aElement) {
+  JS::HandleValueArray args(aElement);
+  MrtJs::FrameWindow* w = OpenWindowOfFrame(aFrame);
+  MrtPrincipals* principal = w ? PrincipalOf(*w->global) : nullptr;
+  if (principal && principal->origin == "null") CallWindowHook(cx, aParent, "frameNameChanged", args);
+  CallWindowHook(cx, aParent, "frameInserted", args);
+}
+
 // After `aRoot` was inserted: every frame element in its subtree (shadow trees included) that is in a
 // document with a window gets one, then its parent window's __mrt.frameInserted (the load event of
 // the initial about:blank, or the frame's src or srcdoc load). Each <img> and image input in it goes to the
@@ -12396,7 +12438,7 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot) {
     JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, frame)));
     JS::RootedValue el(cx);
     if (!parent || !Wrap(cx, frame, &el)) continue;
-    CallWindowHook(cx, parent, "frameInserted", JS::HandleValueArray(el));
+    TellFrameInserted(cx, frame, parent, el);
   }
 }
 
@@ -12779,6 +12821,13 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       args.rval().setUndefined();
       return true;
     }
+  }
+  if (op == 20) {
+    // the current window's frame element whatever its embedder's origin, or null: op 3 for the
+    // runtime's own code (bridge.js's ownFrame), never for a page
+    args.rval().setNull();
+    if (!self || self->Gone() || !self->frame || self->ending || !WindowGlobalForDoc(mrt_dom_node_document(js->host, self->frame))) return true;
+    return Wrap(cx, self->frame, args.rval());
   }
   if (op == 19) {
     // the current window's origin-domain as a key: windows with one key are of the same origin-domain

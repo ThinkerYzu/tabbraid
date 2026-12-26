@@ -71,10 +71,12 @@
     const inWorker = client(worker, m => worker.postMessage(m));
     const inFrame = await frame(f => { f.srcdoc = `<script src="keepalive-count-worker.js"><\/script>`; });
     const inOther = await frame(f => { f.src = "http://localhost:@OTHER_PORT@/keepalive-count-frame.html"; });
+    const inSandbox = await frame(f => { f.setAttribute("sandbox", "allow-scripts"); f.src = "keepalive-count-frame.html"; });
     const one = async (who, n = 1) => (await who(url(), n)).ends;
     await round("full, a worker", fill(LIMIT), () => one(inWorker));
     await round("full, a frame", fill(LIMIT), () => one(inFrame));
     await round("full, a frame of another origin", fill(LIMIT), () => one(inOther));
+    await round("full, a sandboxed frame", fill(LIMIT), () => one(inSandbox));
     { const slow = fill(SLOW, 2000); await wait(100);
       const { ends: a } = await inWorker(url(), 100), { ends: b } = await inFrame(url(), 100);
       await wait(100);

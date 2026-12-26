@@ -1,0 +1,130 @@
+same site [null] at insertion contentDocument a document
+same site [null] at insertion contentWindow.document object
+same site [null] load
+same site [null] contentDocument null
+same site [null] contentWindow.document throws SecurityError
+same site [null] message from http://localhost:PORT source true
+same site [null] origin http://localhost:PORT
+same site [null] location.origin http://localhost:PORT
+same site [null] location.protocol http:
+same site [null] URL http://localhost:PORT/frame-sandbox-child.html
+same site [null] baseURI http://localhost:PORT/frame-sandbox-child.html
+same site [null] referrer http://localhost:PORT/
+same site [null] domain "localhost"
+same site [null] isSecureContext true
+same site [null] parent.document throws SecurityError
+same site [null] parent.origin throws SecurityError
+same site [null] parent.length number
+same site [null] frameElement null
+same site [null] cookie "page=1"
+same site [null] set cookie true
+same site [null] sessionStorage 1
+same site [null] localStorage 1
+same site [null] caches object
+same site [null] indexedDB opens
+same site [null] fetch same server basic
+same site [null] fetch no-cors basic
+same site [null] worker http://localhost:PORT
+same site [null] blob worker http://localhost:PORT
+same site [null] blob URL blob:http://localhost:PORT/
+same site [null] history.length number
+same site [null] pushState 1
+same site [null] nested srcdoc contentDocument a document
+same site [null] nested srcdoc load load
+same site [null] nested srcdoc says http://localhost:PORT from http://localhost:PORT
+same site [null] nested srcdoc contentDocument after a document
+same site [null] nested src contentDocument a document
+same site [null] nested src load load
+same site [null] nested src says http://localhost:PORT from http://localhost:PORT
+same site [null] nested src contentDocument after a document
+same site [null] nested allow-same-origin contentDocument a document
+same site [null] nested allow-same-origin load load
+same site [null] nested allow-same-origin says http://localhost:PORT from http://localhost:PORT
+same site [null] nested allow-same-origin contentDocument after a document
+same site [allow-scripts] at insertion contentDocument null
+same site [allow-scripts] at insertion contentWindow.document throws SecurityError
+same site [allow-scripts] load
+same site [allow-scripts] contentDocument null
+same site [allow-scripts] contentWindow.document throws SecurityError
+same site [allow-scripts] message from null source true
+same site [allow-scripts] origin null
+same site [allow-scripts] location.origin http://localhost:PORT
+same site [allow-scripts] location.protocol http:
+same site [allow-scripts] URL http://localhost:PORT/frame-sandbox-child.html
+same site [allow-scripts] baseURI http://localhost:PORT/frame-sandbox-child.html
+same site [allow-scripts] referrer http://localhost:PORT/
+same site [allow-scripts] domain ""
+same site [allow-scripts] isSecureContext true
+same site [allow-scripts] parent.document throws SecurityError
+same site [allow-scripts] parent.origin throws SecurityError
+same site [allow-scripts] parent.length number
+same site [allow-scripts] frameElement null
+same site [allow-scripts] cookie throws SecurityError
+same site [allow-scripts] set cookie throws SecurityError
+same site [allow-scripts] sessionStorage throws SecurityError
+same site [allow-scripts] localStorage throws SecurityError
+same site [allow-scripts] caches object
+same site [allow-scripts] indexedDB rejects SecurityError
+same site [allow-scripts] fetch same server rejects TypeError
+same site [allow-scripts] fetch no-cors opaque
+same site [allow-scripts] worker error
+same site [allow-scripts] blob worker null
+same site [allow-scripts] blob URL blob:null/
+same site [allow-scripts] history.length number
+same site [allow-scripts] pushState 1
+same site [allow-scripts] nested srcdoc contentDocument null
+same site [allow-scripts] nested srcdoc load load
+same site [allow-scripts] nested srcdoc says null from null
+same site [allow-scripts] nested srcdoc contentDocument after null
+same site [allow-scripts] nested src contentDocument null
+same site [allow-scripts] nested src load load
+same site [allow-scripts] nested src says null from null
+same site [allow-scripts] nested src contentDocument after null
+same site [allow-scripts] nested allow-same-origin contentDocument null
+same site [allow-scripts] nested allow-same-origin load load
+same site [allow-scripts] nested allow-same-origin says null from null
+same site [allow-scripts] nested allow-same-origin contentDocument after null
+same site [allow-scripts allow-same-origin] at insertion contentDocument a document
+same site [allow-scripts allow-same-origin] at insertion contentWindow.document object
+same site [allow-scripts allow-same-origin] load
+same site [allow-scripts allow-same-origin] contentDocument null
+same site [allow-scripts allow-same-origin] contentWindow.document throws SecurityError
+same site [allow-scripts allow-same-origin] message from http://localhost:PORT source true
+same site [allow-scripts allow-same-origin] origin http://localhost:PORT
+same site [allow-scripts allow-same-origin] location.origin http://localhost:PORT
+same site [allow-scripts allow-same-origin] location.protocol http:
+same site [allow-scripts allow-same-origin] URL http://localhost:PORT/frame-sandbox-child.html
+same site [allow-scripts allow-same-origin] baseURI http://localhost:PORT/frame-sandbox-child.html
+same site [allow-scripts allow-same-origin] referrer http://localhost:PORT/
+same site [allow-scripts allow-same-origin] domain "localhost"
+same site [allow-scripts allow-same-origin] isSecureContext true
+same site [allow-scripts allow-same-origin] parent.document throws SecurityError
+same site [allow-scripts allow-same-origin] parent.origin throws SecurityError
+same site [allow-scripts allow-same-origin] parent.length number
+same site [allow-scripts allow-same-origin] frameElement null
+same site [allow-scripts allow-same-origin] cookie "page=1; child=1"
+same site [allow-scripts allow-same-origin] set cookie true
+same site [allow-scripts allow-same-origin] sessionStorage 1
+same site [allow-scripts allow-same-origin] localStorage 1
+same site [allow-scripts allow-same-origin] caches object
+same site [allow-scripts allow-same-origin] indexedDB opens
+same site [allow-scripts allow-same-origin] fetch same server basic
+same site [allow-scripts allow-same-origin] fetch no-cors basic
+same site [allow-scripts allow-same-origin] worker http://localhost:PORT
+same site [allow-scripts allow-same-origin] blob worker http://localhost:PORT
+same site [allow-scripts allow-same-origin] blob URL blob:http://localhost:PORT/
+same site [allow-scripts allow-same-origin] history.length number
+same site [allow-scripts allow-same-origin] pushState 1
+same site [allow-scripts allow-same-origin] nested srcdoc contentDocument a document
+same site [allow-scripts allow-same-origin] nested srcdoc load load
+same site [allow-scripts allow-same-origin] nested srcdoc says http://localhost:PORT from http://localhost:PORT
+same site [allow-scripts allow-same-origin] nested srcdoc contentDocument after a document
+same site [allow-scripts allow-same-origin] nested src contentDocument a document
+same site [allow-scripts allow-same-origin] nested src load load
+same site [allow-scripts allow-same-origin] nested src says http://localhost:PORT from http://localhost:PORT
+same site [allow-scripts allow-same-origin] nested src contentDocument after a document
+same site [allow-scripts allow-same-origin] nested allow-same-origin contentDocument a document
+same site [allow-scripts allow-same-origin] nested allow-same-origin load load
+same site [allow-scripts allow-same-origin] nested allow-same-origin says http://localhost:PORT from http://localhost:PORT
+same site [allow-scripts allow-same-origin] nested allow-same-origin contentDocument after a document
+done

@@ -2586,6 +2586,7 @@ class Runtime:
         # site is (`ancestor` for the document it navigates to); and the runtime its own navigation
         # replaced it with (navigate_frame)
         self.under_other_site = False
+        self.sandboxed = False      # its frame element's sandbox lacks allow-same-origin: its origin is opaque
         self.successor = None
         # The tab's history and the frames of other sites (GAPS B616). Of a page's runtime: the documents
         # that each such frame of the page had, by the frame's number (Frames.frame_documents), and the
@@ -2906,6 +2907,10 @@ class Frames:
         if "err" in doc:
             return {"err": "frame document: " + doc["err"]}
         origin, secure, isolated = self.m.execute_script("return [window.origin, window.isSecureContext, window.crossOriginIsolated];", sandbox="bridge")
+        # (the <iframe> in the bridge tab is not sandboxed, or it could not fetch the document)
+        sandboxed = bool(req.get("sandboxed"))
+        if sandboxed:
+            origin = "null"
         self.frame_origin[fid] = origin
         url = document_url(doc["ok"]["url"], req["url"])
         site = self.site(url)
@@ -2924,7 +2929,7 @@ class Frames:
             host.queue.append({"kind": "open", "frame": fid, "url": url, "html": doc["ok"]["body"] or "", **document_fields(doc["ok"]), "origin": origin,
                                "facts": document_facts(doc["ok"], req.get("type") or 0),
                                "secure": bool(secure), "isolated": bool(isolated), "width": w, "height": h,
-                               "time": float(req.get("time") or parent.time), "name": str(req.get("name") or "")})
+                               "time": float(req.get("time") or parent.time), "name": str(req.get("name") or ""), "sandboxed": sandboxed})
             return {"ok": {"id": fid}}
         fetches = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w")
         rt = Runtime(None, fid, origin, fetches, parent)
@@ -2937,7 +2942,8 @@ class Frames:
         rt.secure, rt.isolated = bool(secure), bool(isolated)
         rt.ckpt_partition = f"{site or origin}^{self.page.site or site or origin}"
         # its browsing context's name, from its embedder (B390)
-        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
+        rt.sandboxed = sandboxed
+        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or "", "sandboxed": rt.sandboxed}
         rt.facts = document_facts(doc["ok"], req.get("type") or 0)
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
@@ -3139,10 +3145,10 @@ class Frames:
             gone()
             return
         url = document_url(doc["ok"]["url"], req["url"])
-        rt = self.frame_runtime(parent, fid, doc["ok"], url, site, ancestor)
+        rt = self.frame_runtime(parent, fid, doc["ok"], url, site, ancestor, bool(req.get("sandboxed")))
         rt.under_other_site = bool(req.get("ancestor")) or parent is not self.page
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
-        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
+        rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or "", "sandboxed": rt.sandboxed}
         rt.facts = document_facts(doc["ok"], req.get("type") or 0)
         # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
@@ -3161,16 +3167,20 @@ class Frames:
         elif started:
             self.serve_frame(rt)
 
-    def frame_runtime(self, parent, fid, ok, url, site, ancestor):
+    def frame_runtime(self, parent, fid, ok, url, site, ancestor, sandboxed=False):
         """A Runtime, not started, for frame `fid` of `parent` with the document of the fetch reply `ok`,
         whose URL is `url`: what follows from the document. `site`, `ancestor`: the site it was asked
-        of, and the foreign-ancestor bit for that site."""
+        of, and the foreign-ancestor bit for that site. `sandboxed`: its origin is opaque, though its
+        requests stay in its site's partition."""
         origin, secure, isolated = document_global(url, ok.get("headers"))
         # (the site first: its lookup can fail for want of descriptors before the log is open, B365)
         frame_site = self.site(url) or origin
+        if sandboxed:
+            origin = "null"
         rt = Runtime(None, fid, origin, open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w"), parent)
         rt.url = url
         rt.site = frame_site
+        rt.sandboxed = sandboxed
         # (task 64af4) what a checkpoint's manifest records of it
         rt.secure, rt.isolated = bool(secure), bool(isolated)
         rt.ckpt_partition = f"{frame_site}^{self.page.site or frame_site}"
@@ -3426,7 +3436,7 @@ class Frames:
             return {"err": "the frame is gone"}
         rt.unloading = True
         inherits = inherit or bool(blank) or data
-        origin = rt.origin if inherit else "null" if inherits else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
+        origin = rt.origin if inherit else "null" if inherits or rt.sandboxed else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
         if not self.unload_page(rt, origin == rt.origin != "null" and not ok.get("crossOriginRedirect")):
             return {"err": "the frame was stopped"}
         rt.unloading = False
@@ -3446,7 +3456,8 @@ class Frames:
             # (as many as Firefox keeps entries)
             for old in sorted(documents["docs"])[:-50]:
                 del documents["docs"][old]
-        new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), site, ancestor)
+        # (the frame element's sandbox attribute, as it was when the embedder last loaded a document in it)
+        new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), site, ancestor, rt.sandboxed)
         if inherits:
             for k, v in inherited.items():
                 setattr(new, k, v)
@@ -3463,7 +3474,7 @@ class Frames:
         new.under_other_site = rt.under_other_site
         kind = 2 if kept else navigation_type(req)
         new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
-                          "referrer": ok.get("referrer") or "",
+                          "referrer": ok.get("referrer") or "", "sandboxed": new.sandboxed,
                           "type": kind,
                           **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
         new.facts = document_facts(ok, kind, not inherits and req.get("loaded") and new.origin == rt.origin != "null", inherit)
@@ -3859,7 +3870,7 @@ class Frames:
                  "referrer": rt.referrer}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
-                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
+                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store, sandboxed=rt.sandboxed,
                          navigation=rt.navigation, csp=rt.csp, doc=rt.doc, loaded=rt.id in self.frame_loaded,
                          openerOrigin=self.frame_opener_origin.get(rt.id))
             return e
@@ -3929,6 +3940,7 @@ class Frames:
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
             rt.no_store = bool(e.get("noStore"))
+            rt.sandboxed = bool(e.get("sandboxed"))
             rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
             rt.time = e.get("time", 0.0)
@@ -4434,9 +4446,8 @@ class Frames:
             if job is None or job["rt"] is not rt:
                 return "the frame document's job is not this runtime's"
         elif op_ == "frameContext":
-            if origin == "null" or req["origin"] == "null":
-                return "an opaque origin opens no window of its site"
-            if self.site(req.get("url") or "") != self.site(origin + "/"):
+            # (a window of an opaque origin, sandboxed or a data: document, is of its runtime's site)
+            if self.site(req.get("url") or "") != (self.site(origin + "/") if origin != "null" else rt.site):
                 return "frameContext is for a window of the requesting window's site"
         return None
 

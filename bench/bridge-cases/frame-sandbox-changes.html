@@ -1,0 +1,89 @@
+<!doctype html>
+<!-- Frames with a sandbox attribute, against release Firefox: bench/compare_bridge.py frame-sandbox-changes.
+     Without allow-same-origin a frame's document has an opaque origin, whatever its URL, and so have
+     the documents of the frames in it. frame-sandbox-page.js has what these cases share, and
+     frame-sandbox-child.js tells what a frame may do. Here: no src, about:blank, scripts that must not run, and the attribute changed while the frame has a document. -->
+<html><head><meta charset="utf-8"><title>frame-sandbox-changes</title></head><body><p>frame sandbox</p>
+<script>
+window.sandboxCase = async ({ L, within, plain, open, loadOf, seen }) => {
+  for (const sandbox of ["", "allow-same-origin", "allow-scripts"]) {
+    const f = open(sandbox, () => {}), what = `no src [${sandbox}]`;
+    const loaded = loadOf(f);
+    document.body.appendChild(f);
+    seen(what + " at insertion", f);
+    L(what, await within(Promise.race([loaded, new Promise(r => setTimeout(r, 300, "no load"))])));
+    f.src = "about:blank";
+    await within(loadOf(f), 1500);
+    seen(what + " about:blank", f);
+    f.remove();
+  }
+  // no allow-scripts: neither scripts nor event handlers run
+  for (const sandbox of ["", "allow-same-origin"]) {
+    const f = open(sandbox, f => { f.srcdoc = "<body onload=\"parent.postMessage('handler', '*')\"><noscript id=n><b>text</b></noscript><script>parent.postMessage('script', '*')<\/script>"; });
+    const what = `scripts [${sandbox}]`, ran = [];
+    const on = e => { if (e.source === f.contentWindow) ran.push(e.data); };
+    addEventListener("message", on);
+    const loaded = loadOf(f);
+    document.body.appendChild(f);
+    L(what, await within(loaded));
+    await new Promise(r => setTimeout(r, 300));
+    L(what, "ran", ran.join(",") || "nothing");
+    if (f.contentDocument) L(what, "noscript has", f.contentDocument.getElementById("n").children.length, "elements");
+    removeEventListener("message", on);
+    f.remove();
+  }
+  // the attribute counts for the next document, not for the one the frame has
+  const f = open(null, f => { f.src = "frame-sandbox-nested-child.html"; });
+  const next = async (what, change) => {
+    const loaded = loadOf(f), said = new Promise(r => addEventListener("message", e => r(plain(e.origin)), { once: true }));
+    change();
+    await within(loaded);
+    L("change:", what, "message from", await within(said, 2000));
+    seen("change: " + what, f);
+  };
+  await next("no sandbox", () => document.body.appendChild(f));
+  f.setAttribute("sandbox", "allow-scripts");
+  seen("change: attribute set", f);
+  await next("sandboxed, src again", () => { f.src = "frame-sandbox-nested-child.html"; });
+  f.removeAttribute("sandbox");
+  seen("change: attribute removed", f);
+  await next("src again", () => { f.src = "frame-sandbox-nested-child.html"; });
+  f.remove();
+  // set while the document loads, which had started without it
+  const late = open(null, f => { f.src = "frame-sandbox-nested-child.html"; });
+  { const loaded = loadOf(late), said = new Promise(r => addEventListener("message", e => r(plain(e.origin)), { once: true }));
+    document.body.appendChild(late);
+    late.setAttribute("sandbox", "allow-scripts");
+    await within(loaded);
+    L("change: while it loads, message from", await within(said, 2000));
+    seen("change: while it loads", late);
+    late.remove(); }
+  // navigations of a sandboxed frame that do not come from its attributes: each document tells its
+  // origin, referrer and URL
+  const go = open("allow-scripts", f => { f.src = "frame-sandbox-go-child.html"; });
+  const step = async (what, change) => {
+    const loaded = loadOf(go), said = new Promise(r => addEventListener("message", e => r(`${plain(e.data)} from ${plain(e.origin)}`), { once: true }));
+    change();
+    L("go:", what, await within(loaded, 3000), "|", await within(said, 3000));
+  };
+  const ask = script => () => go.contentWindow.postMessage(script, "*");
+  await step("first", () => document.body.appendChild(go));
+  await step("its reload", ask("location.reload()"));
+  await step("its location", ask("location.href = 'frame-sandbox-go-child.html?location'"));
+  await step("its link", ask("document.body.innerHTML = '<a href=?link>x</a>'; document.querySelector('a').click()"));
+  await step("its location.replace", ask("location.replace('?replace')"));
+  await step("the page's location", () => { go.contentWindow.location = "frame-sandbox-go-child.html?page"; });
+  await step("its data: URL", ask("location.href = `data:text/html,<script>parent.postMessage('data', '*')<\/script>`"));
+  L("go: name", go.name === "" ? "none" : "kept");
+  go.remove();
+  // a module that the page has too: each makes its own of it
+  const module = "data:text/javascript,export default { count: 0 }";
+  const { default: ours } = await import(module);
+  ours.count = 5;
+  const importer = open("allow-scripts", f => { f.srcdoc = `<script type=module>import m from "${module}"; parent.postMessage("count " + m.count, "*")<\/script>`; });
+  const count = new Promise(r => addEventListener("message", e => r(e.data), { once: true }));
+  document.body.appendChild(importer);
+  L("module:", await within(count, 3000));
+};
+</script>
+<script src="frame-sandbox-page.js"></script></body></html>

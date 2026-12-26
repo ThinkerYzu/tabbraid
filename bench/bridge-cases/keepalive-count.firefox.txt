@@ -26,6 +26,8 @@ full, a frame: rejects TypeError
   the others: 256 x 200
 full, a frame of another origin: 200
   the others: 256 x 200
+full, a sandboxed frame: 200
+  the others: 256 x 200
 full together: rejects TypeError | rejects TypeError | rejects TypeError | 200
   the others: 56 x 200
   the worker's: 100 x 200

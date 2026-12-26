@@ -1321,6 +1321,8 @@ static bool DebuggerGlobal_checkpointModules(JSContext* cx, unsigned argc, JS::V
     if (!out) return false;
     ModuleScript* ms = entry.ms;
     std::string url = entry.key.empty() ? (ms ? ms->mFetchInfo.mBaseURL : "") : entry.key.substr(entry.key.find(' ') + 1);
+    // (a window of another compartment than the page's has its own after a line feed, ModuleMapKey)
+    url = url.substr(0, url.find('\n'));
     bool json = !entry.key.empty() && entry.key.compare(0, entry.key.find(' '), std::to_string(uint32_t(JS::ModuleType::JSON))) == 0;
     JS::RootedValue v(cx);
     if (!NewString(cx, url.data(), url.size(), &v) || !CheckpointPut(cx, out, "url", v) ||
@@ -2761,7 +2763,7 @@ static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Valu
       continue;
     }
     if (!made[i]) continue;
-    std::string key = ModuleMapKey(url, type);
+    std::string key = ModuleMapKey(cx, url, type);
     if (loader.mFetchedModules.count(key)) return CheckpointFail(cx, "module key");
     loader.mFetchedModules.emplace(key, std::move(ms));
   }

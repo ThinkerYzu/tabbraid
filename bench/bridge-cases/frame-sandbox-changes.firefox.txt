@@ -1,0 +1,46 @@
+no src [] at insertion contentDocument null
+no src [] at insertion contentWindow.document throws SecurityError
+no src [] load
+no src [] about:blank contentDocument null
+no src [] about:blank contentWindow.document throws SecurityError
+no src [allow-same-origin] at insertion contentDocument a document
+no src [allow-same-origin] at insertion contentWindow.document object
+no src [allow-same-origin] load
+no src [allow-same-origin] about:blank contentDocument a document
+no src [allow-same-origin] about:blank contentWindow.document object
+no src [allow-scripts] at insertion contentDocument null
+no src [allow-scripts] at insertion contentWindow.document throws SecurityError
+no src [allow-scripts] load
+no src [allow-scripts] about:blank contentDocument null
+no src [allow-scripts] about:blank contentWindow.document throws SecurityError
+scripts [] load
+scripts [] ran nothing
+scripts [allow-same-origin] load
+scripts [allow-same-origin] ran nothing
+scripts [allow-same-origin] noscript has 1 elements
+change: no sandbox message from http://localhost:PORT
+change: no sandbox contentDocument a document
+change: no sandbox contentWindow.document object
+change: attribute set contentDocument a document
+change: attribute set contentWindow.document object
+change: sandboxed, src again message from null
+change: sandboxed, src again contentDocument null
+change: sandboxed, src again contentWindow.document throws SecurityError
+change: attribute removed contentDocument null
+change: attribute removed contentWindow.document throws SecurityError
+change: src again message from http://localhost:PORT
+change: src again contentDocument a document
+change: src again contentWindow.document object
+change: while it loads, message from http://localhost:PORT
+change: while it loads contentDocument a document
+change: while it loads contentWindow.document object
+go: first load | null /frame-sandbox-go-child.html name kept referrer http://localhost:PORT/frame-sandbox-changes.html from null
+go: its reload load | null /frame-sandbox-go-child.html name kept referrer http://localhost:PORT/frame-sandbox-changes.html from null
+go: its location load | null /frame-sandbox-go-child.html?location name kept referrer  from null
+go: its link load | null /frame-sandbox-go-child.html?link name kept referrer http://localhost:PORT/ from null
+go: its location.replace load | null /frame-sandbox-go-child.html?replace name kept referrer  from null
+go: the page's location load | null /frame-sandbox-go-child.html?page name kept referrer http://localhost:PORT/frame-sandbox-changes.html from null
+go: its data: URL load | data from null
+go: name kept
+module: count 0
+done

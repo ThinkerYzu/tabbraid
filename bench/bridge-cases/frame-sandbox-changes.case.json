@@ -1,0 +1,3 @@
+{
+  "about": "frames with a sandbox attribute, with and without allow-same-origin and allow-scripts: no src, about:blank, scripts that must not run, and the attribute changed while the frame has a document."
+}

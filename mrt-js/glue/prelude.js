@@ -3470,8 +3470,11 @@
     global.__mrt.setReadyState("complete");
     fireWindowLoad();
     if (global.__mrt.writtenLoadTold && global.__mrt.writtenLoadTold()) return;
-    const frame = global.frameElement;
-    if (frame) frame.dispatchEvent(trustEvent(new Event("load")));
+    const own = global.__mrt.ownFrame, frame = own ? own() : global.frameElement;
+    if (!frame) return;
+    // (the event is made in the frame element's window, which can be of another origin)
+    if (own) frame.ownerDocument.defaultView.__mrt.frameLoadEvent(frame);
+    else frame.dispatchEvent(trustEvent(new Event("load")));
   };
 
   // A src that leaves a frame at its initial about:blank: about:blank (with a query or fragment) and
@@ -3609,13 +3612,13 @@
     (readAttribute(el, "loading") || "").trim().toLowerCase() === "lazy" && !scriptingDisabled();
   // Whether this window's document has scripting disabled (Document::IsScriptEnabled): a frame
   // sandboxed without allow-scripts, or inside one, as the sandboxing flags are inherited. The
-  // runtime does not enforce sandboxing (its scripts still run); this is only the lazy-loading
-  // rule's input. The attribute is read now, where Gecko took the flags at the navigation. A frame
+  // runtime does not enforce this flag (the scripts still run; of sandboxing it has only the opaque
+  // origin, bridge.js's sandboxesOrigin); this is only the lazy-loading rule's input. The attribute is read now, where Gecko took the flags at the navigation. A frame
   // whose embedder is in another runtime has no frameElement here: not disabled.
   function scriptingDisabled() {
     try {
       for (let w = global, depth = 0; w && depth < 64; depth++) {
-        const frame = w.frameElement;
+        const frame = w.__mrt.ownFrame ? w.__mrt.ownFrame() : w.frameElement;
         if (!frame) return false;
         const sandbox = readAttribute(frame, "sandbox");
         if (sandbox !== null && !/(^|[\t\n\f\r ])allow-scripts([\t\n\f\r ]|$)/i.test(sandbox)) return true;
@@ -3689,7 +3692,7 @@
   function inheritedAdRule() {
     if (global.__mrt.adRuntimeRule) return global.__mrt.adRuntimeRule;
     let frame = null;
-    try { frame = __mrtWindows(WINDOWS.frameElement); } catch (e) {}
+    try { frame = global.__mrt.ownFrame ? global.__mrt.ownFrame() : __mrtWindows(WINDOWS.frameElement); } catch (e) {}
     const parent = frame && frame.ownerDocument && frame.ownerDocument.defaultView;
     if (!parent || parent === global || !parent.__mrt || !parent.__mrt.frameAdIdentity) return null;
     return parent.__mrt.frameAdIdentity(frame) || parent.__mrt.inheritedAdRule();
@@ -3745,6 +3748,7 @@
   // The task loads the document a frame had when the page was left, if there is one (bridge.js's
   // loadAttributeFrame); a later navigation of the attributes or of the frame's window drops that one.
   function startFrameNavigation(el, nav, trigger, base) {
+    if (global.__mrt.readFrameSandbox) global.__mrt.readFrameSandbox(el);
     const initial = trigger === "insert";
     let url = nav.url;
     if (nav.kind === "url") {
@@ -4687,6 +4691,8 @@
     loadScriptResult,
     frameReplaced() {},
     // (bridge.js: the documents a page gone back to had in its frames)
+    // the load event of frame element `el` of this window, for a document in it that ends its load itself
+    frameLoadEvent: el => { el.dispatchEvent(trustEvent(new Event("load"))); },
     loadAttributeFrame: (el, html, url, unblock) => global.__mrt.loadFrame(el, html, url, unblock),
     hasKeptFrame: () => false,
     dropKeptFrame() {},

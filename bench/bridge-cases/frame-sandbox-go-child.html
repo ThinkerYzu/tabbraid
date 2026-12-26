@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>frame-sandbox go</title></head><body>
+<script>
+  // tells the parent about this document, and runs what the parent sends
+  onmessage = e => (0, eval)(e.data);
+  parent.postMessage(`${self.origin} ${location.pathname}${location.search} name ${name ? "kept" : "none"} referrer ${document.referrer}`, "*");
+</script></body></html>

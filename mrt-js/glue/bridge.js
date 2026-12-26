@@ -271,6 +271,26 @@
       // from setBridgeContext)
     }
   }
+  // Whether this window's origin is opaque, as its principal says: a data: document's, or one that
+  // `sandbox` without allow-same-origin gave its document, whatever the URL (openFrameWindow).
+  const opaqueOrigin = !isWorker && __mrtWindows(19) === null;
+  // HTML's sandboxed origin browsing context flag of this window's document: the documents of its
+  // frames get opaque origins too. Set by the window that opened this one (sandboxOrigin).
+  let sandboxedOrigin = false;
+  // each cross-origin view's window (crossOriginView), for this window's own code (frames by name, the
+  // viewer's mirror), and the proxies of windows of other runtimes (crossOriginWindow)
+  const viewTargets = share("crossOriginViewTargets", () => new WeakMap());
+  const remoteWindows = share("remoteWindows", () => new WeakSet());
+  // The __mrt of the window of this runtime that this frame is in, whatever its origin, or null
+  const embedderMrt = () => {
+    const up = isFrameWindow ? __mrtWindows(2) : null, win = up && (viewTargets.get(up) || up);
+    return win && win !== global && !remoteWindows.has(win) ? win.__mrt : null;
+  };
+  // This window's frame element for this file's own code, or null when its document is of another origin
+  // or runtime. A sandboxed window (sandboxedOrigin) gets it too, though its page gets null: it has the
+  // parent's runtime, and its navigations and load event go by the element.
+  const ownFrame = () => (isFrameWindow ? __mrtWindows(sandboxedOrigin ? 20 : 3) : null);
+  global.__mrt.ownFrame = ownFrame;
   // The bridge tab this global last talked to: the driver's generation of it (SPEC decision 14: a
   // hibernated page's bridge is dropped, and a new one made when the page needs it). A request names
   // it; when the driver has made a new tab since, it runs nothing and answers `bridgeNew`, and this
@@ -449,6 +469,7 @@
   if (!isFrameWindow && !isWorker) global.__mrt.dropBridge = () => bridge("bridgeDrop", {});
   // the browser's identity and the API names, asked once for all windows
   const env = share("env", () => bridge("env", {}));
+  if (!isWorker && !isFrameWindow && env.navigation && env.navigation.sandboxed) sandboxedOrigin = true;
   // Touch events as the bridge tab's Firefox has them: Gecko exposes TouchEvent and HTMLElement's
   // ontouch* only with a touchscreen or the pref forced on (TouchEvent::PrefEnabled,
   // nsGenericHTMLElement::LegacyTouchAPIEnabled), so desktop Firefox under Xvfb has neither and
@@ -732,14 +753,17 @@
   let principalURL = null;
   const inheritedPrincipal = () => {
     if (global.parent === global) return pageURL.href;
+    if (opaqueOrigin) return "about:blank";
     try { return global.parent.__mrt.principalURL(); } catch (e) { return global.parent.location.href; }
   };
   // Document::GetDocumentURIAsReferrer: the document's URL, as pushState moved it; an about:srcdoc
   // frame's is its parent's (a worker's: its script's URL)
   referrerURL = () => {
     if (isWorker || pageURL.href !== "about:srcdoc") return pageURL.href;
-    try { return global.parent.location.href; } catch (e) { return ""; }
+    const embedder = embedderMrt();
+    return embedder ? embedder.documentURL() : "";
   };
+  global.__mrt.documentURL = () => pageURL.href;
   // The document's referrer policy from <meta name=referrer> (HTMLMetaElement::MetaAddedOrChanged,
   // Document::UpdateReferrerInfoFromMeta): each such element put in the document, or whose content
   // changed, since the last request sets it, in document order, when its content is a policy (the
@@ -765,7 +789,8 @@
         if (p) policy = p;
       }
       if (!policy && isFrameWindow && pageURL.protocol === "about:") {
-        try { return global.parent.__mrt.metaReferrer(); } catch (e) {}
+        const embedder = embedderMrt();
+        if (embedder) return embedder.metaReferrer();
       }
       return policy;
     };
@@ -897,7 +922,7 @@
   // empty value, an opaque origin, any other value; ignored in an origin-keyed agent cluster (a
   // cross-origin isolated one; Firefox's Origin-Agent-Cluster default is off). The runtime has no
   // sandboxing flags (the sandboxed document.domain browsing context flag) nor Permissions-Policy.
-  const effectiveDomain = () => __mrtWindows(18) ?? pageURL.hostname;
+  const effectiveDomain = () => (opaqueOrigin ? "" : __mrtWindows(18) ?? pageURL.hostname);
   if (!isWorker) getter(Document.prototype, "domain", () => effectiveDomain(), function (v) {
     const value = String(v);
     const deny = () => new DOMException("The operation is insecure.", "SecurityError");
@@ -995,7 +1020,14 @@
   if (!isWorker) getter(Document.prototype, "currentScript", () => currentScript);
   // (the url is for an API process, SPEC decision 27; the bridge tab reads its own document's)
   const cookiePrincipal = () => principalURL === null ? (isFrameWindow ? inheritedPrincipal() : pageURL.href) : principalURL;
-  if (!isWorker) getter(Document.prototype, "cookie", () => bridge("cookie", { url: cookiePrincipal() }), v => { bridge("cookie", { url: cookiePrincipal(), value: String(v) }); });
+  // An opaque origin has no cookies; a document that `sandbox` gave one may not even ask
+  // (CookieCommons::CheckGlobalAndRetrieveCookiePrincipals)
+  const noCookies = () => {
+    if (sandboxedOrigin) throw new DOMException("Forbidden in a sandboxed document without the 'allow-same-origin' flag.", "SecurityError");
+    return opaqueOrigin;
+  };
+  if (!isWorker) getter(Document.prototype, "cookie", () => (noCookies() ? "" : bridge("cookie", { url: cookiePrincipal() })),
+    v => { v = String(v); if (!noCookies()) bridge("cookie", { url: cookiePrincipal(), value: v }); });
 
   // navigator is a Navigator: what is set on it here is moved to Navigator.prototype at the end of
   // this file (navigatorMembers), where Gecko's bindings have them (GAPS B289)
@@ -1523,7 +1555,7 @@
     replaceable("pageYOffset", () => flushedRootScroll().y);
   }
   // a frame's about:blank or about:srcdoc has its parent's origin (the principal it inherits)
-  getter(global, "origin", () => (isFrameWindow && pageURL.protocol === "about:" ? parseURL(cookiePrincipal()).origin : pageURL.origin));
+  getter(global, "origin", () => (opaqueOrigin ? "null" : isFrameWindow && pageURL.protocol === "about:" ? parseURL(cookiePrincipal()).origin : pageURL.origin));
   // isSecureContext and crossOriginIsolated are defined by the C++ layer from the realm's options
   // (Firefox's answers for the page, mrt_js_new)
   // top, parent, frames, opener and closed are prelude.js's (the windows' relations)
@@ -3437,8 +3469,13 @@
     return proxy;
   };
   define(global, "Storage", Storage);
-  define(global, "localStorage", makeStorage("localStorage"));
-  define(global, "sessionStorage", makeStorage("sessionStorage"));
+  // (an opaque origin has neither: nsGlobalWindowInner::GetSessionStorage and GetLocalStorage)
+  for (const area of ["localStorage", "sessionStorage"]) {
+    if (opaqueOrigin) getter(global, area, () => {
+      throw new DOMException(sandboxedOrigin ? "Forbidden in a sandboxed document without the 'allow-same-origin' flag." : "The operation is insecure.", "SecurityError");
+    });
+    else define(global, area, makeStorage(area));
+  }
   // a navigated document's origin gets the items its last document of that origin left in the tab's
   // sessionStorage (the driver keeps them: one runtime a document)
   if (!isWorker && !isFrameWindow && env.navigation && env.navigation.sessionStorage) {
@@ -6426,7 +6463,7 @@
   function ownFrameTurn() {
     if (!isFrameWindow) return 0;
     try {
-      const el = global.frameElement;
+      const el = ownFrame();
       return el ? el.ownerDocument.defaultView.__mrt.frameTurn(el) : 0;
     } catch (e) { return 0; }
   }
@@ -6746,11 +6783,11 @@
   function sheetsHoldParser() {
     if (sheetsHold()) return true;
     try {
-      for (let el = global.frameElement; el; ) {
+      for (let el = ownFrame(); el; ) {
         const win = el.ownerDocument.defaultView;
         if (!win) break;
         if (win.__mrt.sheetsHold()) return true;
-        el = win.frameElement;
+        el = win.__mrt.ownFrame();
       }
     } catch (e) {}
     return false;
@@ -6772,11 +6809,11 @@
   function blockLoads(what) {
     const unblocks = [blockOnload(what)];
     try {
-      for (let el = global.frameElement; el; ) {
+      for (let el = ownFrame(); el; ) {
         const win = el.ownerDocument.defaultView;
         if (!win) break;
         unblocks.push(win.__mrt.blockOnload(what));
-        el = win.frameElement;
+        el = win.__mrt.ownFrame();
       }
     } catch (e) {}
     return () => { for (const unblock of unblocks) unblock(); };
@@ -8263,8 +8300,9 @@
   // The task that gives this window a message (`windowMessage`, the envelope) from `windowCaller`.
   // Its bindings are named so that a persistent checkpoint finds it and saves the task (task 355af),
   // and __mrt.windowMessageTask makes it again.
+  // (an opaque origin, "null", is only the caller's own)
   const windowMessageTask = (windowMessage, targetOrigin, callerOrigin, windowCaller) => () => {
-    if (targetOrigin === "*" || targetOrigin === global.origin) global.__mrt.receiveMessage(windowMessage, callerOrigin, windowCaller);
+    if (targetOrigin === "*" || (targetOrigin === global.origin && (targetOrigin !== "null" || windowCaller === global))) global.__mrt.receiveMessage(windowMessage, callerOrigin, windowCaller);
   };
   // (a message from a window of another origin of this runtime, task 64af4: its view's postMessage)
   global.__mrt.queueWindowMessage = (env, targetOrigin, callerOrigin, caller) =>
@@ -12719,11 +12757,8 @@
   // The base URL of the parent's document when this runtime has that window, else the URL of the
   // runtime's first window; null without either (a removed frame's window)
   function parentBase() {
-    try {
-      const parent = global.parent;
-      if (parent && parent !== global && parent.__mrt && typeof parent.__mrt.documentBase === "function") return parent.__mrt.documentBase();
-    } catch (e) {}
-    return shared.rootURL || null;
+    const embedder = embedderMrt();
+    return embedder && typeof embedder.documentBase === "function" ? embedder.documentBase() : shared.rootURL || null;
   }
   // the base URL this document has only as long as it never had a <base href>, or null
   const inheritedBase = () => (isBlankFrame() && !blankBaseDropped ? blankBase ?? parentBase() : null);
@@ -12853,7 +12888,7 @@
   // loaded again from here: not one in a parent of another origin (GAPS B52).
   function askToSendForm(url) {
     let el = null;
-    try { el = __mrtWindows(3); } catch (e) {}
+    try { el = ownFrame(); } catch (e) {}
     if (el) mirror.resend = global;
     refuseNavigation(url, "this is the answer to a form, and a reload would send the form again", el ? { form: keptAnswer() } : {});
   }
@@ -12915,7 +12950,7 @@
     // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
     if (isFrameWindow && !newWindow && target !== "_top" && target !== "_parent" && !opts.reload) {
       try {
-        const el = global.frameElement;
+        const el = ownFrame();
         const parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
         if (parentMrt && parentMrt.frameWindowNavigates) parentMrt.frameWindowNavigates(el);
       } catch (e) {}
@@ -12969,7 +13004,9 @@
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form, base,
         // (performance.navigation.type: a link's or form's is 0 also when it replaces the entry)
         type: opts.reload ? 1 : opts.replace && !opts.link && !opts.form ? 255 : 0,
-        request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
+        // (a sandboxed window's says so too for its own location: another window's, `opts.referrer`, goes as
+        // the element's own src does, as if the parent had set it)
+        request: opts.initiator || opts.link || opts.form || (sandboxedOrigin && !opts.reload && opts.referrer === undefined) ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
       return;
@@ -13056,9 +13093,19 @@
   const navigationWaits = () => navigation.pending !== null || navigation.links.length > 0 || navigation.scripts.length > 0;
   // ---- links and forms whose target names a frame (GAPS B462) ----
   //
+  // The referrer of a navigation that a sandboxed document makes: none for location, whose referrer is
+  // the principal's URL (LocationBase::CheckURL); a link's or form's is cut to the origin, as every
+  // destination is of another origin than an opaque one, unless the policy asks for all of it
+  function opaqueReferrer(opts) {
+    if (!opts.link && !opts.form) return "";
+    const policy = opts.referrerPolicy || docMetaReferrer(), url = referrerURL();
+    if (policy === "same-origin") return "";
+    if (policy === "unsafe-url" || policy === "no-referrer-when-downgrade" || !/^https?:/i.test(url)) return url;
+    return parseURL(url).origin + "/";
+  }
   // The window a navigation comes from, as its request needs it: the driver checks `ctx` and
   // `origin` against its records, the rest is the document's referrer and policies.
-  const navigationInitiator = opts => ({ ctx: bridgeContext, origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(),
+  const navigationInitiator = opts => ({ ctx: bridgeContext, origin: global.origin, referrer: opts.noReferrer ? "" : sandboxedOrigin ? opaqueReferrer(opts) : referrerURL(),
     referrerPolicy: opts.referrerPolicy || "", metaReferrer: docMetaReferrer() });
   // what a frame's document request carries besides its URL (loadFrame's `request`)
   // (`submission`: the form's record of it, beginSubmission, for this runtime only)
@@ -13101,7 +13148,7 @@
   // frame's document runs in another runtime (OnFormSubmit's event, which nothing cancels then).
   function navigateFrameTarget({ el, mrt, window }, url, opts) {
     const initiator = navigationInitiator(opts), script = url.protocol === "javascript:";
-    if (script && (!window || window.origin !== global.origin)) return;
+    if (script && (!window || window.origin !== global.origin || (opaqueOrigin && window !== global))) return;
     // the parent's load waits from now on, as for the docshell's load (the load itself starts in a task)
     const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
     opts = objectAssign({}, opts, { user: !!opts.user || navigation.input > 0 });
@@ -13136,7 +13183,7 @@
   // here (of another origin or runtime)
   function frameOwner() {
     try {
-      const el = __mrtWindows(3), mrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
+      const el = ownFrame(), mrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
       return mrt ? { el, mrt } : null;
     } catch (e) { return null; }
   }
@@ -13327,7 +13374,7 @@
       let el = null, parentMrt = null;
       if (nav.target) ({ el, mrt: parentMrt } = nav.target);
       else {
-        try { el = __mrtWindows(3); } catch (e) {}
+        try { el = ownFrame(); } catch (e) {}
         parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
       }
       // (about:blank is a new empty document of the parent's origin, as its src would make it;
@@ -17871,7 +17918,7 @@
     if (focus.element && focus.element.localName === "iframe" && focus.element.namespaceURI === XHTML_NS &&
         focusedElement() === focus.element) { focus.element = null; focus.seq++; }
     if (!isFrameWindow) return;
-    const frame = __mrtWindows(3);
+    const frame = ownFrame();
     if (frame) realmMember(frame, "Window.focusFrame")(frame);
   } }.focus);
   define(global, "scroll", function scroll() { scrollTo(arguments, "Window.scroll"); });
@@ -18848,6 +18895,8 @@
     openStep(request, fid, idb("openWait", { req: fid }).state, isDelete);
   }
 
+  // An opaque origin has no databases (IDBFactory::OpenInternal, Databases)
+  const refuseOpaque = () => { if (global.origin === "null") throw new DOMException("The operation is insecure.", "SecurityError"); };
   class IDBFactory {
     constructor(token) {
       brand(this, IDBFactory);
@@ -18857,6 +18906,7 @@
       if (arguments.length < 1) throw new TypeError("IDBFactory.open: At least 1 argument required, but only 0 passed");
       const args = { name: String(name) };
       if (version !== undefined) args.version = version;
+      refuseOpaque();
       const r = idb("open", args);
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
       openStep(request, r.req, r.state, false);
@@ -18865,6 +18915,7 @@
     deleteDatabase(name) {
       if (arguments.length < 1) throw new TypeError("IDBFactory.deleteDatabase: At least 1 argument required, but only 0 passed");
       name = String(name);
+      refuseOpaque();
       const r = idb("deleteDatabase", { name });
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
       openStep(request, r.req, r.state, true);
@@ -18874,7 +18925,7 @@
       return new Promise((resolve, reject) => {
         let list;
         // (task 30f05) settle tasks, which a persistent checkpoint saves
-        try { list = idb("databases", {}); } catch (e) { queueTask(settleTask(reject, e)); return; }
+        try { refuseOpaque(); list = idb("databases", {}); } catch (e) { queueTask(settleTask(reject, e)); return; }
         queueTask(settleTask(resolve, list));
       });
     }
@@ -22259,7 +22310,7 @@
     if (!global.__mrt.frameAdRule || !target) return;
     let el = null;
     if (target.nodeType === 1 && isFrameElement(target)) el = target;
-    else if (isFrameWindow && target.ownerDocument === document) { try { el = __mrtWindows(3); } catch (e) {} }
+    else if (isFrameWindow && target.ownerDocument === document) { try { el = ownFrame(); } catch (e) {} }
     if (!el) return;
     const win = el.ownerDocument && el.ownerDocument.defaultView;
     if (win && win.__mrt && win.__mrt.frameLoadRequest) win.__mrt.frameLoadRequest(el);
@@ -22311,7 +22362,9 @@
   // element's own src
   // `base`: an about:blank document's base URL, null for this document's
   // `type`: performance.navigation.type for the document
-  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null, type = 0) => {
+  // `attributes`: the navigation is the frame element's own, whose sandbox startFrameNavigation read
+  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null, type = 0, attributes = false) => {
+    if (!attributes) readFrameSandbox(el);
     // (first of all the document the frame has stops loading, whose error events may navigate or remove
     // the frame)
     const turn = global.__mrt.frameTurn(el), done = loaded, before = crossFrameOf.has(el) ? null : frameWindowOf(el);
@@ -22374,13 +22427,13 @@
         arrived(() => {
           closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
-          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, answerOf(r), language, null, !!(request && request.reload) || !!r.crossOriginRedirect);
+          if (sandboxesOrigin(el) || holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, answerOf(r), language, null, !!(request && request.reload) || !!r.crossOriginRedirect);
           else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, answerOf(r), language, null, !!r.crossOriginRedirect);
         });
       });
       return;
     }
-    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock, false, null, "", base, !!(request && request.reload));
+    if (sandboxesOrigin(el) || holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock, false, null, "", base, !!(request && request.reload));
     else loadFrameDocument(el, html, url, unblock, "", false, "", false, null, "", base);
   };
   // Asks for the document of frame element `el` with `request` of kind `op`, and calls `use` with the
@@ -22441,7 +22494,7 @@
   // keeps naming it for the next Back.
   global.__mrt.loadAttributeFrame = (el, html, url, unblock) => {
     const kept = keptFrameOf(el);
-    if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock); return; }
+    if (kept === undefined) { global.__mrt.loadFrame(el, html, url, unblock, undefined, null, 0, true); return; }
     const key = formControlNative(16, el);
     dropKeptFrame(el);
     if (kept.remote !== undefined) {
@@ -22453,7 +22506,7 @@
       try { if (html === null) abs = resolve(url, pageURL.href); } catch (e) {}
       queueCrossOriginOpen(el, abs, unblock, { states: kept.remote }, () => {}, {
         held: () => { keptFrames[key] = kept; },
-        missing: () => { global.__mrt.loadFrame(el, html, url, unblock); },
+        missing: () => { global.__mrt.loadFrame(el, html, url, unblock, undefined, null, 0, true); },
       });
       return;
     }
@@ -22462,7 +22515,7 @@
     const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
     global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
       fetched ? { method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
-        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined);
+        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : undefined, null, 0, true);
   };
   // The value of header `name`, in lower case, of a response's `headers`; "" when it has none
   function headerOf(headers, name) {
@@ -22480,14 +22533,30 @@
     const win = frameWindowOf(el);
     return !!win && !crossOriginWindowsHeld.has(win) && __mrtWindows(12, win) !== win;
   }
-  // A frame's document in a new window of `origin` in this runtime, which takes the place of the
+  // Whether the document that frame element `el` loads gets an opaque origin whatever its URL: an iframe
+  // whose sandbox attribute lacks allow-same-origin, or any frame of a document that has the flag.
+  //
+  // The attribute counts as it was when the navigation started (readFrameSandbox): one changed while the
+  // document loads is for the next. CreateFrameWindow (mrt_js.cpp) asks the same for the initial about:blank.
+  const frameSandboxes = new WeakMap();
+  const sandboxesOrigin = el => sandboxedOrigin || !!frameSandboxes.get(el);
+  function readFrameSandbox(el) {
+    const sandbox = el.localName === "iframe" ? readAttribute(el, "sandbox") : null;
+    frameSandboxes.set(el, sandbox !== null && !/(^|[\t\n\f\r ])allow-same-origin([\t\n\f\r ]|$)/i.test(sandbox));
+  }
+  global.__mrt.readFrameSandbox = readFrameSandbox;
+  // A frame's document in a new window of `origin` in this runtime (of an opaque one if the frame is
+  // sandboxed so), which takes the place of the
   // window the frame had; the browsing context keeps its name
   // (`again`: leaveFrameDocument's)
   function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "", base = null, again = false) {
+    const sandboxed = sandboxesOrigin(el);
+    if (sandboxed) origin = "null";
     const captured = leaveFrameDocument(el, origin, again), before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
+    if (sandboxed) win.__mrt.sandboxOrigin();
     win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base, frameFacts(el, url));
     if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
@@ -22515,7 +22584,6 @@
   // (the proxies above: windows of other runtimes)
   const crossOriginWindowsHeld = new WeakSet();
   // the same and the auxiliary windows' proxies, of all this runtime's windows
-  const remoteWindows = share("remoteWindows", () => new WeakSet());
   // (B260) the frame element's WindowProxy of each one whose frame has one in this runtime, by the
   // driver's id: what this window's script gets for that frame (contentWindow, frames, window[name],
   // a message's source), one object for the frame's lifetime, which forwards to the proxy while the
@@ -22830,14 +22898,16 @@
   function showSameSiteFrame(el, r, unblock, answered) {
     if (!r || r.loaded === false) { unblock(); return; }
     answered();
-    const captured = leaveFrameDocument(el, r.origin, !!r.crossOriginRedirect), before = frameWindowOf(el);
+    const sandboxed = sandboxesOrigin(el), origin = sandboxed ? "null" : r.origin;
+    const captured = leaveFrameDocument(el, origin, !!r.crossOriginRedirect), before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
-    const win = __mrtWindows(10, el, body, r.origin, r.secure, r.isolated, r.type || "", r.url, r.language || "");
+    const win = __mrtWindows(10, el, body, origin, r.secure, r.isolated, r.type || "", r.url, r.language || "");
     if (!win) { unblock(); return; }
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
+    if (sandboxed) win.__mrt.sandboxOrigin();
     if (frameLoads.has(el)) frameLoads.get(el).facts = r.facts;
     win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r), null, frameFacts(el, r.url));
     if (captured !== null) win.__mrt.pageArrival(captured);
@@ -22878,8 +22948,6 @@
     if (!views) sharedViews.set(key, views = new WeakMap());
     return views;
   }
-  // each view's window, for this window's own code (frames by name, the viewer's mirror)
-  const viewTargets = share("crossOriginViewTargets", () => new WeakMap());
   // Whether `v` is a MessageEventSource (native_events.h): a window, also one of another origin as
   // script sees it, a MessagePort or a ServiceWorker
   global.__mrt.isMessageSource = v => viewTargets.has(v) || remoteWindows.has(v) || implementsInterface(v, "Window") ||
@@ -23147,6 +23215,7 @@
     // its browsing context's name, from its embedder (B390)
     if (typeof m.name === "string") setContextName(win, m.name);
     win.__mrt.becomeRootFrame(m.frame, `mrt-frame-${m.frame}`);
+    if (m.sandboxed) win.__mrt.sandboxOrigin();
     win.__mrt.frameNavigated(m.url, "", false, null, null, null, m.facts);
     win.__mrt.runDocument(() => {});
   }
@@ -23333,7 +23402,7 @@
     const { type } = frameLoads.get(el) || {};
     frameLoads.delete(el);
     let r;
-    try { r = bridge("frameOpen", { url, type, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
+    try { r = bridge("frameOpen", { url, type, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, sandboxed: sandboxesOrigin(el) || undefined, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
     if (kept && r.missing) { kept.missing(); return; }
     // (Firefox's bridge tab: no content, or refused; the frame's document stays)
     if (r.loaded === false) { unblock(); return; }
@@ -23514,6 +23583,7 @@
     setBridgeContext(ctx, ancestor) { bridgeContext = ctx; foreignAncestor = !!ancestor; },
     bridgeContext: () => bridgeContext,
     foreignAncestor: () => foreignAncestor,
+    sandboxOrigin() { sandboxedOrigin = true; },
     deliverFromEmbedder: m => deliverFrameMessage(m),
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its
     // requests are served in its frame's <iframe> in the bridge tab

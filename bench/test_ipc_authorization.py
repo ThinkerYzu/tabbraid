@@ -314,6 +314,19 @@ class Authorization(unittest.TestCase):
         self.assertEqual([m["origin"] for m in self.c.queue], ["http://x.a.test", "null"])
         self.assertEqual(f.ipc_denied, {})
 
+    def test_frames_of_an_opaque_window(self):
+        # a sandboxed frame's window, and the frames in it: of its runtime's site only, and never with
+        # another origin than its own
+        ask = lambda url, **fields: self.frames.authorize(self.b, {"op": "frameContext", "url": url, "origin": "null", **fields})
+        self.assertIsNone(ask("http://b.test/"))
+        self.b.origin, self.b.sandboxed = "null", True
+        self.assertIsNone(ask("http://b.test/"))
+        self.assertIsNotNone(ask("http://a.test/"))
+        self.assertIsNotNone(ask("http://b.test/", origin="http://b.test"))
+        req = {"op": "frameContext", "url": "http://b.test/"}
+        self.assertIsNone(self.frames.authorize(self.b, req))
+        self.assertEqual(req["origin"], "null")
+
     def test_missing_origin_is_the_window_s(self):
         req = self.message(1)
         self.assertIsNone(self.frames.authorize(self.page, req))
