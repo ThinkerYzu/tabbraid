@@ -4866,8 +4866,10 @@ class Read(Service):
         self.done(info, "page.click", "half", target=self.ref(outer, "Outer button"))
         got = self.js(info, """() => { const o = document.getElementById('outer').getBoundingClientRect(), b = frames[0].document.getElementById('ob').getBoundingClientRect();
             return [at.sx - (o.x + (7 + 11 + b.x + b.width / 2) / 2), at.sy - (o.y + (7 + 5 + b.y + b.height / 2) / 2), o.width]; }""")
-        self.assertAlmostEqual(got[0], 0, delta=0.6)
-        self.assertAlmostEqual(got[1], 0, delta=0.6)
+        # (the mouse is at the whole pixel that the button's middle is in; the page may be scrolled to a part of one)
+        for part in got[:2]:
+            self.assertGreater(part, -1.001)
+            self.assertLess(part, 0.001)
         self.assertAlmostEqual(got[2], (400 + 14 + 22) / 2, delta=1)
 
     def test_replaced_frame_documents(self):

@@ -609,7 +609,7 @@ impl ScrollAnchors {
      * after the scroll anchor's frames change.
      */
     // ADAPTER: the new offset goes to aContext.mPositions (ScrollToInternal: clamped to the scroll
-    // range and to whole CSS pixels, as the runtime's offsets are); true when it moved.
+    // range); true when it moved.
     pub fn ApplyAdjustments(&mut self, aContext: &mut ScrollAnchorContext, aScroller: ScrollAnchorScroller) -> bool {
         let pos = aContext.GetScrollPosition(aScroller);
         let c = self.Container(aScroller);
@@ -670,24 +670,21 @@ impl ScrollAnchors {
     }
 
     /// ADAPTER: ScrollContainerFrame::ScrollToInternal's clamping of a block offset, for the runtime:
-    /// whole CSS pixels within the scroll range, as bridge.js's pageScrollTo and elementScrollTo give
-    /// (the root's range: the larger of the root element's scroll size and border box, less the
-    /// viewport; an element's: its scroll size less its client size, each rounded).
+    /// within the scroll range, as bridge.js's pageScrollTo and elementScrollTo give (the root's range:
+    /// the larger of the root element's scroll size and border box, less the viewport; an element's:
+    /// its scroll size less its client size).
     fn ClampScrollY(&self, aContext: &ScrollAnchorContext, aScroller: ScrollAnchorScroller, aY: nscoord) -> nscoord {
-        let px = AppUnitsPerCSSPixel() as f64;
-        let max = self.ScrollRange(aContext, aScroller).unwrap_or_default().y as f64 / px;
-        let y = (aY as f64 / px).round().clamp(0.0, max);
-        (y * px) as nscoord
+        aY.clamp(0, self.ScrollRange(aContext, aScroller).unwrap_or_default().y)
     }
 
-    /// The largest offset of a scroll container on each axis, in app units of whole CSS pixels
+    /// The largest offset of a scroll container on each axis, in app units
     /// (Gecko: ScrollContainerFrame::GetLayoutScrollRange; see ClampScrollY); None when the element
     /// is not a scroll container or has no frame.
     pub fn ScrollRange(&self, aContext: &ScrollAnchorContext, aScroller: ScrollAnchorScroller) -> Option<nsPoint> {
         let px = AppUnitsPerCSSPixel() as f64;
         let frame = self.Frame(aContext, aScroller)?;
         let (cw, ch, sw, sh) = ClientAreaAndScrollSize(frame);
-        let range = |content: f64, port: f64| ((content.round() - port.round()).max(0.0) * px) as nscoord;
+        let range = |content: f64, port: f64| ((content - port).max(0.0) * px).round() as nscoord;
         Some(match aScroller {
             ScrollAnchorScroller::Root => {
                 let (size, port) = (frame.GetSize(), aContext.mViewportSize);

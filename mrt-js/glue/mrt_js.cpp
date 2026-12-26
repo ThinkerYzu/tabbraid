@@ -5416,7 +5416,8 @@ NATIVE(Global_mrtBorderBox) {
 // __mrtClientScroll(element): [clientWidth, clientHeight, scrollWidth, scrollHeight] as Gecko's
 // Element::ClientWidth and the others give them (AppUnitsToIntCSSPixels: rounded), from the client
 // area and scroll size of the element's frame; zeros without a frame. The scrolling element is
-// bridge.js's (the viewport).
+// bridge.js's (the viewport). __mrtClientScroll(element, true): the same, not rounded, for the scroll
+// range.
 NATIVE(Global_mrtClientScroll) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t id;
@@ -5424,7 +5425,11 @@ NATIVE(Global_mrtClientScroll) {
   double b[4] = {0, 0, 0, 0};
   mrt_dom_client_scroll(tJs->host, id, b);
   JS::RootedValueArray<4> values(cx);
-  for (int i = 0; i < 4; i++) values[i].setInt32(int32_t(b[i] + 0.5));
+  bool exact = JS::ToBoolean(args.get(1));
+  for (int i = 0; i < 4; i++) {
+    if (exact) values[i].setDouble(b[i]);
+    else values[i].setInt32(int32_t(b[i] + 0.5));
+  }
   JSObject* array = JS::NewArrayObject(cx, values);
   if (!array) return false;
   args.rval().setObject(*array);

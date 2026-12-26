@@ -1017,6 +1017,11 @@
     get x() { syncScrollAdjustments(false); return this._x; },
     get y() { syncScrollAdjustments(false); return this._y; },
   };
+  // A scroll offset as Gecko keeps it, a whole number of app units (1/60 CSS px), and gives it, a
+  // float: scrollTo(0, 150.4) reads 150.39999389648438 (layout.disable-pixel-alignment, on in
+  // Firefox 162: an offset is not moved to a whole pixel)
+  const offsetAppUnits = v => mathFloor(mathFround(v) * 60 + 0.5);
+  const scrollOffset = v => mathFround(offsetAppUnits(v) / 60);
   const setRootScroll = (x, y) => {
     syncScrollAdjustments(false);
     rootScroll._x = x;
@@ -1025,21 +1030,20 @@
     // the next refresh tick updates the intersection observations (the scroll moved the targets)
     if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
   };
-  // the scroll range: the scrolling element's scroll size less the scroll port (the viewport)
+  // the scroll range: the root's scroll size (rootScrollSize, not rounded) less the scroll port (the
+  // viewport)
   const scrollRange = () => {
-    const el = document.scrollingElement;
-    if (!el) return [0, 0];
-    const v = viewportSize();
-    return [mathMax(0, el.scrollWidth - v.width), mathMax(0, el.scrollHeight - v.height)];
+    if (!document.scrollingElement) return [0, 0];
+    const v = viewportSize(), [width, height] = rootScrollSize(true);
+    return [mathMax(0, width - v.width), mathMax(0, height - v.height)];
   };
-  // ScrollContainerFrame::ScrollToCSSPixels, instant: clamped to the range, whole pixels (`round`:
-  // half up, or half down for scrollIntoView, whose range lets Gecko take the lower pixel).
+  // ScrollContainerFrame::ScrollToCSSPixels, instant: clamped to the range.
   // `relative`: scrollBy's, which APZ ends as it ends scroll anchoring's moves (apzScrollEnds, below)
-  function pageScrollTo(x, y, round = mathRound, relative = false) {
+  function pageScrollTo(x, y, relative = false) {
     if (isFrameWindow || isWorker) return;
     const [mx, my] = scrollRange();
-    x = round(mathMin(mathMax(0, x), mx));
-    y = round(mathMin(mathMax(0, y), my));
+    x = scrollOffset(mathMin(mathMax(0, x), mx));
+    y = scrollOffset(mathMin(mathMax(0, y), my));
     const fromX = rootScroll.x, fromY = rootScroll.y;
     if (x === fromX && y === fromY) return;
     setRootScroll(x, y);
@@ -1091,7 +1095,7 @@
   };
   const scrollBy = (args, what) => {
     const [l, t] = scrollArgs(args, what), from = flushedRootScroll();
-    pageScrollTo(from.x + (l ?? 0), from.y + (t ?? 0), mathRound, true);
+    pageScrollTo(from.x + (l ?? 0), from.y + (t ?? 0), true);
   };
   // Element scroll containers (task 0bec4): an element with a frame whose `overflow` is not `visible`
   // or `clip` (other than the scrolling element) scrolls its content by its own offset in CSS px,
@@ -1120,11 +1124,10 @@
     if (shared.intersectionObservers) shared.intersectionObservers.scheduled = true;
     return state;
   };
-  // an offset clamped to the element's scroll range (scroll size less client size), whole pixels as
-  // pageScrollTo
-  const clampElementScroll = (el, x, y, round) => {
-    const [cw, ch, sw, sh] = __mrtClientScroll(el);
-    return [round(mathMin(mathMax(0, x), mathMax(0, sw - cw))), round(mathMin(mathMax(0, y), mathMax(0, sh - ch)))];
+  // an offset clamped to the element's scroll range (scroll size less client size, not rounded)
+  const clampElementScroll = (el, x, y) => {
+    const [cw, ch, sw, sh] = __mrtClientScroll(el, true);
+    return [scrollOffset(mathMin(mathMax(0, x), mathMax(0, sw - cw))), scrollOffset(mathMin(mathMax(0, y), mathMax(0, sh - ch)))];
   };
   // the page moved the element: its new offset, numbered for the tab's "escroll" (the caller posts the
   // events)
@@ -1138,8 +1141,8 @@
   // ScrollContainerFrame::ScrollToCSSPixels on an element's, instant: clamped to its scroll range.
   // It ends a smooth scroll of the element going on (CompleteAsyncScroll), even when it does not move.
   // `relative`: as pageScrollTo's.
-  function elementScrollTo(el, x, y, round = mathRound, relative = false) {
-    [x, y] = clampElementScroll(el, x, y, round);
+  function elementScrollTo(el, x, y, relative = false) {
+    [x, y] = clampElementScroll(el, x, y);
     const old = elementOffset(el);
     if (old.smooth) old.smooth = null;
     const fromX = old.x, fromY = old.y;
@@ -1194,7 +1197,9 @@
   // (from offset (x, y) to (toX, toY); `clamped`: the axes limited to the range's end, 1: x, 2: y)
   const keepAnchor = (list, from, x, y, toX, toY, clamped) => {
     const cx = clamped & 1, cy = clamped & 2;
-    list.push({ from, dx: cx ? 0 : toX - x, dy: cy ? 0 : toY - y, mx: cx ? toX : null, my: cy ? toY : null });
+    // (the difference of two floats, as app units again)
+    const moved = (a, b) => offsetAppUnits(b - a) / 60;
+    list.push({ from, dx: cx ? 0 : moved(x, toX), dy: cy ? 0 : moved(y, toY), mx: cx ? toX : null, my: cy ? toY : null });
     if (list.length > ANCHORS_KEPT) list.shift();
   };
   // an offset on one axis with an adjustment `d` and its limit `m` (null or undefined: none)
@@ -1272,7 +1277,7 @@
     try { moved = __mrtScrollAdjustments(flush); } finally { anchorSync.taking = false; }
     if (moved === null) return;
     for (let i = 0; i < moved.length; i += 4) {
-      const el = moved[i], x = moved[i + 1], y = moved[i + 2], clamped = moved[i + 3];
+      const el = moved[i], x = scrollOffset(moved[i + 1]), y = scrollOffset(moved[i + 2]), clamped = moved[i + 3];
       if (el === null) {
         if (x === rootScroll._x && y === rootScroll._y) continue;
         const fromX = rootScroll._x, fromY = rootScroll._y;
@@ -1332,8 +1337,8 @@
   const smoothBehavior = (el, behavior) =>
     behavior === "smooth" || ((behavior === undefined || behavior === "auto") &&
       el.ownerDocument.defaultView?.getComputedStyle(el).scrollBehavior === "smooth");
-  function elementSmoothScrollTo(el, x, y, round = mathRound) {
-    [x, y] = clampElementScroll(el, x, y, round);
+  function elementSmoothScrollTo(el, x, y) {
+    [x, y] = clampElementScroll(el, x, y);
     const old = elementOffset(el);
     if (x === old.x && y === old.y && !old.smooth) return;
     if (!elementScroll.byElement.has(el)) setElementScroll(el, old.x, old.y);
@@ -1346,7 +1351,7 @@
       const done = mathAbs(smooth.toX - smooth.fromX) * left < 0.5 && mathAbs(smooth.toY - smooth.fromY) * left < 0.5;
       // (within the scroll range, which may have got shorter since the scroll began, B532)
       const [nx, ny] = clampElementScroll(el, smooth.toX - (done ? 0 : (smooth.toX - smooth.fromX) * left),
-        smooth.toY - (done ? 0 : (smooth.toY - smooth.fromY) * left), mathRound);
+        smooth.toY - (done ? 0 : (smooth.toY - smooth.fromY) * left));
       const types = [];
       if (nx !== state.x || ny !== state.y) {
         apzScrollEnds.own.add(moveElementScroll(el, nx, ny));
@@ -1368,8 +1373,8 @@
   }
   // an element's scroll to (x, y): smooth or instant as `behavior` and its style say
   // (`relative`: scrollBy's)
-  const scrollElement = (el, x, y, behavior, round, relative) =>
-    (smoothBehavior(el, behavior) ? elementSmoothScrollTo : elementScrollTo)(el, x, y, round, relative);
+  const scrollElement = (el, x, y, behavior, relative) =>
+    (smoothBehavior(el, behavior) ? elementSmoothScrollTo : elementScrollTo)(el, x, y, relative);
   {
     // [Replaceable] attributes: a page's assignment makes an own value
     const replaceable = (name, get) => getter(global, name, get, v => define(global, name, v));
@@ -6188,11 +6193,13 @@
   // positioned against the initial containing block, as Gecko's ScrollContainerFrame::GetScrolledRect).
   // Instagram's body is the viewport's height and its feed overflows it; its scrollTo() restoring the
   // feed position was clamped to the body's height (GAPS B215, task 9a0d7).
-  const rootScrollSize = () => {
+  // (`exact`: not rounded, for the scroll range)
+  const rootScrollSize = (exact = false) => {
     const root = document.documentElement, v = viewportSize();
     if (!root) return [v.width, v.height];
-    const size = __mrtClientScroll(root);
-    return [mathMax(v.width, root.offsetWidth, size[2]), mathMax(v.height, root.offsetHeight, size[3])];
+    const size = __mrtClientScroll(root, exact), box = exact ? __mrtBorderBox(root) : null;
+    return [mathMax(v.width, exact ? (box ? box[2] : 0) : root.offsetWidth, size[2]),
+      mathMax(v.height, exact ? (box ? box[3] : 0) : root.offsetHeight, size[3])];
   };
   if (!isWorker) getter(Element.prototype, "scrollWidth", function () {
     return isScrollingElement(this) ? rootScrollSize()[0] : __mrtClientScroll(this)[2];
@@ -6227,7 +6234,7 @@
     function elementScrollArgs(el, args, what, by) {
       const [l, t] = scrollArgs(args, what), o = elementOffset(el);
       const behavior = args.length < 2 && args[0] !== null && typeof args[0] === "object" ? args[0].behavior : undefined;
-      if (by) scrollElement(el, o.x + (l ?? 0), o.y + (t ?? 0), behavior, mathRound, true);
+      if (by) scrollElement(el, o.x + (l ?? 0), o.y + (t ?? 0), behavior, true);
       else scrollElement(el, l ?? o.x, t ?? o.y, behavior);
     }
     define(Element.prototype, "scroll", function scroll() {
@@ -6256,15 +6263,22 @@
       }
       return null;
     };
+    // (in app units, as ComputeWhereToScroll: the center of the box and the offset are each rounded)
     const align = (pos, start, size, port, how) => {
+      pos = offsetAppUnits(pos);
+      start = offsetAppUnits(start);
+      size = offsetAppUnits(size);
+      port = offsetAppUnits(port);
       const end = start + size;
-      if (how === "start") return pos + start;
-      if (how === "end") return pos + end - port;
-      if (how === "center") return pos + start + size / 2 - port / 2;
+      let to;
+      if (how === "start") to = pos + start;
+      else if (how === "end") to = pos + end - port;
+      else if (how === "center") to = mathFloor(mathFloor(pos + start + size / 2 + 0.5) - port / 2 + 0.5);
       // nearest: as little as makes the box visible, its start first when it does not fit
-      if ((start >= 0 && end <= port) || (start < 0 && end > port)) return pos;
-      if (start < 0 !== size > port) return pos + start;
-      return pos + end - port;
+      else if ((start >= 0 && end <= port) || (start < 0 && end > port)) to = pos;
+      else if (start < 0 !== size > port) to = pos + start;
+      else to = pos + end - port;
+      return to / 60;
     };
     define(Element.prototype, "scrollIntoView", function scrollIntoView() {
       const arg = arguments[0];
@@ -6283,22 +6297,22 @@
       if (this.ownerDocument !== document || !this.isConnected || __mrtBorderBox(this) === null) return;
       // a container that scrolls smoothly is put at its destination for the outer ones to measure,
       // then back where it was before its animation starts (`smooth`: [container, x, y, to x, to y])
-      const round = n => mathCeil(n - 0.5), smooth = [];
+      const smooth = [];
       for (let c = scrollParent(this); c; c = scrollParent(c)) {
         const r = this.getBoundingClientRect(), port = c.getBoundingClientRect(), style = c.ownerDocument.defaultView.getComputedStyle(c);
-        const [cw, ch] = __mrtClientScroll(c), o = elementOffset(c);
+        const [cw, ch] = __mrtClientScroll(c, true), o = elementOffset(c);
         const left = r.left - port.left - (parseFloat(style.borderLeftWidth) || 0), top = r.top - port.top - (parseFloat(style.borderTopWidth) || 0);
         const x = align(o.x, left, r.width, cw, inline), y = align(o.y, top, r.height, ch, block);
         if (!smoothBehavior(c, behavior)) {
-          elementScrollTo(c, x, y, round);
+          elementScrollTo(c, x, y);
           continue;
         }
-        const to = clampElementScroll(c, x, y, round);
+        const to = clampElementScroll(c, x, y);
         smooth.push([c, o.x, o.y, ...to]);
         setElementScroll(c, ...to);
       }
       const r = this.getBoundingClientRect(), v = viewportSize();
-      pageScrollTo(align(rootScroll.x, r.left, r.width, v.width, inline), align(rootScroll.y, r.top, r.height, v.height, block), round);
+      pageScrollTo(align(rootScroll.x, r.left, r.width, v.width, inline), align(rootScroll.y, r.top, r.height, v.height, block));
       for (const [c, x, y, toX, toY] of smooth) {
         setElementScroll(c, x, y);
         elementSmoothScrollTo(c, toX, toY);
@@ -11907,7 +11921,7 @@
           let x = rootScroll.x;
           if (r.left < 0) x += r.left;
           else if (r.right > v.width) x += r.right - v.width;
-          pageScrollTo(x, rootScroll.y + r.top, n => mathCeil(n - 0.5));
+          pageScrollTo(x, rootScroll.y + r.top);
         }
         return true;
       }
@@ -18826,9 +18840,11 @@
       const delta = anchorDelta(rootScroll.anchors, ev.scrollSeq);
       if (!delta) return null;
       const [mx, my] = scrollRange();
-      x = mathRound(mathMin(mathMax(0, adjusted(x, delta[0], delta[2])), mx));
-      y = mathRound(mathMin(mathMax(0, adjusted(y, delta[1], delta[3])), my));
+      x = mathMin(mathMax(0, adjusted(x, delta[0], delta[2])), mx);
+      y = mathMin(mathMax(0, adjusted(y, delta[1], delta[3])), my);
     }
+    x = scrollOffset(x);
+    y = scrollOffset(y);
     const offset = [x, y];
     offset.moved = x !== rootScroll.x || y !== rootScroll.y;
     return offset;
@@ -18962,7 +18978,7 @@
       const delta = seq === current ? [0, 0] : anchorDelta(elementScroll.anchors.get(target), seq);
       if (!delta || !isScrollContainer(target)) return;
       if (!numberIsFinite(x) || !numberIsFinite(y)) return;
-      [x, y] = clampElementScroll(target, adjusted(x, delta[0], delta[2]), adjusted(y, delta[1], delta[3]), mathRound);
+      [x, y] = clampElementScroll(target, adjusted(x, delta[0], delta[2]), adjusted(y, delta[1], delta[3]));
       const o = elementOffset(target);
       if (x !== o.x || y !== o.y) setElementScroll(target, x, y);
     }
@@ -19504,8 +19520,9 @@
         for (let el = node; el && el.nodeType === 1; el = flatParent(el)) {
           if (el === doc().documentElement || el === doc().body) break;
           if (!isScrollContainer(el)) continue;
-          const can = (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight) || (dy < 0 && el.scrollTop > 0) ||
-            (dx > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth) || (dx < 0 && el.scrollLeft > 0);
+          // (a pixel or more left: the sizes are rounded, the offset is not)
+          const can = (dy > 0 && el.scrollTop + el.clientHeight + 1 <= el.scrollHeight) || (dy < 0 && el.scrollTop > 0) ||
+            (dx > 0 && el.scrollLeft + el.clientWidth + 1 <= el.scrollWidth) || (dx < 0 && el.scrollLeft > 0);
           // (not scrollBy: a wheel turn has one scrollend)
           if (can) { el.scrollTo(el.scrollLeft + dx, el.scrollTop + dy); return; }
         }

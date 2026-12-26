@@ -1,0 +1,115 @@
+<!doctype html>
+<!-- Scroll offsets at parts of a pixel, against release Firefox: bench/compare_bridge.py
+     scroll-align-pixels (GAPS B607, B430). Firefox 162 keeps an offset in app units (1/60 px) and
+     moves none to a whole pixel (layout.disable-pixel-alignment). First, focus() and scrollIntoView
+     with each alignment, to a box at parts of a pixel, from both sides, on both axes, for the page and
+     a scroll container. Then the other ways to scroll, from 0 and from such an offset, the end of the
+     scroll range, boxes larger than the scroll port, smooth scrolls, a history entry's offset, and the
+     page position of mouse events. Logged: the offsets after each step. -->
+<html><head><meta charset="utf-8"><title>scroll-align-pixels</title>
+<style>
+  body { margin: 0; width: 9000px; height: 9000px; position: relative; }
+  #page, #box > div { position: absolute; box-sizing: border-box; margin: 0; }
+  #box { position: absolute; left: 0; top: 0; width: 301px; height: 201px; overflow: scroll; scrollbar-width: none; }
+  #wide { left: 0; top: 0; width: 5000px; height: 5000.4px; }
+  #last, #big { position: absolute; left: 0; top: 8979.75px; width: 20px; height: 20.6px; }
+  #big { left: 3000.5px; top: 3000.5px; width: 4000px; height: 4000.3px; }
+</style></head><body>
+<div id="box"><div id="wide"></div><div id="inner" tabindex="-1"></div></div>
+<div id="last"></div><div id="big"></div>
+<div id="page" tabindex="-1"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  await new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", done); });
+  const show = n => String(Math.round(n * 1000) / 1000);
+  const box = $("box");
+  const targets = {
+    page: [$("page"), 4000, (x, y) => scrollTo(x, y), () => [scrollX, scrollY]],
+    inner: [$("inner"), 2000, (x, y) => box.scrollTo(x, y), () => [box.scrollLeft, box.scrollTop]],
+  };
+  const acts = { "focus()": el => el.focus() };
+  for (const how of ["start", "center", "end", "nearest"]) acts[how] = el => el.scrollIntoView({ block: how, inline: how });
+  for (const [name, [el, at, scroll, offset]] of Object.entries(targets)) {
+    // (the scroll container is at the page's origin, where the page stays)
+    const from = { "from 0": 0, "from the end": at * 2 };
+    for (const size of [20, 21, 20.5, 20.25]) for (const part of [0, 0.25, 0.5, 0.75]) {
+      Object.assign(el.style, { left: at + part + "px", top: at + part + "px", width: size + "px", height: size + "px" });
+      for (const [act, run] of Object.entries(acts)) for (const [side, start] of Object.entries(from)) {
+        el.blur();
+        scrollTo(0, 0);
+        scroll(start, start);
+        run(el);
+        log.push(`${name} at .${part * 100} size ${size}, ${act} ${side}: ${offset().map(show).join(",")}`);
+      }
+    }
+  }
+
+  Object.assign($("page").style, { left: "4000.5px", top: "4000.5px", width: "20px", height: "20px" });
+  Object.assign($("inner").style, { left: "2000.5px", top: "2000.5px", width: "20px", height: "20px" });
+  const root = document.documentElement;
+  const say = name => log.push(`${name}: ${scrollX},${scrollY} root ${root.scrollLeft},${root.scrollTop} box ${box.scrollLeft},${box.scrollTop}`);
+  const page = f => () => { $("page").scrollIntoView(); f(); }, inner = f => () => { $("inner").scrollIntoView(); f(); };
+  const mouse = () => {
+    const e = new MouseEvent("click", { clientX: 10, clientY: 10, view: window }), p = new PointerEvent("pointermove", { clientX: 10.25, clientY: 10.25, view: window });
+    log.push(`mouse ${e.pageX},${e.pageY} pointer ${show(p.pageX)},${show(p.pageY)}`);
+  };
+  const steps = {
+    "scrollTo(10.4, 150.4)": () => scrollTo(10.4, 150.4),
+    "scrollTo(10.51, 150.99)": () => scrollTo(10.51, 150.99),
+    "scrollBy(10.4, 150.5)": () => scrollBy(10.4, 150.5),
+    "root.scrollTop = 150.5": () => { root.scrollTop = 150.5; },
+    "box.scrollTo(10.4, 150.6)": () => box.scrollTo(10.4, 150.6),
+    "box.scrollBy(10.6, 150.4)": () => box.scrollBy(10.6, 150.4),
+    "box.scrollTop = 150.7": () => { box.scrollTop = 150.7; },
+    "box to its end": () => box.scrollTo(99999, 99999),
+    "the page to its end": () => scrollTo(99999, 99999),
+    "the last box": () => $("last").scrollIntoView(),
+    "scrollTo where it is": page(() => scrollTo(scrollX, scrollY)),
+    "scrollTo .3 further": page(() => scrollTo(scrollX + 0.3, scrollY + 0.3)),
+    "scrollBy(1, 1)": page(() => scrollBy(1, 1)),
+    "scrollBy(0.3, 0.3)": page(() => scrollBy(0.3, 0.3)),
+    "scrollBy(0.001, 0.009)": page(() => scrollBy(0.001, 0.009)),
+    "scrollTo({top: 100})": page(() => scrollTo({ top: 100 })),
+    "box.scrollTop += 1": inner(() => { box.scrollTop += 1; }),
+    "box.scrollTop += 0.3": inner(() => { box.scrollTop += 0.3; }),
+    "box.scrollBy(1, 1)": inner(() => box.scrollBy(1, 1)),
+    // (from another fragment: the first jump of a scrolled page is another matter)
+    "a fragment": () => { location.hash = "#none"; location.hash = "#page"; },
+    "mouse events": page(mouse),
+  };
+  for (const how of ["start", "center", "end", "nearest"]) steps[`the big box, ${how}`] = () => $("big").scrollIntoView({ block: how, inline: how });
+  const back = () => { scrollTo(0, 0); box.scrollTo(0, 0); };
+  for (const [name, step] of Object.entries(steps)) { back(); step(); say(name); }
+  back();
+  $("page").scrollIntoView();
+  log.push(`client box: ${show($("page").getBoundingClientRect().left)},${show($("page").getBoundingClientRect().top)}`);
+
+  // (a smooth scroll is over when the offset has stayed for some frames)
+  const still = async () => {
+    for (let last = null, n = 0; n < 10; await new Promise(requestAnimationFrame)) {
+      const now = `${box.scrollLeft},${box.scrollTop}`;
+      n = now === last && now !== "0,0" ? n + 1 : 0;
+      last = now;
+    }
+  };
+  for (const [name, step] of [["smooth scrollTo", () => box.scrollTo({ left: 10.4, top: 150.5, behavior: "smooth" })],
+    ["smooth scrollIntoView", () => $("inner").scrollIntoView({ block: "start", inline: "start", behavior: "smooth" })]]) {
+    back();
+    step();
+    await still();
+    log.push(`${name}: box ${box.scrollLeft},${box.scrollTop}`);
+  }
+  back();
+  scrollTo(10.4, 150.6);
+  history.pushState(1, "", "#pushed");
+  scrollTo(0, 0);
+  const popped = new Promise(done => addEventListener("popstate", () => setTimeout(done, 200), { once: true }));
+  history.back();
+  await popped;
+  say("history.back()");
+  log.push("done");
+})();
+</script>
+</body></html>

@@ -1819,6 +1819,8 @@ bench/bridge-cases/rejection-frames.case.json
 bench/bridge-cases/resize-observer.case.json
 bench/bridge-cases/root-scroll-size.case.json
 bench/bridge-cases/rule-style.case.json
+bench/bridge-cases/scroll-align-pixels.case.json
+bench/bridge-cases/scroll-align-pixels.html
 bench/bridge-cases/scroll-anchoring.case.json
 bench/bridge-cases/scroll-into-view-slotted.case.json
 bench/bridge-cases/scroll-size.case.json

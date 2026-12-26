@@ -1,0 +1,3 @@
+{
+  "about": "scroll offsets at parts of a pixel (GAPS B607, B430): focus() and scrollIntoView with each alignment, for the page and a scroll container, on both axes; scrollTo, scrollBy, scrollTop, fragments, the end of the scroll range, smooth scrolls, a history entry's offset, and mouse events' page position"
+}

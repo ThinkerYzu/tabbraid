@@ -3,10 +3,14 @@
  body{margin:0;font:16px sans-serif}
  #feed{position:absolute;top:40px;left:20px;width:300px;height:300px;overflow-y:scroll;scroll-snap-type:y mandatory}
  #feed>div{height:300px;scroll-snap-align:start;background:#eef;border-bottom:1px solid #99c;box-sizing:border-box}
- #controls{position:fixed;top:0;left:0}
+ #controls{position:fixed;top:0;left:0;z-index:1}
  #mse{position:absolute;top:40px;left:360px}
+ #plain{position:absolute;top:40px;left:700px;width:200px;height:200px;overflow:scroll;scrollbar-width:none}
+ #plain>div{height:1000.4px}
+ #tall{position:absolute;top:0;left:0;width:1px;height:4000.35px}
 </style>
-<div id="controls"><button id="next">Next</button><button id="play">Play</button><button id="reload">Reload</button></div>
+<div id="controls"><button id="next">Next</button><button id="play">Play</button><button id="reload">Reload</button><button id="part">Part</button><button id="end">End</button></div>
+<div id="tall"></div><div id="plain"><div></div></div>
 <div id="feed"><div>0</div><div>1</div><div>2</div><div>3</div><div>4</div></div>
 <video id="mse" muted loop width="320" height="180"></video>
 <pre id="state" style="position:absolute;top:360px;left:20px"></pre>
@@ -20,6 +24,12 @@ const log=s=>console.log(s);
 const active=()=>Math.round(feed.scrollTop/300);
 document.getElementById('next').onclick=()=>feed.children[active()+1]?.scrollIntoView({behavior:'smooth',block:'nearest'});
 feed.addEventListener('scrollend',()=>log('FEED '+active()+' '+feed.scrollTop));
+// Offsets at a part of a pixel (B430), and the end of scroll ranges that end at one, for the page and
+// a container that does not snap; what the page has after the owner's scroll of the copy
+const plain=document.getElementById('plain'), offsets=()=>scrollY+' '+plain.scrollTop;
+document.getElementById('part').onclick=()=>{scrollTo(0,100.5);plain.scrollTo(0,50.6);log('PART '+offsets());};
+document.getElementById('end').onclick=()=>{scrollTo(0,99999);plain.scrollTo(0,99999);log('END '+offsets());};
+addEventListener('scroll',()=>log('SCROLLED '+offsets()));plain.addEventListener('scroll',()=>log('SCROLLED '+offsets()));
 const once=(o,t)=>new Promise(resolve=>o.addEventListener(t,resolve,{once:true}));
 async function load(){
  const ms=new MediaSource();video.src=URL.createObjectURL(ms);await once(ms,'sourceopen');

@@ -313,9 +313,12 @@ function pageFocus() {
   } finally { pageFocusing = false; }
   if (!node || focusedIn(doc) === node) focusWanted = null;
 }
+// Whether the copy's offset is the wanted one, but for a part of a pixel: this browser may keep whole
+// pixels only, or have scroll ranges that end at another part of one.
+const offsetReached = (offset, x, y) => Math.abs(offset[0] - x) < 1 && Math.abs(offset[1] - y) < 1;
 function scrollElement(node, x, y) {
   node.scrollTo({left: x, top: y, behavior: "instant"});
-  const reached = node.scrollLeft === x && node.scrollTop === y;
+  const reached = offsetReached([node.scrollLeft, node.scrollTop], x, y);
   elementEchoes.set(node, [node.scrollLeft, node.scrollTop]);
   elementOffsets.set(node, [node.scrollLeft, node.scrollTop]);
   keyScroll?.from.set(node, {offset: [node.scrollLeft, node.scrollTop], page: true});
@@ -770,15 +773,12 @@ function restoreScroll() {
   if (!state || !session) return;
   const doc = frame.contentDocument, win = frame.contentWindow;
   // Layout must include every DOM/CSSOM operation, before applying the offset.
-  const root = doc.scrollingElement || doc.documentElement;
-  const maxX = Math.max(0, (root?.scrollWidth || 0) - win.innerWidth);
-  const maxY = Math.max(0, (root?.scrollHeight || 0) - win.innerHeight);
-  const x = Math.min(state.x, maxX), y = Math.min(state.y, maxY);
-  scrollEcho = [x, y];
-  if (keyScroll) keyScroll.root = {offset: [x, y], page: true, sent: false};
-  win.scrollTo({left: x, top: y, behavior: "instant"});
+  win.scrollTo({left: state.x, top: state.y, behavior: "instant"});
   const current = [win.scrollX, win.scrollY];
-  const reached = current[0] === state.x && current[1] === state.y;
+  // (where it ended: scrollTo keeps it in the scroll range)
+  scrollEcho = current;
+  if (keyScroll) keyScroll.root = {offset: current, page: true, sent: false};
+  const reached = offsetReached(current, state.x, state.y);
   const stylesPending = pendingStyles(doc, win);
   const settled = !stylesPending && !Array.from(doc.images).some(img => !img.complete) && doc.fonts?.status !== "loading";
   // Images/fonts can make an initially unreachable offset reachable. Two

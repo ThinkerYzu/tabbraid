@@ -7891,6 +7891,19 @@ onmessage = e => {{
             self.until(lambda: "RELOADED" in log.read_text())
             self.assertIn("BEFORE_LOAD true", log.read_text())
             self.assertIn("AFTER_LOAD 0 true", log.read_text())
+            # Task 994ad (B430): offsets at a part of a pixel reach the copy as they are, the end of a
+            # scroll range too, and so do the owner's the page
+            copy = 'return scrollY + " " + document.getElementById("plain").scrollTop'
+            for name in ("part", "end"):
+                browser.find_element("id", name).click()
+                self.until(lambda: name.upper() + " " in log.read_text())
+                at = log.read_text().split(name.upper() + " ")[1].splitlines()[0].strip()
+                self.assertTrue(all(float(v) % 1 for v in at.split()), at)
+                self.until(lambda: browser.execute_script(copy) == at)
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            browser.execute_script('scrollTo(0, 120.25); document.getElementById("plain").scrollTo(0, 60.75)')
+            self.until(lambda: "SCROLLED 120.25 60.75" in log.read_text())
+            self.assertEqual(browser.execute_script(copy), "120.25 60.75")
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:
