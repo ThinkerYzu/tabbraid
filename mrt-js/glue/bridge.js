@@ -5268,8 +5268,9 @@
     else if (!(r && r.pending)) afterNetwork(r, () => finish(r));
   };
   // Whether the sheet's media does not match, so that nothing waits for it (SheetLoadData::ShouldDefer)
-  const sheetDefers = el => {
-    const media = ownerAttribute(el, "media");
+  // (`read`: the preload scan's, as for linkSheetRequest)
+  const sheetDefers = (el, read = ownerAttribute) => {
+    const media = read(el, "media");
     return media !== null && media.trim() !== "" && !matchMedia(media).matches;
   };
   // inserted by script: the load and its event in a task of its own
@@ -5279,19 +5280,23 @@
     if (nodeTypeOf(el) !== 7) startPreload(el);
     if (!linkLoadsSheet(el)) return;
     const unblock = blockInsertedLoad("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")), el, sheetDefers(el) ? "defers" : "blocks");
-    loadSheetBeside(el, f => {
+    loadSheetBeside(el, unblock, f => {
       if (unblock.dropped()) return;
+      sheetAnswered(unblock);
       // (a link taken out of its document meanwhile gets no event)
       try {
         const type = applyLinkSheet(el, f);
         if (el.isConnected) el.dispatchEvent(trustEvent(new Event(type)));
       } finally { unblock(); }
-    }, unblock.dropped);
+    });
   };
-  // Loads the link's sheet beside the page's other work; `finish` gets what fetchLinkSheet returns, in
-  // a task. (`aborted`: says that the sheet is no longer wanted; the job is then cancelled, and
-  // `finish` is called all the same)
-  function loadSheetBeside(el, finish, aborted) {
+  // Loads the link's sheet beside the page's other work, once startSheet lets it start; `finish` gets
+  // what fetchLinkSheet returns, in a task. (`unblock`: its load, from trackLoad. When that is dropped,
+  // the job is cancelled, and `finish` is called all the same)
+  function loadSheetBeside(el, unblock, finish) {
+    startSheet(el, unblock, () => fetchSheetBeside(el, finish, () => { startChangedSheets(); return unblock.dropped(); }));
+  }
+  function fetchSheetBeside(el, finish, aborted) {
     // With live jobs (the HTTP viewer), the fetch starts now and the sheet applies and its event
     // fires in the task that sees its answer: a script that inserts many links (SvelteKit's route
     // change on Yahoo Finance inserts about 40) waits for none of them, and they load together, as
@@ -5572,18 +5577,66 @@
   // Adds the load of `element` to `loads`; `unblock` lets the load events go on. The function returned
   // ends it. It has `dropped`: whether the load is no longer wanted; `element`, null once it has loaded;
   // `sheet`: for a stylesheet "blocks" or "defers", whether its media matches, else null; `turn`: the
-  // frame's navigation (frameTurn) under way or done when it started; and `inTurn`: whether the script
-  // has its place in orderedScripts or writtenDeferred.
+  // frame's navigation (frameTurn) under way or done when it started; `inTurn`: whether the script
+  // has its place in orderedScripts or writtenDeferred; `loading`: whether it is a stylesheet without an
+  // answer yet; and `held`: for one that has not started (startSheet), { el, media, start }, else null.
   function trackLoad(loads, unblock, element, sheet) {
     let dropped = false;
-    const end = () => { if (loads.delete(end)) unblock(); };
+    const end = () => {
+      if (!loads.delete(end)) return;
+      // (in a task: when all loads are dropped, the held ones go too)
+      if (end.loading && !end.held && heldSheets().length !== 0) global.__mrt.queueTask(startHeldSheets);
+      end.loading = false;
+      unblock();
+    };
     end.element = element;
     end.sheet = sheet;
+    end.loading = sheet !== null;
+    end.held = null;
     end.turn = ownFrameTurn();
     end.dropped = () => dropped;
     end.drop = () => { dropped = true; end(); };
     loads.add(end);
     return end;
+  }
+  // A stylesheet whose media does not match starts only when no other stylesheet of the document loads,
+  // whether that one is in the page's text, written or inserted, or the preload scan started it
+  // (css::Loader::MaybeDeferLoad; B563). All that wait then start together.
+  const sheetsUnderWay = () => [...writtenLoads, ...insertedLoads].filter(end => end.loading);
+  const heldSheets = () => sheetsUnderWay().filter(end => end.held);
+  const otherSheetsLoad = () => prefetchesLoad() || sheetsUnderWay().some(end => !end.held);
+  // Calls `start`, which starts the load `unblock` of `el`'s sheet, now or when its turn comes
+  function startSheet(el, unblock, start) {
+    if (unblock.sheet === "defers") {
+      unblock.held = { el, media: ownerAttribute(el, "media"), start };
+      if (otherSheetsLoad()) { watchSheetPrefetches(); return; }
+      unblock.held = null;
+    }
+    start();
+  }
+  function startHeld(end) {
+    const { start } = end.held;
+    end.held = null;
+    start();
+  }
+  function startHeldSheets() {
+    const held = heldSheets();
+    if (held.length !== 0 && !otherSheetsLoad()) held.forEach(startHeld);
+  }
+  // Starts those whose media a script changed so that it matches: they wait for nothing any more
+  // (SharedSubResourceCache::CoalesceLoad). No hook tells of the change, so the polls of the sheets that
+  // load ask for it.
+  function startChangedSheets() {
+    for (const end of heldSheets()) {
+      const { el, media } = end.held;
+      if (ownerAttribute(el, "media") !== media && !sheetDefers(el)) startHeld(end);
+    }
+  }
+  // The sheet of `end` has its answer. Called before its event, as Firefox starts the held ones then
+  // (Loader::NotifyObservers).
+  function sheetAnswered(end) {
+    end.loading = false;
+    startHeldSheets();
   }
   // What else the document loads: its images, import()s, XMLHttpRequests, fetch()es and preload links.
   // A navigation of the frame ends them too (B562).
@@ -5631,8 +5684,7 @@
   //
   // Without an event go:
   // - every script, when the script-created parser had not ended (ScriptLoader::ParsingComplete)
-  // - a stylesheet of other media, while one before it loads: its own load has not started
-  //   (css::Loader::MaybeDeferLoad)
+  // - a stylesheet of other media whose own load has not started (startSheet)
   //
   // Returns what to call if the document stays after all (an answer without content), or null.
   function stopLoads(turn) {
@@ -5668,7 +5720,6 @@
     // that keep their order.
     const goesOn = end => turn !== null && end.turn === turn;
     const failed = [], inTurn = [];
-    let sheetLoads = false;
     for (const list of [orderedScripts, writtenDeferred]) {
       const all = list.splice(0);
       for (const entry of all) {
@@ -5679,9 +5730,8 @@
     }
     const loadedInTurn = new Set(inTurn.filter(({ ready }) => (typeof ready === "number" ? ready <= clockNow() : ready)));
     const own = [...writtenLoads, ...insertedLoads].filter(end => !goesOn(end));
-    for (const { element, sheet, inTurn } of own) {
-      if (element === null || inTurn || (sheet === null ? parsing : sheet === "defers" && sheetLoads)) continue;
-      if (sheet !== null) sheetLoads = true;
+    for (const { element, sheet, inTurn, held } of own) {
+      if (element === null || inTurn || (sheet === null ? parsing : held)) continue;
       failed.push({ element, sheet });
     }
     const waiting = new Set(arrayFrom(loadedInTurn, entry => entry.unblock));
@@ -5814,8 +5864,9 @@
   function loadWrittenSheet(el, blocksScripts) {
     const unblock = blockWrittenLoads("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")), el, blocksScripts ? "blocks" : "defers");
     if (blocksScripts) blockingSheets.add(unblock);
-    loadSheetBeside(el, f => {
+    loadSheetBeside(el, unblock, f => {
       if (unblock.dropped()) return;
+      sheetAnswered(unblock);
       unblock.element = null;
       const type = applyLinkSheet(el, f);
       const last = blockingSheets.delete(unblock) && blockingSheets.size === 0;
@@ -5828,7 +5879,7 @@
         if (last) sheetsReleased();
         unblock();
       }
-    }, unblock.dropped);
+    });
   }
   // With live jobs, the stylesheet links of the page's own HTML that still load (B561): link ->
   // { unblock, asked }, what ends the load, and the attributes it started with.
@@ -5845,20 +5896,31 @@
     if (!env.fetchAsync) return false;
     const { url, request } = linkSheetRequest(el);
     if (request === null) return false;
-    let id = parsedPrefetchJob(request), r = null;
-    if (id === undefined) {
-      try { id = bridge("fetch", { ...request, call: "start" })?.job; } catch (e) { return false; }
-      if (!id) return false;
+    let id;
+    const start = () => {
+      try { id = bridge("fetch", { ...request, call: "start" })?.job; } catch (e) {}
+      return !!id;
+    };
+    if (!(defer && otherSheetsLoad())) {
+      id = parsedPrefetchJob(request);
+      let r = sheetPrefetches.get(id);
+      sheetPrefetches.delete(id);
+      if (id === undefined && !start()) return false;
+      if (!r) try { r = bridge("fetch", { call: "poll", id }); } catch (e) { r = null; }
+      if (!r?.job) {
+        events.push([el, applyLinkSheet(el, { url, r: r?.failed ? null : r })]);
+        startHeldSheets();
+        return true;
+      }
     }
-    try { r = bridge("fetch", { call: "poll", id }); } catch (e) {}
-    if (!r?.job) { events.push([el, applyLinkSheet(el, { url, r })]); return true; }
 
     const unblock = blockInsertedLoad("sheet " + url, el, defer ? "defers" : "blocks");
     parsedSheets.set(el, { unblock, asked: sheetAttributes(el) });
     if (!defer) blockingSheets.add(unblock);
-    const dropped = () => { dropChangedSheets(); return unblock.dropped(); };
+    const dropped = () => { dropChangedSheets(); startChangedSheets(); return unblock.dropped(); };
     const loaded = answer => {
       if (dropped()) return;
+      sheetAnswered(unblock);
       parsedSheets.delete(el);
       unblock.element = null;
       fireParsedLinkEvents();
@@ -5875,7 +5937,9 @@
       }
     };
     // (one that scripts wait for is polled often, as a script is: awaitsSource)
-    pollJob("fetch", id, {}, dropped, loaded, () => loaded(null), defer ? 100 : 16);
+    const poll = () => pollJob("fetch", id, {}, dropped, loaded, () => loaded(null), defer ? 100 : 16);
+    if (id !== undefined) poll();
+    else startSheet(el, unblock, () => { if (start()) poll(); else global.__mrt.queueTask(() => loaded(null)); });
     return true;
   }
   // The load of `el`'s sheet is no longer wanted: it gets no event, and holds nothing back.
@@ -5951,6 +6015,30 @@
   // is the one started; otherwise it fetches as before. Fetched only when the parser got there, one
   // after another, Discord's 597 took 21 s. Only with live jobs (env.fetchAsync, the HTTP viewer).
   const parsedPrefetches = new Map();
+  // The jobs among them that load a stylesheet: id -> its answer, null while it has none. A sheet that is
+  // held (startSheet) waits for these too.
+  const sheetPrefetches = new Map();
+  const prefetchesLoad = () => [...sheetPrefetches.values()].includes(null);
+  // While a sheet is held, asks for the answers of those the parser has not reached: a slow script can
+  // keep it from them for long.
+  let watchingPrefetches = false;
+  function watchSheetPrefetches() {
+    if (watchingPrefetches || !prefetchesLoad()) return;
+    watchingPrefetches = true;
+    global.__mrt.queueNetworkPoll(() => {
+      watchingPrefetches = false;
+      startChangedSheets();
+      if (heldSheets().length === 0) return;
+      for (const [id, answer] of sheetPrefetches) {
+        if (answer !== null) continue;
+        let r;
+        try { r = bridge("fetch", { call: "poll", id }); } catch (e) { r = null; }
+        if (!r?.job) sheetPrefetches.set(id, r ?? { failed: true });
+      }
+      startHeldSheets();
+      watchSheetPrefetches();
+    }, clockNow() + 50);
+  }
   // (reads what the scan found, a record of a tag's attributes, as readAttribute does an element)
   const readScanned = (attrs, name) => (bridgeOwn(attrs, name) ? attrs[name] : null);
   global.__mrt.prefetchParsed = list => {
@@ -5973,19 +6061,21 @@
         try { name = resolveInDocument(readScanned(attrs, "src"), base ?? fallback); } catch (e) { continue; }
         request = scriptRequest(attrs, name, readScanned);
       } else {
-        if (!linkLoadsSheet(attrs, readScanned)) continue;
+        // (one whose media does not match starts only when the parser reaches it, or later: startSheet)
+        if (!linkLoadsSheet(attrs, readScanned) || sheetDefers(attrs, readScanned)) continue;
         request = linkSheetRequest(attrs, base ?? fallback, readScanned).request;
       }
-      if (request !== null) startParsedPrefetch(request);
+      if (request !== null) startParsedPrefetch(request, tag !== "script");
     }
   };
-  const startParsedPrefetch = request => {
+  const startParsedPrefetch = (request, sheet) => {
     let job = null;
     try { job = bridge("fetch", { ...request, call: "start" }); } catch (e) { job = null; }
     if (!(job && job.job)) return;
     const key = JSON.stringify(request), ids = parsedPrefetches.get(key);
     if (ids) ids.push(job.job);
     else parsedPrefetches.set(key, [job.job]);
+    if (sheet) sheetPrefetches.set(job.job, null);
   };
   // The prefetched answer for `request`; undefined when there is none or its job failed.
   const takeParsedPrefetch = request => {
@@ -6007,6 +6097,8 @@
   const cancelParsedPrefetches = () => {
     for (const ids of parsedPrefetches.values()) for (const id of ids) cancelJob(id);
     parsedPrefetches.clear();
+    sheetPrefetches.clear();
+    if (heldSheets().length !== 0) global.__mrt.queueTask(startHeldSheets);
     for (const el of [...parsedScripts.keys()]) cancelParsedScript(el);
   };
   const cancelParsedScript = el => {
@@ -19942,9 +20034,9 @@
       // (with live jobs they load together, as Firefox's speculative parser starts them)
       for (const el of ordered) {
         if (html(el, "script")) startParsedScript(el);
-        else if (env.fetchAsync && linkLoadsSheet(el)) {
+        else if (env.fetchAsync && linkLoadsSheet(el) && !sheetDefers(el)) {
           const { request } = linkSheetRequest(el);
-          if (request !== null) startParsedPrefetch(request);
+          if (request !== null) startParsedPrefetch(request, true);
         }
       }
       endParse(all.filter(deferredScript), ordered);

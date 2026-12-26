@@ -1713,6 +1713,17 @@ class Headless(Service):
         "/sheets-changed": PARSED_SCRIPT_START + """<p id=t>t</p>
             <link rel=stylesheet id=a href=/s/sheet.css onload="say('never')"><link rel=stylesheet id=b href=/s/sheet2.css onload="say('changed loaded')">
             <script>say('inline ' + getComputedStyle(t).width);</script>""",
+        # (sheet2 and sheetlast are for print: B563)
+        "/sheets-media": PARSED_SCRIPT_START + """<link rel=stylesheet media=print href=/s/sheet2.css onload="say('sheet2 loaded')">
+            <link rel=stylesheet href=/s/sheet.css onload="say('sheet loaded')"><script>say('inline');
+            const l = document.createElement('link'); l.rel = 'stylesheet'; l.media = 'print'; l.href = '/s/sheetlast.css';
+            l.onload = () => say('sheetlast loaded'); document.head.append(l);</script>
+            <link rel=stylesheet href=/s/sheetparent.css onload="say('sheetparent loaded')">""",
+        "/sheets-media-scan": PARSED_SCRIPT_START + """<link rel=stylesheet media=print href=/s/sheet2.css onload="say('sheet2 loaded')">
+            <script src=/s/second.js></script>
+            <link rel=stylesheet href=/s/sheet.css onload="say('sheet loaded')"><script>say('end');</script>""",
+        "/sheets-media-changed": PARSED_SCRIPT_START + """<link rel=stylesheet href=/s/sheet.css onload="say('sheet loaded')">
+            <link rel=stylesheet id=b media=print href=/s/sheet2.css onload="say('sheet2 loaded')">""",
         "/sheets-frames": PARSED_SCRIPT_START + """<iframe src=/sheets-frame?same onload="say('same loaded')"></iframe>
             <iframe src=http://b.test.localhost:PORT/sheets-frame?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
         "/sheets-frame": PARSED_SCRIPT_START + """<p id=t>t</p><script>setTimeout(() => say('timer'), 100);</script>
@@ -1816,6 +1827,8 @@ class Headless(Service):
                     released = time.monotonic()
                     for who, messages in more.items():
                         want.setdefault(who, []).extend(messages)
+                    if release and not more:
+                        await asyncio.sleep(0.5)  # (what it must not start would show by then)
                     end = time.monotonic() + 20
                     while (now := await said()) != want and time.monotonic() < end:
                         await asyncio.sleep(0.1)
@@ -1919,6 +1932,33 @@ class Headless(Service):
             (("sheet",), frame("sheet loaded", "inline 77px")),
             (("sheetlast",), dict(frame("deferred interactive", "content loaded", "sheetlast loaded", "load"),
                                   page=["cross loaded", "same loaded", "load"])),
+        ])
+
+    def test_sheet_of_other_media_starts_after_the_others(self):
+        """B563: a stylesheet whose media does not match, in the page's HTML or inserted, is not asked for while
+        another one loads"""
+        self.parsed_scripts("/sheets-media", ("sheet", "sheet2", "sheetlast", "sheetparent"), [
+            (("sheet2",), {}),
+            (("sheet",), {"page": ["sheet loaded", "inline", "content loaded"]}),
+            (("sheetparent",), {"page": ["sheetparent loaded", "sheet2 loaded"]}),
+            (("sheetlast",), {"page": ["sheetlast loaded", "load"]}),
+        ])
+
+    def test_sheet_of_other_media_waits_for_the_preload_scan(self):
+        """B563: it also waits for one that the parser has not reached, but not for the script in between"""
+        self.parsed_scripts("/sheets-media-scan", ("sheet", "sheet2", "second"), [
+            (("sheet2",), {}),
+            (("sheet",), {"page": ["sheet2 loaded"]}),
+            (("second",), {"page": ["second false false false", "sheet loaded", "end", "content loaded", "load"]}),
+        ])
+
+    def test_held_sheet_starts_when_its_media_matches(self):
+        """B563: a script that makes its media match starts it at once"""
+        self.parsed_scripts("/sheets-media-changed", ("sheet", "sheet2"), [
+            ((), {"page": ["content loaded"]}),
+            (("sheet2",), {}),
+            ("() => { b.media = 'all'; }", {"page": ["sheet2 loaded"]}),
+            (("sheet",), {"page": ["sheet loaded", "load"]}),
         ])
 
     def test_parsed_sheet_holds_the_scripts_of_frames(self):
