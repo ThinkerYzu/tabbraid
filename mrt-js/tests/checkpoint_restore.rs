@@ -1665,6 +1665,8 @@ mod linux {
         );
         // then the frame's timeout, still due 10 minutes after the frame set it: the clock is moved
         // there, not waited for
+        // (the first animation frame of the windows, saved before it, comes before that)
+        run_queued(page);
         let due = page.eval_number("__mrt.nextTimerTime()", "driver");
         let set = |i: u32| format!("framesFixture.timerSet[{i}] + 600000");
         let (from, to) = (page.eval_number(&set(0), "driver"), page.eval_number(&set(1), "driver"));

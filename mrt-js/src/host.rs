@@ -1281,6 +1281,10 @@ impl Host {
     /// flushed first; `none` when the document has no layout.
     fn view_transition(&mut self, node: NodeId, query: ViewTransitionQuery, none: &str) -> String {
         let Some(doc) = self.layout_document(node) else { return none.into() };
+        // (asked at every navigation: a frame without a sheet needs no style and layout for the answer)
+        if matches!(query, ViewTransitionQuery::Rule) && !mrt_style::StyleDom::may_have_sheets(&self.dom, doc) {
+            return none.into();
+        }
         if !self.flush_document(doc) {
             return none.into();
         }

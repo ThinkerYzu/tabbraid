@@ -1021,6 +1021,19 @@ impl StyleDom {
         Self::sheet_owners(dom, root, &HashMap::new(), &mut Vec::new())
     }
 
+    /// Whether the document `doc` can have a style sheet of its own: a `<style>`, a `<link>` or PI for
+    /// one, loaded or not, or an adopted sheet. Needs no style data, and stops at the first.
+    pub fn may_have_sheets(dom: &Dom, doc: NodeId) -> bool {
+        let mut stack = vec![doc];
+        while let Some(id) = stack.pop() {
+            if dom.is_html_element(id, "style") || dom.is_linked_sheet_owner(id) {
+                return true;
+            }
+            stack.extend(dom.children(id));
+        }
+        !dom.adopted_sheets(doc).is_empty()
+    }
+
     /// The `<style>` elements of a tree, and its `<link>` elements and `<?xml-stylesheet?>` PIs
     /// whose sheet loaded (`links`), in tree order, not entering shadow trees below it: the order of
     /// their sheets in the cascade, as Gecko inserts each sheet at its owner's tree position
