@@ -2847,7 +2847,7 @@
 
     // Each module of the loader as the graph saves it (task 1db3e), its exports walked as roots: a
     // later import reaches them. {url, type, inline, base, state "evaluated" or "failed"}, with a
-    // JavaScript module's shape and `scope`, its scope's record (made when a saved function reaches
+    // JavaScript module's `withCredentials` (whether its imports are fetched with credentials), shape and `scope`, its scope's record (made when a saved function reaches
     // it, see finishModules), and a JSON module's `value`. Refused by name: a module that did not
     // compile, link or run to its end, or one of a frame window; awaiting at its top level, with
     // the pending promises (task 06b7b).
@@ -2875,6 +2875,7 @@
         case "parse": throw new Error("module script that did not compile");
         default: throw new Error("module script that did not run");
         }
+        entry.withCredentials = m.withCredentials;
         Object.assign(entry, moduleShape(index));
         entry.scope = null;
         // (the values of its own exports, for a module whose scope no saved function reaches)

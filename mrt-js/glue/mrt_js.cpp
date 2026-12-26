@@ -294,10 +294,12 @@ struct CustomElements {
 
 // ---- module scripts: the data (js/loader/LoadedScript.h, ModuleLoaderBase.h); the loader is below ----
 
-// ScriptFetchInfo: what a module record's private points at; here only the base URL (the URL the
-// module was fetched from, after redirects), against which its imports resolve.
+// ScriptFetchInfo: what a module record's private points at; here the base URL (the URL the module was
+// fetched from, after redirects), against which its imports resolve, and of its fetch options the CORS
+// mode: whether it is CORS_USE_CREDENTIALS, that of the script element, which its imports take over.
 struct ScriptFetchInfo {
   std::string mBaseURL;
+  bool mWithCredentials = false;
 };
 
 // ModuleScript (js/loader/LoadedScript.h): a compiled module, or the error compiling it gave.
@@ -324,10 +326,11 @@ struct PendingImport {
   JS::PersistentRootedValue mPayload;
   std::string mURI;
   JS::ModuleType mModuleType;
+  bool mWithCredentials;
   PendingImport(JSContext* cx, JSScript* aReferrer, JSObject* aModuleRequest, const JS::Value& aPayload, std::string aURI,
-                JS::ModuleType aType)
+                JS::ModuleType aType, bool aWithCredentials)
       : mReferrer(cx, aReferrer), mModuleRequest(cx, aModuleRequest), mPayload(cx, aPayload), mURI(std::move(aURI)),
-        mModuleType(aType) {}
+        mModuleType(aType), mWithCredentials(aWithCredentials) {}
 };
 
 struct ModuleLoader {
@@ -8092,12 +8095,14 @@ static std::string ModuleMapKey(const std::string& aURI, JS::ModuleType aType) {
 }
 
 // ModuleLoadRequest, the part a request needs while it is handled: what kind of load it is, its
-// URL and type, and the module script once fetched.
+// URL and type, whether it is fetched with credentials also from another origin, and the module script
+// once fetched.
 struct ModuleLoadRequest {
   enum class Kind { TopLevel, StaticImport, DynamicImport };
   Kind mKind;
   std::string mURI;
   JS::ModuleType mModuleType = JS::ModuleType::JavaScript;
+  bool mWithCredentials = false;
   ModuleScript* mModuleScript = nullptr;
   bool mErrored = false;
   bool IsTopLevel() const { return mKind == Kind::TopLevel; }
@@ -8189,7 +8194,7 @@ static void ReportModuleFetchFailure(const std::string& aURI) {
   mrt_console(tJs->host, line.data(), line.size());
 }
 
-// The module's source text: __mrt.fetchModule(url, type) gives {url, text} (the final URL after
+// The module's source text: __mrt.fetchModule(url, type, withCredentials) gives {url, text} (the final URL after
 // redirects), or null when the fetch failed, the status was not 2xx or the MIME type is not the
 // module type's (MimeTypeMatchesExpectedModuleType). Gecko's StartFetch through OnStreamComplete,
 // which reports every failed fetch on the console.
@@ -8200,12 +8205,13 @@ static bool FetchModuleSource(JSContext* cx, ModuleLoadRequest* aRequest, std::s
     return false;
   }
   tJs->modules.mFetches++;
-  JS::RootedValueArray<2> args(cx);
+  JS::RootedValueArray<3> args(cx);
   JS::RootedValue rval(cx);
   if (!NewString(cx, aRequest->mURI.data(), aRequest->mURI.size(), args[0])) return false;
   JSString* type = JS_NewStringCopyZ(cx, aRequest->mModuleType == JS::ModuleType::JSON ? "json" : "javascript");
   if (!type) return false;
   args[1].setString(type);
+  args[2].setBoolean(aRequest->mWithCredentials);
   if (!CallMrtHook(cx, "fetchModule", args, &rval) || !rval.isObject()) {
     JS_ClearPendingException(cx);
     ReportModuleFetchFailure(aRequest->mURI);
@@ -8227,10 +8233,11 @@ static bool FetchModuleSource(JSContext* cx, ModuleLoadRequest* aRequest, std::s
 // becomes the module script's parse error. The record's private is the fetch info.
 static ModuleScript* CreateModuleScript(JSContext* cx, std::unique_ptr<ModuleScript>& aOut, JS::HandleString aText,
                                         const std::string& aBaseURL, const std::string& aFilename,
-                                        JS::ModuleType aType) {
+                                        JS::ModuleType aType, bool aWithCredentials) {
   aOut = std::make_unique<ModuleScript>();
   ModuleScript* ms = aOut.get();
   ms->mFetchInfo.mBaseURL = aBaseURL;
+  ms->mFetchInfo.mWithCredentials = aWithCredentials;
   JS::CompileOptions options(cx);
   options.setFileAndLine(aFilename.c_str(), 1).setNoScriptRval(true).setIntroductionType("srcScript");
   JS::RootedObject module(cx);
@@ -8283,9 +8290,10 @@ static void PrefetchImportGroup(JSContext* cx, const std::vector<std::unique_ptr
     JSString* t = JS_NewStringCopyZ(cx, p->mModuleType == JS::ModuleType::JSON ? "json" : "javascript");
     if (!t) break;
     type.setString(t);
-    JS::RootedObject pair(cx, JS::NewArrayObject(cx, 0));
-    if (!pair || !JS_SetElement(cx, pair, 0, url) || !JS_SetElement(cx, pair, 1, type) ||
-        !JS_SetElement(cx, list, n++, pair)) {
+    JS::RootedValue withCredentials(cx, JS::BooleanValue(p->mWithCredentials));
+    JS::RootedObject entry(cx, JS::NewArrayObject(cx, 0));
+    if (!entry || !JS_SetElement(cx, entry, 0, url) || !JS_SetElement(cx, entry, 1, type) ||
+        !JS_SetElement(cx, entry, 2, withCredentials) || !JS_SetElement(cx, list, n++, entry)) {
       break;
     }
   }
@@ -8309,7 +8317,7 @@ static void LoadImportGroup(JSContext* cx, std::vector<std::unique_ptr<PendingIm
   ModuleLoader& loader = tJs->modules;
   PrefetchImportGroup(cx, aGroup);
   for (auto& p : aGroup) {
-    ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, p->mURI, p->mModuleType};
+    ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, p->mURI, p->mModuleType, p->mWithCredentials};
     StartModuleLoad(cx, &request);
     JS::RootedScript referrer(cx, p->mReferrer);
     JS::RootedObject moduleRequest(cx, p->mModuleRequest);
@@ -8381,7 +8389,7 @@ static void StartModuleLoad(JSContext* cx, ModuleLoadRequest* aRequest) {
     JS::RootedString text(cx);
     std::unique_ptr<ModuleScript> ms;
     if (FetchModuleSource(cx, aRequest, baseURL, &text)) {
-      CreateModuleScript(cx, ms, text, baseURL, aRequest->mURI, aRequest->mModuleType);
+      CreateModuleScript(cx, ms, text, baseURL, aRequest->mURI, aRequest->mModuleType, aRequest->mWithCredentials);
     }
     // SetModuleFetchFinishedAndGetWaitingRequests: the result goes into the map, failed or not
     it = loader.mFetchedModules.emplace(key, std::move(ms)).first;
@@ -8423,6 +8431,8 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
 
   ScriptFetchInfo* fetchInfo = GetScriptFetchInfoOrNull(aReferrer);
   std::string baseURL = fetchInfo ? fetchInfo->mBaseURL : DocumentBaseURL(cx);
+  // (the importer's fetch options are the import's)
+  bool withCredentials = fetchInfo && fetchInfo->mWithCredentials;
   std::string url;
   ResolveError error = ResolveModuleSpecifier(cx, baseURL, specifier, url);
   // Step 9. If the previous step threw an exception: FinishLoadingImportedModule with it
@@ -8450,20 +8460,24 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
 
   if (isDynamicImport) {
     // the rest of the load is a task of its own (Gecko's fetch completes from the network), which
-    // __mrt.startImport(url, type, task, closure) queues or runs once the graph's modules are fetched
+    // __mrt.startImport(url, type, task, closure, withCredentials) queues or runs once the graph's
+    // modules are fetched
     // (no referrer: it only records the module on an importing module, which the module map does
     // here too; the shell's loader passes none either)
     JS::RootedObject closure(cx, JS_NewPlainObject(cx));
     JS::RootedValue request(cx, JS::ObjectValue(*aModuleRequest)), urlValue(cx);
+    JS::RootedValue credentialsValue(cx, JS::BooleanValue(withCredentials));
     if (!closure || !NewString(cx, url.data(), url.size(), &urlValue) ||
         !JS_DefineProperty(cx, closure, "moduleRequest", request, 0) ||
-        !JS_DefineProperty(cx, closure, "payload", aPayload, 0) || !JS_DefineProperty(cx, closure, "url", urlValue, 0)) {
+        !JS_DefineProperty(cx, closure, "payload", aPayload, 0) || !JS_DefineProperty(cx, closure, "url", urlValue, 0) ||
+        !JS_DefineProperty(cx, closure, "withCredentials", credentialsValue, 0)) {
       return false;
     }
     JSFunction* fun = JS_NewFunction(cx, DynamicImportTask, 1, 0, "DynamicImportTask");
     if (!fun) return false;
-    JS::RootedValueArray<4> args(cx);
+    JS::RootedValueArray<5> args(cx);
     args[0].set(urlValue);
+    args[4].set(credentialsValue);
     args[2].setObject(*JS_GetFunctionObject(fun));
     args[3].setObject(*closure);
     JSString* type = JS_NewStringCopyZ(cx, moduleType == JS::ModuleType::JSON ? "json" : "javascript");
@@ -8480,10 +8494,10 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
   // inside a graph's load: loaded with the other imports of its module (LoadImportGroup)
   if (tJs->modules.mLoadingGraphs > 0) {
     tJs->modules.mPendingImports.push_back(
-        std::make_unique<PendingImport>(cx, aReferrer, aModuleRequest, aPayload, url, moduleType));
+        std::make_unique<PendingImport>(cx, aReferrer, aModuleRequest, aPayload, url, moduleType, withCredentials));
     return true;
   }
-  ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType};
+  ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType, withCredentials};
   StartModuleLoad(cx, &request);
   return FinishStaticImport(cx, &request, aReferrer, aModuleRequest, aPayload);
 }
@@ -8505,15 +8519,16 @@ static bool DynamicImportTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   // (`cancelled`: a navigation of the frame ended the load. Nothing goes into the module map, which
   // other windows use too)
   bool cancelled = JS::ToBoolean(args.get(1));
-  JS::RootedValue requestValue(cx), payload(cx), urlValue(cx);
+  JS::RootedValue requestValue(cx), payload(cx), urlValue(cx), credentialsValue(cx);
   std::string url;
   if (!JS_GetProperty(cx, closure, "moduleRequest", &requestValue) || !JS_GetProperty(cx, closure, "payload", &payload) ||
-      !JS_GetProperty(cx, closure, "url", &urlValue) || !ArgUTF8(cx, urlValue, url)) {
+      !JS_GetProperty(cx, closure, "url", &urlValue) || !ArgUTF8(cx, urlValue, url) ||
+      !JS_GetProperty(cx, closure, "withCredentials", &credentialsValue)) {
     return false;
   }
   JS::RootedObject moduleRequest(cx, &requestValue.toObject());
   ModuleLoadRequest request{ModuleLoadRequest::Kind::DynamicImport, url,
-                            JS::GetModuleRequestType(cx, moduleRequest)};
+                            JS::GetModuleRequestType(cx, moduleRequest), JS::ToBoolean(credentialsValue)};
   if (!cancelled) StartModuleLoad(cx, &request);
   ModuleScript* ms = request.mModuleScript;
   if (ms && ms->HasParseError()) {
@@ -8607,9 +8622,10 @@ struct EnvironmentPreparer final : js::ScriptEnvironmentPreparer {
 };
 static EnvironmentPreparer sEnvironmentPreparer;
 
-// __mrtModuleScript(url, text): a <script type=module>'s module graph fetched, linked and evaluated,
+// __mrtModuleScript(url, text, withCredentials): a <script type=module>'s module graph fetched, linked and evaluated,
 // as ScriptLoader and ModuleLoaderBase do for a top-level module request. `text` null: an external
-// script at `url`; otherwise an inline one whose base URL is `url`. Returns 0 when evaluated, 1 when
+// script at `url`; otherwise an inline one whose base URL is `url`. `withCredentials`: whether its
+// crossorigin is use-credentials, for its fetch and its imports'. Returns 0 when evaluated, 1 when
 // the script or a module of its graph could not be fetched (the element's error event), 2 when it
 // threw while compiling, linking or evaluating (reported on the console). In a module worker (no
 // element; `text` null) a graph that did not compile or link returns 3 with nothing reported, and an
@@ -8618,12 +8634,13 @@ NATIVE(Global_mrtModuleScript) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   std::string url;
   if (!ArgUTF8(cx, args.get(0), url)) return false;
-  ModuleLoadRequest request{ModuleLoadRequest::Kind::TopLevel, url};
+  ModuleLoadRequest request{ModuleLoadRequest::Kind::TopLevel, url, JS::ModuleType::JavaScript,
+                            JS::ToBoolean(args.get(2))};
   ModuleLoader& loader = tJs->modules;
   if (args.get(1).isString()) {
     JS::RootedString text(cx, args[1].toString());
     std::unique_ptr<ModuleScript> ms;
-    request.mModuleScript = CreateModuleScript(cx, ms, text, url, url, JS::ModuleType::JavaScript);
+    request.mModuleScript = CreateModuleScript(cx, ms, text, url, url, JS::ModuleType::JavaScript, request.mWithCredentials);
     if (ms) loader.mInline.push_back(std::move(ms));
     if (!request.mModuleScript || request.mModuleScript->HasParseError()) request.mErrored = true;
   } else {
@@ -8776,9 +8793,9 @@ static bool IgnoreLoadRequestedModulesError(JSContext* cx, JS::HandleValue aHost
   return true;
 }
 
-// __mrtModuleImports(url, type, text, fetch): one module made ready for a graph that bridge.js loads
+// __mrtModuleImports(url, type, text, fetch, withCredentials): one module made ready for a graph that bridge.js loads
 // without blocking (loadModuleGraph), and the static imports below it that are not loaded yet, as
-// [[url, type], ...]. `text` null: the module at `url`, fetched (__mrt.fetchModule) and put in the
+// [[url, type, withCredentials], ...]. `text` null: the module at `url`, fetched (__mrt.fetchModule) and put in the
 // module map if it is not there; with `fetch` false one that is not there gives null. `text` a string:
 // an inline script with base URL `url`, compiled only to read its imports. A module that did not load
 // or compile, or has an import that does not resolve, gives the imports found before the error:
@@ -8789,17 +8806,18 @@ NATIVE(Global_mrtModuleImports) {
   std::string url, type;
   if (!ArgUTF8(cx, args.get(0), url) || !ArgUTF8(cx, args.get(1), type)) return false;
   JS::ModuleType moduleType = type == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript;
+  bool withCredentials = JS::ToBoolean(args.get(4));
   std::unique_ptr<ModuleScript> inlineScript;
   ModuleScript* ms;
   if (args.get(2).isString()) {
     JS::RootedString text(cx, args[2].toString());
-    ms = CreateModuleScript(cx, inlineScript, text, url, url, moduleType);
+    ms = CreateModuleScript(cx, inlineScript, text, url, url, moduleType, withCredentials);
   } else {
     if (!JS::ToBoolean(args.get(3)) && !loader.mFetchedModules.count(ModuleMapKey(url, moduleType))) {
       args.rval().setNull();
       return true;
     }
-    ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType};
+    ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType, withCredentials};
     StartModuleLoad(cx, &request);
     ms = request.mModuleScript;
   }
@@ -8824,12 +8842,13 @@ NATIVE(Global_mrtModuleImports) {
   JS::RootedObject list(cx, JS::NewArrayObject(cx, 0));
   if (!list) return false;
   for (uint32_t i = 0; i < imports.size(); i++) {
-    JS::RootedValueArray<2> pair(cx);
-    if (!NewString(cx, imports[i]->mURI.data(), imports[i]->mURI.size(), pair[0])) return false;
+    JS::RootedValueArray<3> fields(cx);
+    if (!NewString(cx, imports[i]->mURI.data(), imports[i]->mURI.size(), fields[0])) return false;
     JSString* t = JS_NewStringCopyZ(cx, imports[i]->mModuleType == JS::ModuleType::JSON ? "json" : "javascript");
     if (!t) return false;
-    pair[1].setString(t);
-    JS::RootedObject entry(cx, JS::NewArrayObject(cx, pair));
+    fields[1].setString(t);
+    fields[2].setBoolean(imports[i]->mWithCredentials);
+    JS::RootedObject entry(cx, JS::NewArrayObject(cx, fields));
     if (!entry || !JS_SetElement(cx, list, i, entry)) return false;
   }
   args.rval().setObject(*list);

@@ -64,9 +64,9 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 40;
+pub const FORMAT_VERSION: u64 = 41;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 47;
+pub const REGISTRY_VERSION: u64 = 48;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -251,6 +251,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js scripts.external", "save"),
     ("bridge.js scripts.dynamic", "save"),
     ("bridge.js scripts.failed", "save"),
+    // (task 913bb8e1) the src and credentials mode of inserted module scripts that have not run yet
+    ("bridge.js startedModules", "nodes"),
     ("bridge.js scripts.module", "save"),
     ("bridge.js scripts.module_failed", "save"),
     ("bridge.js scripts.module_fetch_failed", "save"),
@@ -4681,7 +4683,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
     }
     // The modules (task 1db3e): each {url, type, inline, base, state}, a map module's type and URL
     // once. A failed fetch has nothing else. A JSON module has its default export's `value`. A
-    // JavaScript module has its imports, re-exports, star exports and exports (names as any string,
+    // JavaScript module has `withCredentials`, its imports, re-exports, star exports and exports (names as any string,
     // made into string literals; local names as bindings), its `scope` (the record whose `module` is
     // it) or, without one, the `values` of its exported locals, each once; with one, every exported
     // local is a binding of the scope and no binding is an import.
@@ -4712,6 +4714,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
             }
             Some("evaluated") => {
                 module["base"].as_str().filter(|b| b.len() <= MAX_STRING_BYTES).ok_or_else(invalid)?;
+                module["withCredentials"].as_bool().ok_or_else(invalid)?;
                 let mut imported = HashSet::new();
                 for item in list(&module["imports"])? {
                     let i = item.as_array().filter(|i| i.len() == 4).ok_or_else(invalid)?;

@@ -31,7 +31,7 @@ import threading
 import time
 import unittest
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
@@ -2207,6 +2207,18 @@ class Runtime(unittest.TestCase):
                     runtime.base_requests.append(("viewer" if viewer else "runtime", self.path))
                 if self.path.startswith(("/proxy-res/", "/proxy-resources.html")):
                     return self.proxy_resource()
+                if self.path.startswith("/module-credentials/"):
+                    # (task 913bb8e1) a module: who asked for it with the cookie, and a body from its query; those
+                    # under refused/ do not allow credentials
+                    url = urlsplit(self.path)
+                    runtime.module_requests.append((url.path.split("/", 2)[2], "module=1" in self.headers.get("Cookie", "")))
+                    data = unquote(url.query).encode()
+                    self.send_response(200); self.send_header("Content-Type", "text/javascript")
+                    self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
+                    if "/refused/" not in url.path:
+                        self.send_header("Access-Control-Allow-Credentials", "true")
+                    self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    return
                 if self.path.startswith("/nav-") and self.navigation():
                     return
                 if self.page_transition():
@@ -2607,6 +2619,7 @@ use.onclick = () => { date.showPicker(); tell(); };
             page = "frame-flood.html"
         # (B201) a second server: another origin of the page's site (localhost on its own port)
         self.server2 = None
+        self.module_requests = []
         self.link_listener, self.link_port, self.link_accepts = None, 0, []
         if self._testMethodName.startswith("test_frame_top_navigation"):
             # (GAPS B443, tasks ae8ce and 058f4) a frame of another origin sets its top's location: a
@@ -2703,6 +2716,10 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
                 "frame-ads-expanded.html" if "_expanded" in self._testMethodName else "frame-ads.html"
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+        if self._testMethodName == "test_module_credentials":
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+            page = f"module-credentials.html?far={self.server2.server_port}"
         if self._testMethodName in ("test_modes", "test_browser_modes"):
             page = "modes-quirks.html"
         if self._testMethodName in ("test_modes_standards", "test_browser_modes_standards"):
@@ -4780,6 +4797,23 @@ onmessage = e => {{
         self.call("stop", {})
         self.proc.wait(timeout=15)
         self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
+
+    def test_module_credentials(self):
+        """Task 913bb8e1: with live fetch jobs, a module script with crossorigin=use-credentials and the modules
+        it imports are asked for with the cookies of their origin, and refused when a response does not allow
+        that. An import() does as the module that makes it."""
+        done = lambda e: e.get("state", {}).get("text", "") != ""
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        self.assertEqual(elements["state"]["text"].split("; "), [
+            "anonymous load", "anonymous refused load", "import() anonymous ok", "import() with ok", "import() with refused TypeError",
+            "with load", "with refused error", "with refused import error"])
+        names = ("top", "below", "refused/top", "import")
+        want = [(f"anonymous/{name}", False) for name in names] + [(f"with/{name}", True) for name in names]
+        want += [("with/refused/import", True), ("with/refused/below", True), ("with/top-refused", True)]
+        self.assertEqual(sorted(self.module_requests), sorted(want))
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
 
     def test_form_target_frame(self):
         """B462 (task 13437): forms whose target names an iframe of the page, a GET then a POST, into a

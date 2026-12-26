@@ -4275,6 +4275,16 @@ mod linux {
             }
             assert!(modules[by_url("d.js")]["scope"].is_null() && modules[by_url("d.js")]["values"].as_array().unwrap().len() == 2);
             assert_eq!(modules[by_url("data.json")]["type"], "json");
+            // (task 913bb8e1) the credentials mode of a.js's script, which d.js's import() took over, saved again
+            // after a restore; the inline script has none
+            for image in [&image, &read_image(&next)] {
+                for module in image["graph"]["modules"].as_array().unwrap() {
+                    let url = module["url"].as_str().unwrap();
+                    if module["inline"] == true || url.ends_with("/a.js") || url.ends_with("/d.js") {
+                        assert_eq!(module["withCredentials"], module["inline"] == false, "{url}");
+                    }
+                }
+            }
             println!("fresh-process modules checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // Changed modules are refused before the page is made.
             let changed = |pointer: &str, value: Value| {

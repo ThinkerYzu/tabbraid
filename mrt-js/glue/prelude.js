@@ -3355,7 +3355,7 @@
   // error when its graph could not be fetched (ScriptLoader::ProcessRequest and FireScriptAvailable).
   // Returns __mrtModuleScript's result: 0 evaluated, 1 not fetched, 2 threw; -1 when the element
   // had already started (ScriptElement's mAlreadyStarted). `loaded`: the URL its graph was loaded from
-  // before (bridge.js startModuleScript), used instead of its src.
+  // before (bridge.js startModuleScript), used instead of its src; `withCredentials`: its credentials mode then.
   const alreadyStarted = share("alreadyStarted", () => new WeakSet());
   // The scripts the fragment parser (innerHTML, outerHTML, insertAdjacentHTML) or DOMParser made
   // never run, wherever they are inserted later: they are marked already started
@@ -3379,19 +3379,22 @@
     const src = readAttribute(el, "src") ?? "";
     return src.trim() === "" ? null : global.__mrt.resolveURL(global.__mrt.documentSpec(src), global.__mrt.baseURL());
   };
+  // Whether a module script and its imports are fetched with credentials also from another origin
+  // (its element's GetCORSMode: use-credentials)
+  const moduleWithCredentials = el => (readAttribute(el, "crossorigin") || "").toLowerCase() === "use-credentials";
   const moduleRunTask = moduleRunElement => () => runModuleScript(moduleRunElement);
-  function runModuleScript(el, loaded) {
+  function runModuleScript(el, loaded, withCredentials = moduleWithCredentials(el)) {
     if (alreadyStarted.has(el)) return -1;
     alreadyStarted.add(el);
     const inline = loaded === undefined && readAttribute(el, "src") === null;
     let result;
     // the module's evaluation is page code (ScriptLoader::EvaluateScript's nsAutoMicroTask)
     if (inline) {
-      result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent]);
+      result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent, withCredentials]);
     } else {
       // an empty or unparsable src: the error event, nothing fetched
       const url = loaded ?? moduleScriptURL(el);
-      result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null]);
+      result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null, withCredentials]);
     }
     if (result === 1) el.dispatchEvent(trustEvent(new Event("error")));
     else if (!inline) el.dispatchEvent(trustEvent(new Event("load")));
@@ -4420,7 +4423,7 @@
       const d = url.startsWith("data:") ? readDataURL(url) : null;
       return d && mimeTypeMatches(d.type, moduleType) ? { url, text: d.text } : null;
     },
-    // the imports one module asked for, [[url, type], ...], before they are fetched one by one
+    // the imports one module asked for, [[url, type, withCredentials], ...], before they are fetched one by one
     // (mrt_js.cpp LoadImportGroup): bridge.js starts their fetches together; nothing here
     prefetchModules() {},
     // an import() (mrt_js.cpp HostLoadImportedModule): `task`(closure) fetches what is missing of the
@@ -4433,6 +4436,7 @@
     mimeTypeMatches,
     runModuleScript,
     moduleScriptURL,
+    moduleWithCredentials,
     isModuleScript,
     frameLoadTask,
     // page code the runtime calls (bridge.js): a callback with its microtask checkpoint

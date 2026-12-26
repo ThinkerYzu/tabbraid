@@ -3366,12 +3366,15 @@
   // ---- script loading ----
 
   // A module's source for the C++ layer's module loader: data: URLs in the prelude; the others
-  // fetched by the bridge tab's page as Firefox fetches a module script (CORS mode, credentials
-  // same-origin; the content type must be the module type's). {url, text} or null.
+  // fetched by the bridge tab's page as Firefox fetches a module script (CORS mode; the content type
+  // must be the module type's). {url, text} or null.
   const fetchDataModule = global.__mrt.fetchModule;
-  // (`integrity`: that of the script element whose own module this is, as integrityOf gives it)
-  const moduleRequest = (url, moduleType, integrity = {}) => ({ url, method: "GET",
-    headers: [["accept", moduleType === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null, credentials: "same-origin", ...integrity });
+  // (`withCredentials`: whether the script that asks for it, itself or through its imports, has
+  // crossorigin=use-credentials; `integrity`: that of the script element whose own module this is, as
+  // integrityOf gives it)
+  const moduleRequest = (url, moduleType, withCredentials, integrity = {}) => ({ url, method: "GET",
+    headers: [["accept", moduleType === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null,
+    credentials: withCredentials ? "include" : "same-origin", ...integrity });
   // The integrity attribute of a script or link as a member of its request; nothing for one without a
   // hash or anything else in it, which asks for no check (SRIMetadata::IsEmpty). fetch's differs: there
   // a space alone already refuses an opaque response.
@@ -3394,11 +3397,11 @@
   const modulePrefetches = new Map();
   global.__mrt.prefetchModules = list => {
     if (!env.fetchAsync) return;
-    for (const [url, moduleType] of list) {
+    for (const [url, moduleType, withCredentials] of list) {
       const key = moduleType + " " + url;
       if (modulePrefetches.has(key) || url.startsWith("data:") || isBlobURL(url)) continue;
       let r;
-      try { r = bridge("fetch", { ...moduleRequest(url, moduleType), call: "start" }); } catch (e) { continue; }
+      try { r = bridge("fetch", { ...moduleRequest(url, moduleType, withCredentials), call: "start" }); } catch (e) { continue; }
       if (r && r.job) modulePrefetches.set(key, r.job);
     }
   };
@@ -3432,7 +3435,7 @@
     modulePrefetches.delete(key);
     return waitForJob(id);
   };
-  global.__mrt.fetchModule = (url, moduleType) => {
+  global.__mrt.fetchModule = (url, moduleType, withCredentials) => {
     const checked = checkedModule !== null && moduleType === "javascript" && checkedModule.url === url ? checkedModule.integrity : {};
     const { integrity } = checked;
     // (one with an integrity is fetched, for its bytes)
@@ -3446,7 +3449,7 @@
     let r;
     try {
       r = takeModulePrefetch(url, moduleType);
-      if (r === undefined) r = bridge("fetch", moduleRequest(url, moduleType, checked));
+      if (r === undefined) r = bridge("fetch", moduleRequest(url, moduleType, withCredentials, checked));
     } catch (e) { report("console", "error", ["module fetch:", url, e]); return null; }
     if (!r || !(r.status >= 200 && r.status < 300) || r.body == null) return null;
     const type = (r.headers.find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
@@ -3459,23 +3462,24 @@
   // `done` is called in the task that saw the last answer.
   //
   // `url`: the script's, or an inline script's base URL with its `text`; `type`: the module's;
-  // `integrity`: the script element's (integrityOf), for the module at `url` only. A module
+  // `withCredentials`: the script's credentials mode, which its imports take over; `integrity`: the
+  // script element's (integrityOf), for the module at `url` only. A module
   // that does not load is a failed entry in the map; the script's run finds it and reports the failure.
-  function loadModuleGraph(url, text, done, type = "javascript", integrity = {}) {
+  function loadModuleGraph(url, text, done, type = "javascript", withCredentials = false, integrity = {}) {
     const asked = new Set();
     let waiting = 0;
-    const need = (url, type, integrity = {}) => {
+    const need = (url, type, withCredentials, integrity = {}) => {
       const key = type + " " + url;
       if (asked.has(key)) return;
       asked.add(key);
       let load = moduleLoads.get(key);
       if (load === undefined) {
         // (data: and blob: URLs are read at once)
-        const read = fetch => withModuleIntegrity(url, integrity, () => __mrtModuleImports(url, type, null, fetch));
+        const read = fetch => withModuleIntegrity(url, integrity, () => __mrtModuleImports(url, type, null, fetch, withCredentials));
         let imports = read(url.startsWith("data:") || isBlobURL(url));
         if (imports === null) {
           let job = null;
-          try { job = bridge("fetch", { ...moduleRequest(url, type, integrity), call: "start" }); } catch (e) { job = null; }
+          try { job = bridge("fetch", { ...moduleRequest(url, type, withCredentials, integrity), call: "start" }); } catch (e) { job = null; }
           if (job && job.job) load = startModuleLoad(key, job.job);
           else imports = read(true);
         }
@@ -3484,13 +3488,13 @@
       waiting++;
       load.waiting.push(() => {
         waiting--;
-        needAll(__mrtModuleImports(url, type, null, true));
+        needAll(__mrtModuleImports(url, type, null, true, withCredentials));
         if (waiting === 0) done();
       });
     };
-    const needAll = imports => { for (const [url, type] of imports) need(url, type); };
-    if (text === null) need(url, type, integrity);
-    else needAll(__mrtModuleImports(url, "javascript", text, true));
+    const needAll = imports => { for (const [url, type, withCredentials] of imports) need(url, type, withCredentials); };
+    if (text === null) need(url, type, withCredentials, integrity);
+    else needAll(__mrtModuleImports(url, "javascript", text, true, withCredentials));
     return waiting > 0;
   }
   function startModuleLoad(key, id) {
@@ -3508,7 +3512,7 @@
   // The document's load event waits for the graph (Gecko's channels are in its load group), not for
   // the module's run: Firefox fires load first, so an import() that the module's code makes then
   // delays it no more. After the load, `task` runs in the task that saw the last answer.
-  global.__mrt.startImport = (url, moduleType, task, closure) => {
+  global.__mrt.startImport = (url, moduleType, task, closure, withCredentials) => {
     const loading = !isWorker && !loadFired;
     let unblock = null, load = null;
     if (env.fetchAsync && loadModuleGraph(url, null, () => runLoadedScript(() => {
@@ -3518,7 +3522,7 @@
       unblock();
       // (queued a task later: other imports that end with this answer unblock the load first)
       global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
-    }), moduleType)) {
+    }), moduleType, withCredentials)) {
       if (loading) unblock = blockOnload("import " + url);
       // (a navigation of the frame rejects it with the error of a module that does not load; B562)
       load = trackOtherLoad(() => task(closure, true), () => { if (load.dropped() && loading) unblock(); });
@@ -3611,8 +3615,10 @@
     // ProcessScriptElement asks IsScriptEnabled first; GAPS B460)
     if (__mrtScriptsBlocked()) return;
     if (type === "module") {
-      const url = moduleScriptURLs.get(el) ?? (hasAttribute(el, "src") ? global.__mrt.moduleScriptURL(el) : null);
-      const r = withModuleIntegrity(url, integrityOf(el), () => global.__mrt.runModuleScript(el, moduleScriptURLs.get(el)));
+      const started = startedModules.get(el);
+      startedModules.delete(el);
+      const url = started?.url ?? (hasAttribute(el, "src") ? global.__mrt.moduleScriptURL(el) : null);
+      const r = withModuleIntegrity(url, integrityOf(el), () => global.__mrt.runModuleScript(el, started?.url, started?.withCredentials));
       if (r === 1) scripts.module_fetch_failed++;
       else if (r === 2) scripts.module_failed++;
       else scripts.module++;
@@ -3709,20 +3715,25 @@
   }
   // Runs those that wait, unless another script blocks the parser by now
   const checkHeldScripts = () => { if (holdTimer !== null && !holdsScripts()) runHeldScripts(); };
-  // The URL an inserted module script's graph was loaded from: its src when it was inserted, whatever
-  // the page set since (ScriptElement freezes it)
-  const moduleScriptURLs = new WeakMap();
-  // Starts loading an inserted module script's graph with live jobs; whether `done` will be called.
+  // What an inserted module script that has not run yet is loaded with: { url, withCredentials }, its src (undefined
+  // for an inline one) and crossorigin when it was inserted, whatever the page set since (ScriptLoader's
+  // request has them)
+  const startedModules = new WeakMap();
+  // Notes that, and starts loading an inserted module script's graph with live jobs; whether `done` will be called.
   const startModuleScript = (el, done) => {
-    if (!env.fetchAsync || __mrtScriptsBlocked()) return false;
+    if (__mrtScriptsBlocked()) return false;
+    const withCredentials = global.__mrt.moduleWithCredentials(el);
     if (!hasAttribute(el, "src")) {
+      startedModules.set(el, { url: undefined, withCredentials });
+      if (!env.fetchAsync) return false;
       const text = childText(el);
-      return /\b(?:im|ex)port\b/.test(text) && loadModuleGraph(global.__mrt.baseURL(), text, done);
+      return /\b(?:im|ex)port\b/.test(text) && loadModuleGraph(global.__mrt.baseURL(), text, done, "javascript", withCredentials);
     }
     const url = global.__mrt.moduleScriptURL(el);
     if (url === null) return false;
-    moduleScriptURLs.set(el, url);
-    return loadModuleGraph(url, null, done, "javascript", integrityOf(el));
+    startedModules.set(el, { url, withCredentials });
+    if (!env.fetchAsync) return false;
+    return loadModuleGraph(url, null, done, "javascript", withCredentials, integrityOf(el));
   };
   // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
   // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does

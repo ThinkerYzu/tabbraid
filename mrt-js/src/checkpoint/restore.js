@@ -455,7 +455,7 @@
     const moduleList = realm === 0 ? modules.map((m, i) => {
       if (m.state === "failed") return [false, m.url, "", "failed", null, null];
       if (m.type === "json") return [false, m.url, m.base, "json", null, value(m.value)];
-      return [m.inline, m.url, m.base, "javascript", moduleText(m, i), null];
+      return [m.inline, m.url, m.base, "javascript", moduleText(m, i), null, m.withCredentials];
     }) : [];
     if (!order.length && !envOrder.length && !moduleList.length) return;
     // (task ad7a0) the keys the classes' instance fields with computed keys take, queued in the order

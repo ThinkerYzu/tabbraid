@@ -1304,7 +1304,7 @@ static JSObject* CheckpointTargetGlobal(JSContext* cx) {
 
 // checkpointModules() in the debugger global (task 1db3e): the loader's module scripts in
 // CheckpointModuleEntries' order, each {url, type ("javascript" or "json"), inline, base (the URL
-// its imports resolve against), state, page (whether it is the page window's), namespace, meta
+// its imports resolve against), withCredentials (whether they are fetched with credentials), state, page (whether it is the page window's), namespace, meta
 // (import.meta, once made), source (its text, kept on a page opted in to checkpoints)}. state: "failed" (its fetch failed),
 // "parse" (it did not compile), "synthetic" (a JSON module), or the engine's status: "new",
 // "unlinked", "linking", "linked", "evaluating", "async" (awaiting at its top level), "evaluated" or
@@ -1335,6 +1335,8 @@ static bool DebuggerGlobal_checkpointModules(JSContext* cx, unsigned argc, JS::V
       if (!NewString(cx, ms->mFetchInfo.mBaseURL.data(), ms->mFetchInfo.mBaseURL.size(), &v) || !CheckpointPut(cx, out, "base", v)) {
         return false;
       }
+      v.setBoolean(ms->mFetchInfo.mWithCredentials);
+      if (!CheckpointPut(cx, out, "withCredentials", v)) return false;
       state = "parse";
     }
     if (record) {
@@ -2696,9 +2698,9 @@ static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* v
 }
 
 // loadModules(list) (task 1db3e): the saved module scripts made again, as restore.js wrote them, in
-// the order the writer numbered them. Each item is [inline, url, base, kind, text, value]: kind
+// the order the writer numbered them. Each item is [inline, url, base, kind, text, value, withCredentials]: kind
 // "javascript" (`text`, the generated module of the saved one, compiled with `url` as its name and
-// `base` as the URL its imports resolve against), "json" (a JSON module whose default export is
+// `base` as the URL its imports resolve against, fetched with credentials if `withCredentials`), "json" (a JSON module whose default export is
 // `value`, the restored object) or "failed" (a fetch that failed, kept in the map as one). The
 // modules go into the module map under their URLs (inline ones into the inline list), then each
 // JavaScript module is loaded, linked and evaluated with fetching off: every import must be one of
@@ -2735,7 +2737,10 @@ static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Valu
     if (kind == "javascript") {
       if (!JS_GetElement(cx, entry, 4, &field) || !field.isString()) return CheckpointFail(cx, "module text");
       JS::RootedString text(cx, field.toString());
-      if (!CreateModuleScript(cx, ms, text, base, url, type) || ms->HasParseError()) return CheckpointFail(cx, "module text");
+      if (!JS_GetElement(cx, entry, 6, &field) || !field.isBoolean()) return CheckpointFail(cx, "module credentials");
+      if (!CreateModuleScript(cx, ms, text, base, url, type, field.toBoolean()) || ms->HasParseError()) {
+        return CheckpointFail(cx, "module text");
+      }
       // (a restored page can be saved again: its made modules' texts are their sources)
       ms->mSource = text;
     } else if (kind == "json") {
