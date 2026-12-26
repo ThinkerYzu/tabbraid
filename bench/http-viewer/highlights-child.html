@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>CSS highlights in a frame</title><link rel="stylesheet" href="highlights.css"></head>
+<body><p id="words">a frame's text</p>
+<script>
+if (location.search !== "?none") {
+  const r = document.createRange();
+  r.selectNodeContents(document.getElementById("words"));
+  r.setStart(document.getElementById("words").firstChild, 2);
+  CSS.highlights.set("second", new Highlight(r));
+}
+</script></body></html>

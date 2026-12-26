@@ -717,6 +717,7 @@ function watchFrameLoad(el) {
     else pendingFrames.delete(current);
     attachFrames();
     restoreRules();
+    showHighlights();
   });
 }
 // Stylesheets are inserted by the mirror after the frame's own load event.
@@ -984,6 +985,50 @@ function restoreEditableSelection(doc, saved) {
   if (sel.anchorNode !== a[0] || sel.anchorOffset !== a[1] || sel.focusNode !== f[0] || sel.focusOffset !== f[1])
     sel.setBaseAndExtent(...a, ...f);
 }
+// The CSS highlights of the page's documents ("hl" ops, bridge.js mirrorHighlights), registered in the
+// window of each document's copy, so that this browser draws them with the ::highlight() rules there
+// (B604). By document id: the list the page has, the window it is registered in, and its ranges here.
+let highlights = new Map();
+function clearHighlights(state) {
+  // (its window may be gone, with its frame)
+  try { state.win?.CSS.highlights.clear(); } catch (_) {}
+  state.win = null;
+}
+// Makes the copy's registries match the lists. Call it after changes to the copy's nodes: giving a text
+// node its data, or moving a node, also moves the ends of the ranges in it, and a frame's document
+// can move to another window. A registry whose ranges are all still in place is left alone.
+function showHighlights() {
+  for (const [id, state] of highlights) {
+    const doc = nodes.get(id), win = doc?.defaultView;
+    // (the frame's window shows another document now, or the page has no highlights left)
+    if (!doc || ids.get(doc) !== id || !state.list.length) { clearHighlights(state); highlights.delete(id); continue; }
+    // (a frame's document that waits for its window: attachFrames)
+    if (!win?.Highlight) continue;
+    // (the copy's own first child, a doctype or the head's <base>, is not counted there)
+    const end = (id, index, offset) => {
+      const node = nodes.get(id), own = node?.firstChild && !ids.has(node.firstChild) ? 1 : 0;
+      return index < 0 ? [node, offset + own] : [node?.childNodes[index + own], offset];
+    };
+    const inPlace = ([range, place]) => {
+      const [start, at] = end(...place.slice(0, 3)), [stop, to] = end(...place.slice(3));
+      return range.startContainer === start && range.startOffset === at && range.endContainer === stop && range.endOffset === to;
+    };
+    if (state.win === win && state.ranges.every(inPlace)) continue;
+    clearHighlights(state);
+    state.win = win; state.ranges = [];
+    for (const [name, priority, type, places] of state.list) {
+      const highlight = new win.Highlight();
+      highlight.priority = priority; highlight.type = type;
+      for (const place of places) {
+        const range = doc.createRange();
+        // (an end that is not here, as text this browser's editor changed: the next change tries again)
+        try { range.setStart(...end(...place.slice(0, 3))); range.setEnd(...end(...place.slice(3))); highlight.add(range); } catch (_) {}
+        state.ranges.push([range, place]);
+      }
+      win.CSS.highlights.set(name, highlight);
+    }
+  }
+}
 // Images the page loads outside its document (["img", url, crossorigin, referrerpolicy], B222):
 // loaded and decoded here too, so that the element shows at once when the page inserts it, from
 // this browser's image cache, as it does in Firefox. The last 32 are kept.
@@ -1012,6 +1057,8 @@ function apply(batch) {
     frameStates = new WeakMap(); docStates = new Map(); pendingFrames = new Set();
     remoteEls = new Map(); remoteDocs = new Map();
     customs = new Map();
+    for (const state of highlights.values()) clearHighlights(state);
+    highlights = new Map();
     newCanvas2D();
   }
   // (the copy's document offset before this batch's changes, for an adjustment: scrollAdjusted)
@@ -1042,6 +1089,7 @@ function apply(batch) {
     if (kind === "mode") continue;
     if (kind === "pick") { openPicker(id, arg, fourth, fifth, !batch.snapshot); continue; }
     if (kind === "rf") { remoteFrameDocument(id, arg); continue; }
+    if (kind === "hl") { const known = highlights.get(id); if (known) clearHighlights(known); highlights.set(id, {list: arg, win: null, ranges: []}); continue; }
     const node = nodes.get(id);
     if (!node) throw new Error("Unknown mirror node " + id);
     if (kind === "c") {
@@ -1103,6 +1151,7 @@ function apply(batch) {
   if (doc.head) resourceBase(doc.head);
   attachFrames();
   restoreRules();
+  showHighlights();
   restoreEditableSelection(doc, caret);
   after = batch.seq;
 }

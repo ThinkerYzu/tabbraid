@@ -294,6 +294,9 @@ bench/http-viewer/frame-flood.html
 bench/http-viewer/frames-child.css
 bench/http-viewer/frames-child.html
 bench/http-viewer/frames.html
+bench/http-viewer/highlights-child.html
+bench/http-viewer/highlights.css
+bench/http-viewer/highlights.html
 bench/http-viewer/index.html
 bench/http-viewer/media-demo.html
 bench/http-viewer/media-origin.html

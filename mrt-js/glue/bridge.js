@@ -15439,8 +15439,8 @@
   // ---- the CSS Custom Highlight API (Gecko's dom/base/Highlight.cpp and HighlightRegistry.cpp; GAPS B588) ----
   //
   // A Highlight is a set of the page's ranges with a priority and a type; a document's registry, which
-  // CSS.highlights gives, maps names to them. Nothing draws a highlight: getComputedStyle has its
-  // style, and highlightsFromPoint its place.
+  // CSS.highlights gives, maps names to them. The runtime draws none: getComputedStyle has its
+  // style, highlightsFromPoint its place, and the HTTP viewer's copy shows it (mirrorHighlights).
   // (The tables are at this file's top level, where a checkpoint's walk of the runtime's state finds
   // them, as the font sets' are.)
   const highlightStates = new WeakMap();
@@ -15622,6 +15622,8 @@
         makeHighlights();
         registry = highlightBox.registry(doc);
         highlightRegistries.set(doc, registry);
+        // (the document's reflector is kept with it: a collected one would take the entry with it)
+        formControlNative(5, doc);
       }
       return registry;
     } }, "highlights") });
@@ -17201,6 +17203,8 @@
   //   ["f", id, spec or null]       (HTTP viewer) the document of a frame element now, or none
   //   ["fu", id, url]               (HTTP viewer) a frame document's base URL, changed since
   //   ["fadopted", id, text]        (HTTP viewer) a frame document's adopted sheets, as one <style>
+  //   ["hl", id, highlights]        (HTTP viewer) a document's CSS highlights, once it has any
+  //                                 (mirrorHighlights)
   // In the HTTP viewer a frame element of a window of this runtime carries its document as `f`:
   // {i, u (its base URL), c (its children), adopted}, walked by that window's own code (the copy has
   // each node once, so the windows share this state, and ids are unique across the documents).
@@ -17982,6 +17986,43 @@
     if (language !== rec.l) { rec.l = language; ops.push(["flang", rec.i, language]); }
   }
   const adoptedText = () => proxyCSS((document.adoptedStyleSheets || []).map(sh => arrayFrom(sh.cssRules, r => r.cssText).join("\n")).join("\n"), document.baseURI);
+  // Sends this window's CSS highlights when they are not what the copy has, for its Firefox to draw
+  // (B604): ["hl", document id, [[name, priority, type, [[...start, ...end], ...]], ...]], in the order
+  // they were registered, which decides between equal priorities. `rec` is the document's record.
+  // A start or end is [id, -1, offset] in an element or a root, and [parent id, index, offset] in its
+  // child at that index, a text node: a text node's own id is lost when its reflector is collected.
+  //
+  // Call it after the document's nodes were sent: a range with an end outside the copy is left out, as
+  // are the ranges that show nothing (a collapsed one, or one of another document, as in Gecko). An
+  // offset in the document itself counts only the children the copy gets, so not the doctype.
+  function mirrorHighlights(rec, ops) {
+    const registry = env.httpViewer ? highlightRegistries.get(document) : undefined;
+    if (registry === undefined) return;
+    const lists = new Map();
+    const end = (node, offset) => {
+      if (!node.isConnected || (node.nodeType === 9 ? node : node.ownerDocument) !== document) return null;
+      if (node.nodeType === 9) offset = arrayFrom(childNodes(node)).slice(0, offset).filter(k => k.nodeType === 1 || k.nodeType === 8).length;
+      const parent = node.nodeType === 3 ? domCall(DOM_OWN.parentNode, node) : node, sent = mirror.sent.get(parent);
+      if (sent === undefined) return null;
+      if (parent === node) return [sent.i, -1, offset];
+      if (!lists.has(parent)) lists.set(parent, arrayFrom(childNodes(parent)));
+      return [sent.i, lists.get(parent).indexOf(node), offset];
+    };
+    const list = [];
+    backing.map.forEach(highlightRegistryStates.get(registry).highlights, (highlight, name) => {
+      const { ranges, priority, type } = highlightStates.get(highlight), places = [];
+      backing.set.forEach(ranges, range => {
+        const from = end(range.startContainer, range.startOffset);
+        const to = from && end(range.endContainer, range.endOffset);
+        if (to && from.join() !== to.join()) appendOwn(places, [...from, ...to]);
+      });
+      if (places.length) appendOwn(list, [name, priority, type, places]);
+    });
+    const text = jsonStringify(list);
+    if (text === (rec.hl || "[]")) return;
+    rec.hl = text;
+    ops.push(["hl", rec.i, list]);
+  }
   // what changed since the last flush, sent to the bridge tab; at most every 100 ms unless `force`
   function mirrorFlush(force) {
     if (!mirror.on) return 0;
@@ -18048,6 +18089,7 @@
     }
     const adopted = adoptedText();
     if (adopted !== mirror.adopted) { mirror.adopted = adopted; ops.push(["adopted", adopted]); }
+    mirrorHighlights(mirror.sent.get(document), ops);
     // the page scrolled since: the tab moves there, after the nodes it scrolls to. The layout is
     // flushed first when something is scrolled, so that what scroll anchoring does after these
     // changes goes with them (the tab's own anchoring then lands on the same offset).
@@ -18119,6 +18161,7 @@
       const base = mirrorBase(), adopted = adoptedText();
       if (base !== rec.u) { rec.u = base; ops.push(["fu", rec.i, base]); }
       if (adopted !== rec.adopted) { rec.adopted = adopted; ops.push(["fadopted", rec.i, adopted]); }
+      mirrorHighlights(rec, ops);
     }
     if (mirror.keyCanceled) { ops.push(["kc", mirror.keyCanceled]); mirror.keyCanceled = 0; }
     for (const host of mirror.resync) {
@@ -19872,6 +19915,7 @@
         const base = mirrorBase(), adopted = adoptedText();
         if (base !== rec.u) { rec.u = base; ops.push(["fu", rec.i, base]); }
         if (adopted !== rec.adopted) { rec.adopted = adopted; ops.push(["fadopted", rec.i, adopted]); }
+        mirrorHighlights(rec, ops);
         return rec.i;
       }
       const i = mirror.ids.get(doc) || mirror.next++;
@@ -19882,6 +19926,7 @@
       mirror.byId.set(i, doc);
       const kids = arrayFrom(childNodes(doc)).filter(k => k.nodeType === 1 || k.nodeType === 8).map(k => mirrorSpec(k, ops));
       rec.k = kids.map(k => (typeof k === "number" ? k : k.i)).join(",");
+      mirrorHighlights(rec, ops);
       return { i, u: rec.u, c: kids, adopted: rec.adopted, q: mirrorMode(), l: rec.l };
     },
     mirrorBase,

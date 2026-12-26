@@ -1,0 +1,47 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>CSS highlights</title><link rel="stylesheet" href="highlights.css"></head><body>
+<!-- The viewer's copy draws the page's CSS highlights (B604, bench/test_http_viewer.py test_*highlights):
+     in the page, in a shadow tree, in #child, a frame of the page's runtime, and in #far, one of a
+     runtime of its own. Each button is a step whose result the copy must follow. -->
+<p id="text">one two three four five</p>
+<p id="across">start <b>middle</b> end</p>
+<p id="nested">an <i>element</i> too</p>
+<div id="host"></div>
+<button id="more">more</button> <button id="data">data</button> <button id="move">move</button>
+<button id="top">top</button> <button id="swap">swap</button> <button id="clear">clear</button>
+<iframe id="child" src="highlights-child.html" width="200" height="60"></iframe>
+<iframe id="far" width="200" height="60"></iframe>
+<script>
+const byId = id => document.getElementById(id);
+const far = new URLSearchParams(location.search).get("far");
+byId("far").src = `http://127.0.0.1:${far}/highlights-child.html`;
+const range = (start, from, end, to) => { const r = document.createRange(); r.setStart(start, from); r.setEnd(end, to); return r; };
+const text = byId("text").firstChild, across = byId("across");
+const root = byId("host").attachShadow({ mode: "closed" });
+root.innerHTML = "<style>p { font: 20px monospace; margin: 4px } ::highlight(first) { background-color: rgb(200, 0, 200) }</style><p>in the shadow</p>";
+const shadowText = root.querySelector("p").firstChild;
+// "two" in both, where the one with the higher priority shows; "four" and "in" in the first only
+const first = new Highlight(range(text, 4, text, 13), range(across.firstChild, 2, across.lastChild, 2), range(shadowText, 0, shadowText, 2));
+const second = new Highlight(range(text, 4, text, 7));
+second.priority = 1;
+CSS.highlights.set("second", second);
+CSS.highlights.set("first", first);
+CSS.highlights.set("no range", new Highlight());
+const putBack = () => { for (const r of [[...first][0], [...second][0]]) { r.setStart(text, 4); r.setEnd(text, 7); } };
+const steps = {
+  // two ranges more in a registered highlight, one of an element's children. (None of a highlight's
+  // ranges overlap: what Firefox draws then depends on the order they came in.)
+  more() { first.add(range(byId("nested"), 1, byId("nested"), 2)); first.add(new StaticRange({ startContainer: text, startOffset: 14, endContainer: text, endOffset: 18 })); },
+  // the text's node gets other data, and the page puts its ranges at "two" back
+  data() { text.data = "six seven eight nine ten"; putBack(); },
+  // the nodes move in the tree, and the page puts its ranges back
+  move() { document.body.prepend(byId("text")); putBack(); },
+  // the order of the two at "two"
+  top() { first.priority = 2; },
+  // a frame gets another document, without a highlight
+  swap() { byId("child").src = "highlights-child.html?none"; },
+  clear() { CSS.highlights.clear(); },
+};
+for (const [id, step] of Object.entries(steps)) byId(id).onclick = step;
+</script>
+</body></html>

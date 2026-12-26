@@ -2623,6 +2623,10 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
             page = f"language.html?language=fr&far={self.server2.server_port}"
+        if self._testMethodName in ("test_highlights", "test_browser_highlights"):
+            self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+            threading.Thread(target=self.server2.serve_forever, daemon=True).start()
+            page = f"highlights.html?far={self.server2.server_port}"
         if self._testMethodName in ("test_image_resources", "test_browser_image_resources"):
             page = "image-corp.html"
         if self._testMethodName in ("test_style_resources", "test_browser_style_resources"):
@@ -2984,6 +2988,27 @@ onmessage = e => {{
         self.assertTrue(loaded(elements), elements)
         self.assertEqual([op[1] for op in batches[0]["ops"] if op[0] == "lang"], ["fr"])
         self.assertEqual({name: elements[name]["f"]["l"] for name in frames}, {"child": "de", "meta": "fr", "plain": ""})
+        self.call("detach", {"session": session})
+
+    def test_highlights(self):
+        """The snapshot has each document's CSS highlights (B604) as an "hl" op: names, priorities, types
+        and ranges, without a highlight that has no range."""
+        session, batches = self.snapshot()
+        ops = lambda batches: [op for batch in batches for op in batch["ops"] if op[0] == "hl"]
+        # (without a viewer for a while, so that the runtime collects garbage: the registry was lost then)
+        self.call("detach", {"session": session})
+        time.sleep(7)
+        session, batches = self.snapshot()
+        batches, elements = self.collect(session, lambda e: False, batches, limit=3)
+        found = {op[1]: op[2] for op in ops(batches)}
+        self.assertEqual(len(found), 3, found)
+        text, across, shadow = elements["text"]["i"], elements["across"]["i"], elements["host"]["r"]["c"][1]["i"]
+        self.assertEqual(found.pop(0), [
+            ["second", 1, "highlight", [[text, 0, 4, text, 0, 7]]],
+            ["first", 0, "highlight", [[text, 0, 4, text, 0, 13], [across, 0, 2, across, 2, 2], [shadow, 0, 0, shadow, 0, 2]]]])
+        for highlights in found.values():
+            (name, priority, kind, [place]), = highlights
+            self.assertEqual((name, priority, kind, place[1:3], place[4:]), ("second", 0, "highlight", [0, 2], [-1, 1]))
         self.call("detach", {"session": session})
 
     def collect(self, session, ready, batches=None, limit=15):
@@ -6087,6 +6112,76 @@ onmessage = e => {{
             # a new copy of a page whose document has no language, in a new document of the viewer
             attached()
             self.assertEqual(settled(True, [], lambda v: v == steps[-1][2]), steps[-1][2])
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_highlights(self):
+        """The copy draws the page's CSS highlights as Firefox draws them in the page itself (B604), pixel by
+        pixel: at first, after each of the page's steps, and in a new copy."""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        places = [((), "text"), ((), "across"), ((), "nested"), ((), "host"), (("child",), "words"), (("far",), "words")]
+        steps = [None, "more", "data", "move", "top", "swap", "clear"]
+        def into(viewer, path=()):
+            browser.switch_to_frame()
+            for id in (["page"] if viewer else []) + list(path):
+                browser.switch_to_frame(browser.find_element("id", id))
+        def drawn(viewer):
+            shots = {}
+            for path, id in places:
+                into(viewer, path)
+                shots["/".join((*path, id))] = browser.screenshot(element=browser.find_element("id", id), format="base64", full=False)
+            return shots
+        def settled(viewer, reached):
+            """The drawn places once `reached` holds for them, else the last ones"""
+            last, end = {}, time.monotonic() + 10
+            while time.monotonic() < end:
+                try:
+                    last = drawn(viewer)
+                    if reached(last):
+                        break
+                except Exception as e:
+                    last = {"error": repr(e)}
+                time.sleep(0.1)
+            return last
+        def stable(viewer):
+            seen = []
+            def same(shots):
+                seen.append(shots)
+                return len(seen) > 4 and all(s == shots for s in seen[-5:])
+            return settled(viewer, same)
+        def differ(a, b):
+            return [k for k in a.keys() | b.keys() if a.get(k) != b.get(k)]
+        def attached():
+            browser.switch_to_frame()
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent.startsWith("Connected")'))
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/highlights.html?far={self.server2.server_port}")
+            wanted = []
+            for step in steps:
+                if step:
+                    into(False)
+                    browser.find_element("id", step).click()
+                wanted.append(stable(False))
+            # (each step shows in the page itself)
+            changes = [sorted(differ(a, b)) for a, b in zip(wanted, wanted[1:])]
+            self.assertEqual(changes, [["nested", "text"], ["text"], [], ["text"], ["child/words"], ["across", "host", "nested", "text"]])
+            attached()
+            for step, shots in zip(steps, wanted):
+                with self.subTest(step=step):
+                    if step:
+                        into(True)
+                        browser.find_element("id", step).click()
+                    self.assertEqual(differ(settled(True, lambda v: v == shots), shots), [])
+                    if step == "swap":
+                        attached()
+                        self.assertEqual(differ(settled(True, lambda v: v == shots), shots), [], "a new copy")
         finally:
             firefox_exit.close(browser)
 
