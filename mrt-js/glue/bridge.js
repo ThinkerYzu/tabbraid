@@ -5585,7 +5585,8 @@
     const end = () => {
       if (!loads.delete(end)) return;
       // (in a task: when all loads are dropped, the held ones go too)
-      if (end.loading && !end.held && heldSheets().length !== 0) global.__mrt.queueTask(startHeldSheets);
+      heldSheets.delete(end);
+      if (end.loading && !end.held && heldSheets.size !== 0) global.__mrt.queueTask(startHeldSheets);
       end.loading = false;
       unblock();
     };
@@ -5603,13 +5604,13 @@
   // whether that one is in the page's text, written or inserted, or the preload scan started it
   // (css::Loader::MaybeDeferLoad; B563). All that wait then start together.
   const sheetsUnderWay = () => [...writtenLoads, ...insertedLoads].filter(end => end.loading);
-  const heldSheets = () => sheetsUnderWay().filter(end => end.held);
+  const heldSheets = new Set();
   const otherSheetsLoad = () => prefetchesLoad() || sheetsUnderWay().some(end => !end.held);
   // Calls `start`, which starts the load `unblock` of `el`'s sheet, now or when its turn comes
   function startSheet(el, unblock, start) {
     if (unblock.sheet === "defers") {
       unblock.held = { el, media: ownerAttribute(el, "media"), start };
-      if (otherSheetsLoad()) { watchSheetPrefetches(); return; }
+      if (otherSheetsLoad()) { heldSheets.add(unblock); watchSheetPrefetches(); return; }
       unblock.held = null;
     }
     start();
@@ -5617,17 +5618,17 @@
   function startHeld(end) {
     const { start } = end.held;
     end.held = null;
+    heldSheets.delete(end);
     start();
   }
   function startHeldSheets() {
-    const held = heldSheets();
-    if (held.length !== 0 && !otherSheetsLoad()) held.forEach(startHeld);
+    if (heldSheets.size !== 0 && !otherSheetsLoad()) [...heldSheets].forEach(startHeld);
   }
   // Starts those whose media a script changed so that it matches: they wait for nothing any more
   // (SharedSubResourceCache::CoalesceLoad). No hook tells of the change, so the polls of the sheets that
   // load ask for it.
   function startChangedSheets() {
-    for (const end of heldSheets()) {
+    for (const end of [...heldSheets]) {
       const { el, media } = end.held;
       if (ownerAttribute(el, "media") !== media && !sheetDefers(el)) startHeld(end);
     }
@@ -6028,7 +6029,7 @@
     global.__mrt.queueNetworkPoll(() => {
       watchingPrefetches = false;
       startChangedSheets();
-      if (heldSheets().length === 0) return;
+      if (heldSheets.size === 0) return;
       for (const [id, answer] of sheetPrefetches) {
         if (answer !== null) continue;
         let r;
@@ -6098,7 +6099,7 @@
     for (const ids of parsedPrefetches.values()) for (const id of ids) cancelJob(id);
     parsedPrefetches.clear();
     sheetPrefetches.clear();
-    if (heldSheets().length !== 0) global.__mrt.queueTask(startHeldSheets);
+    if (heldSheets.size !== 0) global.__mrt.queueTask(startHeldSheets);
     for (const el of [...parsedScripts.keys()]) cancelParsedScript(el);
   };
   const cancelParsedScript = el => {
