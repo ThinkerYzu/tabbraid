@@ -270,6 +270,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // interfaces, animation event prototypes, histories, storage, screen and report windows,
     // external objects and scheduler globals.
     ("prelude.js realms", "rebuild"),
+    ("bridge.js storageBackend", "rebuild"),
+    ("bridge.js shared.storageBackend", "rebuild"),
     // (task 64af4) the cross-origin views of windows of this runtime: a view the page holds is a
     // record, made again by its viewer's windowView, which fills these tables again
     ("bridge.js sharedViews", "rebuild"),
@@ -294,6 +296,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js crossOriginWindows", "remote"),
     ("bridge.js crossOriginTargets", "remote"),
     ("bridge.js crossOriginWindowsHeld", "remote"),
+    ("bridge.js remoteWindows", "remote"),
+    ("bridge.js shared.remoteWindows", "remote"),
     ("bridge.js shared.crossFrameOwners", "remote"),
     ("bridge.js shared.crossFrames", "remote"),
     ("bridge.js remoteTarget", "remote"),
@@ -944,9 +948,6 @@ pub const WORKER_RULES: &[(&str, &str)] = &[
     ("bridge.js portPrefix", "workerStart"),
     ("bridge.js blobURLOwner", "workerStart"),
     ("bridge.js bridgeContext", "workerStart"),
-    // (the window's Storage objects bridge.js made, which a worker's global drops: its weak table
-    // empties at the next GC, as the restored worker's does)
-    ("bridge.js storageBackend", "rebuild"),
     ("bridge.js closing", "busy:worker closing (task 355af)"),
     ("bridge.js early", "busy:message for a worker whose script has not run (task 355af)"),
     // (a message's task, saved as a timer of its own kind: capture.js workerTask)

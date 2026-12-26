@@ -389,7 +389,7 @@ static const NativeInterface kNativeInterfaces[] = {
      kAbortControllerFns, nullptr, AbortController_constructor, 0, AbortController_implements, nullptr, NI_MEMBERS_FIRST},
 #define MRT_EVENT_ENTRY(name, parent, consts, constructible)                                                          \
   {#name, int16_t(parent), ProtoParent::Object, EXPOSED_BY_SCRIPT, nullptr, nullptr, consts,                          \
-   constructible ? EventConstructor<IFACE_##name> : Illegal_constructor, uint16_t(constructible ? 1 : 0),              \
+   constructible ? EventConstructor<IFACE_##name> : Illegal_constructor, uint16_t(constructible ? EventConstructorLength(IFACE_##name) : 0), \
    EventInterface_implements<IFACE_##name>, nullptr, 0, DefineEventMembers},
     MRT_EVENT_INTERFACES(MRT_EVENT_ENTRY)
 #undef MRT_EVENT_ENTRY

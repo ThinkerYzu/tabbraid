@@ -1,0 +1,131 @@
+<!doctype html>
+<!-- The types of the event constructors' init members against release Firefox: bench/compare_bridge.py
+     event-init-types (GAPS B597). Every constructor gets odd values for each member of its init
+     dictionary; logged: what the event then gives, the errors, and the order the members are read in. -->
+<html><head><meta charset="utf-8"><title>event-init-types</title></head><body><p>event init types</p>
+<div id="here"></div><iframe id="frame"></iframe>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here"), W = document.getElementById("frame").contentWindow;
+  const channel = new MessageChannel(), promise = Promise.resolve(1), symbol = Symbol("s");
+  const err = e => e instanceof Error || e instanceof DOMException ? `${e.name}: ${e.message}` : `thrown ${String(e)}`;
+  const named = new Map([[here, "here"], [window, "window"], [document, "document"], [W, "W"], [channel, "channel"], [channel.port1, "port1"], [channel.port2, "port2"],
+    [promise, "promise"], [localStorage, "localStorage"], [symbol, "symbol"]]);
+  // (-0 and the type of a value show too)
+  const show = v => named.has(v) ? named.get(v) : Array.isArray(v) ? `[${v.map(show)}]${Object.isFrozen(v) ? " frozen" : ""}` : typeof v === "string" ? JSON.stringify(v) :
+    Object.is(v, -0) ? "-0" : v === null || typeof v !== "object" ? String(v) : Object.prototype.toString.call(v);
+  const make = (C, init, F = window) => new F[C]("x", init);
+  const T = (title, f) => { try { log.push(`${title}: ${f()}`); } catch (e) { log.push(`${title} throws ${err(e)}`); } };
+
+  // what each constructor needs to make an event at all
+  const NEEDS = { FormDataEvent: { formData: new FormData() }, PromiseRejectionEvent: { promise } };
+  // the init members of each constructor, its parents' left out (`-name`: a member Firefox gives
+  // the event no attribute for, or the runtime has no attribute for yet: only the errors are logged)
+  const MEMBERS = {
+    Event: "bubbles cancelable composed", CustomEvent: "detail", UIEvent: "detail view",
+    MouseEvent: "ctrlKey shiftKey altKey metaKey -modifierAltGraph -modifierCapsLock button buttons clientX clientY movementX movementY relatedTarget screenX screenY",
+    PointerEvent: "altitudeAngle azimuthAngle height isPrimary pointerId pointerType pressure tangentialPressure tiltX tiltY twist width -coalescedEvents -predictedEvents",
+    KeyboardEvent: "ctrlKey altKey shiftKey metaKey charCode code isComposing key keyCode location repeat which", FocusEvent: "relatedTarget", CompositionEvent: "data",
+    MessageEvent: "data lastEventId origin ports source", CloseEvent: "code reason wasClean", ErrorEvent: "colno error filename lineno message",
+    PopStateEvent: "state -hasUAVisualTransition", StorageEvent: "key newValue oldValue storageArea url", ProgressEvent: "lengthComputable loaded total",
+    PageTransitionEvent: "persisted", HashChangeEvent: "newURL oldURL", AnimationEvent: "animationName elapsedTime pseudoElement -animation",
+    TransitionEvent: "elapsedTime propertyName pseudoElement -animation", WheelEvent: "deltaMode deltaX deltaY deltaZ", DragEvent: "dataTransfer",
+    InputEvent: "data dataTransfer inputType isComposing -targetRanges", SubmitEvent: "submitter", FormDataEvent: "formData", PromiseRejectionEvent: "promise reason",
+    TrackEvent: "track", AnimationPlaybackEvent: "currentTime timelineTime", ToggleEvent: "newState oldState source", MediaQueryListEvent: "matches media",
+    SecurityPolicyViolationEvent: "blockedURI columnNumber disposition documentURI effectiveDirective lineNumber originalPolicy referrer sample sourceFile statusCode violatedDirective",
+    DeviceOrientationEvent: "absolute alpha beta gamma", DeviceMotionEvent: "acceleration accelerationIncludingGravity interval rotationRate", CommandEvent: "command source",
+    PageRevealEvent: "viewTransition", PageSwapEvent: "activation viewTransition",
+  };
+  // (without its x and y, which a DeviceAccelerationInit would read and the runtime does not have)
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  for (const k of ["x", "y"]) Object.defineProperty(svg, k, { value: undefined });
+  const VALUES = [undefined, null, true, false, 0, -0, 1, 5, -1, 1.7, -1.7, 0.1, 40000, 70000, 3e9, 1e40, NaN, Infinity, "", "5", " 0x10 ", "text", "\ud800a", "report", 7n, symbol, {}, [], [3], () => 1,
+    { valueOf: () => 9, toString: () => "str" }, { valueOf() { throw new RangeError("valueOf"); }, toString() { throw new RangeError("toString"); } },
+    here, document, document.createTextNode("t"), window, W, channel, channel.port1, [channel.port1], promise, localStorage, new Event("e"), new PointerEvent("p"), [new PointerEvent("p")],
+    new DataTransfer(), new FormData(), svg, Object.create(window), Object.create(here), new Proxy(here, {})];
+  for (const [C, members] of Object.entries(MEMBERS)) {
+    // the defaults, and what an init that is there but empty gives
+    const keys = members.split(" "), plain = keys.filter(k => k[0] !== "-");
+    T(`${C} defaults`, () => { const e = make(C, NEEDS[C]); return plain.map(k => `${k}=${show(e[k])}`).join(" "); });
+    for (const key of keys) {
+      const k = key.replace("-", "");
+      const out = VALUES.map(v => { try { const e = make(C, { ...NEEDS[C], [k]: v }); return key === k ? show(e[k]) : "made"; } catch (e) { return err(e); } });
+      // (runs of the same answer are written once)
+      const runs = []; for (const o of out) { const last = runs[runs.length - 1]; if (last && last[0] === o) last[1]++; else runs.push([o, 1]); }
+      log.push(`${C}.${k}: ${runs.map(([o, n]) => n > 1 ? `${o} x${n}` : o).join(" | ")}`);
+    }
+    // the order the members are read in, each once
+    T(`${C} reads`, () => { const seen = []; make(C, new Proxy(NEEDS[C] || {}, { get(o, k) { seen.push(String(k)); return o[k]; } })); return seen.join(" "); });
+    // a getter that throws ends it: nothing after it is read
+    T(`${C} getter throws`, () => { const seen = [], stop = plain[plain.length - 1]; try { make(C, new Proxy(NEEDS[C] || {}, { get(o, k) { seen.push(String(k)); if (k === stop) throw new RangeError("stop"); return o[k]; } })); } catch (e) { seen.push(err(e)); } return seen.slice(-2).join(" "); });
+  }
+
+  // required members
+  T("FormDataEvent without formData", () => make("FormDataEvent", {}));
+  T("FormDataEvent without init", () => new FormDataEvent("x"));
+  T("PromiseRejectionEvent without promise", () => make("PromiseRejectionEvent", {}));
+  T("PromiseRejectionEvent without init", () => new PromiseRejectionEvent("x"));
+  T("PromiseRejectionEvent null init", () => new PromiseRejectionEvent("x", null));
+  // an animation of a style sheet's, and a transition
+  T("animations of style", () => {
+    const style = document.createElement("style"), el = document.createElement("b");
+    style.textContent = "@keyframes k { to { opacity: 0.5 } } .moving { animation: k 10s; transition: left 10s; position: relative; left: 0px }";
+    el.className = "moving"; el.textContent = "b"; document.head.append(style); here.append(el);
+    getComputedStyle(el).left; el.style.left = "50px";
+    const made = el.getAnimations().map(a => [a.constructor.name, ...["AnimationEvent", "TransitionEvent"].map(C => { try { make(C, { animation: a }); return "made"; } catch (e) { return err(e); } })].join(" "));
+    el.remove(); style.remove(); return made.sort().join(", ");
+  });
+  T("PromiseRejectionEvent.length", () => [PromiseRejectionEvent.length, MouseEvent.length]);
+  // conversions run in the order of the reads, before the next member is read
+  T("order of conversions", () => {
+    const seen = [], v = n => ({ valueOf() { seen.push("value " + n); return 1; }, toString() { seen.push("string " + n); return "s"; } });
+    const get = o => new Proxy(o, { get(t, k) { if (k in t) seen.push("get " + String(k)); return t[k]; } });
+    make("WheelEvent", get({ deltaX: v("deltaX"), deltaMode: v("deltaMode"), clientX: v("clientX"), button: v("button"), detail: v("detail"), bubbles: v("bubbles") }));
+    make("InputEvent", get({ inputType: v("inputType"), data: v("data"), detail: v("detail") }));
+    return seen.join(", ");
+  });
+  T("type is converted first", () => { const seen = []; new MouseEvent({ toString() { seen.push("type"); return "t"; } }, { get detail() { seen.push("detail"); } }); return seen; });
+  // sequences: any iterable
+  const iter = (...vs) => ({ *[Symbol.iterator]() { yield* vs; } });
+  T("ports of an iterable", () => { const e = make("MessageEvent", { ports: iter(channel.port1, channel.port2) }); return [show(e.ports), e.ports === e.ports]; });
+  T("ports are the event's own", () => { const a = [channel.port1], e = make("MessageEvent", { ports: a }); a.push(1); return [e.ports.length, e.ports === a]; });
+  for (const v of [5, "ab", {}, [1], [null], [here], iter(channel.port1, {}), { [Symbol.iterator]: 5 }]) T(`ports ${typeof v} ${show(v)}`, () => show(make("MessageEvent", { ports: v }).ports));
+  for (const v of [[5], [new Event("x")], [new MouseEvent("x")], iter(new PointerEvent("p"))]) T(`coalescedEvents ${show(v)}`, () => { make("PointerEvent", { coalescedEvents: v }); return "made"; });
+  for (const v of [[5], [here], [{}], iter()]) T(`targetRanges ${show(v)}`, () => { make("InputEvent", { targetRanges: v }); return "made"; });
+  // sources, targets, areas and views of other kinds and of another window
+  const XHR = new XMLHttpRequest(), signal = new AbortController().signal, text = document.createTextNode("t");
+  const video = document.createElement("video"), textTrack = video.addTextTrack("captions");
+  named.set(XHR, "XHR").set(signal, "signal").set(text, "text").set(textTrack, "textTrack").set(W.document, "W.document").set(W.localStorage, "W.localStorage").set(sessionStorage, "sessionStorage");
+  for (const [n, v] of [["XHR", XHR], ["signal", signal], ["text", text], ["W", W], ["W.document", W.document], ["EventTarget", new EventTarget()], ["subclass", new (class A extends EventTarget {})()], ["a style", here.style]]) {
+    T(`relatedTarget ${n}`, () => ["MouseEvent", "FocusEvent"].map(C => show(make(C, { relatedTarget: v }).relatedTarget)));
+    T(`view ${n}`, () => show(make("UIEvent", { view: v }).view));
+    T(`source ${n}`, () => show(make("MessageEvent", { source: v }).source));
+    T(`submitter ${n}`, () => show(make("SubmitEvent", { submitter: v }).submitter));
+  }
+  T("storageArea", () => [sessionStorage, W.localStorage].map(v => show(make("StorageEvent", { storageArea: v }).storageArea)));
+  T("track", () => show(make("TrackEvent", { track: textTrack }).track));
+  T("track of an array", () => show(make("TrackEvent", { track: [textTrack] }).track));
+  T("submitter of another window", () => { const b = W.document.createElement("button"); return make("SubmitEvent", { submitter: b }).submitter === b; });
+  T("another window's constructor", () => { const e = make("MouseEvent", { relatedTarget: here, view: window, detail: "4" }, W); return [show(e.relatedTarget), show(e.view), e.detail, e instanceof W.MouseEvent]; });
+  T("another window's error", () => { try { make("MouseEvent", { relatedTarget: 5 }, W); } catch (e) { return [e instanceof W.TypeError, e.message]; } });
+  T("animation of an element's animate", () => { const a = here.animate([], 10); for (const C of ["AnimationEvent", "TransitionEvent"]) { try { make(C, { animation: a }); return "made"; } catch (e) { return err(e); } } });
+  // what the page does to the globals does not matter
+  T("globals replaced", () => { const N = window.Number, S = window.String, I = Array.prototype[Symbol.iterator]; window.Number = window.String = () => { throw new Error("no"); };
+    try { return [make("MouseEvent", { button: "2" }).button, make("InputEvent", { data: 5 }).data]; } finally { window.Number = N; window.String = S; } });
+
+  // values a page passes and reads back
+  T("detail is a long", () => [1.5, "3", 2 ** 32 + 1, -1].map(v => make("UIEvent", { detail: v }).detail));
+  T("CustomEvent's detail is any", () => { const o = {}; return [make("CustomEvent", { detail: o }).detail === o, make("CustomEvent", { detail: 1.5 }).detail]; });
+  T("error's error", () => { const e = new Error("e"); return [make("ErrorEvent", { error: e }).error === e, "error" in make("ErrorEvent"), make("ErrorEvent").error, make("ErrorEvent", { error: null }).error]; });
+  T("keys", () => { const e = make("KeyboardEvent", { key: 5, code: null, keyCode: "13", charCode: 13, which: -1, location: 2.9, repeat: "no", isComposing: 1 }); return [e.key, e.code, e.keyCode, e.charCode, e.which, e.location, e.repeat, e.isComposing].map(show); });
+  T("which", () => [{ keyCode: 13 }, { charCode: 97 }, { which: 5 }, { which: 5, keyCode: 6 }, { keyCode: 6, charCode: 7 }].map(i => { const e = make("KeyboardEvent", i); return [e.which, e.keyCode, e.charCode].join("/"); }));
+  T("keypress which", () => [{ keyCode: 13 }, { charCode: 97 }, { which: 5, charCode: 97 }].map(i => { const e = new KeyboardEvent("keypress", i); return [e.which, e.keyCode, e.charCode].join("/"); }));
+  T("which of a button", () => [0, "1", 65535, -1].map(b => { const e = make("MouseEvent", { button: b }); return [e.button, e.which].join("/"); }));
+  T("getModifierState", () => { const e = make("MouseEvent", { ctrlKey: 1, shiftKey: "" }); return ["Control", "Shift", "Alt"].map(k => e.getModifierState(k)); });
+  T("page point", () => { const e = make("MouseEvent", { clientX: "12", clientY: "3.6" }); return [e.pageX, e.pageY, e.x, e.y]; });
+  T("init methods keep the types", () => { const e = make("MouseEvent", { button: "2", clientX: "5" }); e.initMouseEvent("y"); return [e.button, e.clientX].map(show); });
+  T("a submit event's submitter", () => { const f = document.createElement("form"), b = document.createElement("button"); f.append(b); here.append(f); let s; f.onsubmit = e => { s = e.submitter === b; e.preventDefault(); }; f.requestSubmit(b); f.remove(); return s; });
+  log.push("done");
+})();
+</script></body></html>

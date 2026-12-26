@@ -2080,6 +2080,8 @@ bench/bridge-cases/element-scroll.html
 bench/bridge-cases/element-type.html
 bench/bridge-cases/event-attributes.html
 bench/bridge-cases/event-dispatch.html
+bench/bridge-cases/event-init-types.case.json
+bench/bridge-cases/event-init-types.html
 bench/bridge-cases/event-is-trusted.html
 bench/bridge-cases/event-members.html
 bench/bridge-cases/event-own-props.html

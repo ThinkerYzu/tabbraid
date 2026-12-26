@@ -182,48 +182,23 @@ static bool RecordTruthy(JSContext* cx, JS::HandleObject record, const char* key
 
 // ---- the tables ----
 
-enum EventDefault : uint8_t { D_ZERO, D_NULL, D_FALSE, D_EMPTY, D_UNDEF, D_ARRAY, D_NUM, D_STR };
 enum EventMemberKind : uint8_t { EM_END, EM_FIELD, EM_FN, EM_ACCESSOR, EM_CONST };
 
 // A member of an event interface's prototype, in the order the prototype has its keys. A field is a
-// record member of its name with a getter reading it; a constructor sets it from the dictionary
-// member of its name (as it is, undefined giving the default).
+// record member of its name with a getter reading it; a constructor sets it from the member of its
+// name in the interface's init dictionary (InitMembersOf).
 struct EventMember {
   EventMemberKind kind;
   const char* name;
   JSNative op, setter;      // EM_FN: the operation; EM_ACCESSOR: getter and setter
   uint8_t length, required;  // EM_FN: the function's length, the arguments it requires
-  EventDefault def;          // EM_FIELD
-  double num;                // EM_FIELD D_NUM, EM_CONST
-  const char* str;           // EM_FIELD D_STR
+  double num;                // EM_CONST
 };
-#define EV_FIELD(n, d) {EM_FIELD, n, nullptr, nullptr, 0, 0, d, 0, nullptr}
-#define EV_FIELD_NUM(n, v) {EM_FIELD, n, nullptr, nullptr, 0, 0, D_NUM, v, nullptr}
-#define EV_FIELD_STR(n, s) {EM_FIELD, n, nullptr, nullptr, 0, 0, D_STR, 0, s}
-#define EV_FN(n, op, len, req) {EM_FN, n, op, nullptr, len, req, D_ZERO, 0, nullptr}
-#define EV_ACCESSOR(n, g, s) {EM_ACCESSOR, n, g, s, 0, 0, D_ZERO, 0, nullptr}
-#define EV_CONST(n, v) {EM_CONST, n, nullptr, nullptr, 0, 0, D_ZERO, v, nullptr}
-#define EV_END {EM_END, nullptr, nullptr, nullptr, 0, 0, D_ZERO, 0, nullptr}
-
-// The value of a field's default.
-static bool FieldDefault(JSContext* cx, const EventMember& m, JS::MutableHandleValue v) {
-  switch (m.def) {
-    case D_ZERO: v.setInt32(0); return true;
-    case D_NULL: v.setNull(); return true;
-    case D_FALSE: v.setBoolean(false); return true;
-    case D_EMPTY: v.setString(JS_GetEmptyString(cx)); return true;
-    case D_UNDEF: v.setUndefined(); return true;
-    case D_NUM: v.setNumber(m.num); return true;
-    case D_STR: return NewString(cx, m.str, strlen(m.str), v);
-    case D_ARRAY: {
-      JSObject* a = JS::NewArrayObject(cx, 0);
-      if (!a) return false;
-      v.setObject(*a);
-      return true;
-    }
-  }
-  return true;
-}
+#define EV_FIELD(n) {EM_FIELD, n, nullptr, nullptr, 0, 0, 0}
+#define EV_FN(n, op, len, req) {EM_FN, n, op, nullptr, len, req, 0}
+#define EV_ACCESSOR(n, g, s) {EM_ACCESSOR, n, g, s, 0, 0, 0}
+#define EV_CONST(n, v) {EM_CONST, n, nullptr, nullptr, 0, 0, v}
+#define EV_END {EM_END, nullptr, nullptr, nullptr, 0, 0, 0}
 
 // ---- making an event ----
 
@@ -387,8 +362,8 @@ static bool NullableDouble(JSContext* cx, JS::HandleValue v, const std::string& 
   return true;
 }
 
-// DeviceOrientationEvent's members from `src` (the init dictionary, or the init method's arguments
-// as an object): alpha, beta, gamma (double?) and absolute; `what(m)` names a member in messages.
+// initDeviceOrientationEvent's members from `src`, its arguments as an object: alpha, beta, gamma
+// (double?) and absolute; `what(m)` names a member in messages.
 template <typename What>
 static bool OrientationFields(JSContext* cx, JS::HandleObject src, What what, JS::MutableHandleValueVector out) {
   JS::RootedValue v(cx), d(cx);
@@ -404,18 +379,21 @@ static bool OrientationFields(JSContext* cx, JS::HandleObject src, What what, JS
 enum { PART_KIND, PART_V0, PART_V1, PART_V2, PART_SLOTS };
 static const JSClass kDevicePartClass = {"DevicePart", JSCLASS_HAS_RESERVED_SLOTS(PART_SLOTS)};
 
-static bool NewDevicePart(JSContext* cx, int iface, JS::HandleValue dictValue, const std::string& what,
+// A new part of interface `iface` from `dictValue`, its dictionary. In messages `caller` is the
+// constructor or method, and `what` the dictionary.
+static bool NewDevicePart(JSContext* cx, int iface, JS::HandleValue dictValue, const std::string& caller, const std::string& what,
                           JS::MutableHandleValue rval) {
   static const char* const kAccelerationKeys[] = {"x", "y", "z"};
   static const char* const kRotationKeys[] = {"alpha", "beta", "gamma"};
   const char* const* keys = iface == IFACE_DEVICE_ACCELERATION ? kAccelerationKeys : kRotationKeys;
   JS::RootedObject dict(cx);
   if (dictValue.isObject()) dict = &dictValue.toObject();
-  else if (!dictValue.isNullOrUndefined()) return ThrowTypeError(cx, "%s can't be converted to a dictionary.", what.c_str());
+  else if (!dictValue.isNullOrUndefined()) return ThrowTypeError(cx, "%s: %s can't be converted to a dictionary.", caller.c_str(), what.c_str());
+  const char* dictName = iface == IFACE_DEVICE_ACCELERATION ? "DeviceAccelerationInit" : "DeviceRotationRateInit";
   JS::RootedValueArray<3> values(cx);
   JS::RootedValue v(cx);
   for (int k = 0; k < 3; k++) {
-    if (!InitMember(cx, dict, keys[k], &v) || !NullableDouble(cx, v, what + "'s '" + keys[k] + "' member", values[k])) return false;
+    if (!InitMember(cx, dict, keys[k], &v) || !NullableDouble(cx, v, caller + ": '" + keys[k] + "' member of " + dictName, values[k])) return false;
   }
   JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx)), proto(cx), ctor(cx);
   if (!EnsureInterface(cx, global, iface, &proto, &ctor)) return false;
@@ -427,56 +405,24 @@ static bool NewDevicePart(JSContext* cx, int iface, JS::HandleValue dictValue, c
   return true;
 }
 
-// DeviceMotionEvent's members from `src`: acceleration, accelerationIncludingGravity, rotationRate
-// (each a new part from its dictionary) and interval (double?).
-template <typename What>
-static bool MotionFields(JSContext* cx, JS::HandleObject src, What what, JS::MutableHandleValueVector out) {
+// initDeviceMotionEvent's members from `src`, its arguments as an object: acceleration,
+// accelerationIncludingGravity, rotationRate (each a new part from its dictionary) and interval (double?).
+static bool MotionFields(JSContext* cx, JS::HandleObject src, const std::string& caller, JS::MutableHandleValueVector out) {
   JS::RootedValue v(cx), part(cx);
   const char* keys[] = {"acceleration", "accelerationIncludingGravity", "rotationRate"};
   for (int k = 0; k < 3; k++) {
     if (!InitMember(cx, src, keys[k], &v) ||
-        !NewDevicePart(cx, k < 2 ? IFACE_DEVICE_ACCELERATION : IFACE_DEVICE_ROTATION_RATE, v, what(keys[k]), &part) ||
+        !NewDevicePart(cx, k < 2 ? IFACE_DEVICE_ACCELERATION : IFACE_DEVICE_ROTATION_RATE, v, caller, std::string("'") + keys[k] + "'", &part) ||
         !out.append(part)) {
       return false;
     }
   }
-  if (!InitMember(cx, src, "interval", &v) || !NullableDouble(cx, v, what("interval"), &part)) return false;
+  if (!InitMember(cx, src, "interval", &v) || !NullableDouble(cx, v, caller + ": 'interval'", &part)) return false;
   return out.append(part);
 }
 
 // Whether `obj` (unwrapped) is a StaticRange (native_ranges.h, included after this file).
 static bool IsStaticRange(JSObject* obj);
-
-// InputEventInit's targetRanges (sequence<StaticRange>, default empty), kept in the record as an
-// array that getTargetRanges copies. The editor gives a beforeinput its ranges this way (bridge.js
-// fireInput, the control service's keys); an event made by createEvent has none.
-static bool InputEventTargetRanges(JSContext* cx, JS::HandleObject init, JS::HandleObject record) {
-  JS::RootedValue ranges(cx);
-  if (!InitMember(cx, init, "targetRanges", &ranges)) return false;
-  JS::RootedValueVector items(cx);
-  if (!ranges.isUndefined()) {
-    JS::ForOfIterator it(cx);
-    bool ok = ranges.isObject();
-    if (ok && !it.init(ranges, JS::ForOfIterator::AllowNonIterable)) return false;
-    if (!ok || !it.valueIsIterable()) {
-      return ThrowTypeError(cx, "InputEvent constructor: 'targetRanges' member of InputEventInit can't be converted to a sequence.");
-    }
-    JS::RootedValue item(cx);
-    for (bool done;;) {
-      if (!it.next(&item, &done)) return false;
-      if (done) break;
-      JSObject* obj = item.isObject() ? js::CheckedUnwrapStatic(&item.toObject()) : nullptr;
-      if (!obj || !IsStaticRange(obj)) {
-        return ThrowTypeError(cx, "InputEvent constructor: Element of 'targetRanges' member of InputEventInit does not implement interface StaticRange.");
-      }
-      if (!items.append(item)) return false;
-    }
-  }
-  JS::RootedObject array(cx, JS::NewArrayObject(cx, items));
-  if (!array) return false;
-  JS::RootedValue v(cx, JS::ObjectValue(*array));
-  return JS_DefineProperty(cx, record, "targetRanges", v, 0);
-}
 
 // InputEvent.getTargetRanges(): a new array of the event's StaticRanges each call (Gecko's
 // InputEvent::GetTargetRanges, mTargetRanges)
@@ -509,38 +455,6 @@ static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* 
 
 // ---- what Gecko keeps of a mouse event ----
 
-// Converts the member `name` of a MouseEventInit or PointerEventInit as Web IDL does: the coordinates
-// (double), movementX and movementY (long), pressure (float) and pointerType (DOMString). The other
-// members stay as they are. `what` names the constructor.
-static bool ConvertMouseMember(JSContext* cx, const char* what, int i, const char* name, JS::MutableHandleValue v) {
-  auto is = [&](std::initializer_list<const char*> names) {
-    for (const char* n : names) if (!strcmp(name, n)) return true;
-    return false;
-  };
-  if (i == IFACE_PointerEvent && is({"pointerType"})) {
-    JSString* s = JS::ToString(cx, v);
-    if (!s) return false;
-    v.setString(s);
-    return true;
-  }
-  if (i == IFACE_MouseEvent && is({"movementX", "movementY"})) {
-    int32_t n;
-    if (!JS::ToInt32(cx, v, &n)) return false;
-    v.setInt32(n);
-    return true;
-  }
-  bool pressure = i == IFACE_PointerEvent && is({"pressure"});
-  if (!pressure && !(i == IFACE_MouseEvent && is({"clientX", "clientY", "screenX", "screenY"}))) return true;
-  double d;
-  if (!JS::ToNumber(cx, v, &d)) return false;
-  if (pressure) d = static_cast<float>(d);
-  if (!std::isfinite(d)) {
-    return ThrowTypeError(cx, "%s: '%s' member of %sInit is not a finite floating-point value.", what, name, kEventNames[i - IFACE_Event]);
-  }
-  v.setNumber(d);
-  return true;
-}
-
 // Whether the event's coordinates may have parts of pixels: only a PointerEvent's that is no click,
 // auxclick or contextmenu (Gecko's WidgetMouseEventBase::DOMEventShouldUseFractionalCoords).
 static bool UsesFractions(JSContext* cx, int leaf, JS::HandleString type, bool* yes) {
@@ -550,6 +464,13 @@ static bool UsesFractions(JSContext* cx, int leaf, JS::HandleString type, bool* 
   if (!s) return false;
   *yes = !JS_LinearStringEqualsAscii(s, "click") && !JS_LinearStringEqualsAscii(s, "auxclick") && !JS_LinearStringEqualsAscii(s, "contextmenu");
   return true;
+}
+
+// The whole coordinate Gecko makes of `v`: the pixel it is in, and the least int32 for one that does
+// not fit (a CSSIntPoint made from a double).
+static int32_t WholeCoordinate(double v) {
+  v = std::floor(v);
+  return v >= INT32_MIN && v <= INT32_MAX ? int32_t(v) : INT32_MIN;
 }
 
 // The rest of a new mouse event's record, once its members are there: whole coordinates where Gecko
@@ -562,7 +483,7 @@ static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS:
   if (!fractions) {
     for (const char* key : {"screenX", "screenY", "clientX", "clientY"}) {
       if (!JS_GetProperty(cx, record, key, &v)) return false;
-      v.setNumber(std::floor(v.toNumber()));
+      v.setInt32(WholeCoordinate(v.toNumber()));
       if (!JS_SetProperty(cx, record, key, v)) return false;
     }
   }
@@ -582,7 +503,7 @@ static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS:
   return JS_DefineProperty(cx, record, "_fractions", v, JSPROP_ENUMERATE);
 }
 
-// DragEventInit's, InputEventInit's and initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
+// initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
 static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
   if (v.isNullOrUndefined()) return true;
   if (!v.isObject()) return ThrowTypeError(cx, "%s is not an object.", what);
@@ -609,95 +530,291 @@ static bool ClipboardEventData(JSContext* cx, JS::HandleObject init, JS::HandleO
          JS_DefineProperty(cx, record, "clipboardData", transfer, JSPROP_ENUMERATE);
 }
 
-// Sets the record's members of interface `i`'s fields from `init` (each as it is; undefined: the
-// default), as the JS constructors did.
-static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject init, JS::HandleObject record) {
-  if (i == IFACE_ClipboardEvent) return ClipboardEventData(cx, init, record);
-  const EventMember* m = EventMembersOf(i);
-  JS::RootedValue v(cx);
-  for (; m && m->kind != EM_END; m++) {
-    if (m->kind != EM_FIELD) continue;
-    if (!InitMember(cx, init, m->name, &v)) return false;
-    if (v.isUndefined() && !FieldDefault(cx, *m, &v)) return false;
-    // MessageEventInit's ports is a sequence<MessagePort>: any iterable, kept as a frozen array
-    if (i == IFACE_MessageEvent && !strcmp(m->name, "ports") && init) {
-      JS::RootedValue ports(cx);
-      if (!JS_GetProperty(cx, init, "ports", &ports)) return false;
-      if (!ports.isUndefined()) {
-        JS::ForOfIterator it(cx);
-        bool ok = ports.isObject();
-        if (ok && !it.init(ports, JS::ForOfIterator::AllowNonIterable)) return false;
-        if (!ok || !it.valueIsIterable()) {
-          return ThrowTypeError(cx, "MessageEvent constructor: 'ports' member of MessageEventInit can't be converted to a sequence.");
-        }
-        JS::RootedValueVector items(cx);
-        JS::RootedValue item(cx);
-        for (bool done;;) {
-          if (!it.next(&item, &done)) return false;
-          if (done) break;
-          if (!items.append(item)) return false;
-        }
-        JS::RootedObject array(cx, JS::NewArrayObject(cx, items));
-        if (!array || !JS_FreezeObject(cx, array)) return false;
-        v.setObject(*array);
-      }
-    }
-    if ((i == IFACE_MouseEvent || i == IFACE_PointerEvent) && !ConvertMouseMember(cx, what, i, m->name, &v)) return false;
-    if ((i == IFACE_DragEvent || i == IFACE_InputEvent) && !strcmp(m->name, "dataTransfer")) {
-      std::string member = std::string(what) + ": 'dataTransfer' member of " + kEventNames[i - IFACE_Event] + "Init";
-      if (!CheckDataTransfer(cx, v, member.c_str())) return false;
-    }
-    // PageSwapEventInit's activation is a NavigationActivation?, its and PageRevealEventInit's
-    // viewTransition a ViewTransition?
-    if (i == IFACE_PageRevealEvent || i == IFACE_PageSwapEvent) {
-      const char* member = kEventNames[i - IFACE_Event];
-      if (v.isNullOrUndefined()) {
-        v.setNull();
-      } else if (!v.isObject()) {
-        return ThrowTypeError(cx, "%s: '%s' member of %sInit is not an object.", what, m->name, member);
-      } else {
-        const char* iface = strcmp(m->name, "activation") ? "ViewTransition" : "NavigationActivation";
-        JS::RootedString name(cx, JS_NewStringCopyZ(cx, iface));
-        if (!name) return false;
-        JS::RootedValueArray<2> args(cx);
-        args[0].set(v);
-        args[1].setString(name);
-        JS::RootedValue yes(cx);
-        if (!CallMrtHook(cx, "implementsInterface", args, &yes)) return false;
-        if (!yes.isTrue()) return ThrowTypeError(cx, "%s: '%s' member of %sInit does not implement interface %s.", what, m->name, member, iface);
-      }
-    }
-    // MediaQueryListEventInit's media is a string, its matches a boolean
-    if (i == IFACE_MediaQueryListEvent) {
-      if (!strcmp(m->name, "matches")) {
-        v.setBoolean(JS::ToBoolean(v));
-      } else {
-        JSString* s = JS::ToString(cx, v);
-        if (!s) return false;
-        v.setString(s);
-      }
-    }
-    // CommandEventInit's and ToggleEventInit's source is an Element?, their other members a DOMString
-    if (i == IFACE_CommandEvent || i == IFACE_ToggleEvent) {
-      std::string source = std::string(what) + ": 'source' member of " + kEventNames[i - IFACE_Event] + "Init";
-      if (strcmp(m->name, "source")) {
-        JSString* s = JS::ToString(cx, v);
-        if (!s) return false;
-        v.setString(s);
-      } else if (v.isNullOrUndefined()) {
-        v.setNull();
-      } else if (!v.isObject()) {
-        return ThrowTypeError(cx, "%s is not an object.", source.c_str());
-      } else {
-        uint32_t id = NodeOf(v);
-        if (!id || mrt_dom_kind(tJs->host, id) != KIND_ELEMENT) {
-          return ThrowTypeError(cx, "%s does not implement interface Element.", source.c_str());
-        }
-      }
-    }
-    if (!JS_DefineProperty(cx, record, m->name, v, JSPROP_ENUMERATE)) return false;
+// ---- the init dictionaries ----
+
+// The Web IDL type of an init dictionary's member. A member that is not there, or undefined, gets its
+// default instead: 0, false, "" or `detail` for a string, null for the nullable types and `any`, and
+// an empty sequence.
+enum InitType : uint8_t {
+  IT_END, IT_ANY, IT_BOOLEAN, IT_SHORT, IT_USHORT, IT_LONG, IT_ULONG, IT_FLOAT, IT_DOUBLE, IT_STRING,
+  IT_USV_STRING,        // USVString and UTF8String: U+FFFD for a lone surrogate
+  IT_NULLABLE_STRING, IT_NULLABLE_DOUBLE,
+  IT_NUMBERISH,         // CSSNumberish? (the runtime has no CSSNumericValue)
+  IT_DISPOSITION,       // SecurityPolicyViolationEventDisposition
+  IT_OBJECT,
+  IT_INTERFACE,         // `detail`? or, with INIT_REQUIRED, `detail`
+  IT_SEQUENCE,          // sequence<`detail`>, kept as a frozen array
+  IT_MESSAGE_SOURCE, IT_TRACK,             // the unions of MessageEvent's source and TrackEvent's track
+  IT_ACCELERATION, IT_ROTATION_RATE        // DeviceMotionEventInit's dictionaries, each kept as a new part
+};
+enum : uint8_t {
+  INIT_REQUIRED = 1,
+  INIT_UNDEFINED = 2,   // (IT_ANY) no default: undefined
+  INIT_UNUSED = 4,      // converted, as in Gecko, but not kept: the runtime has no attribute for it
+  INIT_INTERNAL = 8     // kept for a method, not an attribute
+};
+struct InitDictMember {
+  const char* name;
+  InitType type;
+  const char* detail = nullptr;  // the interface, or a string's default
+  double num = 0;                // a number's default
+  uint8_t flags = 0;
+};
+
+// Each dictionary's own members (Gecko's dom/webidl), in the order Web IDL reads them: by name. The
+// dictionary it inherits from is read first, EventInit's three members before all (ConstructEvent).
+static const InitDictMember kEventModifierInit[] = {
+    {"altKey", IT_BOOLEAN}, {"ctrlKey", IT_BOOLEAN}, {"metaKey", IT_BOOLEAN},
+    {"modifierAltGraph", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierCapsLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
+    {"modifierFn", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierFnLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
+    {"modifierNumLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierOS", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
+    {"modifierScrollLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierSymbol", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
+    {"modifierSymbolLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"shiftKey", IT_BOOLEAN}, {nullptr, IT_END}};
+static const InitDictMember kEventInit[] = {{nullptr, IT_END}};
+static const InitDictMember kCustomEventInit[] = {{"detail", IT_ANY}, {nullptr, IT_END}};
+static const InitDictMember kUIEventInit[] = {{"detail", IT_LONG}, {"view", IT_INTERFACE, "Window"}, {nullptr, IT_END}};
+static const InitDictMember kMouseEventInit[] = {
+    {"button", IT_SHORT}, {"buttons", IT_USHORT}, {"clientX", IT_DOUBLE}, {"clientY", IT_DOUBLE}, {"movementX", IT_LONG},
+    {"movementY", IT_LONG}, {"relatedTarget", IT_INTERFACE, "EventTarget"}, {"screenX", IT_DOUBLE}, {"screenY", IT_DOUBLE},
+    {nullptr, IT_END}};
+static const InitDictMember kPointerEventInit[] = {
+    {"altitudeAngle", IT_DOUBLE, nullptr, M_PI / 2}, {"azimuthAngle", IT_DOUBLE},
+    {"coalescedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_UNUSED}, {"height", IT_DOUBLE, nullptr, 1}, {"isPrimary", IT_BOOLEAN},
+    {"persistentDeviceId", IT_LONG, nullptr, 0, INIT_UNUSED}, {"pointerId", IT_LONG}, {"pointerType", IT_STRING},
+    {"predictedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_UNUSED}, {"pressure", IT_FLOAT}, {"tangentialPressure", IT_FLOAT},
+    {"tiltX", IT_LONG}, {"tiltY", IT_LONG}, {"twist", IT_LONG}, {"width", IT_DOUBLE, nullptr, 1}, {nullptr, IT_END}};
+static const InitDictMember kKeyboardEventInit[] = {
+    {"charCode", IT_ULONG}, {"code", IT_STRING}, {"isComposing", IT_BOOLEAN}, {"key", IT_STRING}, {"keyCode", IT_ULONG},
+    {"location", IT_ULONG}, {"repeat", IT_BOOLEAN}, {"which", IT_ULONG}, {nullptr, IT_END}};
+static const InitDictMember kFocusEventInit[] = {{"relatedTarget", IT_INTERFACE, "EventTarget"}, {nullptr, IT_END}};
+static const InitDictMember kCompositionEventInit[] = {{"data", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kMessageEventInit[] = {
+    {"data", IT_ANY}, {"lastEventId", IT_STRING}, {"origin", IT_STRING}, {"ports", IT_SEQUENCE, "MessagePort"},
+    {"source", IT_MESSAGE_SOURCE}, {nullptr, IT_END}};
+static const InitDictMember kCloseEventInit[] = {{"code", IT_USHORT}, {"reason", IT_STRING}, {"wasClean", IT_BOOLEAN}, {nullptr, IT_END}};
+static const InitDictMember kErrorEventInit[] = {
+    {"colno", IT_ULONG}, {"error", IT_ANY, nullptr, 0, INIT_UNDEFINED}, {"filename", IT_USV_STRING}, {"lineno", IT_ULONG},
+    {"message", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kPopStateEventInit[] = {
+    {"hasUAVisualTransition", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"state", IT_ANY}, {nullptr, IT_END}};
+static const InitDictMember kStorageEventInit[] = {
+    {"key", IT_NULLABLE_STRING}, {"newValue", IT_NULLABLE_STRING}, {"oldValue", IT_NULLABLE_STRING},
+    {"storageArea", IT_INTERFACE, "Storage"}, {"url", IT_USV_STRING}, {nullptr, IT_END}};
+static const InitDictMember kProgressEventInit[] = {
+    {"lengthComputable", IT_BOOLEAN}, {"loaded", IT_DOUBLE}, {"total", IT_DOUBLE}, {nullptr, IT_END}};
+static const InitDictMember kPageTransitionEventInit[] = {
+    {"inFrameSwap", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"persisted", IT_BOOLEAN}, {nullptr, IT_END}};
+static const InitDictMember kHashChangeEventInit[] = {{"newURL", IT_STRING}, {"oldURL", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kAnimationEventInit[] = {
+    {"animation", IT_INTERFACE, "CSSAnimation", 0, INIT_UNUSED}, {"animationName", IT_STRING}, {"elapsedTime", IT_FLOAT},
+    {"pseudoElement", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kTransitionEventInit[] = {
+    {"animation", IT_INTERFACE, "CSSTransition", 0, INIT_UNUSED}, {"elapsedTime", IT_FLOAT}, {"propertyName", IT_STRING},
+    {"pseudoElement", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kWheelEventInit[] = {
+    {"deltaMode", IT_ULONG}, {"deltaX", IT_DOUBLE}, {"deltaY", IT_DOUBLE}, {"deltaZ", IT_DOUBLE}, {nullptr, IT_END}};
+static const InitDictMember kDragEventInit[] = {{"dataTransfer", IT_INTERFACE, "DataTransfer"}, {nullptr, IT_END}};
+static const InitDictMember kTouchEventInit[] = {
+    {"changedTouches", IT_SEQUENCE, "Touch", 0, INIT_UNUSED}, {"targetTouches", IT_SEQUENCE, "Touch", 0, INIT_UNUSED},
+    {"touches", IT_SEQUENCE, "Touch"}, {nullptr, IT_END}};
+// (targetRanges: what getTargetRanges copies. The editor gives a beforeinput its ranges this way,
+// bridge.js fireInput and the control service's keys)
+static const InitDictMember kInputEventInit[] = {
+    {"data", IT_NULLABLE_STRING}, {"dataTransfer", IT_INTERFACE, "DataTransfer"}, {"inputType", IT_STRING}, {"isComposing", IT_BOOLEAN},
+    {"targetRanges", IT_SEQUENCE, "StaticRange", 0, INIT_INTERNAL}, {nullptr, IT_END}};
+static const InitDictMember kSubmitEventInit[] = {{"submitter", IT_INTERFACE, "HTMLElement"}, {nullptr, IT_END}};
+static const InitDictMember kFormDataEventInit[] = {{"formData", IT_INTERFACE, "FormData", 0, INIT_REQUIRED}, {nullptr, IT_END}};
+static const InitDictMember kPromiseRejectionEventInit[] = {
+    {"promise", IT_OBJECT, nullptr, 0, INIT_REQUIRED}, {"reason", IT_ANY, nullptr, 0, INIT_UNDEFINED}, {nullptr, IT_END}};
+static const InitDictMember kTrackEventInit[] = {{"track", IT_TRACK}, {nullptr, IT_END}};
+static const InitDictMember kAnimationPlaybackEventInit[] = {{"currentTime", IT_NUMBERISH}, {"timelineTime", IT_NUMBERISH}, {nullptr, IT_END}};
+static const InitDictMember kToggleEventInit[] = {
+    {"newState", IT_STRING}, {"oldState", IT_STRING}, {"source", IT_INTERFACE, "Element"}, {nullptr, IT_END}};
+static const InitDictMember kSecurityPolicyViolationEventInit[] = {
+    {"blockedURI", IT_STRING}, {"columnNumber", IT_ULONG}, {"disposition", IT_DISPOSITION, "enforce"}, {"documentURI", IT_STRING},
+    {"effectiveDirective", IT_STRING}, {"lineNumber", IT_ULONG}, {"originalPolicy", IT_STRING}, {"referrer", IT_STRING},
+    {"sample", IT_STRING}, {"sourceFile", IT_STRING}, {"statusCode", IT_USHORT}, {"violatedDirective", IT_STRING}, {nullptr, IT_END}};
+// (TextEvent and BeforeUnloadEvent have no constructor: createEvent's defaults)
+static const InitDictMember kTextEventInit[] = {{"data", IT_STRING}, {nullptr, IT_END}};
+static const InitDictMember kBeforeUnloadEventInit[] = {{nullptr, IT_END}};
+static const InitDictMember kDeviceOrientationEventInit[] = {
+    {"absolute", IT_BOOLEAN}, {"alpha", IT_NULLABLE_DOUBLE}, {"beta", IT_NULLABLE_DOUBLE}, {"gamma", IT_NULLABLE_DOUBLE}, {nullptr, IT_END}};
+static const InitDictMember kDeviceMotionEventInit[] = {
+    {"acceleration", IT_ACCELERATION}, {"accelerationIncludingGravity", IT_ACCELERATION}, {"interval", IT_NULLABLE_DOUBLE},
+    {"rotationRate", IT_ROTATION_RATE}, {nullptr, IT_END}};
+static const InitDictMember kCommandEventInit[] = {{"command", IT_STRING}, {"source", IT_INTERFACE, "Element"}, {nullptr, IT_END}};
+// (read by ClipboardEventData)
+static const InitDictMember kClipboardEventInit[] = {{nullptr, IT_END}};
+static const InitDictMember kPageRevealEventInit[] = {{"viewTransition", IT_INTERFACE, "ViewTransition"}, {nullptr, IT_END}};
+static const InitDictMember kPageSwapEventInit[] = {
+    {"activation", IT_INTERFACE, "NavigationActivation"}, {"viewTransition", IT_INTERFACE, "ViewTransition"}, {nullptr, IT_END}};
+static const InitDictMember kMediaQueryListEventInit[] = {{"matches", IT_BOOLEAN}, {"media", IT_USV_STRING}, {nullptr, IT_END}};
+
+static const InitDictMember* InitMembersOf(int i) {
+  static const InitDictMember* const kTables[] = {
+#define MRT_EVENT_INIT(name, parent, consts, constructible) k##name##Init,
+      MRT_EVENT_INTERFACES(MRT_EVENT_INIT)
+#undef MRT_EVENT_INIT
+  };
+  return kTables[i - IFACE_Event];
+}
+
+// What __mrt[hook](v), or __mrt[hook](v, name), says: a check of what the JS layer's objects are.
+static bool AskMrtHook(JSContext* cx, const char* hook, JS::HandleValue v, const char* name, bool* yes) {
+  JS::RootedValueArray<2> args(cx);
+  args[0].set(v);
+  if (name) {
+    JSString* s = JS_NewStringCopyZ(cx, name);
+    if (!s) return false;
+    args[1].setString(s);
   }
-  if (i == IFACE_InputEvent && !InputEventTargetRanges(cx, init, record)) return false;
+  JS::RootedValue answer(cx);
+  if (!CallMrtHook(cx, hook, args, &answer)) return false;
+  *yes = answer.isTrue();
+  return true;
+}
+
+// Whether the object `v` is a platform object of interface `name`, of any window.
+static bool IsPlatformObject(JSContext* cx, JS::HandleValue v, const char* name, bool* yes) {
+  if (!strcmp(name, "StaticRange")) {
+    JSObject* obj = js::CheckedUnwrapStatic(&v.toObject());
+    *yes = obj && IsStaticRange(obj);
+    return true;
+  }
+  if (!strcmp(name, "Storage")) return AskMrtHook(cx, "isStorage", v, nullptr, yes);
+  if (!strcmp(name, "CSSAnimation") || !strcmp(name, "CSSTransition")) return AskMrtHook(cx, "isStyleAnimation", v, name, yes);
+  return AskMrtHook(cx, "implementsInterface", v, name, yes);
+}
+
+// Converts `v`, an iterable of platform objects of interface `iface`, to a frozen array. `what` names
+// the member and `caller` the constructor.
+static bool ConvertInitSequence(JSContext* cx, const char* caller, const std::string& what, const char* iface, JS::MutableHandleValue v) {
+  JS::RootedValueVector items(cx);
+  if (!v.isUndefined()) {
+    JS::ForOfIterator it(cx);
+    bool ok = v.isObject();
+    if (ok && !it.init(v, JS::ForOfIterator::AllowNonIterable)) return false;
+    if (!ok || !it.valueIsIterable()) return ThrowTypeError(cx, "%s: %s can't be converted to a sequence.", caller, what.c_str());
+    JS::RootedValue item(cx);
+    for (bool done, yes;;) {
+      if (!it.next(&item, &done)) return false;
+      if (done) break;
+      if (!item.isObject()) return ThrowTypeError(cx, "%s: Element of %s is not an object.", caller, what.c_str());
+      if (!IsPlatformObject(cx, item, iface, &yes)) return false;
+      if (!yes) return ThrowTypeError(cx, "%s: Element of %s does not implement interface %s.", caller, what.c_str(), iface);
+      if (!items.append(item)) return false;
+    }
+  }
+  JS::RootedObject array(cx, JS::NewArrayObject(cx, items));
+  if (!array || !JS_FreezeObject(cx, array)) return false;
+  v.setObject(*array);
+  return true;
+}
+
+// Converts `v`, what the page gave for member `m` of dictionary `dict` (undefined when nothing), as
+// Web IDL does, with the messages of Gecko's bindings. `caller` names the constructor.
+static bool ConvertInitMember(JSContext* cx, const char* caller, const char* dict, const InitDictMember& m, JS::MutableHandleValue v) {
+  auto what = [&] { return std::string("'") + m.name + "' member of " + dict; };
+  auto refuse = [&](const char* why) { return ThrowTypeError(cx, "%s: %s %s", caller, what().c_str(), why); };
+  if (v.isUndefined() && (m.flags & INIT_REQUIRED)) {
+    return ThrowTypeError(cx, "%s: Missing required '%s' member of %s.", caller, m.name, dict);
+  }
+  bool missing = v.isUndefined(), none = v.isNullOrUndefined(), yes = false;
+  double d = m.num;
+  switch (m.type) {
+    case IT_END: return true;
+    case IT_ANY:
+      if (missing && !(m.flags & INIT_UNDEFINED)) v.setNull();
+      return true;
+    case IT_BOOLEAN: v.setBoolean(JS::ToBoolean(v)); return true;
+    case IT_SHORT: case IT_USHORT: case IT_LONG: case IT_ULONG: {
+      // (int32's bits are those of the other three)
+      int32_t n = int32_t(m.num);
+      if (!missing && !JS::ToInt32(cx, v, &n)) return false;
+      if (m.type == IT_ULONG) v.setNumber(uint32_t(n));
+      else v.setInt32(m.type == IT_SHORT ? int16_t(n) : m.type == IT_USHORT ? uint16_t(n) : n);
+      return true;
+    }
+    case IT_FLOAT: case IT_DOUBLE:
+      if (!missing && !JS::ToNumber(cx, v, &d)) return false;
+      if (m.type == IT_FLOAT) d = static_cast<float>(d);
+      if (!std::isfinite(d)) return refuse("is not a finite floating-point value.");
+      v.setNumber(d);
+      return true;
+    case IT_NULLABLE_DOUBLE: return NullableDouble(cx, v, std::string(caller) + ": " + what(), v);
+    case IT_NUMBERISH:
+      return NullableDouble(cx, v, std::string(caller) + ": Double branch of (double or CSSNumericValue)", v);
+    case IT_NULLABLE_STRING:
+      if (none) {
+        v.setNull();
+        return true;
+      }
+      [[fallthrough]];
+    case IT_STRING: {
+      JSString* s = missing ? JS_GetEmptyString(cx) : JS::ToString(cx, v);
+      if (!s) return false;
+      v.setString(s);
+      return true;
+    }
+    case IT_USV_STRING: {
+      std::string text;
+      if (!missing && !ArgUTF8(cx, v, text)) return false;
+      JSString* s = JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(text.data(), text.size()));
+      if (!s) return false;
+      v.setString(s);
+      return true;
+    }
+    case IT_DISPOSITION: {
+      std::string text = m.detail;
+      if (!missing && !ArgUTF8(cx, v, text)) return false;
+      if (text != "enforce" && text != "report") {
+        return ThrowTypeError(cx, "%s: '%s' (value of %s) is not a valid value for enumeration SecurityPolicyViolationEventDisposition.",
+                              caller, text.c_str(), what().c_str());
+      }
+      return NewString(cx, text.data(), text.size(), v);
+    }
+    case IT_OBJECT: return v.isObject() || refuse("is not an object.");
+    case IT_INTERFACE:
+      if (none && !(m.flags & INIT_REQUIRED)) {
+        v.setNull();
+        return true;
+      }
+      if (!v.isObject()) return refuse("is not an object.");
+      if (!IsPlatformObject(cx, v, m.detail, &yes)) return false;
+      return yes || refuse((std::string("does not implement interface ") + m.detail + ".").c_str());
+    case IT_SEQUENCE: return ConvertInitSequence(cx, caller, what(), m.detail, v);
+    case IT_MESSAGE_SOURCE: case IT_TRACK: {
+      if (none) {
+        v.setNull();
+        return true;
+      }
+      bool source = m.type == IT_MESSAGE_SOURCE;
+      if (v.isObject() && source && !AskMrtHook(cx, "isMessageSource", v, nullptr, &yes)) return false;
+      if (v.isObject() && !source) {
+        for (const char* track : {"VideoTrack", "AudioTrack", "TextTrack"}) {
+          if (!yes && !IsPlatformObject(cx, v, track, &yes)) return false;
+        }
+      }
+      return yes || refuse(source ? "could not be converted to any of: WindowProxy, MessagePort, ServiceWorker."
+                                  : "could not be converted to any of: VideoTrack, AudioTrack, TextTrack.");
+    }
+    case IT_ACCELERATION: case IT_ROTATION_RATE:
+      return NewDevicePart(cx, m.type == IT_ACCELERATION ? IFACE_DEVICE_ACCELERATION : IFACE_DEVICE_ROTATION_RATE, v, caller, what(), v);
+  }
+  return true;
+}
+
+// Reads the members of a dictionary, `members`, from `init` (null: every default) into the event's
+// record: each is read and converted before the next is read, as Web IDL's conversion does.
+static bool ReadInitMembers(JSContext* cx, const char* caller, const char* dict, const InitDictMember* members, JS::HandleObject init,
+                            JS::HandleObject record) {
+  JS::RootedValue v(cx);
+  for (const InitDictMember* m = members; m->type != IT_END; m++) {
+    if (!init && (m->flags & INIT_UNUSED)) continue;
+    if (!InitMember(cx, init, m->name, &v) || !ConvertInitMember(cx, caller, dict, *m, &v)) return false;
+    if (m->flags & INIT_UNUSED) continue;
+    if (!JS_DefineProperty(cx, record, m->name, v, m->flags & INIT_INTERNAL ? 0 : JSPROP_ENUMERATE)) return false;
+  }
   return true;
 }
 
@@ -706,41 +823,6 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
 static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleString type, JS::HandleObject init,
                            JS::HandleObject proto, JS::MutableHandleObject rval) {
   JS::RootedValue v(cx);
-  // the members the JS constructors checked before Event's (UIEventInit's view a Window?,
-  // the device events' members)
-  if (EventIfaceInherits(i, IFACE_UIEvent)) {
-    if (!InitMember(cx, init, "view", &v)) return false;
-    bool ok = v.isNullOrUndefined();
-    if (!ok && v.isObject()) {
-      JS::RootedObject view(cx, &v.toObject());
-      JS::RootedValue self(cx);
-      if (!JS_GetProperty(cx, view, "window", &self)) return false;
-      ok = self.isObject() && &self.toObject() == view;
-    }
-    if (!ok) return ThrowTypeError(cx, "%s: 'view' member of UIEventInit is not an object.", what);
-  }
-  // (FormDataEventInit's formData is required)
-  if (i == IFACE_FormDataEvent) {
-    if (!InitMember(cx, init, "formData", &v)) return false;
-    if (v.isUndefined()) return ThrowTypeError(cx, "%s: Missing required 'formData' member of FormDataEventInit.", what);
-    if (!v.isObject()) return ThrowTypeError(cx, "%s: 'formData' member of FormDataEventInit is not an object.", what);
-    JS::RootedValueArray<1> arg(cx);
-    arg[0].set(v);
-    JS::RootedValue yes(cx);
-    if (!CallMrtHook(cx, "isFormData", arg, &yes)) return false;
-    if (!yes.isTrue()) return ThrowTypeError(cx, "%s: 'formData' member of FormDataEventInit does not implement interface FormData.", what);
-  }
-  JS::RootedValueVector special(cx);
-  if (i == IFACE_DeviceOrientationEvent &&
-      !OrientationFields(cx, init, [&](const char* m) { return std::string(what) + ": '" + m + "' member of DeviceOrientationEventInit"; },
-                         &special)) {
-    return false;
-  }
-  if (i == IFACE_DeviceMotionEvent &&
-      !MotionFields(cx, init, [&](const char* m) { return std::string(what) + ": '" + m + "' member of DeviceMotionEventInit"; },
-                    &special)) {
-    return false;
-  }
   bool flags[3];
   const char* flagKeys[] = {"bubbles", "cancelable", "composed"};
   for (int k = 0; k < 3; k++) {
@@ -750,19 +832,19 @@ static bool ConstructEvent(JSContext* cx, int i, const char* what, JS::HandleStr
   JS::RootedObject event(cx);
   if (!NewEventObject(cx, proto, i, type, flags[0], flags[1], flags[2], &event)) return false;
   JS::RootedObject record(cx, EventRecord(event));
-  // each interface's fields, Event's children first
+  // each interface's dictionary, from Event's child down to its own
   int chain[8], n = 0;
   for (int k = i; k > IFACE_Event && n < 8; k = EventParent(k)) chain[n++] = k;
-  if (special.length()) {
-    const EventMember* m = EventMembersOf(i);
-    for (size_t k = 0; m->kind != EM_END; m++) {
-      if (m->kind == EM_FIELD && !JS_DefineProperty(cx, record, m->name, special[k++], JSPROP_ENUMERATE)) return false;
-    }
-    n = 0;
-  }
   while (n > 0) {
-    if (!FillFields(cx, chain[--n], what, init, record)) return false;
+    int k = chain[--n];
+    std::string dict = std::string(kEventNames[k - IFACE_Event]) + "Init";
+    if ((k == IFACE_MouseEvent || k == IFACE_KeyboardEvent || k == IFACE_TouchEvent) &&
+        !ReadInitMembers(cx, what, "EventModifierInit", kEventModifierInit, init, record)) {
+      return false;
+    }
+    if (!ReadInitMembers(cx, what, dict.c_str(), InitMembersOf(k), init, record)) return false;
   }
+  if (i == IFACE_ClipboardEvent && !ClipboardEventData(cx, init, record)) return false;
   if (EventIfaceInherits(i, IFACE_MouseEvent) && !FinishMouseEvent(cx, i, type, record)) return false;
   rval.set(event);
   return true;
@@ -781,6 +863,10 @@ static bool EventPrototypeFor(JSContext* cx, int i, JS::HandleObject newTarget, 
   return EnsureInterface(cx, global, i, proto, &ctor);
 }
 
+// How many arguments the constructor of interface `i` needs, its length: the type, and the dictionary
+// where it is not optional.
+static constexpr unsigned EventConstructorLength(int i) { return i == IFACE_PromiseRejectionEvent ? 2 : 1; }
+
 // new <Interface>(type, eventInitDict)
 template <int I>
 static bool EventConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -788,7 +874,10 @@ static bool EventConstructor(JSContext* cx, unsigned argc, JS::Value* vp) {
   JSAutoRealm ar(cx, &args.callee());
   std::string what = std::string(kEventNames[I - IFACE_Event]) + " constructor";
   if (!args.isConstructing()) return ThrowTypeError(cx, "%s: 'new' is required", what.c_str());
-  if (args.length() < 1) return ThrowTypeError(cx, "%s: At least 1 argument required, but only 0 passed", what.c_str());
+  if (args.length() < EventConstructorLength(I)) {
+    return ThrowTypeError(cx, "%s: At least %u argument%s required, but only %u passed", what.c_str(), EventConstructorLength(I),
+                          EventConstructorLength(I) == 1 ? "" : "s", args.length());
+  }
   JS::RootedString type(cx, JS::ToString(cx, args[0]));
   JS::RootedObject init(cx), newTarget(cx, &args.newTarget().toObject()), proto(cx), event(cx);
   if (!type || !EventInitDict(cx, I, args.get(1), what.c_str(), &init) || !EventPrototypeFor(cx, I, newTarget, &proto) ||
@@ -1080,9 +1169,9 @@ static const EventMember kEventMembers[] = {
     EV_FN("stopImmediatePropagation", Event_stopImmediatePropagation, 0, 0),
     EV_FN("preventDefault", Event_preventDefault, 0, 0),
     EV_FN("initEvent", Event_initEvent, 1, 1),
-    EV_FIELD("type", D_EMPTY), EV_FIELD("target", D_NULL), EV_FIELD("currentTarget", D_NULL), EV_FIELD("eventPhase", D_ZERO),
-    EV_FIELD("bubbles", D_FALSE), EV_FIELD("cancelable", D_FALSE), EV_FIELD("defaultPrevented", D_FALSE),
-    EV_FIELD("composed", D_FALSE), EV_FIELD("timeStamp", D_ZERO),
+    EV_FIELD("type"), EV_FIELD("target"), EV_FIELD("currentTarget"), EV_FIELD("eventPhase"),
+    EV_FIELD("bubbles"), EV_FIELD("cancelable"), EV_FIELD("defaultPrevented"),
+    EV_FIELD("composed"), EV_FIELD("timeStamp"),
     EV_ACCESSOR("srcElement", Event_getSrcElement, nullptr),
     EV_ACCESSOR("returnValue", Event_getReturnValue, Event_setReturnValue),
     EV_ACCESSOR("cancelBubble", Event_getCancelBubble, Event_setCancelBubble),
@@ -1334,10 +1423,7 @@ static bool DeviceMotionEvent_init(JSContext* cx, unsigned argc, JS::Value* vp) 
   args.rval().setUndefined();
   JS::RootedObject src(cx, ArgsObject(cx, args, {"acceleration", "accelerationIncludingGravity", "rotationRate", "interval"}));
   JS::RootedValueVector values(cx);
-  if (!src || !MotionFields(cx, src, [](const char* m) { return std::string("DeviceMotionEvent.initDeviceMotionEvent: '") + m + "'"; },
-                            &values)) {
-    return false;
-  }
+  if (!src || !MotionFields(cx, src, "DeviceMotionEvent.initDeviceMotionEvent", &values)) return false;
   bool dispatching;
   if (!Dispatching(cx, record, &dispatching)) return false;
   if (dispatching) return true;
@@ -1554,19 +1640,19 @@ static const NativeConst kMouseEventConsts[] = {{"MOZ_SOURCE_UNKNOWN", 0}, {"MOZ
                                                 {"MOZ_SOURCE_ERASER", 3},  {"MOZ_SOURCE_CURSOR", 4}, {"MOZ_SOURCE_TOUCH", 5},
                                                 {"MOZ_SOURCE_KEYBOARD", 6}, {nullptr, 0}};
 
-static const EventMember kCustomEventMembers[] = {EV_FN("initCustomEvent", CustomEvent_initCustomEvent, 1, 1), EV_FIELD("detail", D_NULL),
+static const EventMember kCustomEventMembers[] = {EV_FN("initCustomEvent", CustomEvent_initCustomEvent, 1, 1), EV_FIELD("detail"),
                                                   EV_END};
 static const EventMember kUIEventMembers[] = {
-    EV_FIELD("view", D_NULL), EV_FIELD("detail", D_ZERO), EV_FN("initUIEvent", UIEvent_initUIEvent, 1, 1),
+    EV_FIELD("view"), EV_FIELD("detail"), EV_FN("initUIEvent", UIEvent_initUIEvent, 1, 1),
     EV_ACCESSOR("which", UIEvent_getConstant<0>, nullptr), EV_ACCESSOR("layerX", UIEvent_getLayer<true>, nullptr),
     EV_ACCESSOR("layerY", UIEvent_getLayer<false>, nullptr), EV_ACCESSOR("rangeParent", UIEvent_getConstant<1>, nullptr),
     EV_ACCESSOR("rangeOffset", UIEvent_getConstant<2>, nullptr), EV_CONST("SCROLL_PAGE_UP", -32768),
     EV_CONST("SCROLL_PAGE_DOWN", 32768), EV_END};
 static const EventMember kMouseEventMembers[] = {
-    EV_FIELD("clientX", D_ZERO), EV_FIELD("clientY", D_ZERO), EV_FIELD("screenX", D_ZERO), EV_FIELD("screenY", D_ZERO),
-    EV_FIELD("button", D_ZERO), EV_FIELD("buttons", D_ZERO), EV_FIELD("ctrlKey", D_FALSE), EV_FIELD("shiftKey", D_FALSE),
-    EV_FIELD("altKey", D_FALSE), EV_FIELD("metaKey", D_FALSE), EV_FIELD("relatedTarget", D_NULL), EV_FIELD("movementX", D_ZERO),
-    EV_FIELD("movementY", D_ZERO), EV_FN("initMouseEvent", MouseEvent_initMouseEvent, 1, 1),
+    EV_FIELD("clientX"), EV_FIELD("clientY"), EV_FIELD("screenX"), EV_FIELD("screenY"),
+    EV_FIELD("button"), EV_FIELD("buttons"), EV_FIELD("ctrlKey"), EV_FIELD("shiftKey"),
+    EV_FIELD("altKey"), EV_FIELD("metaKey"), EV_FIELD("relatedTarget"), EV_FIELD("movementX"),
+    EV_FIELD("movementY"), EV_FN("initMouseEvent", MouseEvent_initMouseEvent, 1, 1),
     EV_ACCESSOR("which", MouseEvent_getWhich, nullptr), EV_ACCESSOR("pageX", MouseEvent_getPage<true>, nullptr),
     EV_ACCESSOR("pageY", MouseEvent_getPage<false>, nullptr), EV_ACCESSOR("x", MouseEvent_getXY<true>, nullptr),
     EV_ACCESSOR("y", MouseEvent_getXY<false>, nullptr), EV_ACCESSOR("offsetX", MouseEvent_getOffset<true>, nullptr),
@@ -1577,73 +1663,72 @@ static const EventMember kMouseEventMembers[] = {
     EV_CONST("MOZ_SOURCE_ERASER", 3), EV_CONST("MOZ_SOURCE_CURSOR", 4), EV_CONST("MOZ_SOURCE_TOUCH", 5),
     EV_CONST("MOZ_SOURCE_KEYBOARD", 6), EV_END};
 static const EventMember kPointerEventMembers[] = {
-    EV_FIELD("pointerId", D_ZERO), EV_FIELD_NUM("width", 1), EV_FIELD_NUM("height", 1), EV_FIELD("pressure", D_ZERO),
-    EV_FIELD("tangentialPressure", D_ZERO), EV_FIELD("tiltX", D_ZERO), EV_FIELD("tiltY", D_ZERO), EV_FIELD("twist", D_ZERO),
-    EV_FIELD_NUM("altitudeAngle", M_PI / 2), EV_FIELD("azimuthAngle", D_ZERO), EV_FIELD("pointerType", D_EMPTY),
-    EV_FIELD("isPrimary", D_FALSE), EV_END};
+    EV_FIELD("pointerId"), EV_FIELD("width"), EV_FIELD("height"), EV_FIELD("pressure"),
+    EV_FIELD("tangentialPressure"), EV_FIELD("tiltX"), EV_FIELD("tiltY"), EV_FIELD("twist"),
+    EV_FIELD("altitudeAngle"), EV_FIELD("azimuthAngle"), EV_FIELD("pointerType"),
+    EV_FIELD("isPrimary"), EV_END};
 static const EventMember kKeyboardEventMembers[] = {
-    EV_FIELD("key", D_EMPTY), EV_FIELD("code", D_EMPTY), EV_FIELD("location", D_ZERO), EV_FIELD("keyCode", D_ZERO),
-    EV_FIELD("charCode", D_ZERO), EV_FIELD("which", D_ZERO), EV_FIELD("ctrlKey", D_FALSE), EV_FIELD("shiftKey", D_FALSE),
-    EV_FIELD("altKey", D_FALSE), EV_FIELD("metaKey", D_FALSE), EV_FIELD("repeat", D_FALSE), EV_FIELD("isComposing", D_FALSE),
+    EV_FIELD("key"), EV_FIELD("code"), EV_FIELD("location"), EV_FIELD("keyCode"),
+    EV_FIELD("charCode"), EV_FIELD("which"), EV_FIELD("ctrlKey"), EV_FIELD("shiftKey"),
+    EV_FIELD("altKey"), EV_FIELD("metaKey"), EV_FIELD("repeat"), EV_FIELD("isComposing"),
     EV_FN("initKeyboardEvent", KeyboardEvent_initKeyboardEvent, 1, 1), EV_END};
-static const EventMember kFocusEventMembers[] = {EV_FIELD("relatedTarget", D_NULL), EV_END};
+static const EventMember kFocusEventMembers[] = {EV_FIELD("relatedTarget"), EV_END};
 static const EventMember kCompositionEventMembers[] = {
-    EV_FIELD("data", D_EMPTY), EV_FN("initCompositionEvent", CompositionEvent_initCompositionEvent, 1, 1), EV_END};
-static const EventMember kMessageEventMembers[] = {EV_FIELD("data", D_NULL),   EV_FIELD("origin", D_EMPTY),
-                                                   EV_FIELD("lastEventId", D_EMPTY), EV_FIELD("source", D_NULL),
-                                                   EV_FIELD("ports", D_ARRAY), EV_END};
-static const EventMember kCloseEventMembers[] = {EV_FIELD("wasClean", D_FALSE), EV_FIELD("code", D_ZERO), EV_FIELD("reason", D_EMPTY),
+    EV_FIELD("data"), EV_FN("initCompositionEvent", CompositionEvent_initCompositionEvent, 1, 1), EV_END};
+static const EventMember kMessageEventMembers[] = {EV_FIELD("data"),   EV_FIELD("origin"),
+                                                   EV_FIELD("lastEventId"), EV_FIELD("source"),
+                                                   EV_FIELD("ports"), EV_END};
+static const EventMember kCloseEventMembers[] = {EV_FIELD("wasClean"), EV_FIELD("code"), EV_FIELD("reason"),
                                                  EV_END};
-static const EventMember kErrorEventMembers[] = {EV_FIELD("message", D_EMPTY), EV_FIELD("filename", D_EMPTY), EV_FIELD("lineno", D_ZERO),
-                                                 EV_FIELD("colno", D_ZERO), EV_FIELD("error", D_UNDEF), EV_END};
-static const EventMember kPopStateEventMembers[] = {EV_FIELD("state", D_NULL), EV_END};
-// (the defaults the JS glue gave: 0 for a member it had no default for)
-static const EventMember kStorageEventMembers[] = {EV_FIELD("key", D_NULL), EV_FIELD("oldValue", D_NULL), EV_FIELD("newValue", D_NULL),
-                                                   EV_FIELD("url", D_EMPTY), EV_FIELD("storageArea", D_NULL), EV_END};
-static const EventMember kProgressEventMembers[] = {EV_FIELD("loaded", D_ZERO), EV_FIELD("total", D_ZERO),
-                                                    EV_FIELD("lengthComputable", D_ZERO), EV_END};
-static const EventMember kPageTransitionEventMembers[] = {EV_FIELD("persisted", D_ZERO), EV_END};
-static const EventMember kHashChangeEventMembers[] = {EV_FIELD("oldURL", D_ZERO), EV_FIELD("newURL", D_ZERO), EV_END};
-static const EventMember kAnimationEventMembers[] = {EV_FIELD("animationName", D_EMPTY), EV_FIELD("elapsedTime", D_ZERO),
-                                                     EV_FIELD("pseudoElement", D_EMPTY), EV_END};
-static const EventMember kTransitionEventMembers[] = {EV_FIELD("propertyName", D_EMPTY), EV_FIELD("elapsedTime", D_ZERO),
-                                                      EV_FIELD("pseudoElement", D_EMPTY), EV_END};
-static const EventMember kWheelEventMembers[] = {EV_FIELD("deltaX", D_ZERO), EV_FIELD("deltaY", D_ZERO), EV_FIELD("deltaZ", D_ZERO),
-                                                 EV_FIELD("deltaMode", D_ZERO), EV_END};
-static const EventMember kDragEventMembers[] = {EV_FIELD("dataTransfer", D_NULL), EV_FN("initDragEvent", DragEvent_initDragEvent, 1, 1),
+static const EventMember kErrorEventMembers[] = {EV_FIELD("message"), EV_FIELD("filename"), EV_FIELD("lineno"),
+                                                 EV_FIELD("colno"), EV_FIELD("error"), EV_END};
+static const EventMember kPopStateEventMembers[] = {EV_FIELD("state"), EV_END};
+static const EventMember kStorageEventMembers[] = {EV_FIELD("key"), EV_FIELD("oldValue"), EV_FIELD("newValue"),
+                                                   EV_FIELD("url"), EV_FIELD("storageArea"), EV_END};
+static const EventMember kProgressEventMembers[] = {EV_FIELD("loaded"), EV_FIELD("total"),
+                                                    EV_FIELD("lengthComputable"), EV_END};
+static const EventMember kPageTransitionEventMembers[] = {EV_FIELD("persisted"), EV_END};
+static const EventMember kHashChangeEventMembers[] = {EV_FIELD("oldURL"), EV_FIELD("newURL"), EV_END};
+static const EventMember kAnimationEventMembers[] = {EV_FIELD("animationName"), EV_FIELD("elapsedTime"),
+                                                     EV_FIELD("pseudoElement"), EV_END};
+static const EventMember kTransitionEventMembers[] = {EV_FIELD("propertyName"), EV_FIELD("elapsedTime"),
+                                                      EV_FIELD("pseudoElement"), EV_END};
+static const EventMember kWheelEventMembers[] = {EV_FIELD("deltaX"), EV_FIELD("deltaY"), EV_FIELD("deltaZ"),
+                                                 EV_FIELD("deltaMode"), EV_END};
+static const EventMember kDragEventMembers[] = {EV_FIELD("dataTransfer"), EV_FN("initDragEvent", DragEvent_initDragEvent, 1, 1),
                                                 EV_END};
-static const EventMember kTouchEventMembers[] = {EV_FIELD("touches", D_ZERO), EV_END};
-static const EventMember kInputEventMembers[] = {EV_FIELD("data", D_NULL), EV_FIELD("dataTransfer", D_NULL), EV_FIELD("inputType", D_EMPTY),
-                                                 EV_FIELD("isComposing", D_FALSE),
+static const EventMember kTouchEventMembers[] = {EV_FIELD("touches"), EV_END};
+static const EventMember kInputEventMembers[] = {EV_FIELD("data"), EV_FIELD("dataTransfer"), EV_FIELD("inputType"),
+                                                 EV_FIELD("isComposing"),
                                                  EV_FN("getTargetRanges", InputEvent_getTargetRanges, 0, 0), EV_END};
-static const EventMember kSubmitEventMembers[] = {EV_FIELD("submitter", D_ZERO), EV_END};
-static const EventMember kFormDataEventMembers[] = {EV_FIELD("formData", D_NULL), EV_END};
-static const EventMember kPromiseRejectionEventMembers[] = {EV_FIELD("promise", D_ZERO), EV_FIELD("reason", D_EMPTY), EV_END};
-static const EventMember kTrackEventMembers[] = {EV_FIELD("track", D_NULL), EV_END};
-static const EventMember kAnimationPlaybackEventMembers[] = {EV_FIELD("currentTime", D_NULL), EV_FIELD("timelineTime", D_NULL), EV_END};
-static const EventMember kToggleEventMembers[] = {EV_FIELD("oldState", D_EMPTY), EV_FIELD("newState", D_EMPTY), EV_FIELD("source", D_NULL), EV_END};
+static const EventMember kSubmitEventMembers[] = {EV_FIELD("submitter"), EV_END};
+static const EventMember kFormDataEventMembers[] = {EV_FIELD("formData"), EV_END};
+static const EventMember kPromiseRejectionEventMembers[] = {EV_FIELD("promise"), EV_FIELD("reason"), EV_END};
+static const EventMember kTrackEventMembers[] = {EV_FIELD("track"), EV_END};
+static const EventMember kAnimationPlaybackEventMembers[] = {EV_FIELD("currentTime"), EV_FIELD("timelineTime"), EV_END};
+static const EventMember kToggleEventMembers[] = {EV_FIELD("oldState"), EV_FIELD("newState"), EV_FIELD("source"), EV_END};
 static const EventMember kSecurityPolicyViolationEventMembers[] = {
-    EV_FIELD("documentURI", D_EMPTY), EV_FIELD("referrer", D_EMPTY), EV_FIELD("blockedURI", D_EMPTY),
-    EV_FIELD("violatedDirective", D_EMPTY), EV_FIELD("effectiveDirective", D_EMPTY), EV_FIELD("originalPolicy", D_EMPTY),
-    EV_FIELD("sourceFile", D_EMPTY), EV_FIELD("sample", D_EMPTY), EV_FIELD_STR("disposition", "enforce"),
-    EV_FIELD("statusCode", D_ZERO), EV_FIELD("lineNumber", D_ZERO), EV_FIELD("columnNumber", D_ZERO), EV_END};
-static const EventMember kTextEventMembers[] = {EV_FIELD("data", D_EMPTY), EV_FN("initTextEvent", TextEvent_initTextEvent, 1, 1), EV_END};
+    EV_FIELD("documentURI"), EV_FIELD("referrer"), EV_FIELD("blockedURI"),
+    EV_FIELD("violatedDirective"), EV_FIELD("effectiveDirective"), EV_FIELD("originalPolicy"),
+    EV_FIELD("sourceFile"), EV_FIELD("sample"), EV_FIELD("disposition"),
+    EV_FIELD("statusCode"), EV_FIELD("lineNumber"), EV_FIELD("columnNumber"), EV_END};
+static const EventMember kTextEventMembers[] = {EV_FIELD("data"), EV_FN("initTextEvent", TextEvent_initTextEvent, 1, 1), EV_END};
 static const EventMember kBeforeUnloadEventMembers[] = {
     EV_ACCESSOR("returnValue", BeforeUnloadEvent_getReturnValue, BeforeUnloadEvent_setReturnValue), EV_END};
 static const EventMember kDeviceOrientationEventMembers[] = {
-    EV_FIELD("alpha", D_NULL), EV_FIELD("beta", D_NULL), EV_FIELD("gamma", D_NULL), EV_FIELD("absolute", D_FALSE),
+    EV_FIELD("alpha"), EV_FIELD("beta"), EV_FIELD("gamma"), EV_FIELD("absolute"),
     EV_FN("initDeviceOrientationEvent", DeviceOrientationEvent_init, 1, 1), EV_END};
 static const EventMember kDeviceMotionEventMembers[] = {
-    EV_FIELD("acceleration", D_NULL), EV_FIELD("accelerationIncludingGravity", D_NULL), EV_FIELD("rotationRate", D_NULL),
-    EV_FIELD("interval", D_NULL), EV_FN("initDeviceMotionEvent", DeviceMotionEvent_init, 1, 1), EV_END};
+    EV_FIELD("acceleration"), EV_FIELD("accelerationIncludingGravity"), EV_FIELD("rotationRate"),
+    EV_FIELD("interval"), EV_FN("initDeviceMotionEvent", DeviceMotionEvent_init, 1, 1), EV_END};
 
-static const EventMember kCommandEventMembers[] = {EV_FIELD("command", D_EMPTY), EV_FIELD("source", D_NULL), EV_END};
+static const EventMember kCommandEventMembers[] = {EV_FIELD("command"), EV_FIELD("source"), EV_END};
 
 // (made by ClipboardEventData: a page's init dictionary has no clipboardData)
-static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData", D_NULL), EV_END};
-static const EventMember kPageRevealEventMembers[] = {EV_FIELD("viewTransition", D_NULL), EV_END};
-static const EventMember kPageSwapEventMembers[] = {EV_FIELD("activation", D_NULL), EV_FIELD("viewTransition", D_NULL), EV_END};
-static const EventMember kMediaQueryListEventMembers[] = {EV_FIELD("media", D_EMPTY), EV_FIELD("matches", D_FALSE), EV_END};
+static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData"), EV_END};
+static const EventMember kPageRevealEventMembers[] = {EV_FIELD("viewTransition"), EV_END};
+static const EventMember kPageSwapEventMembers[] = {EV_FIELD("activation"), EV_FIELD("viewTransition"), EV_END};
+static const EventMember kMediaQueryListEventMembers[] = {EV_FIELD("media"), EV_FIELD("matches"), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
 #define MRT_EVENT_MEMBERS(name, parent, consts, constructible) k##name##Members,

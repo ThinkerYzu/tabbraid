@@ -4584,6 +4584,13 @@
     // timeStamp, and the console warning of a preventDefault() in a passive listener
     now: clockNow,
     warnPassive: warnPassivePreventDefault,
+    // whether `v` is a CSSAnimation or a CSSTransition, as `iface` names: one of a style sheet's has a
+    // row, whose third member tells which, and one of a view transition's pseudo-element only a name
+    isStyleAnimation(v, iface) {
+      const styled = cssAnimationRows.get(v);
+      if (styled !== undefined) return !!styled.row[2] === (iface === "CSSAnimation");
+      return iface === "CSSAnimation" && animationStates.get(v)?.cssName !== undefined;
+    },
     // and what the C++ layer's addEventListener asks of it (native_listeners.h)
     isEventTarget,
     listenerAdding,

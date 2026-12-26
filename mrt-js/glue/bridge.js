@@ -3185,7 +3185,11 @@
   // WebIDL bindings' DOMProxyHandler behaves: a named property is visible unless the object or its
   // prototype chain has a property of that name (Storage is not [LegacyOverrideBuiltIns]); assigning
   // or defining any string property sets an item.
-  const storageBackend = new WeakMap();
+  // (every window's: a page may give one window's area to another's StorageEvent)
+  const storageBackend = share("storageBackend", () => new WeakMap());
+  // What the event constructors ask of their init members (native_events.h, IsPlatformObject)
+  global.__mrt.implementsInterface = implementsInterface;
+  global.__mrt.isStorage = v => storageBackend.has(v);
   const quotaExceeded = () => new QuotaExceededError("The quota has been exceeded.");
   // the document's URI when the window first used localStorage (the storage events' url)
   let storageURL = null;
@@ -15588,8 +15592,6 @@
       this._list[at] = entry;
     }
   }
-  // (native_events.h's check of FormDataEventInit's member)
-  global.__mrt.isFormData = v => implementsInterface(v, "FormData");
   define(global, "Blob", Blob);
   define(global, "File", File);
   // A persistent checkpoint's Blobs and Files (task e39c6, src/checkpoint): what one holds, for the
@@ -15633,7 +15635,6 @@
   //   an item             { file, type, data }: `data` a string, or for a `file` the File
   // The list and the FileList are live: their members are written again at each change (syncTransfer).
   const TRANSFER_INTERFACES = ["DataTransfer", "DataTransferItemList", "DataTransferItem"];
-  global.__mrt.implementsInterface = implementsInterface;
   global.__mrt.isDataTransfer = v => implementsInterface(v, "DataTransfer");
   // The clipboardData of a new ClipboardEvent (native_events.h; ClipboardEvent::Constructor): a
   // DataTransfer with `data` as its string of type `dataType`, or empty when that is "". Throws what
@@ -22041,6 +22042,8 @@
   const crossOriginWindows = new Map();
   // (the proxies above: windows of other runtimes)
   const crossOriginWindowsHeld = new WeakSet();
+  // the same and the auxiliary windows' proxies, of all this runtime's windows
+  const remoteWindows = share("remoteWindows", () => new WeakSet());
   // (B260) the frame element's WindowProxy of each one whose frame has one in this runtime, by the
   // driver's id: what this window's script gets for that frame (contentWindow, frames, window[name],
   // a message's source), one object for the frame's lifetime, which forwards to the proxy while the
@@ -22161,6 +22164,7 @@
     });
     crossOriginWindows.set(remoteTarget, remoteProxy);
     crossOriginWindowsHeld.add(remoteProxy);
+    remoteWindows.add(remoteProxy);
     crossOriginTargets.set(remoteProxy, remoteTarget);
     return remoteProxy;
   }
@@ -22227,6 +22231,7 @@
       has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name); },
     });
     w.proxy = proxy;
+    remoteWindows.add(proxy);
     return proxy;
   }
   // A new window for a link, form or window.open (`opts`: navigateTo's, with noopener): its
@@ -22402,6 +22407,10 @@
   }
   // each view's window, for this window's own code (frames by name, the viewer's mirror)
   const viewTargets = share("crossOriginViewTargets", () => new WeakMap());
+  // Whether `v` is a MessageEventSource (native_events.h): a window, also one of another origin as
+  // script sees it, a MessagePort or a ServiceWorker
+  global.__mrt.isMessageSource = v => viewTargets.has(v) || remoteWindows.has(v) || implementsInterface(v, "Window") ||
+    implementsInterface(v, "MessagePort") || implementsInterface(v, "ServiceWorker");
   // (task 64af4) every view made, weakly, for a checkpoint: it saves each live one, as the census
   // counts it
   const viewRefs = share("crossOriginViewRefs", () => []);
