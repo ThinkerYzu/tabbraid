@@ -498,6 +498,14 @@ impl RestyleRecorder {
         }
     }
 
+    /// Call when the types of the active view transition change, with its document's root element:
+    /// everything restyles, as any rule may start with `:active-view-transition-type()`.
+    pub fn view_transition_types_changed(&mut self, root: NodeId) {
+        if self.styled.contains(&root) {
+            self.post_restyle_event(root, RestyleHint::restyle_subtree());
+        }
+    }
+
     /// Call before the custom states of `element` (`ElementInternals.states`) change.
     // Gecko: layout/style/RestyleManager.cpp RestyleManager::CustomStatesWillChange
     // (MaybeRestyleForNthOfCustomState: NOT PORTED, as `:nth-child(... of S)` does not parse, GAPS B76)

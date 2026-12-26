@@ -317,6 +317,29 @@ impl Names {
     }
 }
 
+/// What selectors and `getComputedStyle` need of a document's active view transition, which
+/// bridge.js runs (Gecko's `ViewTransition`): `:active-view-transition` matches the root element, and
+/// the `::view-transition-*` pseudo-elements are there once `captured` has their names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveViewTransition {
+    /// The active types, which `:active-view-transition-type()` matches.
+    pub types: Vec<Box<str>>,
+    /// The named elements, once the transition is animating; empty before.
+    pub captured: Vec<CapturedElement>,
+}
+
+/// An element, or two, that a view transition captured under one `view-transition-name`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapturedElement {
+    pub name: Box<str>,
+    /// Its `view-transition-class`.
+    pub classes: Vec<Box<str>>,
+    /// Whether it was there before the update callback (`::view-transition-old()`), and after it
+    /// (`::view-transition-new()`).
+    pub old: bool,
+    pub new: bool,
+}
+
 /// `Clone` is for a layout flush while script runs (mrt-js), which lays out a copy.
 #[derive(Clone)]
 pub struct Dom {
@@ -385,6 +408,9 @@ pub struct Dom {
     pub parser_forms: ParserForms,
     /// The names in each element's `ElementInternals.states`, which `:state()` matches; none empty.
     pub custom_states: HashMap<NodeId, Vec<Box<str>>>,
+    /// The active view transition of each document that has one, by its root element. Not saved: hiding
+    /// a page skips its transition, and a checkpoint refuses a page with one.
+    pub view_transitions: HashMap<NodeId, ActiveViewTransition>,
     /// The `<img>` elements that have an image request, with what layout needs of it (images.rs). Page
     /// state, kept through hibernation.
     pub image_states: HashMap<NodeId, ImageState>,
@@ -582,6 +608,7 @@ impl Dom {
             form_state: HashMap::new(),
             parser_forms: ParserForms::default(),
             custom_states: HashMap::new(),
+            view_transitions: HashMap::new(),
             image_states: HashMap::new(),
             document_encodings: HashMap::new(),
             content_languages: HashMap::new(),
@@ -2933,7 +2960,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----

@@ -1,0 +1,153 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>view-transition-styles</title>
+<!-- B603 (task 68ec668a): what style, getAnimations() and a page's rules see of a view transition. Logged
+     lines are compared with Firefox. The animations' keyframes and the size and place of the groups are not
+     the runtime's (B603), so nothing here logs them. Nor is an element that columns split tested: the runtime does not split it. -->
+<style id="sheet">
+html:active-view-transition { --active: 1 }
+html:active-view-transition-type(one, two) { --typed: 1 }
+:active-view-transition #p { color: rgb(1, 2, 3) }
+:root:not(:active-view-transition-type(one)) #p { font-weight: 700 }
+#n { view-transition-name: zebra }
+#m { view-transition-name: apple; view-transition-class: k j }
+#o { view-transition-name: Mid }
+#i { view-transition-name: match-element }
+@keyframes mine { from { opacity: 0.5 } to { opacity: 1 } }
+.own::view-transition { animation: mine 100ms 50ms 2 }
+.own::view-transition-group(*.k.j) { animation-duration: 70ms }
+.own::view-transition-group(*.k.other) { animation-duration: 90ms }
+.own::view-transition-image-pair(apple) { animation-name: mine, nokeyframes, mine }
+.own::view-transition-new(Mid):only-child { animation: none }
+.own::view-transition-new(zebra):only-child { animation: none }
+.own::view-transition-old(zebra) { animation: 40ms -10ms mine }
+.paused::view-transition-group(*) { animation-play-state: paused }
+.gone::view-transition-group(apple), .gone::view-transition-old(root) { display: none }
+.slow::view-transition-group(*) { animation-duration: 3s }
+.off::view-transition-group(*), .off::view-transition-old(*), .off::view-transition-new(*) { animation: none !important }
+</style>
+<p id="p">p</p><div id="n">n</div><div id="m">m</div><span id="i">i</span><div id="more"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const root = document.documentElement, $ = id => document.getElementById(id);
+const task = (ms = 0) => new Promise(r => setTimeout(r, ms));
+const style = () => { const c = getComputedStyle(root), q = getComputedStyle($("p")); return `active=${c.getPropertyValue("--active")} typed=${c.getPropertyValue("--typed")} p=${q.color} ${q.fontWeight}`; };
+// (an element's own name for match-element has a number that differs)
+const plain = s => String(s).replace(/name-\d+/g, "name-N");
+const row = a => a.animationName === undefined ? "script" : plain(`${a.animationName}@${a.effect.pseudoElement}`);
+const css = () => document.getAnimations().filter(a => a.animationName !== undefined);
+const outcome = p => p.then(() => "resolved", e => `${e.name}: ${e.message}`);
+let events = [];
+for (const type of ["animationstart", "animationend", "animationcancel", "animationiteration"]) {
+  addEventListener(type, e => events.push(plain(`${type} ${e.target.localName} ${e.animationName}@${e.pseudoElement} ${e.elapsedTime.toFixed(3)} ${e.bubbles} ${e.cancelable} ${e.isTrusted}`)));
+}
+const scenario = async (name, f) => {
+  events = [];
+  try { await f(); } catch (e) { log(`${name}: failed ${e}`); }
+  root.className = "";
+  if (document.activeViewTransition) { const t = document.activeViewTransition; t.ready.catch(() => {}); t.skipTransition(); }
+  await task(50);
+};
+for (const r of sheet.sheet.cssRules) if (r.selectorText?.includes("active")) log(r.cssText);
+for (const s of [":active-view-transition", ":ACTIVE-view-transition", ":active-view-transition-type(a,b)", ":active-view-transition-type()", ":active-view-transition-type(none)", ":active-view-transition-type(*)", ":active-view-transition-type(inherit)", ":active-view-transition-type(default)", ":active-view-transition()", ":active-view-transition-type", "::before:active-view-transition", ":active-view-transition-type( a , b )", ":active-view-transition-type(a b)", ":active-view-transition-type(a,)", ":active-view-transition-type('a')", ":active-view-transition-type(\\31 x)", "::part(x):active-view-transition"]) {
+  let q, t;
+  try { q = String(document.querySelector(s)); } catch (e) { q = e.name; }
+  try { const made = new CSSStyleSheet(); made.insertRule(`${s} {}`); t = made.cssRules[0].selectorText; } catch (e) { t = e.name; }
+  log(`${s}: ${q} ${t} ${CSS.supports(`selector(${s})`)}`);
+}
+addEventListener("load", async () => {
+  await task(100);
+  await scenario("pseudo-classes", async () => {
+    log(`before ${style()}`);
+    const t = document.startViewTransition({ update() { log(`callback ${style()}`); }, types: ["one"] });
+    log(`started ${style()} ${[":active-view-transition", ":active-view-transition-type(one)", ":active-view-transition-type(z, one)", ":active-view-transition-type(z)", ":active-view-transition-type(ONE)"].map(s => root.matches(s))} ${document.querySelectorAll(":active-view-transition").length} ${document.body.matches(":active-view-transition")}`);
+    t.types.delete("one"); log(`deleted ${style()}`);
+    t.types.add("two"); log(`added ${style()}`);
+    await t.ready; log(`ready ${style()}`);
+    t.types.clear(); log(`cleared ${style()} ${css().length > 0}`);
+    await t.finished; log(`finished ${style()}`);
+    t.types.add("one"); log(`added later ${style()}`);
+    const u = document.startViewTransition({ types: ["two"] }); u.ready.catch(() => {}); log(`again ${style()}`);
+    u.skipTransition(); log(`skipped ${style()}`);
+  });
+  await scenario("default animations", async () => {
+    const script = $("n").animate({ opacity: [0, 1] }, 5000);
+    const t = document.startViewTransition(); await t.ready;
+    const start = performance.now(), all = document.getAnimations();
+    log(`${all.length} ${all.map(row).join(" ")}`);
+    for (const a of all.slice(0, 1)) { const { delay, duration, fill, iterations, direction, activeDuration, endTime } = a.effect.getComputedTiming(); log(`${a.constructor.name} ${a.playState} ${a.id === ""} ${a.effect.target === root} ${JSON.stringify([delay, duration, fill, iterations, direction, activeDuration, endTime])}`); }
+    log(`the root's ${root.getAnimations().length} ${root.getAnimations({ subtree: true }).length} ${root.getAnimations({ pseudoElement: "::view-transition-old(zebra)" }).map(row)} n's ${$("n").getAnimations().length}`);
+    await t.finished; const took = performance.now() - start;
+    log(`took 250 ms: ${took > 200 && took < 400}, then ${all.map(a => a.playState)} ${all[0].currentTime} ${document.getAnimations().length} ${plain(all[0].effect.pseudoElement)}`);
+    events.forEach(e => log(e)); script.cancel(); script.finished.catch(() => {});
+  });
+  await scenario("the page's animations", async () => {
+    root.className = "own";
+    const t = document.startViewTransition(() => { const o = document.createElement("p"); o.id = "o"; o.textContent = "o"; $("more").append(o); $("m").style.display = "none"; });
+    await t.ready;
+    log(css().map(row).join(" "));
+    for (const part of ["", "-group(apple)", "-image-pair(apple)", "-old(apple)", "-new(apple)", "-group(Mid)", "-new(Mid)", "-old(Mid)", "-new(zebra)", "-old(zebra)", "-group(none-such)"]) {
+      const c = getComputedStyle(root, `::view-transition${part}`); log(`${part}: ${c.animationName} ${c.animationDuration} ${c.animationDelay} ${c.animationFillMode} ${c.isolation}`);
+    }
+    await t.finished; events.forEach(e => log(e)); $("more").textContent = ""; $("m").style.display = "";
+  });
+  await scenario("skipped while they run", async () => {
+    const t = document.startViewTransition(); await t.ready; const all = css(), first = outcome(all[0].finished); await task(60);
+    t.skipTransition(); log(`skipped ${all.map(a => a.playState)} ${css().length} ${(await first).split(":")[0]}`); await task(40); log(`cancel events ${events.filter(e => e.includes("cancel")).length}`);
+  });
+  await scenario("finish() and cancel()", async () => {
+    let t = document.startViewTransition(); await t.ready; let start = performance.now(); for (const a of css()) a.finish(); await t.finished; log(`finish ${performance.now() - start < 150}`);
+    t = document.startViewTransition(); await t.ready; start = performance.now(); for (const a of css()) { a.finished.catch(() => {}); a.cancel(); } log(`canceled ${css().length}`); await t.finished; log(`cancel ${performance.now() - start < 150}`);
+    t = document.startViewTransition(); await t.ready; try { css()[0].commitStyles(); } catch (e) { log(e.name); } await t.finished;
+  });
+  await scenario("paused, then none", async () => {
+    root.className = "paused"; const t = document.startViewTransition(); await t.ready; let finished = false; t.finished.then(() => { finished = true; }); await task(500);
+    log(`paused ${finished} ${css().filter(a => a.playState === "paused").length}`); t.skipTransition(); await t.finished;
+    root.className = "off"; const u = document.startViewTransition(); await u.ready; const start = performance.now(); log(`none ${css().length}`); await u.finished; log(`at once ${performance.now() - start < 150}`);
+  });
+  await scenario("the style changes while they run", async () => {
+    root.className = "paused"; let t = document.startViewTransition(), start; await t.ready; await task(300); const all = css(); root.className = ""; log(`resumed ${css().map((a, i) => a === all[i] && a.playState)}`);
+    start = performance.now(); await t.finished; log(`then finished ${performance.now() - start < 400}`); events = [];
+    t = document.startViewTransition(); await t.ready; await task(100); const before = css(); root.className = "off"; log(`off ${css().length} ${before.map(a => a.playState)}`); start = performance.now(); await t.finished; log(`at once ${performance.now() - start < 100} ${events.filter(e => e.includes("cancel")).length}`); root.className = "";
+    t = document.startViewTransition(); await t.ready; root.className = "gone"; log(`display: none ${css().map(row)}`);
+    root.className = "slow"; log(`slow ${css().length} ${css()[0].effect.getComputedTiming().duration}`);
+  });
+  await scenario("the new element is hidden", async () => {
+    const t = document.startViewTransition(); await t.ready; const start = performance.now(); $("n").style.display = "none"; await t.finished; log(`hidden ${performance.now() - start < 150}`); $("n").style.display = "";
+  });
+  const twice = async (label, html, change = () => {}) => {
+    $("more").innerHTML = html;
+    await scenario(label, async () => { change(); const t = document.startViewTransition(); log(`${label}: ${await outcome(t.ready)} ${css().filter(a => a.effect.pseudoElement.includes("group(")).map(row)}`); });
+    $("more").innerHTML = "";
+  };
+  await twice("two with a name", "<b style='view-transition-name: zebra'>b</b>");
+  await twice("not rendered", "<b style='view-transition-name: zebra; display: none'>b</b>");
+  await twice("display: contents", "<b style='view-transition-name: zebra; display: contents'>b</b>");
+  await twice("content-visibility: hidden around it", "<div style='content-visibility: hidden'><b style='view-transition-name: zebra'>b</b></div>");
+  await twice("content-visibility: hidden itself", "<div style='content-visibility: hidden; view-transition-name: zebra'>b</div>");
+  await twice("visibility: hidden", "<b style='view-transition-name: zebra; visibility: hidden'>b</b>");
+  await twice("on two lines", "<span style='view-transition-name: zebra'>a<br>b</span>");
+  await twice("a block in an inline", "<span style='view-transition-name: zebra'>a<div>b</div>c</span>");
+  await twice("a table", "<table style='view-transition-name: tab'><caption>c</caption><tr><td>x</table>");
+  await twice("empty", "<div style='view-transition-name: empty'></div>");
+  await twice("two match-element", "<b style='view-transition-name: match-element'>b</b>");
+  await twice("another case", "<b style='view-transition-name: Zebra'>b</b>");
+  const shadow = html => () => { $("more").firstChild.attachShadow({ mode: "open" }).innerHTML = html; };
+  await twice("a shadow tree's sheet", "<div></div>", shadow("<style>p { view-transition-name: zebra }</style><p>x</p>"));
+  await twice("a style attribute in a shadow tree", "<div></div>", shadow("<p style='view-transition-name: zebra'>x</p>"));
+  await twice(":host", "<div></div>", shadow("<style>:host { view-transition-name: zebra }</style>x"));
+  await twice("::part()", "<div></div><style>::part(q) { view-transition-name: zebra }</style>", shadow("<i part=q>q</i>"));
+  await twice("::slotted()", "<div><b>b</b></div>", shadow("<style>::slotted(b) { view-transition-name: zebra }</style><slot></slot>"));
+  await scenario("two after the callback", async () => {
+    const t = document.startViewTransition(() => { $("p").style.viewTransitionName = "zebra"; }); log(`after: ${await outcome(t.updateCallbackDone)}, ${await outcome(t.ready)}, ${await outcome(t.finished)} ${document.activeViewTransition}`); $("p").style.viewTransitionName = "";
+  });
+  await scenario("two before, the callback still runs", async () => {
+    $("p").style.viewTransitionName = "zebra"; let ran = 0; const t = document.startViewTransition(() => { ran++; }); log(`before: ${await outcome(t.ready)}, ${await outcome(t.finished)} ${ran}`); $("p").style.viewTransitionName = "";
+  });
+  await scenario("the root goes away", async () => {
+    const t = document.startViewTransition(); await t.ready; const r = document.documentElement, start = performance.now(); r.remove(); await t.finished; document.append(r); log(`root removed ${performance.now() - start < 150} ${style()}`);
+  });
+  log("end");
+});
+</script>

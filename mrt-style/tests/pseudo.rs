@@ -107,3 +107,51 @@ fn pseudo_elements_with_an_argument_or_after_another_one() {
     assert_eq!(color("::view-transition-new(n)"), "rgb(2, 2, 2)");
     assert_eq!(color("::view-transition-new(m)"), "rgb(3, 3, 3)");
 }
+
+#[test]
+fn an_active_view_transition_has_pseudo_classes_and_pseudo_elements() {
+    // B603: the root matches while a transition is active, and restyles when it starts and ends; its
+    // pseudo-elements inherit from each other and have the browser's animations below the page's rules.
+    use mrt_style::mrt_dom::{ActiveViewTransition, CapturedElement};
+    let mut sd = styled("<p>x</p>",
+        ":active-view-transition { --a: 1 } :active-view-transition-type(go, back) p { color: rgb(1, 1, 1) } \
+         p { view-transition-name: card; view-transition-class: c } div { view-transition-name: none } \
+         ::view-transition-group(*.c) { animation-duration: 3s } ::view-transition-new(gone):only-child { color: rgb(2, 2, 2) } \
+         ::view-transition-new(added):only-child { animation-name: mine } ::view-transition-old(*):only-child { color: rgb(3, 3, 3) } ::view-transition-old(gone) { animation: none }");
+    let root = find(&sd, "html");
+    let names: Vec<_> = sd.view_transition_names(|_| Some(1)).into_iter().map(|(_, name, classes)| (name, classes)).collect();
+    assert_eq!(names, [("root".to_string(), vec![]), ("card".to_string(), vec!["c".to_string()])]);
+    assert_eq!(sd.view_transition_names(|_| None).len(), 0);
+    let value = |sd: &StyleDom, name: &str, property: fn(&mrt_style::style::properties::ComputedValues) -> String| {
+        let pseudo = PseudoElement::parse_for_computed_style(name).unwrap();
+        property(&sd.pseudo_style_for_query(root, pseudo).unwrap())
+    };
+    let animation = |s: &mrt_style::style::properties::ComputedValues| {
+        let ui = s.get_ui();
+        format!("{} {}", (0..ui.animation_name_count()).map(|i| ui.animation_name_at(i).to_css_string()).collect::<Vec<_>>().join(","), ui.animation_duration_at(0).to_css_string())
+    };
+    assert_eq!(value(&sd, "::view-transition-new(card)", animation), "none 0s");
+    let captured = |name: &str, classes: &[&str], old, new| CapturedElement { name: name.into(), classes: classes.iter().map(|&c| c.into()).collect(), old, new };
+    sd.tree.dom.view_transitions.insert(root, ActiveViewTransition {
+        types: vec!["back".into()],
+        captured: vec![captured("root", &[], true, true), captured("card", &["c"], true, true), captured("gone", &[], true, false), captured("added", &[], false, true)],
+    });
+    for (pseudo, want) in [
+        ("::view-transition-group(root)", "-ua-view-transition-group-anim-root 0.25s"),
+        ("::view-transition-group(card)", "-ua-view-transition-group-anim-card 3s"),
+        ("::view-transition-image-pair(card)", "none 3s"),
+        ("::view-transition-old(card)", "-ua-view-transition-fade-out,-ua-mix-blend-mode-plus-lighter 3s"),
+        ("::view-transition-new(card)", "-ua-view-transition-fade-in,-ua-mix-blend-mode-plus-lighter 3s"),
+        ("::view-transition-group(gone)", "none 0.25s"),
+        ("::view-transition-old(gone)", "none 0s"),
+        ("::view-transition-new(added)", "mine 0.25s"),
+        ("::view-transition-old(added)", "none 0s"),
+        ("::view-transition-group(other)", "none 0.25s"),
+    ] {
+        assert_eq!(value(&sd, pseudo, animation), want, "{pseudo}");
+    }
+    let color = |s: &mrt_style::style::properties::ComputedValues| s.get_inherited_text().color.to_css_string();
+    assert_eq!(value(&sd, "::view-transition-old(gone)", color), "rgb(3, 3, 3)");
+    assert_eq!(value(&sd, "::view-transition-old(card)", color), "rgb(0, 0, 0)");
+    assert_eq!(value(&sd, "::view-transition-new(gone)", color), "rgb(0, 0, 0)");
+}

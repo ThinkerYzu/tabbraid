@@ -15624,19 +15624,23 @@
 
   // ---- view transitions (Gecko's dom/view-transitions/ViewTransition.cpp; GAPS B588) ----
   //
-  // document.startViewTransition(), with every step but what is drawn: no snapshot is taken and no
-  // ::view-transition pseudo-element is made, so the browser's own animations (250 ms) do not run and
-  // the page goes from its old state to its new one. A transition's phase goes from "pending-capture"
+  // document.startViewTransition(), with every step but what is drawn: no snapshot is taken, so the page
+  // goes from its old state to its new one. The elements with a view-transition-name are found as in
+  // Gecko (mrt-style's view_transition_names), and the style engine is told of them: from then on the
+  // root has the ::view-transition pseudo-elements for getComputedStyle, and their CSS animations run
+  // here, the browser's own (250 ms) and the page's, with no keyframes. A transition's phase goes from "pending-capture"
   // (until the refresh tick runs its operations) to "captured", "update-callback-called", "animating"
-  // (`ready` resolves) and "pending-done" (at the next tick, once no script animation runs on one of its
+  // (`ready` resolves) and "pending-done" (at the next tick, once no animation runs on one of its
   // pseudo-elements), then "done" (`finished` resolves); one that is skipped goes to "done" at once,
   // and its update callback still runs. Animation frames wait from the capture until the update
   // callback's promise settles, as Gecko then suppresses rendering.
-  // Not seen here: a view-transition-name that two elements have, for which Gecko skips the transition.
+  // Not here: the size and place of the ::view-transition-group()s in their style, and transitions
+  // between documents.
   const viewTransitionStates = new WeakMap();
   const viewTransitionTypeSets = new WeakMap();
-  // This window's document's: its active transition (or undefined), and those whose update callback is to be called
-  const viewTransition = { active: undefined, callbacks: [] };
+  // This window's document's: its active transition (or undefined), those whose update callback is to be called, and the
+  // events of pseudo-elements that are gone (rows of animationEvents)
+  const viewTransition = { active: undefined, callbacks: [], canceled: [] };
   if (!isWorker) {
     const documentHiddenOf = objectGetOwnPropertyDescriptor(Document.prototype, "hidden").get;
     const promiseThen = Promise.prototype.then;
@@ -15658,7 +15662,7 @@
     const suppressRendering = on => { if (on) transitions.suppressed.add(global); else transitions.suppressed.delete(global); };
     // (the document's viewport, whose change skips the transition)
     const viewportNow = () => { const { width, height } = viewportSize(); return `${width} ${height}`; };
-    // The script animations on the root's ::view-transition pseudo-elements, among those in effect
+    // The animations on the root's ::view-transition pseudo-elements, among those in effect
     const pseudoAnimations = () => {
       const root = global.document.documentElement;
       return [...shared.animations].filter(animation => {
@@ -15711,6 +15715,12 @@
       if (st.phase === "done") return;
       suppressRendering(false);
       if (st.viewport !== viewportNow()) { skipForResize(transition, st); return; }
+      if (!capture(st, true)) {
+        skip(transition, st, () => new DOMException("Duplicate view-transition-name value while capturing new state", "InvalidStateError"));
+        return;
+      }
+      tellStyle(st, true);
+      updateAnimations(st);
       st.phase = "animating";
       settle(st, "ready", "resolve");
     };
@@ -15719,9 +15729,88 @@
     };
     const clearActive = () => {
       if (viewTransition.active === undefined) return;
+      const st = stateOf(viewTransition.active);
       viewTransition.active = undefined;
       // (the pseudo-elements go with their animations)
+      for (const record of st.animations) dropAnimation(st, record);
       for (const animation of pseudoAnimations()) shared.animations.delete(animation);
+      if (st.root !== null) __mrtComputed(15, st.root, "", "");
+      st.root = null;
+      st.captured = [];
+      st.animations = [];
+    };
+    // Tells the style engine of the active transition: its types and, once `captured` is wanted, the
+    // elements. (a type with a NUL in it is one that no selector can name)
+    const tellStyle = (st, withCaptured) => {
+      if (st.root === null) return;
+      const fields = [];
+      if (withCaptured) {
+        for (const { name, classes, old, element } of st.captured) {
+          fields.push(name, !old ? "2" : element === null ? "1" : "3", `${classes.length}`, ...classes);
+        }
+      }
+      const types = [...st.types].filter(type => !type.includes("\0"));
+      __mrtComputed(14, st.root, types.map(s => s + "\0").join(""), fields.map(s => s + "\0").join(""));
+    };
+    // ViewTransition::CaptureOldState and CaptureNewState: whether no two elements have one name
+    const capture = (st, isNew) => {
+      const used = new Set();
+      for (const [element, name, ...classes] of st.root === null ? [] : __mrtComputed(16, st.root, "", "")) {
+        if (used.has(name)) return false;
+        used.add(name);
+        let captured = isNew ? st.captured.find(c => c.name === name) : undefined;
+        if (captured === undefined) st.captured.push(captured = { name, classes, old: !isNew, element: null });
+        if (isNew) { captured.element = element; captured.classes = classes; }
+      }
+      return true;
+    };
+    // An animation of a pseudo-element that is gone or has it no more; one that had started says so at
+    // the next tick
+    const dropAnimation = (st, { animation, pseudo, name, timing: { delay, duration, iterations }, iteration, ended }) => {
+      const time = animation.currentTime;
+      if (iteration >= 0 && !ended && time !== null) {
+        viewTransition.canceled.push([st.root, pseudo, "animationcancel", name, mathMin(mathMax(time - delay, 0), duration * iterations) / 1000]);
+      }
+      shared.cssAnimationClasses().dropFromPseudo(animation);
+    };
+    // The CSS animations of the pseudo-elements brought up to their style: at first all of them start,
+    // later those that are new, and the others follow their timing and `animation-play-state`
+    // (nsAnimationManager::DoUpdateAnimations)
+    const updateAnimations = st => {
+      if (st.root === null) return;
+      const { startOnPseudo, updateOnPseudo } = shared.cssAnimationClasses(), old = st.animations.slice();
+      st.animations = jsonParse(__mrtComputed(17, st.root, "", "")).map(([pseudo, name, duration, delay, iterations, direction, fill, paused]) => {
+        const timing = { duration, delay, iterations: iterations < 0 ? Infinity : iterations, direction, fill };
+        const at = old.findIndex(record => record.pseudo === pseudo && record.name === name);
+        if (at < 0) return { animation: startOnPseudo(st.root, pseudo, name, timing, paused), pseudo, name, timing, paused, iteration: -1, ended: false };
+        const record = old.splice(at, 1)[0];
+        if (record.paused !== paused || objectKeys(timing).some(key => timing[key] !== record.timing[key])) {
+          updateOnPseudo(record.animation, timing, record.paused === paused ? undefined : paused);
+          record.timing = timing;
+          record.paused = paused;
+        }
+        return record;
+      });
+      for (const record of old) dropAnimation(st, record);
+    };
+    // Their events since the last tick, as [element, pseudo-element, type, name, elapsed time], in the
+    // order they were due (CSSAnimation::QueueEvents)
+    const animationEvents = () => {
+      const st = viewTransition.active === undefined ? undefined : stateOf(viewTransition.active), due = [], gone = viewTransition.canceled.splice(0);
+      if (st === undefined || st.root === null) return gone;
+      for (const record of st.animations) {
+        const { animation, pseudo, name, timing: { duration, delay, iterations } } = record;
+        const time = animation.currentTime, active = duration * iterations;
+        if (record.ended || time === null || time < delay) continue;
+        const add = (at, type, elapsed) => due.push({ at, row: [st.root, pseudo, type, name, elapsed / 1000] });
+        const ended = time >= delay + active;
+        const iteration = duration > 0 ? mathMin(mathFloor((time - delay) / duration), mathMax(0, Math.ceil(iterations) - 1)) : 0;
+        if (record.iteration < 0) add(mathMax(delay, 0), "animationstart", mathMin(mathMax(-delay, 0), active));
+        else if (iteration > record.iteration && !ended) add(delay + iteration * duration, "animationiteration", iteration * duration);
+        record.iteration = iteration;
+        if (ended) { record.ended = true; add(delay + active, "animationend", active); }
+      }
+      return [...gone, ...due.sort((a, b) => a.at - b.at).map(({ row }) => row)];
     };
     // ViewTransition::SkipTransition; `reasonOf` makes what `ready` rejects with
     const skip = (transition, st, reasonOf) => {
@@ -15742,8 +15831,16 @@
       const transition = viewTransition.active;
       if (transition === undefined) return;
       const st = stateOf(transition);
+      if (st.root !== global.document.documentElement) {
+        skip(transition, st, () => new DOMException("Skipped view transition due to root element going away", "InvalidStateError"));
+        return;
+      }
       if (st.phase === "pending-capture") {
         st.viewport = viewportNow();
+        if (!capture(st, false)) {
+          skip(transition, st, () => new DOMException("Duplicate view-transition-name value while capturing old state", "InvalidStateError"));
+          return;
+        }
         suppressRendering(true);
         st.phase = "captured";
         global.__mrt.queueTask(() => {
@@ -15752,8 +15849,17 @@
           flushUpdateCallbacks();
         });
       } else if (st.phase === "animating") {
+        updateAnimations(st);
         const active = pseudoAnimations().some(animation => animation.playState === "running" || animation.playState === "paused");
-        if (active) { if (st.viewport !== viewportNow()) skipForResize(transition, st); return; }
+        if (active) {
+          if (st.viewport !== viewportNow()) { skipForResize(transition, st); return; }
+          // (ViewTransition::UpdatePseudoElementStyles)
+          const rendered = new Set(__mrtComputed(16, st.root, "", "").map(([element]) => element));
+          if (st.captured.some(({ element }) => element !== null && !rendered.has(element))) {
+            skip(transition, st, () => new DOMException("Skipped view transition due to hidden new element", "InvalidStateError"));
+          }
+          return;
+        }
         st.phase = "pending-done";
         global.__mrt.queueTask(() => {
           if (st.phase !== "pending-done") return;
@@ -15769,9 +15875,15 @@
       win: global,
       wanted() {
         const phase = viewTransition.active === undefined ? "" : stateOf(viewTransition.active).phase;
-        return phase === "pending-capture" || phase === "animating";
+        return phase === "pending-capture" || phase === "animating" || viewTransition.canceled.length > 0;
       },
       run: performOperations,
+      animationEvents,
+      // (getAnimations flushes style first)
+      followStyle() {
+        const st = viewTransition.active === undefined ? undefined : stateOf(viewTransition.active);
+        if (st !== undefined && st.phase === "animating") updateAnimations(st);
+      },
       // the document was hidden (Document::UpdateVisibilityState): its transition is skipped in a task
       hidden() {
         if (viewTransition.active !== undefined) {
@@ -15786,6 +15898,12 @@
     const illegal = name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name];
     const ViewTransitionTypeSet = illegal("ViewTransitionTypeSet"), ViewTransition = illegal("ViewTransition");
     const typesOf = set => viewTransitionTypeSets.get(set).types;
+    // (the types of the active transition are what :active-view-transition-type() matches)
+    const typesChanged = set => {
+      if (viewTransition.active === undefined) return;
+      const st = stateOf(viewTransition.active);
+      if (st.types === typesOf(set)) tellStyle(st, st.phase === "animating" || st.phase === "pending-done");
+    };
     const typeArgument = (args, member) => {
       if (args.length < 1) throw new TypeError(`ViewTransitionTypeSet.${member}: At least 1 argument required, but only 0 passed`);
       return `${args[0]}`;
@@ -15793,10 +15911,15 @@
     defineInterface(ViewTransitionTypeSet, "ViewTransitionTypeSet", [{
       add(type) {
         backing.set.add(typesOf(this), typeArgument(arguments, "add"));
+        typesChanged(this);
         return this;
       },
-      clear() { backing.set.clear(typesOf(this)); },
-      delete(type) { return backing.set.delete(typesOf(this), typeArgument(arguments, "delete")); },
+      clear() { backing.set.clear(typesOf(this)); typesChanged(this); },
+      delete(type) {
+        const deleted = backing.set.delete(typesOf(this), typeArgument(arguments, "delete"));
+        typesChanged(this);
+        return deleted;
+      },
     }, setlikeReaders("ViewTransitionTypeSet", typesOf, args => `${args[0]}`), {
       get size() { return backing.set.size(typesOf(this)); },
     }], "values");
@@ -15820,7 +15943,8 @@
     // Document::StartViewTransition
     viewTransitionBox.start = (doc, callback, types) => {
       const transition = brand(objectCreate(ViewTransition.prototype));
-      const st = { phase: "pending-capture", callback, types: new Set(), typeSet: null, failed: false, viewport: "", timer: null };
+      const st = { phase: "pending-capture", callback, types: new Set(), typeSet: null, failed: false, viewport: "", timer: null,
+        root: null, captured: [], animations: [] };
       for (let i = 0; i < types.length; i++) backing.set.add(st.types, types[i]);
       for (const name of ["updateCallbackDone", "ready", "finished"]) {
         st[name] = new Promise((resolve, reject) => { st[name + "Resolve"] = resolve; st[name + "Reject"] = reject; });
@@ -15836,6 +15960,8 @@
           () => new DOMException("Skipped ViewTransition due to another transition starting", "AbortError"));
       }
       viewTransition.active = transition;
+      st.root = doc.documentElement;
+      tellStyle(st, false);
       return transition;
     };
     // @END view-transitions

@@ -703,6 +703,11 @@ impl ViewTransitionNameKeyword {
     pub fn none() -> Self {
         Self(AtomIdent::new(atom!("none")))
     }
+
+    /// The name, or the keyword (mini runtime: Gecko reads it from C++).
+    pub fn as_atom(&self) -> &Atom {
+        &self.0 .0
+    }
 }
 
 impl IsTreeScoped for ViewTransitionNameKeyword {

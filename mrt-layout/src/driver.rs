@@ -1321,6 +1321,17 @@ fn SubtreesInRange(aDom: &mrt_style::mrt_dom::Dom, aRange: RangeBoundaries) -> V
     subtrees
 }
 
+/// How many fragments an element's box is in, for a view transition: 1 when no column break splits
+/// it. An inline on several lines is one, as Firefox 162 captures it. None without a frame; what SVG
+/// draws inside an <svg> has no frame here, and is in one.
+pub fn GetFragmentCount(aStyleDom: &StyleDom, aElement: NodeId) -> Option<usize> {
+    match nsIContent::FromNodeId(aElement).GetPrimaryFrame() {
+        Some(frame) if frame.IsInlineFrame() => Some(1),
+        Some(frame) => Some(1 + std::iter::successors(frame.GetNextContinuation(), |f| f.GetNextContinuation()).count()),
+        None => matches!(FrameInsideSVG(aStyleDom, aElement), SVGFrameKind::Display).then_some(1),
+    }
+}
+
 /// Where a mouse event is from its target's padding box (`GetOffsetCoords`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum OffsetCoords {

@@ -1221,6 +1221,7 @@
       animationEvents.generation = refresh.generation;
       dispatchAnimationEvents();
     }
+    for (const d of viewTransitions.docs.slice()) dispatchAnimationEvents(d.animationEvents());
     // the cross-origin frames inserted since the last tick get their size from this layout, and their
     // runtimes
     for (const open of refresh.opens.splice(0)) open();
@@ -1286,8 +1287,8 @@
   // trusted TransitionEvent or AnimationEvent: Event constructed with a new.target whose prototype
   // is the window's interface prototype, its fields in its record (bridge.js), without invoking a
   // page constructor. Legacy webkit types are the dispatch's (LEGACY_EVENT_TYPES).
-  function dispatchAnimationEvents() {
-    const rows = nativeComputed(3, null, "", "");
+  // (`rows`: those of the view transitions' pseudo-elements, from bridge.js)
+  function dispatchAnimationEvents(rows = nativeComputed(3, null, "", "")) {
     for (const [node, pseudo, type, name, elapsed] of rows) {
       if (!node || !node.isConnected) continue;
       const doc = node.ownerDocument;
@@ -2856,7 +2857,8 @@
       }
       define(C.prototype, "cancel", function cancel() {
         const row = cssRow(this);
-        if (!row || row.canceled) return;
+        if (!row) { reflectApply(Animation.prototype.cancel, this, []); return; }
+        if (row.canceled) return;
         const [node, pseudo, isAnimation, name] = row.row;
         for (const [doc, rows] of nativeComputed(8, null, "", "")) {
           const now = rows.find(r => r[0] === node && r[1] === pseudo && r[2] === isAnimation && r[3] === name);
@@ -2867,8 +2869,7 @@
       });
       define(C.prototype, "commitStyles", function commitStyles() {
         const row = cssRow(this);
-        if (!row) return;
-        const [node, pseudo] = row.row;
+        const [node, pseudo] = row ? row.row : [null, true];
         if (pseudo) throw new DOMException("Animation.commitStyles: Target is not capable of having a style attribute", "NoModificationAllowedError");
         const style = global.getComputedStyle(node);
         for (const property of row.row[7]) node.style.setProperty(property, style.getPropertyValue(property));
@@ -2876,7 +2877,7 @@
     };
     class CSSAnimation extends Animation {
       constructor() { illegal(); super(); }
-      get animationName() { return cssRow(this).row[3]; }
+      get animationName() { const row = cssRow(this); return row ? row.row[3] : animationOf(this).cssName; }
     }
     class CSSTransition extends Animation {
       constructor() { illegal(); super(); }
@@ -2888,6 +2889,32 @@
     define(global, "CSSTransition", CSSTransition);
     cssAnimationClasses.CSSAnimation = CSSAnimation;
     cssAnimationClasses.CSSTransition = CSSTransition;
+    // A CSS animation of a view transition's pseudo-element (bridge.js, view transitions), playing or
+    // paused: the style engine has no such element, so it has no row and runs as a script animation.
+    cssAnimationClasses.startOnPseudo = (target, pseudoElement, name, timing, paused) => {
+      const a = reflectConstruct(Animation, [new KeyframeEffect(target, [], { ...timing, pseudoElement })], CSSAnimation);
+      animationOf(a).cssName = name;
+      a.play();
+      if (paused) reflectApply(Animation.prototype.pause, a, []);
+      return a;
+    };
+    // Its style changed: its timing, and whether it is paused (undefined when that did not change)
+    cssAnimationClasses.updateOnPseudo = (a, timing, paused) => {
+      const s = animationOf(a);
+      objectAssign(effectOf(s.effect).timing, timing);
+      if (paused === true) reflectApply(Animation.prototype.pause, a, []);
+      else if (paused === false && s.state === "paused") a.play();
+      else if (s.state === "running") schedule(a, s);
+    };
+    // Its element is gone: it is idle, with no cancel event (Gecko's CancelFromStyle)
+    cssAnimationClasses.dropFromPseudo = a => {
+      const s = animationOf(a);
+      if (s.timer !== null) { timers.delete(s.timer); s.timer = null; }
+      if (s.state !== "finished" && s.state !== "idle") rejectFinished(s, new DOMException("The operation was aborted. ", "AbortError"));
+      s.state = "idle";
+      s.held = s.start = null;
+      animations.delete(a);
+    };
     // @END animations
   });
   const animations = share("animations", () => new Set());
@@ -2896,6 +2923,8 @@
   const cssAnimationRows = share("cssAnimationRows", () => new WeakMap());
   const cssAnimationObjects = share("cssAnimationObjects", () => new WeakMap());
   const cssAnimationClasses = objectCreate(null);
+  // (for bridge.js's view transitions)
+  shared.cssAnimationClasses = () => { ensureAnimations(); return cssAnimationClasses; };
   // The CSS animations and transitions running now whose element passes `keep`, as CSSAnimation
   // and CSSTransition objects in Web Animations' composite order: the transitions, then the
   // animations, each by element in node order (the style engine's order), an element's own
@@ -3170,15 +3199,28 @@
     animation.play();
     return animation;
   });
+  // The animations this file runs: those of a view transition's pseudo-elements, which are CSS
+  // animations, then the script's
+  function runtimeAnimations() {
+    for (const d of viewTransitions.docs) d.followStyle();
+    const all = [...animations], css = a => animationStates.get(a).cssName !== undefined;
+    return [...all.filter(css), ...all.filter(a => !css(a))];
+  }
   // CSS transitions and animations come before script animations (Web Animations' composite
   // order, as Gecko's getAnimations sorts them)
   if (!isWorker) define(Element.prototype, "getAnimations", function (options) {
-    const subtree = options !== null && typeof options === "object" && !!options.subtree;
+    const given = options !== null && typeof options === "object" ? options : {};
+    const subtree = !!given.subtree, pseudo = given.pseudoElement ?? null;
     const keep = node => node === this || (subtree && this.contains(node));
-    return [...cssAnimations(keep), ...[...animations].filter(a => a.effect && keep(a.effect.target))];
+    // (an element's own do not include its pseudo-elements', but its subtree's do)
+    const wanted = a => {
+      const { target, pseudoElement } = effectStates.get(a.effect);
+      return pseudo !== null ? target === this && pseudoElement === `${pseudo}` : pseudoElement === null || subtree;
+    };
+    return [...cssAnimations(keep), ...runtimeAnimations().filter(a => a.effect && keep(a.effect.target))].filter(wanted);
   });
   if (!isWorker) define(Document.prototype, "getAnimations", function () {
-    return [...cssAnimations(node => node.isConnected && node.ownerDocument === this), ...animations];
+    return [...cssAnimations(node => node.isConnected && node.ownerDocument === this), ...runtimeAnimations()];
   });
 
   // The element names the code above reads (formOwner, the event handlers' windows)

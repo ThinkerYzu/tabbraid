@@ -1,0 +1,3 @@
+{
+  "about": "view transitions as style sees them (GAPS B603): :active-view-transition and its types, elements with one view-transition-name, the ::view-transition pseudo-elements' computed styles, and their CSS animations with getAnimations(), their events and when finished resolves"
+}

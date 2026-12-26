@@ -137,6 +137,9 @@ pub fn element_state_bits(dom: &Dom, id: NodeId) -> u64 {
     if n.kind == Kind::Element && dom.target_element(dom.node_document(id)) == id {
         state |= ElementState::URLTARGET;
     }
+    if dom.view_transitions.contains_key(&id) {
+        state |= ElementState::ACTIVE_VIEW_TRANSITION;
+    }
     // form controls, fieldsets, forms, options and progress bars (mrt_dom's forms.rs)
     if n.kind == Kind::Element && n.ns == mrt_dom::NS_HTML {
         let form = dom.form_selector_state(id);
@@ -286,7 +289,8 @@ impl RegisteredSpeculativePainters for NoPainters {
 /// `@media not (-moz-pref("dom.headingoffset.enabled"))`. The preference is false in the Firefox we
 /// compare with (modules/libpref/init/StaticPrefList.yaml), so the condition is true, but `-moz-pref`
 /// is a Gecko-only media feature: the media rule fails to parse, the sheet drops it, and headings
-/// came out as plain inline text. The condition is replaced by `all`. The other `-moz-pref` and
+/// came out as plain inline text. The condition is replaced by `all`, and so is
+/// ua.css's for the keyframes of view transitions, true there too. The other `-moz-pref` and
 /// `-moz-platform` rules in the sheets are conditions that are false here (or do not matter to
 /// layout), which is what a dropped rule amounts to.
 ///
@@ -311,6 +315,7 @@ impl RegisteredSpeculativePainters for NoPainters {
 ///     `:not(:-moz-autofill-preview)`: no control here previews an autofill.
 fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     const HEADINGS: &str = r#"@media not (-moz-pref("dom.headingoffset.enabled")) {"#;
+    const VIEW_TRANSITIONS: &str = r#"@media -moz-pref("dom.viewTransitions.enabled") {"#;
     const BORDER: &str = ":-moz-table-border-nonzero";
     const SYSTEM_FONTS: [&str; 3] = ["font: -moz-field;", "font: -moz-button;", "font: -moz-list;"];
     const PLACEHOLDER_LISTS: [(&str, &str); 6] = [
@@ -340,13 +345,14 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     let needs_patch = DIR_STATES.iter().any(|(s, _)| css.contains(s))
         || css.contains(SELECT_LIST_BOX)
         || css.contains(HEADINGS)
+        || css.contains(VIEW_TRANSITIONS)
         || css.contains(BORDER)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
         || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
         return std::borrow::Cow::Borrowed(css);
     }
-    let mut out = css.replace(HEADINGS, "@media all {");
+    let mut out = css.replace(HEADINGS, "@media all {").replace(VIEW_TRANSITIONS, "@media all {");
     for (from, to) in DIR_STATES {
         out = out.replace(from, to);
     }
@@ -1330,13 +1336,138 @@ impl StyleDom {
         if let Some(style) = self.pseudo_style(id, pseudo.clone()) {
             return Some(style);
         }
-        let primary = self.style_for_query(id)?;
+        let mut primary = self.style_for_query(id)?;
         let tree = &self.tree;
+        let (pseudo, view_transition) = match view_transition_pseudo(&tree.dom, id, &pseudo) {
+            Some(found) => {
+                primary = self.pseudo_style_for_query(id, found.parent)?;
+                (found.pseudo, Some(found.rules))
+            }
+            None => (pseudo, None),
+        };
+        let _rules = ViewTransitionRulesScope::enter(view_transition);
         let _scope = TreeScope::enter(tree);
         let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
         // (rules for the other arguments of `::highlight()` and the like are in the same map)
         let matches = |selector: &style::selector_parser::PseudoElement| pseudo.matches(selector);
         self.stylist.lazily_compute_pseudo_element_style(&guards, tree.handle(id), &pseudo, style::stylist::RuleInclusion::All, &primary, false, Some(&matches))
+    }
+
+    /// The elements of the document that a view transition captures now: rendered in one piece, with
+    /// a `view-transition-name` that a sheet of the document gave. Each with its name (its own one for
+    /// `match-element`, which no page can write) and its classes. `fragments` is how many boxes layout
+    /// made for an element, None for none.
+    // Gecko: ViewTransition::CaptureNewState, DocumentScopedTransitionNameFor, DocumentScopedClassListFor
+    // (CaptureOldState keeps the order they are painted in, which nothing here shows)
+    pub fn view_transition_names(&self, fragments: impl Fn(NodeId) -> Option<usize>) -> Vec<(NodeId, String, Vec<String>)> {
+        use style::computed_values::content_visibility::T as ContentVisibility;
+        use style::rule_tree::CascadeLevel;
+        let dom = &self.tree.dom;
+        // Whether a value set at `level` is the document's own: the level says how many shadow trees
+        // further out than the element's the sheet is, with a sign for the trees inside it (Gecko:
+        // AnchorPositioningUtils::GetShadowRootForTreeScope gives no root).
+        let document_scoped = |id: NodeId, level: CascadeLevel| {
+            let mut depth = 0;
+            let mut root = dom.tree_root(id);
+            while dom.node(root).kind == Kind::ShadowRoot {
+                depth += 1;
+                root = dom.tree_root(dom.node(root).data);
+            }
+            let order = (level & CascadeLevel::CASCADE_ORDER_BITS).bits() >> CascadeLevel::CASCADE_ORDER_SHIFT;
+            order >= depth && (order == 0 || !level.contains(CascadeLevel::CASCADE_ORDER_SIGN))
+        };
+        let mut found = Vec::new();
+        for id in 0..dom.nodes.len() as NodeId {
+            if dom.node(id).kind != Kind::Element || !self.tree.slot(id).is_some_and(|slot| slot.has_data()) || !dom.is_connected_to(id, self.tree.doc) {
+                continue;
+            }
+            let Some(style) = self.computed(id) else { continue };
+            let style = style.get_ui();
+            let name = style.clone_view_transition_name();
+            let ident = name.value.as_atom();
+            if *ident == *"none" || !document_scoped(id, name.scope) {
+                continue;
+            }
+            if fragments(id) != Some(1) {
+                continue;
+            }
+            let mut ancestor = dom.flattened_parent(id);
+            let mut skipped = false;
+            while ancestor != mrt_dom::NONE && !skipped {
+                skipped = self.computed(ancestor).is_some_and(|style| style.get_box().clone_content_visibility() == ContentVisibility::Hidden);
+                ancestor = dom.flattened_parent(ancestor);
+            }
+            if skipped {
+                continue;
+            }
+            let name = if *ident == *"match-element" { format!("-ua-view-transition-name-{id}") } else { ident.to_string() };
+            let classes = style.clone_view_transition_class();
+            let classes = if document_scoped(id, classes.scope) { classes.value.iter().map(|c| c.0.to_string()).collect() } else { Vec::new() };
+            found.push((id, name, classes));
+        }
+        found
+    }
+
+    /// The CSS animations that the pseudo-elements of the active view transition have, `root` being its
+    /// document's root element: in the order `getAnimations()` gives them, those with keyframes.
+    // Gecko: nsAnimationManager's BuildAnimations for each; CSSAnimation::HasLowerCompositeOrderThan
+    pub fn view_transition_animations(&self, root: NodeId) -> Vec<ViewTransitionAnimation> {
+        use style::selector_parser::{PseudoElement as Pseudo, PtNameAndClassSelector};
+        use style::computed_values::{animation_direction::single_value::T as Direction, animation_fill_mode::single_value::T as FillMode, animation_play_state::single_value::T as PlayState};
+        let Some(transition) = self.tree.dom.view_transitions.get(&root) else { return Vec::new() };
+        let mut names: Vec<&str> = transition.captured.iter().map(|c| &*c.name).collect();
+        names.sort_unstable();
+        let mut pseudos = vec![Pseudo::ViewTransition];
+        for kind in [Pseudo::ViewTransitionGroup as fn(_) -> _, Pseudo::ViewTransitionImagePair, Pseudo::ViewTransitionOld, Pseudo::ViewTransitionNew] {
+            pseudos.extend(names.iter().map(|name| kind(PtNameAndClassSelector::new(name, std::iter::empty()))));
+        }
+        // (a time in seconds is an f32: 0.07 is not 70.00000029 ms)
+        let ms = |seconds: f32| (seconds as f64 * 1e6).round() / 1e3;
+        let mut found = Vec::new();
+        let mut hidden: Vec<Pseudo> = Vec::new();
+        for pseudo in pseudos {
+            // (an old or a new image that is not there, and what has `display: none` or is in such a one)
+            let made = view_transition_pseudo(&self.tree.dom, root, &pseudo);
+            if pseudo != Pseudo::ViewTransition && made.is_none() {
+                continue;
+            }
+            let Some(style) = self.pseudo_style_for_query(root, pseudo.clone()) else { continue };
+            if style.get_box().clone_display().is_none() || made.is_some_and(|made| hidden.iter().any(|h| made.parent.matches(h))) {
+                hidden.push(pseudo);
+                continue;
+            }
+            let ui = style.get_ui();
+            let _scope = TreeScope::enter(&self.tree);
+            for (i, name) in ui.animation_name_iter().enumerate() {
+                let Some(name) = name.as_atom() else { continue };
+                // (the group's keyframes are the transition's own, in no sheet)
+                let own = matches!(pseudo, Pseudo::ViewTransitionGroup(_)) && name.starts_with("-ua-view-transition-group-anim-");
+                if !own && self.stylist.lookup_keyframes(name, self.tree.handle(root)).is_none() {
+                    continue;
+                }
+                found.push(ViewTransitionAnimation {
+                    pseudo: cssparser::ToCss::to_css_string(&pseudo),
+                    name: name.to_string(),
+                    duration: ms(ui.animation_duration_mod(i).seconds()),
+                    delay: ms(ui.animation_delay_mod(i).seconds()),
+                    iterations: ui.animation_iteration_count_mod(i).0 as f64,
+                    direction: match ui.animation_direction_mod(i) {
+                        Direction::Normal => "normal",
+                        Direction::Reverse => "reverse",
+                        Direction::Alternate => "alternate",
+                        Direction::AlternateReverse => "alternate-reverse",
+                    },
+                    fill: match ui.animation_fill_mode_mod(i) {
+                        FillMode::None => "none",
+                        FillMode::Forwards => "forwards",
+                        FillMode::Backwards => "backwards",
+                        FillMode::Both => "both",
+                    },
+                    paused: ui.animation_play_state_mod(i) == PlayState::Paused,
+                });
+            }
+        }
+        found
     }
 
     /// (elements with an eager pseudo-element style, `::before` styles, `::after` styles), for
@@ -1542,6 +1673,95 @@ static STYLE_POOL: std::sync::LazyLock<Option<Mutex<rayon::ThreadPool>>> = std::
 thread_local! {
     /// The tree that handles on this thread refer to; set while styles are being resolved.
     static CURRENT_TREE: Cell<*const Tree> = const { Cell::new(std::ptr::null()) };
+}
+
+/// A CSS animation of a view transition's pseudo-element: its times in ms, `iterations` infinite for
+/// `infinite`, and the keywords of its style.
+pub struct ViewTransitionAnimation {
+    pub pseudo: String,
+    pub name: String,
+    pub duration: f64,
+    pub delay: f64,
+    pub iterations: f64,
+    pub direction: &'static str,
+    pub fill: &'static str,
+    pub paused: bool,
+}
+
+/// A `::view-transition-*` pseudo-element of an active view transition, for its style.
+struct ViewTransitionPseudo {
+    /// The pseudo-element, with its `view-transition-class`es.
+    pseudo: style::selector_parser::PseudoElement,
+    /// The pseudo-element around it, whose style it inherits.
+    parent: style::selector_parser::PseudoElement,
+    rules: ViewTransitionRules,
+}
+
+/// What the style of one `::view-transition-*` pseudo-element needs besides the sheets' rules, while
+/// it is computed (traits.rs reads it).
+pub(crate) struct ViewTransitionRules {
+    /// Whether it is its parent's only child, for `:only-child`.
+    pub(crate) only_child: bool,
+    /// The declarations the browser gives it, between its own sheet's and the page's.
+    pub(crate) dynamic: String,
+}
+
+/// The pseudo-element `pseudo` of `element`, if a view transition has made it: `element` is the root of
+/// a document with an active transition that captured the name. A `::view-transition-group()` is in
+/// `::view-transition`, and has a `::view-transition-image-pair()` with the old and the new image in it.
+// Gecko: ViewTransition::SetupTransitionPseudoElements (its tree and its dynamic rules, less the size
+// and position of the group: nothing here lays it out), ViewTransition::FindPseudo
+fn view_transition_pseudo(dom: &Dom, element: NodeId, pseudo: &style::selector_parser::PseudoElement) -> Option<ViewTransitionPseudo> {
+    use style::selector_parser::{PseudoElement as Pseudo, PtNameAndClassSelector};
+    use style::values::AtomIdent;
+    let (Pseudo::ViewTransitionGroup(argument) | Pseudo::ViewTransitionImagePair(argument) | Pseudo::ViewTransitionOld(argument) | Pseudo::ViewTransitionNew(argument)) = pseudo else {
+        return None;
+    };
+    let transition = dom.view_transitions.get(&element)?;
+    let name: &str = argument.name();
+    let captured = transition.captured.iter().find(|c| *c.name == *name)?;
+    let argument = PtNameAndClassSelector::new(name, captured.classes.iter().map(|c| AtomIdent::from(&**c)));
+    let both = captured.old && captured.new;
+    let mut group = String::new();
+    if both {
+        group.push_str("animation-name: ");
+        cssparser::serialize_string(&format!("-ua-view-transition-group-anim-{name}"), &mut group).unwrap();
+    }
+    let fade = |name: &str| format!("animation-name: {name}{}", if both { ", -ua-mix-blend-mode-plus-lighter" } else { "" });
+    let (pseudo, parent, only_child, dynamic) = match pseudo {
+        Pseudo::ViewTransitionGroup(_) => (Pseudo::ViewTransitionGroup(argument), Pseudo::ViewTransition, transition.captured.len() == 1, group),
+        Pseudo::ViewTransitionImagePair(_) => {
+            (Pseudo::ViewTransitionImagePair(argument.clone()), Pseudo::ViewTransitionGroup(argument), true, if both { "isolation: isolate".into() } else { String::new() })
+        }
+        Pseudo::ViewTransitionOld(_) if captured.old => {
+            (Pseudo::ViewTransitionOld(argument.clone()), Pseudo::ViewTransitionImagePair(argument), !both, fade("-ua-view-transition-fade-out"))
+        }
+        Pseudo::ViewTransitionNew(_) if captured.new => {
+            (Pseudo::ViewTransitionNew(argument.clone()), Pseudo::ViewTransitionImagePair(argument), !both, fade("-ua-view-transition-fade-in"))
+        }
+        _ => return None,
+    };
+    Some(ViewTransitionPseudo { pseudo, parent, rules: ViewTransitionRules { only_child, dynamic } })
+}
+
+thread_local! {
+    /// The `ViewTransitionRules` of the pseudo-element whose style this thread computes.
+    static VIEW_TRANSITION_RULES: std::cell::RefCell<Option<ViewTransitionRules>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the rules of a `::view-transition-*` pseudo-element in effect on this thread, until dropped.
+struct ViewTransitionRulesScope(Option<ViewTransitionRules>);
+
+impl ViewTransitionRulesScope {
+    fn enter(rules: Option<ViewTransitionRules>) -> Self {
+        ViewTransitionRulesScope(VIEW_TRANSITION_RULES.replace(rules))
+    }
+}
+
+impl Drop for ViewTransitionRulesScope {
+    fn drop(&mut self) {
+        VIEW_TRANSITION_RULES.set(self.0.take());
+    }
 }
 
 /// Makes `tree` the one handles refer to, until dropped.

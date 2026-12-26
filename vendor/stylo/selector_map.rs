@@ -16,8 +16,10 @@ use crate::stylist::{CascadeData, ContainerConditionId, Rule, ScopeConditionId, 
 use crate::{Atom, LocalName, Namespace, ShrinkIfNeeded, WeakAtom};
 use dom::ElementState;
 use precomputed_hash::PrecomputedHash;
-use selectors::matching::MatchingContext;
-use selectors::parser::{Combinator, Component, SelectorIter};
+use selectors::matching::{
+    matches_complex_selector, MatchingContext, MatchingMode, SubjectOrPseudoElement,
+};
+use selectors::parser::{Combinator, Component, Selector, SelectorIter};
 use smallvec::SmallVec;
 use std::collections::hash_map;
 use std::collections::{HashMap, HashSet};
@@ -101,6 +103,32 @@ impl Hasher for PrecomputedHasher {
         debug_assert!(self.initialized);
         self.hash
     }
+}
+
+/// Whether `selector` is a `::view-transition-*` pseudo-element with `:only-child` after it, matches the
+/// pseudo-element whose style is computed, and that one is its parent's only child. The selectors
+/// crate matches a lazy pseudo-element with no such pseudo-class: in Gecko these pseudo-elements are
+/// elements, matched as such (mini runtime, tab-hibernation B603).
+fn matches_only_child_pseudo_element<E: TElement>(
+    selector: &Selector<SelectorImpl>,
+    element: E,
+    context: &mut MatchingContext<E::Impl>,
+) -> bool {
+    if context.matching_mode() != MatchingMode::ForStatelessPseudoElement
+        || !element.styles_only_child_pseudo_element()
+    {
+        return false;
+    }
+    let mut iter = selector.iter();
+    let matches_pseudo = match (iter.next(), context.pseudo_element_matching_fn) {
+        (Some(Component::PseudoElement(pseudo)), Some(matches)) => matches(pseudo),
+        _ => false,
+    };
+    // (the parser takes only `:only-child` there)
+    matches_pseudo
+        && iter.all(|component| matches!(component, Component::Nth(data) if data.ty.is_only()))
+        && iter.next_sequence() == Some(Combinator::PseudoElement)
+        && matches_complex_selector(iter, &element, context, SubjectOrPseudoElement::No).to_bool(false)
 }
 
 /// A trait to abstract over a given selector map entry.
@@ -357,7 +385,9 @@ impl SelectorMap<Rule> {
     {
         for rule in rules {
             let scope_proximity = if rule.scope_condition_id == ScopeConditionId::none() {
-                if !rule.matches_selector(element, matching_context) {
+                if !rule.matches_selector(element, matching_context)
+                    && !matches_only_child_pseudo_element(&rule.selector, element, matching_context)
+                {
                     continue;
                 }
                 ScopeProximity::infinity()

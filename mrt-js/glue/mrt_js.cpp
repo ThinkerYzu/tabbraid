@@ -7565,22 +7565,23 @@ NATIVE(Global_mrtStyle) {
 // the element is ignored for ops 1 to 8. Op 3 takes the CSS animation events, op 5 flushes every
 // document, op 6 is a refresh tick's time, op 7 whether an animation runs, op 8 getAnimations(), op 9
 // an SVG element's geometry (bridge.js, SVGGraphicsElement), op 11 an element's client rectangles
-// (bridge.js, getClientRects), op 13 where a mouse event is from an element (bridge.js, keepOffsetBase).
+// (bridge.js, getClientRects), op 13 where a mouse event is from an element (bridge.js, keepOffsetBase),
+// ops 14 to 17 the active view transition, what it captures and its animations (bridge.js, view transitions).
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if ((op == 0 || op == 9 || op == 11 || op == 13) && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 17)) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;
   size_t len = 0;
   mrt_dom_computed_style(tJs->host, id, op, pseudo.data(), pseudo.size(), name.data(), name.size(), &out, &len);
-  if (op != 3 && op != 8) return NewString(cx, out, len, args.rval());
+  if (op != 3 && op != 8 && op != 16) return NewString(cx, out, len, args.rval());
   // Animation rows are data from the style thread whose first member is a node id: each becomes
   // the node's ordinary reflector in this realm, including cross-compartment wrapping for a frame
-  // window. Op 3's rows are the events; op 8's are `[doc, rows]` per document.
+  // window. Op 3's rows are the events, op 16's the captured elements; op 8's are `[doc, rows]` per document.
   JS::RootedValue text(cx), parsed(cx);
   if (!NewString(cx, out, len, &text)) return false;
   JS::RootedString json(cx, text.toString());
@@ -7599,7 +7600,7 @@ NATIVE(Global_mrtComputed) {
     return true;
   };
   JS::RootedObject rows(cx, &parsed.toObject());
-  if (op == 3) {
+  if (op != 8) {
     if (!wrapRows(rows)) return false;
   } else {
     uint32_t docs = 0;

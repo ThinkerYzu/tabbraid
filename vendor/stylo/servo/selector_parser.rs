@@ -159,7 +159,13 @@ fn write_name<W: fmt::Write>(name: &AtomIdent, dest: &mut W) -> fmt::Result {
 pub struct PtNameAndClassSelector(thin_vec::ThinVec<AtomIdent>);
 
 impl PtNameAndClassSelector {
-    fn name(&self) -> &AtomIdent {
+    /// The argument of a pseudo-element a running view transition has: its name and its classes.
+    pub fn new(name: &str, classes: impl Iterator<Item = AtomIdent>) -> Self {
+        Self(std::iter::once(AtomIdent::from(name)).chain(classes).collect())
+    }
+
+    /// The name; empty for `*`.
+    pub fn name(&self) -> &AtomIdent {
         &self.0[0]
     }
 
@@ -548,8 +554,8 @@ impl PseudoElement {
     }
 
     /// Whether a rule for `selector` applies to this pseudo-element: the same one, or the same with
-    /// the name `*`. A selector with classes matches none, because only a running
-    /// view transition has them, and the runtime runs none.
+    /// the name `*`, and with no class this one lacks. Only the pseudo-elements of a running view
+    /// transition have classes (mrt-style's `pseudo_style_for_query`).
     ///
     /// Gecko: `PseudoElement::matches`.
     pub fn matches(&self, selector: &PseudoElement) -> bool {
@@ -559,7 +565,7 @@ impl PseudoElement {
             | (Self::ViewTransitionOld(own), Self::ViewTransitionOld(wanted))
             | (Self::ViewTransitionNew(own), Self::ViewTransitionNew(wanted)) => {
                 (is_universal_name(wanted.name()) || own.name() == wanted.name())
-                    && wanted.classes().is_empty()
+                    && wanted.classes().iter().all(|class| own.classes().contains(class))
             },
             (Self::Highlight(own), Self::Highlight(wanted)) => {
                 is_universal_name(wanted) || own == wanted
@@ -796,6 +802,10 @@ pub struct CustomState(pub AtomIdent);
 #[allow(missing_docs)]
 pub enum NonTSPseudoClass {
     Active,
+    ActiveViewTransition,
+    /// The `:active-view-transition-type()` pseudo-class (mini runtime, tab-hibernation B603):
+    /// <https://drafts.csswg.org/css-view-transitions-2/#the-active-view-transition-type-pseudo>
+    ActiveViewTransitionType(Box<[AtomIdent]>),
     AnyLink,
     Autofill,
     Checked,
@@ -868,6 +878,17 @@ impl ToCss for NonTSPseudoClass {
 
         dest.write_str(match *self {
             Self::Active => ":active",
+            Self::ActiveViewTransition => ":active-view-transition",
+            Self::ActiveViewTransitionType(ref types) => {
+                dest.write_str(":active-view-transition-type(")?;
+                for (i, name) in types.iter().enumerate() {
+                    if i > 0 {
+                        dest.write_str(", ")?;
+                    }
+                    serialize_atom_identifier(&name.0, dest)?;
+                }
+                return dest.write_char(')');
+            },
             Self::AnyLink => ":any-link",
             Self::Autofill => ":autofill",
             Self::Checked => ":checked",
@@ -918,6 +939,9 @@ impl NonTSPseudoClass {
     pub fn state_flag(&self) -> ElementState {
         match *self {
             Self::Active => ElementState::ACTIVE,
+            Self::ActiveViewTransition | Self::ActiveViewTransitionType(_) => {
+                ElementState::ACTIVE_VIEW_TRANSITION
+            },
             Self::AnyLink => ElementState::VISITED_OR_UNVISITED,
             Self::Autofill => ElementState::AUTOFILL,
             Self::Checked => ElementState::CHECKED,
@@ -1045,6 +1069,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     ) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             "active" => NonTSPseudoClass::Active,
+            "active-view-transition" => NonTSPseudoClass::ActiveViewTransition,
             "any-link" => NonTSPseudoClass::AnyLink,
             "autofill" => NonTSPseudoClass::Autofill,
             "checked" => NonTSPseudoClass::Checked,
@@ -1107,6 +1132,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "state" => {
                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                 NonTSPseudoClass::CustomState(CustomState(result))
+            },
+            "active-view-transition-type" => {
+                let types = parser.parse_comma_separated(|input| {
+                    CustomIdent::parse(input, &[]).map(|name| AtomIdent::from(&*name.0))
+                })?;
+                NonTSPseudoClass::ActiveViewTransitionType(types.into())
             },
             _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
         };

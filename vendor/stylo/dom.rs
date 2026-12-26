@@ -953,6 +953,12 @@ pub trait TElement:
     {
     }
 
+    /// Whether the `::view-transition-*` pseudo-element whose style is computed on this element is its
+    /// parent's only child (mini runtime).
+    fn styles_only_child_pseudo_element(&self) -> bool {
+        false
+    }
+
     /// Returns element's local name.
     fn local_name(&self) -> &<SelectorImpl as selectors::parser::SelectorImpl>::BorrowedLocalName;
 

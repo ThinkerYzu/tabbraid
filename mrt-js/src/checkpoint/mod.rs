@@ -623,6 +623,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js viewTransitionTypeSets", "objects"),
     ("bridge.js viewTransition.active", "busy:active view transition"),
     ("bridge.js viewTransition.callbacks", "busy:active view transition"),
+    ("bridge.js viewTransition.canceled", "busy:active view transition"),
     ("bridge.js viewTransitionBox", "rebuild"),
     ("prelude.js viewTransitions.docs", "rebuild"),
     ("prelude.js viewTransitions.suppressed", "busy:active view transition"),

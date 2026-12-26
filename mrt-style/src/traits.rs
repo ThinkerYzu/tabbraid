@@ -272,6 +272,11 @@ impl Element for H<'_> {
             | NonTSPseudoClass::Required
             | NonTSPseudoClass::Optional
             | NonTSPseudoClass::PlaceholderShown => self.state().intersects(pseudo_class.state_flag()),
+            NonTSPseudoClass::ActiveViewTransition => self.t().dom.view_transitions.contains_key(&self.id),
+            // (as Gecko_HasActiveViewTransitionTypes: one of the names is an active type)
+            NonTSPseudoClass::ActiveViewTransitionType(ref types) => {
+                self.t().dom.view_transitions.get(&self.id).is_some_and(|transition| types.iter().any(|t| transition.types.iter().any(|active| **active == ***t)))
+            }
             // the DEFINED state bit (see `state`)
             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
             NonTSPseudoClass::Defined => self.t().dom.is_defined(self.id),
@@ -577,6 +582,22 @@ impl<'a> TElement for H<'a> {
     }
     fn is_html_document_body_element(&self) -> bool {
         self.has_tag(&local_name!("body")) && self.root_element().is_some_and(|r| r.id == self.node().parent)
+    }
+
+    fn styles_only_child_pseudo_element(&self) -> bool {
+        crate::VIEW_TRANSITION_RULES.with_borrow(|rules| rules.as_ref().is_some_and(|rules| rules.only_child))
+    }
+
+    // Gecko: Gecko_GetViewTransitionDynamicRule
+    fn synthesize_view_transition_dynamic_rules<V>(&self, rules: &mut V)
+    where
+        V: Push<ApplicableDeclarationBlock>,
+    {
+        let css = crate::VIEW_TRANSITION_RULES.with_borrow(|rules| rules.as_ref().map(|rules| rules.dynamic.clone()));
+        let Some(css) = css.filter(|css| !css.is_empty()) else { return };
+        let block = style::properties::parse_style_attribute(&css, &self.t().url_data, None, crate::quirks_of(0), style::stylesheets::CssRuleType::Style);
+        let block = Arc::new(crate::UA_LOCK.wrap(block));
+        rules.push(ApplicableDeclarationBlock::from_declarations(block, CascadeLevel::new(style::rule_tree::CascadeOrigin::UA), LayerOrder::root()));
     }
 
     fn synthesize_presentational_hints_for_legacy_attributes<V>(&self, _visited_handling: VisitedHandlingMode, hints: &mut V)
