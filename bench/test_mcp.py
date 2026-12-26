@@ -836,7 +836,7 @@ class Headless(Service):
                 if name:
                     asked.append((self.command, name, body))
                 if path == "/held":
-                    held["load" if name in "abcdef" else "after"].wait(15)
+                    held["load" if name in "abcdef" else "after"].wait()
                 text = page.replace("@SITE@", f"http://x.a.localhost:{self.server.server_port}") if path == "/page" else \
                     f"<!doctype html><title>{name}</title><script>parent.postMessage('{path[1:]} {name}', '*')</script>"
                 try:
@@ -963,7 +963,7 @@ class Headless(Service):
                 name = self.path.removeprefix("/s/").partition(".")[0]
                 if self.path != "/page":
                     asked.append(self.path)
-                    held.wait(20)
+                    held.wait()
                 text = page if self.path == "/page" else scripts.get(name)
                 try:
                     self.send_response(404 if text is None else 200)
@@ -1073,7 +1073,7 @@ class Headless(Service):
             async with self.client() as client:
                 rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
                 doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
-                end = time.monotonic() + 60
+                end = time.monotonic() + 180   # (some take 40 s alone, and much longer on a busy machine)
                 if part:
                     log = []
                     while time.monotonic() < end:
@@ -1091,7 +1091,7 @@ class Headless(Service):
                     await asyncio.sleep(0.5)
                 return log
         self.maxDiff = None
-        log = asyncio.run(asyncio.wait_for(flow(), 90))
+        log = asyncio.run(asyncio.wait_for(flow(), 210))
         expected = (bench / "bridge-cases" / f"{case}.firefox.txt").read_text()
         if part:
             expected = expected.split(f"== {part}\n")[1].split("\n== ")[0]
@@ -1115,7 +1115,7 @@ class Headless(Service):
                 path, _, name = self.path.partition("?")
                 asked.append(name)
                 if path == "/held":
-                    held.wait(15)
+                    held.wait()
                 port = self.server.server_port
                 text = page.replace("@OTHER@", f"http://127.0.0.1:{port}") if path == "/page" else \
                     f"<!doctype html><title>{name}</title><script>onmessage = () => parent.postMessage('{name} ' + window.name, '*')</script>"
@@ -1147,10 +1147,11 @@ class Headless(Service):
                 doc = (await self.frames(client, rid))["main"]["document_id"]
 
                 async def answers(want):
-                    end = time.monotonic() + 20
+                    end, pause = time.monotonic() + 60, 0.3
                     while True:
                         await self.value_of(client, rid, doc, "ask")
-                        await asyncio.sleep(0.3)
+                        await asyncio.sleep(pause)
+                        pause = min(pause * 1.5, 3)   # (a busy machine's frames answer late)
                         value = await self.value_of(client, rid, doc, "() => sent.slice().sort()")
                         if value == want or time.monotonic() > end:
                             self.assertEqual(value, want)
@@ -1184,7 +1185,7 @@ class Headless(Service):
                 kind, text = "text/html", page if self.path == "/page" else ""
                 if self.path.startswith("/s/"):
                     asked.append(held(name))
-                    asked[-1].wait(20)
+                    asked[-1].wait()
                     kind, text = answer(name)
                 try:
                     self.send_response(200)
@@ -1343,7 +1344,7 @@ class Headless(Service):
                 if self.path != "/page":
                     asked.append(self.path)
                     if name not in ("quick", "worker"):
-                        held.wait(20)
+                        held.wait()
                 try:
                     self.send_response(404 if text is None else 200)
                     self.send_header("Content-Type", kind)
@@ -1548,7 +1549,7 @@ class Headless(Service):
                     asked.append(self.path)
                     # (five are held: a sixth would take the last connection to the host)
                     if name not in ("fast", "deferred", "throws"):
-                        held.wait(20)
+                        held.wait()
                 try:
                     self.send_response(404 if text is None else 200)
                     self.send_header("Content-Type", "text/html" if page is not None else "text/css" if ".css" in self.path else "text/javascript")

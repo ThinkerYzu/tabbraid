@@ -2706,7 +2706,7 @@ class Injected(Actions):
         self.maxDiff = None
         info = self.open(page)
         opened()
-        end = time.monotonic() + 30
+        end = time.monotonic() + 120   # (some take 15 s alone, and much longer on a busy machine)
         log = None
         while log is None and time.monotonic() < end:
             time.sleep(0.2)

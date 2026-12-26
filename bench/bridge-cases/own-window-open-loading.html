@@ -94,10 +94,12 @@
   else if (state.begun) finish("the next document loads");
   if (query.has("frame")) ;
   else if (state.at < cases.length && cases[state.at].parsing) begin();
+  // (once: document.close() fires load again, and TabBraid's document.open() keeps the window's listeners,
+  // GAPS B342. On a slow machine the next case then began in the document that was about to go)
   else addEventListener("load", () => setTimeout(() => {
     if (state.at >= cases.length) end();
     // (an entry before this one)
     else if (cases[state.at].nav === "back" && !query.has("second")) location.href = `${again}&second`;
     else begin();
-  }, 50));
+  }, 50), { once: true });
 </script></body></html>
