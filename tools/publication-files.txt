@@ -2435,10 +2435,13 @@ bench/bridge-cases/base64-text.html
 bench/bridge-cases/text-decoder-worker.js
 bench/bridge-cases/text-decoder.case.json
 bench/bridge-cases/text-decoder.html
+bench/bridge-cases/blob-loads.case.json
+bench/bridge-cases/blob-loads.html
 bench/bridge-cases/script-integrity.case.json
 bench/bridge-cases/script-integrity.css
 bench/bridge-cases/script-integrity.html.in
 bench/bridge-cases/script-integrity.js
+bench/http-viewer/blob-loads.html
 bench/http-viewer/script-integrity.css
 bench/http-viewer/script-integrity.html
 bench/http-viewer/script-integrity.js

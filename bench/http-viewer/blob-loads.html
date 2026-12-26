@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- test_http_viewer.py's test_blob_loads: blob: URLs as scripts, style sheets and preloads where the page's fetches are
+     live jobs. Each URL is revoked as soon as its element is there, but the first sheet's, which the copy asks for. -->
+<html><head><meta charset="utf-8"><title>blob-loads</title>
+<script>
+const seen = [];
+const note = (el, event) => seen.push(`${el.id} ${event.type}${el.dataset.ran === undefined ? "" : " ran"}`);
+const make = (text, type) => URL.createObjectURL(new Blob([text], { type }));
+const js = () => make("document.currentScript.dataset.ran = ''", "text/javascript"), css = text => make(text, "text/css");
+const events = `onload="note(this, event)" onerror="note(this, event)"`;
+const write = (markup, url) => { document.write(markup.replace("@", `"${url}" ${events}`)); URL.revokeObjectURL(url); };
+write(`<link id="written-sheet" rel="stylesheet" href=@>`, css("p { color: red }"));
+write(`<script id="written-async" async src=@><\/script>`, js());
+write(`<script id="written-defer" defer src=@><\/script>`, js());
+write(`<script id="written-blocking" src=@><\/script>`, js());
+</script>
+</head><body><p id="state"></p>
+<script>
+addEventListener("load", async () => {
+  const insert = (id, tag, attributes, url, revoke = true) => new Promise(resolve => {
+    const el = Object.assign(document.createElement(tag), { id, ...attributes, [tag === "script" ? "src" : "href"]: url });
+    el.onload = el.onerror = event => { note(el, event); resolve(); };
+    document.head.append(el);
+    if (revoke) URL.revokeObjectURL(url);
+  });
+  const gone = js();
+  URL.revokeObjectURL(gone);
+  const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
+  await Promise.all([
+    insert("inserted", "script", {}, js()),
+    insert("ordered", "script", { async: false }, js()),
+    insert("revoked", "script", {}, gone),
+    insert("sheet", "link", { rel: "stylesheet" }, css("p { width: 321px }"), false),
+    insert("print", "link", { rel: "stylesheet", media: "print" }, css("p { width: 1px }")),
+    insert("preload-script", "link", { rel: "preload", as: "script" }, js()),
+    insert("preload-style", "link", { rel: "preload", as: "style" }, css("p {}")),
+    insert("preload-image", "link", { rel: "preload", as: "image" }, make(png, "image/png")),
+  ]);
+  const state = document.getElementById("state");
+  seen.push(`width ${getComputedStyle(state).width}`);
+  state.textContent = seen.sort().join("; ");
+});
+</script></body></html>

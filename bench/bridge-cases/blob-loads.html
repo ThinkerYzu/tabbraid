@@ -1,0 +1,124 @@
+<!doctype html>
+<!-- blob: URLs as classic scripts, style sheets and preloads, against release Firefox: bench/compare_bridge.py
+     blob-loads. script-integrity.html.in has their integrity. -->
+<html><head><meta charset="utf-8"><title>blob-loads</title>
+<script>
+const seen = [];
+const make = (text, type = "text/javascript") => URL.createObjectURL(new Blob([text], { type }));
+const written = {};
+// (the page revokes each URL as soon as the markup with it is written)
+const write = (name, markup, text, type) => {
+  const url = make(text, type);
+  document.write(markup.replace("@", url));
+  URL.revokeObjectURL(url);
+};
+const mark = name => seen.push(name);
+const on = name => `onload="mark('${name} load')" onerror="mark('${name} error')"`;
+write("async", `<script async src="@" ${on("async")}><\/script>`, `mark("async ran")`);
+write("defer", `<script defer src="@" ${on("defer")}><\/script>`, `mark("defer ran " + document.readyState)`);
+write("sheet", `<link rel=stylesheet href="@" ${on("sheet")}>`, `body { --written: yes }`, "text/css");
+write("print", `<link rel=stylesheet media=print href="@" ${on("print")}>`, `body { --print: yes }`, "text/css");
+// (last: what is written after it waits until it has run, when its URL is revoked)
+write("blocking", `<script src="@" ${on("blocking")}><\/script>`, `mark("blocking ran")`);
+</script>
+<script>mark("inline after, sheet applies: " + getComputedStyle(document.documentElement.appendChild(document.createElement("body"))).getPropertyValue("--written"));</script>
+</head><body><p>blob loads</p>
+<script>
+addEventListener("load", async () => {
+  const log = [];
+  try {
+    await new Promise(r => setTimeout(r, 300));
+    // (when an async script runs beside the parser is not fixed, nor is a print sheet's event)
+    const loose = s => /^(async|print)/.test(s);
+    log.push(`written: ${seen.filter(s => !loose(s)).join(", ")}`, `written async: ${seen.filter(s => s.startsWith("async")).join(", ")}`, `written print: ${seen.filter(s => s.startsWith("print")).join(", ")}`);
+
+    // inserts an element and gives what happened within its event, or "nothing" after a while
+    const insert = (tag, attributes, after = () => {}) => new Promise(resolve => {
+      const el = document.createElement(tag), before = seen.length;
+      Object.assign(el, attributes.props);
+      for (const [k, v] of Object.entries(attributes)) if (k !== "props") el.setAttribute(k, v);
+      const style = () => getComputedStyle(document.body).getPropertyValue("--sheet");
+      const end = what => { clearTimeout(timer); const s = style(); el.remove(); resolve(`${[what, ...seen.slice(before)].join(", ")}${s ? ", sheet " + s : ""}`); };
+      const timer = setTimeout(() => end("nothing"), 1500);
+      el.onload = el.onerror = e => end(e.type);
+      document.head.append(el);
+      after(el);
+      seen.push("inserted");
+    });
+    const script = (src, more = {}, after) => insert("script", { src, ...more }, after);
+    const sheet = (href, more = {}, after) => insert("link", { rel: "stylesheet", href, ...more }, after);
+    const js = `mark("ran " + (document.currentScript.src.startsWith("blob:")))`, css = n => `body { --sheet: ${n} }`;
+
+    for (const type of ["text/javascript", "", "text/plain", "text/css", "image/png", "application/json", "text/javascript;charset=utf-8", "x"]) {
+      log.push(`script, type "${type}": ${await script(make(js, type))}`);
+      log.push(`sheet, type "${type}": ${await sheet(make(css("a"), type))}`);
+    }
+    log.push(`script, File: ${await script(URL.createObjectURL(new File([js], "a.js", { type: "text/javascript" })))}`);
+    log.push(`script, empty: ${await script(make(""))}`, `sheet, empty: ${await sheet(make("", "text/css"))}`);
+    log.push(`script, UTF-8: ${await script(make(`mark("\u00e9\u4e2d")`))}`, `script, BOM: ${await script(make(`\ufeffmark("bom")`))}`);
+    log.push(`script, fragment: ${await script(make(js) + "#x")}`, `sheet, fragment: ${await sheet(make(css("b"), "text/css") + "#x")}`);
+    log.push(`script, query: ${await script(make(js) + "?x")}`);
+    for (const crossorigin of ["", "use-credentials"]) {
+      log.push(`script, crossorigin "${crossorigin}": ${await script(make(js), { crossorigin })}`);
+      log.push(`sheet, crossorigin "${crossorigin}": ${await sheet(make(css("c"), "text/css"), { crossorigin })}`);
+    }
+    log.push(`script, async=false: ${await script(make(js), { props: { async: false } })}`);
+    log.push(`script, twice: ${await (async url => `${await script(url)}; ${await script(url)}`)(make(js))}`);
+    log.push(`sheet, twice: ${await (async url => `${await sheet(url)}; ${await sheet(url)}`)(make(css("d"), "text/css"))}`);
+    log.push(`sheet, media print: ${await sheet(make(css("e"), "text/css"), { media: "print" })}`);
+    log.push(`sheet, media print, revoked: ${await sheet(make(css("e"), "text/css"), { media: "print" }, el => URL.revokeObjectURL(el.href))}`);
+
+    // revoked after the insertion, before it, and never made
+    log.push(`script, revoked after: ${await script(make(js), {}, el => URL.revokeObjectURL(el.src))}`);
+    log.push(`sheet, revoked after: ${await sheet(make(css("f"), "text/css"), {}, el => URL.revokeObjectURL(el.href))}`);
+    const gone = (text, type) => { const url = make(text, type); URL.revokeObjectURL(url); return url; };
+    log.push(`script, revoked before: ${await script(gone(js))}`, `sheet, revoked before: ${await sheet(gone(css("g"), "text/css"))}`);
+    log.push(`script, unknown: ${await script("blob:" + location.origin + "/00000000-0000-0000-0000-000000000000")}`);
+    log.push(`script, malformed: ${await script("blob:x")}`, `sheet, malformed: ${await sheet("blob:x")}`);
+
+    // a script that throws or does not compile, and where its errors say they are
+    const errors = [];
+    const listen = e => { errors.push(`${e.message} ${e.filename.replace(/[0-9a-f-]{36}/, "ID").replace(location.origin, "ORIGIN")} ${e.lineno}`); e.preventDefault(); };
+    addEventListener("error", listen);
+    log.push(`script, throws: ${await script(make(`\nthrow new Error("mine")`))}`, `script, syntax: ${await script(make(`\n(`))}`);
+    removeEventListener("error", listen);
+    log.push(...errors);
+
+    // ordered scripts run in their order, also with a network one before
+    const order = [];
+    globalThis.order = order;
+    await Promise.all(["script-integrity.js?blob-loads", make("order.push(1)"), make("order.push(2)")].map(src => new Promise(resolve => {
+      const el = document.createElement("script");
+      el.async = false;
+      el.src = src;
+      el.onload = () => { order.push("load"); resolve(); };
+      el.onerror = () => { order.push("error"); resolve(); };
+      document.head.append(el);
+    })));
+    log.push(`ordered: ${order}`);
+
+    // a frame of the page's origin uses the page's URL
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    log.push(`in a frame: ${await new Promise(resolve => {
+      const el = frame.contentDocument.createElement("script");
+      el.onload = el.onerror = e => resolve(`${e.type} ${frame.contentWindow.here}`);
+      el.src = make("here = 1");
+      frame.contentDocument.head.append(el);
+    })}`);
+
+    const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
+    for (const [as, body, type] of [["script", js, "text/javascript"], ["style", css("p"), "text/css"], ["image", png, "image/png"], ["fetch", "x", "text/plain"], ["font", "x", "font/woff2"]]) {
+      const load = (href, more = {}, after) => insert("link", { rel: "preload", as, href, ...more }, after);
+      log.push(`preload ${as}: ${await load(make(body, type))}`, `preload ${as}, crossorigin: ${await load(make(body, type), { crossorigin: "" })}`);
+      log.push(`preload ${as}, revoked after: ${await load(make(body, type), {}, el => URL.revokeObjectURL(el.href))}`);
+      log.push(`preload ${as}, revoked before: ${await load(gone(body, type))}`);
+      log.push(`preload ${as}, other type: ${await load(make(body, "text/plain"))}`);
+    }
+    // preloaded, then used
+    const both = make(js);
+    log.push(`preload and script: ${await insert("link", { rel: "preload", as: "script", href: both })}; ${await script(both)}`);
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+});
+</script></body></html>

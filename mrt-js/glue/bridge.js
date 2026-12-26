@@ -2278,6 +2278,34 @@
       headers: [["content-type", type], ["content-length", length]], rawHeaders: [["Content-Type", type], ["Content-Length", length]] };
   };
   const isBlobURL = url => /^blob:/i.test(url);
+  // The answer to `request`, that of a classic script, a style sheet or a preload. Throws for a network error.
+  //
+  // A blob: URL's answer comes from this runtime, at once: the API process does not know these URLs. It is
+  // of the page's own origin, so any integrity can match. As such a request gets no live job, its caller
+  // takes the answer when the element is inserted: the page may revoke the URL right after that.
+  const fetchResource = request => {
+    if (!isBlobURL(request.url)) return bridge("fetch", request);
+    const r = blobResponse(request.url, "GET", false);
+    if (!r || (request.integrity !== undefined && !integrityMatches(request.integrity, r.bytes))) throw networkError();
+    return { status: r.status, url: r.url, headers: r.headers, body: new TextDecoder().decode(r.bytes) };
+  };
+  // The live job started for `request`, one of those above; undefined when it gets none and fetchResource
+  // is to answer it.
+  const startResourceJob = request => {
+    if (!env.fetchAsync || isBlobURL(request.url)) return undefined;
+    try { return bridge("fetch", { ...request, call: "start" })?.job; } catch (e) { return undefined; }
+  };
+  // The answer to an image request, or its live job. A blob: URL's goes with its bytes, taken now
+  // (`parsedLive`: as for blobResponse).
+  const fetchImage = (request, parsedLive) => {
+    if (isBlobURL(request.url)) {
+      const entry = __mrtBlobURL(2, request.url, global.origin, parsedLive, clockNow());
+      if (!entry || entry[0].length === 0) return { ok: false, ms: 0 };
+      return bridge("image", { ...request, bodyBase64: toBase64(entry[0]), type: entry[1] });
+    }
+    // (a job is polled in timer tasks, as Gecko's image loads do not hold the task that started them: B218)
+    return bridge("image", env.imageAsync ? { ...request, call: "start" } : request);
+  };
   // The longest part of a body that one bridge request carries, in bytes or code units: a longer body
   // goes in pieces (sendPieces). A multiple of 3, so that the pieces' base64 is the body's.
   const BODY_PIECE = 3 * 0x55555;
@@ -3583,7 +3611,7 @@
     let r = parsed ? takeParsedPrefetch(request) : undefined;
     if (r === undefined) {
       r = null;
-      try { r = bridge("fetch", request); }
+      try { r = fetchResource(request); }
       catch (e) { report("console", "error", ["script fetch:", name, e]); }
     }
     const f = { name, r };
@@ -3601,11 +3629,10 @@
     const src = readAttribute(el, "src");
     if (src === null) return false;
     const name = scriptURLOf(el, src);
-    let job = null;
-    try { job = bridge("fetch", { ...scriptRequest(el, name), call: "start" }); } catch (e) { job = null; }
-    if (!(job && job.job)) return false;
+    const job = startResourceJob(scriptRequest(el, name));
+    if (!job) return false;
     const done = r => { const f = { name, r }; prefetched.set(el, f); settle(f); };
-    receiveResponse(job, aborted).then(done, e => { report("console", "error", ["script fetch:", name, e]); done(null); });
+    receiveResponse({ job }, aborted).then(done, e => { report("console", "error", ["script fetch:", name, e]); done(null); });
     return true;
   }
   // a script's source: its child text content (HTML #prepare-the-script-element, step 4: the
@@ -5762,7 +5789,7 @@
     let r = null;
     if (request !== null) {
       r = parsed ? takeParsedPrefetch(request) : undefined;
-      if (r === undefined) try { r = bridge("fetch", request); } catch (e) { r = null; }
+      if (r === undefined) try { r = fetchResource(request); } catch (e) { r = null; }
     }
     return { url, r };
   };
@@ -5834,10 +5861,11 @@
     if (!r) return true;
     if (as === "image") {
       // (a later <img> of the same URL gets it from the cache, as Firefox's preload serves it)
-      if (r.ok) imageCache.set(url, { width: r.width | 0, height: r.height | 0 });
+      if (r.ok && !isBlobURL(url)) imageCache.set(url, { width: r.width | 0, height: r.height | 0 });
       return !r.ok;
     }
-    return (as === "style" || as === "script") && (r.status < 200 || r.status > 299);
+    if (as === "style") return sheetLoadFailed(url, r);
+    return as === "script" && (r.status < 200 || r.status > 299);
   };
   const startPreload = el => {
     const as = preloadDestination(el);
@@ -5857,9 +5885,9 @@
     };
     const [op, request] = preloadRequest(el, as, url);
     // With live jobs (the HTTP viewer) the page goes on while it loads (B553)
-    if (op === "image" ? env.imageAsync : env.fetchAsync) request.call = "start";
+    const job = op === "image" ? undefined : startResourceJob(request);
     let r = null, error;
-    try { r = bridge(op, request); } catch (e) { error = e; }
+    try { r = job ? { job } : op === "image" ? fetchImage(request, false) : fetchResource(request); } catch (e) { error = e; }
     if (r && r.job) pollJob(op, r.job, {}, () => load.dropped() || !el.isConnected, finish, e => finish(null, e));
     // (one still pending: Firefox would still be loading it)
     else if (!(r && r.pending)) afterNetwork(r, () => finish(r, error));
@@ -5894,6 +5922,8 @@
   // what fetchLinkSheet returns, in a task. (`unblock`: its load, from trackLoad. When that is dropped,
   // the job is cancelled, and `finish` is called all the same)
   function loadSheetBeside(el, unblock, finish) {
+    // (a blob: URL's is not held back: the page may revoke the URL meanwhile)
+    if (isBlobURL(linkSheetRequest(el).url)) { fetchSheetBeside(el, finish, unblock.dropped); return; }
     startSheet(el, unblock, () => fetchSheetBeside(el, finish, () => { startChangedSheets(); return unblock.dropped(); }));
   }
   function fetchSheetBeside(el, finish, aborted) {
@@ -5903,10 +5933,9 @@
     // css::Loader's loads do (task 79471).
     if (env.fetchAsync) {
       const { url, request } = linkSheetRequest(el);
-      let job = null;
-      if (request !== null) try { job = bridge("fetch", { ...request, call: "start" }); } catch (e) { job = null; }
-      if (job && job.job) {
-        receiveResponse(job, aborted).then(r => finish({ url, r }), () => finish({ url, r: null }));
+      const job = request === null ? undefined : startResourceJob(request);
+      if (job) {
+        receiveResponse({ job }, aborted).then(r => finish({ url, r }), () => finish({ url, r: null }));
         return;
       }
     }
@@ -5963,15 +5992,16 @@
   const parserStarted = new WeakSet();
   const isParsedAsync = el => hasAttribute(el, "async");
   // Gives the parser's script `el` its fetch job: the one the preload scan started, or a new one.
-  // Nothing without live jobs, or when the script loads nothing: it is then fetched where it runs.
+  // Nothing without live jobs, or when the script loads nothing: it is then fetched where it runs. The
+  // source of a blob: URL is taken now either way.
   const startParsedScript = el => {
-    if (!env.fetchAsync || parserStarted.has(el) || isModule(el) || !loadsScript(el) || global.__mrt.scriptCreatedParser(document)) return;
-    const name = scriptURLOf(el, readAttribute(el, "src")), request = scriptRequest(el, name);
-    let id = parsedPrefetchJob(request);
-    if (id === undefined) {
-      try { id = bridge("fetch", { ...request, call: "start" })?.job; } catch (e) { return; }
-      if (!id) return;
-    }
+    if (parserStarted.has(el) || isModule(el) || !loadsScript(el) || global.__mrt.scriptCreatedParser(document)) return;
+    const name = scriptURLOf(el, readAttribute(el, "src"));
+    // (a blob: URL's source is there at once, in `prefetched`)
+    if (isBlobURL(name)) { parserStarted.add(el); fetchScriptSource(el); return; }
+    if (!env.fetchAsync) return;
+    const request = scriptRequest(el, name), id = parsedPrefetchJob(request) ?? startResourceJob(request);
+    if (!id) return;
     parserStarted.add(el);
     parsedScripts.set(el, { name, id, polling: false });
   };
@@ -5996,10 +6026,11 @@
   // Runs an async classic script the parser reached in the task that sees its answer; the load event
   // waits for it. False when it has no job, and runs where the parser is.
   const startParsedAsync = el => {
-    const load = isParsedAsync(el) ? parsedScripts.get(el) : undefined;
-    if (load === undefined) return false;
+    if (!isParsedAsync(el)) return false;
+    const load = parsedScripts.get(el), source = prefetched.get(el);
+    if (load === undefined && source === undefined) return false;
     parsedScripts.delete(el);
-    const unblock = blockInsertedLoad("script " + load.name, el);
+    const { name } = load ?? source, unblock = blockInsertedLoad("script " + name, el);
     const run = () => {
       if (unblock.dropped()) return;
       try { if (el.ownerDocument === document) runScriptElement(el, false); } finally { unblock(); }
@@ -6008,10 +6039,11 @@
     const loaded = r => {
       if (unblock.dropped()) return;
       unblock.element = null;
-      prefetched.set(el, { name: load.name, r });
+      prefetched.set(el, { name, r });
       if (r && r.status >= 200 && r.status < 300) runLoadedScript(run); else run();
     };
-    pollJob("fetch", load.id, {}, unblock.dropped, loaded, e => { report("console", "error", ["script fetch:", load.name, e]); loaded(null); });
+    if (load === undefined) afterNetwork(source.r, () => loaded(source.r));
+    else pollJob("fetch", load.id, {}, unblock.dropped, loaded, e => { report("console", "error", ["script fetch:", name, e]); loaded(null); });
     return true;
   };
   // The script the load's parser waits at: { el, ready }, `ready` once its source is there; null when it
@@ -6496,10 +6528,10 @@
   function loadParsedSheet(el, defer, events) {
     if (!env.fetchAsync) return false;
     const { url, request } = linkSheetRequest(el);
-    if (request === null) return false;
+    if (request === null || isBlobURL(url)) return false;
     let id;
     const start = () => {
-      try { id = bridge("fetch", { ...request, call: "start" })?.job; } catch (e) {}
+      id = startResourceJob(request);
       return !!id;
     };
     if (!(defer && otherSheetsLoad())) {
@@ -6670,13 +6702,12 @@
     }
   };
   const startParsedPrefetch = (request, sheet) => {
-    let job = null;
-    try { job = bridge("fetch", { ...request, call: "start" }); } catch (e) { job = null; }
-    if (!(job && job.job)) return;
+    const job = startResourceJob(request);
+    if (!job) return;
     const key = JSON.stringify(request), ids = parsedPrefetches.get(key);
-    if (ids) ids.push(job.job);
-    else parsedPrefetches.set(key, [job.job]);
-    if (sheet) sheetPrefetches.set(job.job, null);
+    if (ids) ids.push(job);
+    else parsedPrefetches.set(key, [job]);
+    if (sheet) sheetPrefetches.set(job, null);
   };
   // The prefetched answer for `request`; undefined when there is none or its job failed.
   const takeParsedPrefetch = request => {
@@ -16689,15 +16720,7 @@
     let r;
     try {
       const ask = { url, crossOrigin: button ? null : readAttribute(el, "crossorigin"), referrerPolicy: button ? null : readAttribute(el, "referrerpolicy") };
-      if (isBlobURL(url)) {
-        // a blob: URL of this runtime: Firefox gets its bytes
-        const entry = __mrtBlobURL(2, url, global.origin, true, clockNow());
-        if (entry) objectAssign(ask, { bodyBase64: toBase64(entry[0]), type: entry[1] });
-      }
-      // A network image loads while the page runs (B218): a live job of the API process, polled
-      // in timer tasks, as Gecko's image loads do not hold the task that started them.
-      if (env.imageAsync && !isBlobURL(url)) ask.call = "start";
-      r = isBlobURL(url) && !ask.bodyBase64 ? { ok: false, ms: 0 } : bridge("image", ask);
+      r = fetchImage(ask, true);
       if (r && r.job && !el.isConnected && !isFrameWindow && env.httpViewer && mirror.on && viewerPreloads.length < 64)
         viewerPreloads.push([url, ask.crossOrigin, ask.referrerPolicy]);
     } catch (e) { r = { ok: false, ms: 0 }; }

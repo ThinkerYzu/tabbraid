@@ -99,9 +99,11 @@ addEventListener("load", async () => {
         await run(`data:, ${integrity}`, { integrity }, {}, (url, body) => `data:${type},${encodeURIComponent(body)}`);
         await run(`data:, crossorigin, ${integrity}`, { integrity, ...anonymous }, {}, (url, body) => `data:${type},${encodeURIComponent(body)}`);
         await run(`404 without crossorigin, ${integrity}`, { integrity }, { status: 404 });
-        // (blob: URLs of the others are a gap of their own)
-        if (kind === "module") await run(`blob:, ${integrity}`, { integrity }, {}, (url, body) => URL.createObjectURL(new Blob([body], { type })));
+        const blob = (url, body) => URL.createObjectURL(new Blob([body], { type }));
+        await run(`blob:, ${integrity}`, { integrity }, {}, blob);
+        await run(`blob:, crossorigin, ${integrity}`, { integrity, ...anonymous }, {}, blob);
       }
+      await run("text/plain", anonymous, { type: "text/plain" });
       // a file of the page's own origin
       const file = type === "text/css" ? "script-integrity.css" : "script-integrity.js";
       const bytes = await (await fetch(file)).arrayBuffer();

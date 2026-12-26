@@ -2424,6 +2424,8 @@ class Runtime(unittest.TestCase):
             page = "base-href-loads.html"
         if self._testMethodName == "test_script_integrity":
             page = "script-integrity.html"
+        if self._testMethodName == "test_blob_loads":
+            page = "blob-loads.html"
         if self._testMethodName == "test_browser_color_scheme_meta":
             source, page = HERE / "bridge-cases", "color-scheme-meta-child.html"
         if self._testMethodName == "test_browser_canvas2d":
@@ -4862,6 +4864,32 @@ onmessage = e => {{
             "ordered: load, error, load ran; requests: 2",
             "ordered, 404: load, error, error, TypeError; requests: 2",
             "a module worker: TypeError, TypeError, TypeError, TypeError; requests: 3"])
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
+
+    def test_blob_loads(self):
+        """Task 4cf0836c: with live fetch jobs, blob: URLs load as scripts, style sheets and preloads, also when
+        the page revokes them at once, and nothing asks the server for them. The copy, whose browser does not
+        have the page's blob: URLs, gets the sheet's rules when it reports the link."""
+        from urllib.parse import unquote
+        done = lambda e: e.get("state", {}).get("text", "") != "" and "sheet" in e
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        kinds = ["written-blocking", "written-async", "written-defer", "inserted", "ordered"]
+        want = [f"{k} load ran" for k in kinds] + [f"{k} load" for k in ("written-sheet", "sheet", "print", "preload-script", "preload-style", "preload-image")]
+        self.assertEqual(elements["state"]["text"].split("; "), sorted([*want, "revoked error", "width 321px"]))
+        href = dict(elements["sheet"]["a"])["href"]
+        self.assertTrue(href.startswith("blob:"), href)
+        self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [{"type": "viewer-style", "target": elements["sheet"]["i"], "url": href, "task": 1}]})
+        got, after, end = None, batches[-1]["seq"], time.monotonic() + 10
+        while got is None and time.monotonic() < end:
+            for batch in self.call("poll?session=" + a + "&after=" + str(after))["batches"]:
+                after = batch["seq"]
+                for op in batch["ops"]:
+                    if op[0] == "a" and op[1] == elements["sheet"]["i"]:
+                        got = dict(op[2])["href"]
+        self.assertIn("width: 321px", unquote((got or "").removeprefix("data:text/css;charset=utf-8,")))
         self.call("stop", {})
         self.proc.wait(timeout=15)
         self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)

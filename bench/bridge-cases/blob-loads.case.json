@@ -1,0 +1,7 @@
+{
+  "about": "blob: URLs as classic scripts (written, async, deferred, ordered, in a frame), style sheets and preloads: their types, encodings, crossorigin, URLs revoked before and after the element is inserted, and the errors of the scripts",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 8
+}
