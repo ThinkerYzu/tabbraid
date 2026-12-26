@@ -865,8 +865,38 @@ impl Host {
             return;
         }
         let host_el = self.dom.host(self.dom.containing_shadow(child));
-        self.restyle(host_el, |r, _| r.slots_will_be_removed(host_el, &nodes));
+        self.restyle(host_el, |r, _| r.nodes_change_slot(host_el, &nodes));
         self.frame_op(host_el, FrameOp::Reframe(host_el));
+    }
+
+    /// The children of a shadow host whose slot attribute `name` of `id` decides, with their slots:
+    /// `id` itself for its `slot`, the nodes a slot holds for that slot's `name`. Empty for any other
+    /// attribute. Read before and after a change of the attribute, for `slots_changed`.
+    fn slotted_by_attribute(&self, id: NodeId, name: &str) -> Vec<(NodeId, NodeId)> {
+        match name {
+            "slot" => match self.dom.assigned_slot(id) {
+                NONE => Vec::new(),
+                slot => vec![(id, slot)],
+            },
+            "name" if self.dom.is_slot(id) => self.dom.nodes_slotted_under(id).into_iter().map(|n| (n, id)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Call after a change of attribute `name` of `id`, with what `slotted_by_attribute` gave before
+    /// it: if nodes went into, out of or between slots, their host is restyled. `attribute_reframes`
+    /// has it reframed.
+    ///
+    /// A child that no slot took has no style data, and the attribute's own restyle skips such
+    /// elements, so without this it would get no box when a slot takes it (GAPS B582).
+    fn slots_changed(&mut self, id: NodeId, name: &str, before: Vec<(NodeId, NodeId)>) {
+        let after = self.slotted_by_attribute(id, name);
+        if before == after {
+            return;
+        }
+        let nodes: Vec<NodeId> = before.iter().chain(&after).map(|s| s.0).collect();
+        let host_el = self.dom.node(nodes[0]).parent;
+        self.restyle(host_el, |r, _| r.nodes_change_slot(host_el, &nodes));
     }
 
     /// A node was inserted, or another frame op, if the node is connected (the frames of a detached
@@ -3117,9 +3147,11 @@ extern "C" fn mrt_dom_set_attr(h: *mut c_void, id: u32, name: *const c_char, nam
         disabled_will_change(h, id, name);
         form_state_will_change(h, id, h.dom.node(id).parent, Some((name, Some(value))));
         h.restyle(id, |r, d| r.attribute_will_change(d, id, name));
+        let slotted = h.slotted_by_attribute(id, name);
         h.dom.set_attribute(id, name, value);
         h.sheet_attribute_changed(id, name);
         h.restyle(id, |r, dom| r.attribute_changed(dom, id, name));
+        h.slots_changed(id, name, slotted);
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
         h.attribute_written(name);
@@ -3134,9 +3166,11 @@ extern "C" fn mrt_dom_remove_attr(h: *mut c_void, id: u32, name: *const c_char, 
         disabled_will_change(h, id, name);
         form_state_will_change(h, id, h.dom.node(id).parent, Some((name, None)));
         h.restyle(id, |r, d| r.attribute_will_change(d, id, name));
+        let slotted = h.slotted_by_attribute(id, name);
         h.dom.remove_attribute(id, name);
         h.sheet_attribute_changed(id, name);
         h.restyle(id, |r, dom| r.attribute_changed(dom, id, name));
+        h.slots_changed(id, name, slotted);
         h.frame_op(id, FrameOp::AttrChanged(id, name.to_string()));
         h.mirror_touch(id);
         h.attribute_written(name);
@@ -3407,6 +3441,7 @@ extern "C" fn mrt_dom_set_attr_ns(
         form_state_will_change(h, id, h.dom.node(id).parent, Some((local, Some(value))));
     }
     h.restyle(id, |r, d| r.attribute_will_change(d, id, local));
+    let slotted = h.slotted_by_attribute(id, local);
     if !h.dom.set_attribute_ns(id, ns, prefix, local, value) {
         return 0;
     }
@@ -3415,6 +3450,7 @@ extern "C" fn mrt_dom_set_attr_ns(
         h.frame_op(id, FrameOp::AttrChanged(id, local.to_string()));
     }
     h.restyle(id, |r, dom| r.attribute_changed(dom, id, local));
+    h.slots_changed(id, local, slotted);
     h.mirror_touch(id);
     h.attribute_written(local);
     1
@@ -3436,12 +3472,14 @@ extern "C" fn mrt_dom_remove_attr_ns(h: *mut c_void, id: u32, ns: *const c_char,
         form_state_will_change(h, id, h.dom.node(id).parent, Some((local, None)));
     }
     h.restyle(id, |r, d| r.attribute_will_change(d, id, local));
+    let slotted = h.slotted_by_attribute(id, local);
     h.dom.remove_attribute_ns(id, ns, local);
     if ns.is_empty() {
         h.sheet_attribute_changed(id, local);
         h.frame_op(id, FrameOp::AttrChanged(id, local.to_string()));
     }
     h.restyle(id, |r, dom| r.attribute_changed(dom, id, local));
+    h.slots_changed(id, local, slotted);
     h.mirror_touch(id);
     h.attribute_written(local);
     1

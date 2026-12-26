@@ -2196,6 +2196,8 @@ bench/bridge-cases/scroll-size-nested.case.json
 bench/bridge-cases/scroll-size-nested.html
 bench/bridge-cases/secondary-sheets.html
 bench/bridge-cases/select-options.html
+bench/bridge-cases/slot-attribute.case.json
+bench/bridge-cases/slot-attribute.html
 bench/bridge-cases/slot-removed.case.json
 bench/bridge-cases/slot-removed.html
 bench/bridge-cases/style-out-of-flat-tree.html

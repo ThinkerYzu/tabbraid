@@ -1,0 +1,190 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>slot-attribute</title>
+<!-- B582 (task 80dcd): a shadow host's child gets a box when its slot attribute comes to name a slot, or a
+     slot gets the name it has (Gecko's ShadowRoot::MaybeReassignContent, RemoveSlot and AddSlot). -->
+<style>
+  body { margin: 0; font: 16px/20px monospace; }
+  .host { width: 200px; }
+  .host > b { display: block; height: 20px; }
+</style>
+<div id="area"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const area = document.getElementById("area");
+
+const setup = (html, light = "<b id=k></b>", init) => {
+  area.innerHTML = `<div id=h class=host>${light}</div><p id=after style="margin:0;height:10px"></p>`;
+  const h = document.getElementById("h"), r = h.attachShadow({ mode: "open", ...init });
+  r.innerHTML = html;
+  return { h, r, k: document.getElementById("k"), slot: r.querySelector("slot") };
+};
+const box = el => {
+  const b = el.getBoundingClientRect();
+  return `${b.left},${b.top} ${b.width}x${b.height} offset ${el.offsetWidth}x${el.offsetHeight}`;
+};
+const show = (what, h) => {
+  const kids = [...h.querySelectorAll("b, i")].map(e => `${e.id}: ${box(e)} [${getComputedStyle(e).color}]`);
+  const shadow = [...h.shadowRoot.querySelectorAll("u, div")].map(e => `${e.id}: ${box(e)}`);
+  log(`${what}: ${[...kids, ...shadow].join("; ")}; host ${h.offsetHeight}; after ${box(document.getElementById("after"))}`);
+};
+
+// ---- the task's steps: an inline child of one letter ----
+{
+  area.innerHTML = "<div id=h><b id=b>y</b></div>";
+  const h = document.getElementById("h"), b = document.getElementById("b");
+  h.attachShadow({ mode: "open" }).innerHTML = "<slot name=s></slot>";
+  log(`letter, no slot: ${b.offsetWidth > 0} ${b.getClientRects().length}`);
+  b.slot = "s";
+  log(`letter, slot: ${b.offsetWidth > 0} ${b.getClientRects().length}`);
+}
+
+// ---- the ways the attribute changes ----
+const IN = {
+  "el.slot": k => { k.slot = "s"; },
+  "setAttribute": k => k.setAttribute("slot", "s"),
+  "setAttributeNS": k => k.setAttributeNS(null, "slot", "s"),
+  "setAttributeNode": k => { const a = document.createAttribute("slot"); a.value = "s"; k.setAttributeNode(a); },
+};
+const OUT = {
+  "el.slot": k => { k.slot = "none"; },
+  "removeAttribute": k => k.removeAttribute("slot"),
+  "removeAttributeNS": k => k.removeAttributeNS(null, "slot"),
+  "toggleAttribute": k => k.toggleAttribute("slot"),
+};
+for (const style of ["", "display:block;padding-top:5px", "display:none"]) {
+  for (const [i, [way, go]] of Object.entries(IN).entries()) {
+    const [wayOut, goOut] = Object.entries(OUT)[i];
+    const { h, k } = setup(`<slot name=s style="${style}"></slot>`);
+    show(`[${style}] no slot`, h);
+    go(k);
+    show(`[${style}] in by ${way}`, h);
+    goOut(k);
+    show(`[${style}] out by ${wayOut}`, h);
+    go(k);
+    show(`[${style}] in again`, h);
+  }
+}
+
+// ---- an attribute of that name in a namespace, and the same slot again ----
+{
+  const { h, k } = setup("<slot name=s></slot><slot></slot>", "<b id=k slot=x></b>");
+  show("another name", h);
+  k.setAttributeNS("urn:x", "x:slot", "s");
+  show("x:slot", h);
+  k.slot = "s";
+  k.slot = "s";
+  show("twice", h);
+  k.slot = "";
+  show("empty: the slot without a name", h);
+  k.removeAttribute("slot");
+  show("removed: the same slot", h);
+}
+
+// ---- from one slot to another, with fallback content ----
+{
+  const fb = id => `<u id=${id} style="display:block;height:9px"></u>`;
+  const { h, k } = setup(`<slot name=s>${fb("f1")}</slot><div id=mid style="height:7px"></div><slot name=t>${fb("f2")}</slot>`, "<b id=k></b><b id=n slot=t></b>");
+  show("fallback in s", h);
+  k.slot = "s";
+  show("k in s", h);
+  k.slot = "t";
+  show("k in t", h);
+  document.getElementById("n").slot = "s";
+  show("n in s", h);
+  k.slot = "";
+  show("k out", h);
+}
+
+// ---- the style ----
+{
+  const { h, r, k, slot } = setup("<style>slot { color: rgb(1, 2, 3) } [name=t] { color: rgb(4, 5, 6) } [name=t]::slotted(b) { height: 30px !important } ::slotted([slot=s]) { margin-left: 8px }</style><slot name=s></slot><slot name=t></slot>", "<b id=k><i id=i>two</i></b>");
+  show("color", h);
+  k.slot = "s";
+  show("color in s", h);
+  k.slot = "t";
+  show("color in t", h);
+  k.slot = "";
+  h.style.color = "rgb(7, 8, 9)";
+  show("color out", h);
+  slot.style.color = "inherit";
+  k.slot = "s";
+  show("color back", h);
+}
+
+// ---- a slot that is renamed ----
+{
+  const { h, slot } = setup("<slot name=s><u id=fb style='display:block;height:9px'></u></slot>", "<b id=k></b><b id=n slot=n><i id=i>n</i></b>");
+  show("no child in s", h);
+  slot.name = "n";
+  show("name n", h);
+  slot.removeAttribute("name");
+  show("no name", h);
+  slot.setAttribute("name", "n");
+  show("n again", h);
+  slot.name = "s";
+  show("s again", h);
+}
+{
+  const { h, r } = setup("<slot name=s id=one></slot><div id=mid style='height:7px'></div><slot name=n id=two></slot>", "<b id=k></b><b id=n slot=n></b>");
+  show("two slots", h);
+  r.getElementById("one").name = "n";
+  show("the first takes the name of the second", h);
+  r.getElementById("one").name = "";
+  show("and leaves it", h);
+}
+
+// ---- manual slots do not look at the attribute ----
+{
+  const { h, r, k, slot } = setup("<slot name=s></slot>", "<b id=k></b>", { slotAssignment: "manual" });
+  show("manual", h);
+  k.slot = "s";
+  show("manual, slot", h);
+  slot.assign(k);
+  show("manual, assigned", h);
+  k.slot = "";
+  slot.name = "x";
+  show("manual, no slot attribute", h);
+}
+
+// ---- nested hosts ----
+{
+  const { h, r, k } = setup("<div id=inner><slot name=s></slot></div>");
+  const inner = r.getElementById("inner");
+  inner.attachShadow({ mode: "open" }).innerHTML = "<slot name=t></slot>";
+  show("nested", h);
+  k.slot = "s";
+  show("nested, in the outer slot", h);
+  inner.firstChild.slot = "t";
+  show("nested, in both", h);
+  k.slot = "";
+  show("nested, out", h);
+  inner.firstChild.slot = "";
+  k.slot = "s";
+  show("nested, only the outer", h);
+}
+
+// ---- a host without boxes, a child of a detached host, and several changes before one layout ----
+{
+  const { h, k } = setup("<slot name=s></slot>");
+  h.style.display = "none";
+  show("hidden host", h);
+  k.slot = "s";
+  show("hidden host, slot", h);
+  h.style.display = "";
+  show("shown", h);
+  k.slot = "";
+  const after = h.nextSibling;
+  h.remove();
+  k.slot = "s";
+  after.before(h);
+  show("detached meanwhile", h);
+  k.slot = ""; k.slot = "s"; k.slot = "x";
+  show("in and out", h);
+  k.slot = "s"; k.remove(); h.append(k);
+  show("in, removed, appended", h);
+  k.slot = "x"; h.offsetHeight; k.slot = "s"; k.style.height = "33px";
+  show("in, with a height", h);
+}
+</script>

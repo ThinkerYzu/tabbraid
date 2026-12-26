@@ -1,0 +1,3 @@
+{
+  "about": "the boxes of a shadow host's children, and of what follows them, when their slot attribute or a slot's name changes (GAPS B582): el.slot, setAttribute, toggleAttribute and the NS forms, into a slot, out and in again, from one slot to another, ::slotted() and inherited styles, fallback content, renamed slots, manual slots, nested hosts"
+}
