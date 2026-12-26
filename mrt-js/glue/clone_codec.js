@@ -45,10 +45,11 @@
   // the encoding); `readFileList(v)` is a FileList's files in an array, or null when `v` is not a real
   // one; `readPath(v)` is a File's webkitRelativePath, "" to leave it out; `exceptionKind(v, cls)` is the interface of an object whose class string is
   // DOMException or QuotaExceededError, "DOMException" for a plain one, or null when `v` is not an
-  // exception at all (the default trusts the class string). Throws `fail` for what cannot be cloned, after calling `onFail` with it.
+  // exception at all (the default trusts the class string); `refusesBuffer(b)` is true for the buffer of a
+  // view, or a SharedArrayBuffer, that the clone may not carry. Throws `fail` for what cannot be cloned, after calling `onFail` with it.
   function encode(value, { unwrap = v => v, bytes = (b, o, l) => new Uint8Array(b, o, l), isPlatform = () => false,
                            readBlob = () => false, readFileList = () => null, readPath = () => "", readKey = null, fail, onFail = () => {}, transferIndex = () => -1,
-                           exceptionKind = (v, cls) => cls }) {
+                           exceptionKind = (v, cls) => cls, refusesBuffer = () => false }) {
     const seen = new Map();
     // makeBlob's items for a Blob or File, added to `out`; false when it is not a real one
     const putBlob = (out, v, isFile) => {
@@ -105,6 +106,11 @@
         }
       }
       if (isPlatform(v)) { onFail(v); throw fail; }
+      const isView = VIEWS.includes(cls);
+      if (isView || cls === "SharedArrayBuffer") {
+        const buffer = isView ? v.buffer : v;
+        if (refusesBuffer(buffer)) { onFail(buffer); throw fail; }
+      }
       const id = seen.size;
       seen.set(v, id);
       switch (cls) {
@@ -130,7 +136,7 @@
             case "QuotaExceededError": return ["qe", id, String(v.message), v.quota, v.requested];
           }
       }
-      if (VIEWS.includes(cls)) return ["ta", id, cls, toB64(bytes(v.buffer, v.byteOffset, v.byteLength))];
+      if (isView) return ["ta", id, cls, toB64(bytes(v.buffer, v.byteOffset, v.byteLength))];
       // what the structured clone refuses: promises, weak collections, proxies of functions
       if (["Promise", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Function", "Symbol"].includes(cls)) { onFail(v); throw fail; }
       // any other object is cloned as a plain one: its own enumerable string-keyed properties

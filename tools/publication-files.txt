@@ -2538,3 +2538,5 @@ bench/http-viewer/canceled-focus-keys.html
 bench/bridge-cases/canceled-focus-keys.actions.json
 bench/bridge-cases/canceled-focus-keys.case.json
 bench/bridge-cases/canceled-focus-keys.html
+bench/bridge-cases/platform-object-clone.case.json
+bench/bridge-cases/platform-object-clone.html

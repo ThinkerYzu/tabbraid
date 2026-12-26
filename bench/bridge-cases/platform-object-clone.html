@@ -1,0 +1,80 @@
+<!doctype html>
+<!-- What the structured clone refuses, against release Firefox: bench/compare_bridge.py
+     platform-object-clone (GAPS B674). Platform objects of this window and of a frame's, and shared
+     memory, given to structuredClone, pushState, the Navigation API, postMessage and IndexedDB. -->
+<html><head><meta charset="utf-8"><title>platform-object-clone</title></head><body><p>platform object clone</p>
+<iframe id="frame" srcdoc="<p>frame</p>"></iframe>
+<iframe id="sandboxed" sandbox srcdoc="<p>another origin</p>"></iframe>
+<script>
+addEventListener("load", async () => {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const show = v => `${Object.prototype.toString.call(v)} ${v !== null && typeof v === "object" ? Object.keys(v) : v}`;
+  // (`named` false: Firefox names the object in the message by other means than the runtime)
+  const T = (title, f, named = true) => { try { L(title, "gives", show(f())); } catch (e) { L(title, "throws", e.name, named ? e.message : ""); } };
+  const frame = document.getElementById("frame"), other = frame.contentWindow;
+  const makers = {
+    node: w => w.document.createElement("p"), text: w => w.document.createTextNode("x"), attribute: w => w.document.createAttribute("x"),
+    document: w => w.document, window: w => w, target: w => new w.EventTarget(), subclass: w => new (class extends w.EventTarget {})(),
+    signal: w => new w.AbortController().signal, port: w => new w.MessageChannel().port1, request: w => new w.XMLHttpRequest(),
+    readable: w => new w.ReadableStream(), writable: w => new w.WritableStream(), transform: w => new w.TransformStream(),
+    reader: w => new w.ReadableStream().getReader(), writer: w => new w.WritableStream().getWriter(),
+    navigation: w => w.navigation, entry: w => w.navigation.currentEntry, transfer: w => new w.DataTransfer(),
+    highlight: w => new w.Highlight(), highlights: w => w.CSS.highlights,
+    URL: w => new w.URL("https://example.org/"), URLSearchParams: w => new w.URLSearchParams("a=1"), Headers: w => new w.Headers(),
+    Request: w => new w.Request("https://example.org/"), Response: w => new w.Response("x"), location: w => w.location,
+    navigator: w => w.navigator, crypto: w => w.crypto, FileReader: w => new w.FileReader(), indexedDB: w => w.indexedDB,
+    range: w => w.IDBKeyRange.only(1), TextEncoder: w => new w.TextEncoder(),
+    // these are copied
+    blob: w => new w.Blob(["x"]), file: w => new w.File(["x"], "x"), exception: w => new w.DOMException("m", "AbortError"),
+    date: w => new w.Date(5), map: w => new w.Map([[1, 2]]), bytes: w => new w.Uint8Array(3), object: w => new w.Object({ a: 1 }),
+    fromPrototype: w => w.Object.create(w.URL.prototype), instance: w => new (w.Function("return class A { x = 1 }")())(),
+  };
+  for (const [name, make] of Object.entries(makers)) {
+    for (const [whose, w] of [["own", window], ["frame's", other]]) T(`${whose} ${name}`, () => structuredClone(make(w)), name !== "window");
+  }
+  T("a frame clones ours", () => other.structuredClone(new WritableStream()));
+  T("nested", () => structuredClone({ a: [new other.WritableStream()] }));
+  T("changed prototype", () => { const o = new other.URL("https://example.org/"); Object.setPrototypeOf(o, null); return structuredClone(o); }, false);
+  const site = document.createElement("iframe");
+  site.src = location.href.replace("localhost", "127.0.0.1").replace("platform-object-clone", "no-such-page");
+  await new Promise(r => { site.onload = r; document.body.append(site); });
+  for (const [whose, w] of [["another origin's", document.getElementById("sandboxed").contentWindow], ["another site's", site.contentWindow]]) {
+    T(`${whose} window`, () => structuredClone(w), false);
+    T(`${whose} location`, () => structuredClone(w.location), false);
+  }
+  T("FormData", () => { structuredClone(new FormData()); return "copied"; });
+
+  const buffer = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+  const frameBuffer = new other.WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+  const values = { stream: new WritableStream(), "frame's stream": new other.WritableStream(), "frame's node": other.document.body, "frame's URL": new other.URL("https://example.org/"),
+    shared: buffer, "frame's shared": frameBuffer, view: new Uint8Array(buffer, 0, 2), DataView: new DataView(buffer, 0, 2), "nested shared": { a: [buffer] },
+    "named SharedArrayBuffer": { [Symbol.toStringTag]: "SharedArrayBuffer", a: 1 }, plain: { a: 1 } };
+  const { port1 } = new MessageChannel();
+  for (const [name, v] of Object.entries(values)) {
+    T(`structuredClone ${name}`, () => structuredClone(v));
+    T(`postMessage ${name}`, () => port1.postMessage(v));
+    T(`window.postMessage ${name}`, () => other.postMessage(v, "*"));
+    T(`pushState ${name}`, () => { history.replaceState(null, ""); history.replaceState(v, ""); return history.state; });
+    T(`updateCurrentEntry ${name}`, () => { navigation.updateCurrentEntry({ state: v }); return navigation.currentEntry.getState(); });
+    const r = navigation.navigate("#" + encodeURIComponent(name), { state: v, history: "replace" });
+    for (const k of ["committed", "finished"]) {
+      try { await r[k]; L("navigate", name, k); } catch (e) { L("navigate", name, k, "rejects", e.name + ":", e.message); }
+    }
+  }
+  const P = r => new Promise((yes, no) => { r.onsuccess = () => yes(r.result); r.onerror = () => no(r.error); });
+  await P(indexedDB.deleteDatabase("platform-object-clone"));
+  const open = indexedDB.open("platform-object-clone", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("s");
+  const db = await P(open);
+  for (const [name, v] of Object.entries(values)) {
+    try {
+      const s = db.transaction("s", "readwrite").objectStore("s");
+      await P(s.put(v, 1));
+      L("put", name, "gives", show(await P(s.get(1))));
+    } catch (e) { L("put", name, "throws", e.name); }
+  }
+  db.close(); await P(indexedDB.deleteDatabase("platform-object-clone"));
+  log.push("done");
+});
+</script></body></html>

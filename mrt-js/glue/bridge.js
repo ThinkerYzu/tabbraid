@@ -114,7 +114,7 @@
   };
   // Registers a platform object this file makes with the interfaces of its prototype, for the members'
   // receiver checks (prelude.js, "receiver checks"; guarded at the end of this file)
-  const { brand, implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface, lazyGlobals, onHTMLInterface, nativeNodeMember, nativeReflect, lazyMember, lazyInterfaceName } = global.__mrt.brands;
+  const { brand, isBranded, implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface, lazyGlobals, onHTMLInterface, nativeNodeMember, nativeReflect, lazyMember, lazyInterfaceName } = global.__mrt.brands;
   // A piece of this file made on first use (task 4c904; DESIGN "Bindings made on first use"): the
   // text between a "// @PIECE name" line and its "// @END name" line is compiled once as a function
   // of the names of this scope it uses (the build finds them: mrt-js/pieces), and
@@ -8541,7 +8541,12 @@
   // `to` is where it goes (portDestination). A port sent or closed before cannot be (CanBeCloned);
   // one in the message and not in the list cannot be cloned. Gecko names the object it cannot clone
   // (JS_WriteStructuredClone's "X object could not be cloned.").
-  const encodeMessage = (message, transfer, to) => {
+  //
+  // Shared memory is refused, except in a message (`isStored` false) of a cross-origin isolated page
+  // (JSStructuredCloneWriter::writeSharedArrayBuffer).
+  const { isSharedBuffer } = global.__mrt.bufferChecks;
+  const isIsolated = global.crossOriginIsolated;
+  const encodeMessage = (message, transfer, to, isStored = false) => {
     const ports = transfer.filter(isPort);
     for (const port of ports) {
       const st = portStates.get(port);
@@ -8549,11 +8554,16 @@
     }
     let failed;
     let data;
-    const options = objectAssign({}, cloneOptions, { onFail: v => { failed = v; }, transferIndex: v => ports.indexOf(v) });
+    const options = objectAssign({}, cloneOptions, { onFail: v => { failed = v; }, transferIndex: v => ports.indexOf(v),
+      refusesBuffer: isIsolated && !isStored ? () => false : isSharedBuffer });
     try { data = CODEC.encode(message, options); } catch (e) {
       if (e !== CLONE_FAIL) throw e;
       // a symbol is not an object (JSMSG_SC_UNSUPPORTED_TYPE)
       if (typeof failed === "symbol") throw new DOMException("unsupported type for structured data", "DataCloneError");
+      if (isSharedBuffer(failed)) {
+        throw new DOMException("The SharedArrayBuffer object cannot be serialized. The Cross-Origin-Opener-Policy and " +
+          "Cross-Origin-Embedder-Policy HTTP headers can be used to enable this.", "DataCloneError");
+      }
       // its interface's name (a node's prototype has no toStringTag of its own here)
       const ctor = failed !== null && typeof failed === "object" && objectGetPrototypeOf(failed) && objectGetPrototypeOf(failed).constructor;
       const name = typeof failed === "function" ? "Function" : typeof ctor === "function" && ctor.name ? ctor.name : Object.prototype.toString.call(failed).slice(8, -1);
@@ -12503,8 +12513,13 @@
     const places = mergedPlaces((i, j) => entries[i] === entries[j] && !(replaced && (i === index || j === index)));
     return { entries: places.map(i => entries[i]), index: places.indexOf(index), places };
   };
-  // The text for an entry of a state the page gave. undefined has one too, and stays undefined (GAPS B583).
-  const cloneState = state => (state === null ? null : bridgeEncode(encodeMessage(state, [], "local").d));
+  // The text for an entry of a value the page gave; `message` is for the DataCloneError of one that cannot
+  // be cloned. undefined has a text too, and stays undefined (GAPS B583).
+  const encodeStored = (v, message = "The object could not be cloned.") => {
+    try { return bridgeEncode(encodeMessage(v, [], "local", true).d); }
+    catch (e) { throw Error.isError(e) && e.name === "DataCloneError" ? new DOMException(message, "DataCloneError") : e; }
+  };
+  const cloneState = state => (state === null ? null : encodeStored(state));
   // The current entry's state as the page sees it, made now if it was not since the entry became current.
   const currentState = () => {
     const { state } = historyEntries()[historyState.index];
@@ -12807,11 +12822,6 @@
       let el = null;
       try { el = __mrtWindows(3); } catch (e) {}
       return !!el && (el.localName === "object" || el.localName === "embed");
-    };
-    // `v` encoded as a navigation state; `message`: a DataCloneError's
-    const encodeNav = (v, message = "The object could not be cloned.") => {
-      try { return bridgeEncode(encodeMessage(v, [], "local").d); }
-      catch (e) { throw Error.isError(e) && e.name === "DataCloneError" ? new DOMException(message, "DataCloneError") : e; }
     };
     const decodeNav = nav => (nav === null || nav === undefined ? undefined : CODEC.decode(jsonParse(nav), global, cloneMakers));
     const makeObject = (C, table, state) => {
@@ -13257,7 +13267,7 @@
         if (state === undefined) throw new TypeError("Navigation.updateCurrentEntry: Missing required 'state' member of NavigationUpdateCurrentEntryOptions.");
         const st = stateOf(this);
         if (currentOf(st) === null) throw invalidState("Navigation.updateCurrentEntry: Can't call updateCurrentEntry without a valid entry.");
-        const nav = encodeNav(state, "Navigation.updateCurrentEntry: Failed to serialize value for updateCurrentEntry."), current = currentOf(st);
+        const nav = encodeStored(state, "Navigation.updateCurrentEntry: Failed to serialize value for updateCurrentEntry."), current = currentOf(st);
         if (current === null) return;
         setNav(st, nav);
         fireAt(this, "NavigationCurrentEntryChangeEvent", "currententrychange", { from: current, navigationType: null });
@@ -13275,7 +13285,7 @@
           return earlyError(new DOMException("Navigation must be a replace navigation", "NotSupportedError"));
         }
         let nav;
-        try { nav = encodeNav(state); } catch (e) { return earlyError(e); }
+        try { nav = encodeStored(state); } catch (e) { return earlyError(e); }
         const failed = inactive(st) ?? unloads();
         if (failed !== null) return failed;
         const tracker = makeTracker(null, info, nav, !isDisabled(st));
@@ -13285,7 +13295,7 @@
       reload() {
         const { info, state } = readOptions(arguments[0], "Navigation.reload", ["state"]), st = stateOf(this);
         let nav = null;
-        if (state !== undefined) { try { nav = encodeNav(state); } catch (e) { return earlyError(e); } }
+        if (state !== undefined) { try { nav = encodeStored(state); } catch (e) { return earlyError(e); } }
         else if (currentOf(st) !== null) nav = navigationEntryStates.get(currentOf(st)).nav;
         const failed = inactive(st) ?? unloads();
         if (failed !== null) return failed;
@@ -13360,7 +13370,7 @@
         const record = global.__mrt.events.recordOf(event), destination = partOf(event.destination), { tracker } = stateOf(partOf(this).navigation);
         if (history !== "auto") es.type = record.navigationType = history;
         if (state !== undefined) {
-          destination.nav = encodeNav(state, "NavigationPrecommitController.redirect: Failed to serialize value for redirect().");
+          destination.nav = encodeStored(state, "NavigationPrecommitController.redirect: Failed to serialize value for redirect().");
           if (tracker !== null) tracker.nav = destination.nav;
         }
         destination.url = to.href;
@@ -18743,10 +18753,15 @@
   const CLONE_FAIL = {};
   const queueTask = fn => global.__mrt.queueTask(fn);
   const idbClient = String(Date.now()) + ":" + String(mathRandom());
-  // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
-  const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
-    global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name)) || ENTRY_INTERFACES.some(name => implementsInterface(v, name)) ||
-    highlightStates.has(v) || highlightRegistryStates.has(v) || viewTransitionStates.has(v) || viewTransitionTypeSets.has(v) || navigationParts.has(v);
+  // Whether `v` is a platform object that the structured clone refuses, of this window or another one.
+  //
+  // The registry that all windows share has the objects the JS layer makes; the C++ layer knows the
+  // nodes, windows and other targets. Windows of another origin or runtime are proxies, with tables of
+  // their own. A TransformStream is in none of these, so its own window is asked.
+  // Firefox clones a FormData, though the standard does not: it is copied as a plain object here.
+  realmMember(null, "isStreamObject", v => global.__mrt.isStreamObject(v));
+  const isPlatform = v => (isBranded(v) ? !implementsInterface(v, "FormData")
+    : implementsInterface(v, "EventTarget") || v instanceof EventTarget || viewTargets.has(v) || remoteWindows.has(v) || realmMember(v, "isStreamObject")(v));
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
     const impl = blobImplOf(v);
@@ -18767,7 +18782,7 @@
   };
   // a File's webkitRelativePath, for the codec
   const readPath = v => blobImplOf(v).relativePath;
-  const cloneOptions = { isPlatform, readBlob, readFileList, readPath, fail: CLONE_FAIL, exceptionKind };
+  const cloneOptions = { isPlatform, readBlob, readFileList, readPath, fail: CLONE_FAIL, exceptionKind, refusesBuffer: isSharedBuffer };
   // IndexedDB itself is a piece (task 4c904), made when the page first names one of its interfaces
   // or reads indexedDB. Until then the hooks stand in: with no database open there is nothing to
   // clean up after the microtasks, to report or to lose.
@@ -23441,7 +23456,8 @@
   function crossOriginLocation(navigate) {
     const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
     const replace = __mrtWithIncumbent((caller, url) => navigate(String(url), caller, true), "replace", 1);
-    return new Proxy(objectCreate(null), {
+    // (registered, so that the structured clone refuses it: isPlatform)
+    return brand(new Proxy(objectCreate(null), {
       get(_, name) {
         if (name === "replace") return replace;
         if (name === "then" || typeof name === "symbol") return undefined;
@@ -23452,7 +23468,7 @@
         throw deny(name);
       }, "set", 4),
       has(_, name) { return name === "href" || name === "replace" || name === "then"; },
-    });
+    }));
   }
   // A cross-origin navigation's URL and referrer as the window whose script asked for it has them
   // (`caller`, a window of this runtime; this one when it is not known): the URL resolved against

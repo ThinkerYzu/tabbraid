@@ -816,7 +816,7 @@
       sabGrowable = getterOf(objectGetPrototypeOf(sab), "growable");
     } catch (e) {}
     const isShared = b => { try { reflectApply(abByteLength, b, []); return false; } catch (e) { return true; } };
-    return (v, label, allowShared = false) => {
+    const check = (v, label, allowShared = false) => {
       if (v === null || typeof v !== "object") return v;
       let buffer;
       if (ArrayBuffer.isView(v)) {
@@ -835,6 +835,12 @@
       }
       return v;
     };
+    // whether `v` is a SharedArrayBuffer, of any window
+    check.isSharedBuffer = v => {
+      if (sabGrowable === null) return false;
+      try { reflectApply(sabGrowable, v, []); return true; } catch (e) { return false; }
+    };
+    return check;
   })();
   // TextEncoder's conversion (the C++ layer's): encodeUTF8(text) is a new Uint8Array, encodeUTF8(text, dest)
   // writes what fits into the Uint8Array `dest` and returns {read, written}
@@ -4403,7 +4409,7 @@
     writtenDocumentClosed,
     // the receiver checks (bridge.js registers its objects and guards its interfaces), and the
     // interfaces made on first use (bridge.js's pieces, task 4c904)
-    brands: { brand, implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface,
+    brands: { brand, isBranded: o => brands.has(o), implementsInterface, guardInterface, nameMembers, nameGlobal, forwardToReceiverRealm, realmMember, supersedeInterface,
               lazyGlobals, onHTMLInterface, nativeNodeMember, nativeReflect, lazyMember, lazyInterfaceName },
     // the C++ layer's call once it has made an HTML element interface, and bridge.js's finish for one
     // made after it has loaded
