@@ -9061,7 +9061,7 @@ onmessage = e => {{
         "test_page_transition_navigations": ["push", "replace", "link", "form", "reload", "back", "cross-origin", "redirect", "redirect-cross"],
         "test_page_transition_rules": ["types", "old-out", "new-out", "last-rule", "media", "script-rule", "rule-in-swap", "rule-in-reveal"],
         "test_page_transition_skips": ["skip-in-swap", "skip-in-reveal", "duplicate-old", "duplicate-new", "name-in-swap", "active-old", "active-new"],
-        "test_page_transition_frames": ["frame", "frame-src", "frame-reload", "frame-blank"],
+        "test_page_transition_frames": ["frame", "frame-src", "frame-reload", "frame-site", "frame-blank"],
     }
 
     def page_transitions(self):

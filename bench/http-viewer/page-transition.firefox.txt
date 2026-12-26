@@ -340,6 +340,16 @@
   a pageswap true,false,false,true,visible transition null active true false
   a pagereveal true,false,false,true,visible transition null active true false
   a frame
+== frame-site
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
 == frame-blank
   start blank pagereveal null
   start blank pageswap null

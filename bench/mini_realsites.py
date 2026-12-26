@@ -3150,7 +3150,8 @@ class Frames:
         if rt.done:
             return {"err": "the frame is gone"}
         rt.unloading = True
-        if not self.unload_page(rt):
+        origin = rt.origin if inherit else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
+        if not self.unload_page(rt, origin == rt.origin != "null" and not ok.get("crossOriginRedirect")):
             return {"err": "the frame was stopped"}
         rt.unloading = False
         # what the old document leaves, as it is after its pagehide and unload listeners
@@ -3172,6 +3173,8 @@ class Frames:
                           "type": 1 if reload else 255 if req.get("replace") else 0,
                           "sessionStorage": {"origin": new.origin, "items": new.sessions.get(new.origin, [])},
                           **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
+        if rt.left_transition is not None:
+            new.navigation["viewTransition"] = rt.left_transition
         if reload and same_origin(url, new.url):
             new.navigation["controls"] = kept_controls(left["controls"], rt.no_store)
             history = req.get("history") or {}
@@ -3910,17 +3913,20 @@ class Frames:
             timer.cancel()
 
     def unload_page(self, rt, same_origin):
-        """Answer the page's `navigate` now (`same_origin`: the next document is of the page's origin and
-        came by no other, so there can be a view transition between the two) and serve the page until its pagehide and unload listeners
+        """Answer the page's `navigate` now and serve the page until its pagehide and unload listeners
         have run. Its `navigateDone` stays unanswered: the caller's answer is that one's. Returns
         whether the navigation goes on: not if the stop watch killed the page meanwhile. A page that
-        ended by itself is left all the same (rt.ended_unloading)."""
+        ended by itself is left all the same (rt.ended_unloading).
+
+        `same_origin`: the next document is of the page's origin and came by no other, so there can be a
+        view transition between the two; what the page captured for it is then in rt.left_transition."""
         try:
             rt.reply({"ok": {"committed": True, "sameOrigin": same_origin}})
             while line := rt.proc.stdout.readline():
                 req = self.read_request(rt, line)
                 reply = self.handle(rt, req)
                 if req["op"] == "navigateDone":
+                    rt.left_transition = req["viewTransition"] if isinstance(req.get("viewTransition"), str) else None
                     return True
                 rt.reply(reply)
         except BrokenPipeError:
@@ -5730,7 +5736,6 @@ def run(name, url, app=None):
             def left(done):
                 # what the old document's pagehide and unload listeners changed (its navigateDone)
                 keep_session(done)
-                rt.left_transition = done["viewTransition"] if isinstance(done.get("viewTransition"), str) else None
                 if "state" in done and leaving in entry_states:
                     entry_states[leaving] = dict(entry_states[leaving], state=done["state"])
                 if isinstance(done.get("controls"), dict) and leaving in entry_controls:

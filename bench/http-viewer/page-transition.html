@@ -56,6 +56,7 @@ const CASES = {
   "frame": { frame: true },
   "frame-src": { frame: true, go: () => { parent.document.querySelector("iframe").src = NEXT; } },
   "frame-reload": { frame: true, reloads: true, go: () => once(() => location.reload()) },
+  "frame-site": { frame: true, site: true },
   "frame-blank": { frame: true, blank: true },
 };
 const lines = [];
@@ -63,7 +64,9 @@ let over = false;
 const log = s => { if (!over) lines.push(`${side} ${s}`); };
 const send = () => { if (lines.length) navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify([name, performance.timeOrigin, lines.splice(0)])); };
 // (Firefox sends no beacon to another site as a page is left, so nothing more is logged there)
-const following = () => { send(); over = location.origin !== home; top.location.href = at("start", cases.slice(1), home); };
+const following = () => { send(); over = location.origin !== home;
+  // (a frame of another site may not navigate the top without the user: the start page does)
+  if (test.site) top.postMessage("over", "*"); else top.location.href = at("start", cases.slice(1), home); };
 function watch(e) {
   const t = e.viewTransition;
   log(`${e.type} ${[e.isTrusted, e.bubbles, e.cancelable, e.target === window, document.visibilityState]} transition ${t && `[${[...t.types]}]`} ` +
@@ -78,12 +81,13 @@ if (side === "start") {
   // between two cases: a page that takes part in no transition
   if (test && test.frame) {
     const frame = document.createElement("iframe");
-    if (!test.blank) frame.src = at("a");
+    if (!test.blank) frame.src = at("a", cases, test.site ? location.origin.replace("localhost", "127.0.0.1") : location.origin);
+    if (test.site) on("message", () => go(at("start", cases.slice(1))));
     document.body.append(frame);
     if (test.blank) {
       const blank = frame.contentDocument;
       for (const type of ["pagereveal", "pageswap"]) frame.contentWindow.addEventListener(type, e => { if (frame.contentDocument === blank) log(`blank ${type} ${e.viewTransition}`); });
-      on("load", () => setTimeout(() => { frame.src = NEXT; setTimeout(send, 400); }, 100));
+      on("load", () => setTimeout(() => { frame.addEventListener("load", send); frame.src = NEXT; }, 100));
     }
   } else if (test) on("load", () => setTimeout(() => go(at("a")), 50));
   else navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify(["", 0, []]));
