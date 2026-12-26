@@ -701,6 +701,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_text_spacing(self):
+        """Task 24ffe52d (B610): letter-spacing, word-spacing and tab-size, as in Firefox 162 with release's
+        layout.css.letter-spacing.model (text-spacing.firefox.json, the log of compare_bridge.py text-spacing)."""
+        name = "text-spacing.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("text-spacing")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "text-spacing.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/text-spacing.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_cell_nowrap_quirks(self):
         """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
         (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""

@@ -2375,3 +2375,6 @@ bench/bridge-cases/script-integrity.js
 bench/http-viewer/script-integrity.css
 bench/http-viewer/script-integrity.html
 bench/http-viewer/script-integrity.js
+bench/bridge-cases/text-spacing.case.json
+bench/bridge-cases/text-spacing.firefox.json
+bench/bridge-cases/text-spacing.html

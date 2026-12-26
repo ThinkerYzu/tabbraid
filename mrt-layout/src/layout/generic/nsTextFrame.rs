@@ -641,9 +641,8 @@ fn IsAllWhitespace(aBuffer: &CharacterDataBuffer, aAllowNewline: bool) -> bool {
 // ADAPTER: nsStyleText members from layout/style/nsStyleStruct.h and nsStyleStructInlines.h, under
 // Gecko's names, on the wrapper nsLineLayoutAdapter.rs made. Move them into it (or into the real
 // nsStyleText) when convenient.
-// NOT PORTED: `line-break`, `hyphens`, `tab-size`, `hyphenate-character` and `hyphenate-limit-chars`
-// are not in the servo configuration of Stylo: the computed values are the initial ones (line-break
-// auto, hyphens manual, tab-size 8).
+// NOT PORTED: `line-break`, `hyphens`, `hyphenate-character` and `hyphenate-limit-chars` are not in the
+// servo configuration of Stylo: the computed values are the initial ones (line-break auto, hyphens manual).
 pub trait nsStyleText_nsTextFrame {
     fn mWhiteSpaceCollapse(&self) -> mrt_style::style::computed_values::white_space_collapse::T;
     fn WhiteSpaceCollapseIsPreserveSpaces(&self) -> bool;
@@ -1597,7 +1596,7 @@ fn HasTerminalNewline(aFrame: nsTextFrame) -> bool {
 // Gecko: layout/generic/nsTextFrame.cpp GetFirstFontMetrics
 fn GetFirstFontMetrics(aFontGroup: &Rc<gfxFontGroup>, aVerticalMetrics: bool) -> gfxFont_Metrics {
     // NOT PORTED: vertical metrics
-    let font = aFontGroup.GetFirstValidFont(0, None, None);
+    let font = aFontGroup.GetFirstValidFont(gfxFontGroup::kCSSFirstAvailableFont, None, None);
     font.GetMetrics().clone()
 }
 
@@ -3718,9 +3717,15 @@ fn CanAddSpacingAfter(aTextRun: &RefPtr_gfxTextRun, aOffset: u32, aNewlineIsSign
 
 // Gecko: layout/generic/nsTextFrame.cpp ComputeTabWidthAppUnits
 fn ComputeTabWidthAppUnits(aFrame: nsIFrame) -> gfxFloat {
-    // `tab-size` is not in the servo configuration of Stylo: the initial value, the number 8.
-    // NOT PORTED: a `tab-size: <length>`.
-    let spaces: gfxFloat = 8.0;
+    use mrt_style::style::values::generics::length::LengthOrNumber;
+    let spaces: gfxFloat = match nsStyleTextAdapter::of(aFrame).Style().get_inherited_text().tab_size {
+        LengthOrNumber::Length(l) => {
+            let w = StyleCSSPixelLength_ToAppUnits(l.0);
+            MOZ_ASSERT!(w >= 0);
+            return w as gfxFloat;
+        }
+        LengthOrNumber::Number(n) => n.0 as gfxFloat,
+    };
     MOZ_ASSERT!(spaces >= 0.0);
 
     let cb = aFrame.GetContainingBlock__uint32_t_nsStyleDisplay(0, &aFrame.StyleDisplay()).unwrap();
@@ -3771,7 +3776,8 @@ impl nsTextFrame_PropertyProvider {
             //   0 - Gecko legacy model, spacing added to trailing side of letter
             //   1 - WebKit/Blink-compatible, spacing added to right-hand side
             //   2 - Symmetrical spacing, half added to each side
-            // (StaticPrefs::layout_css_letter_spacing_model(): the default model, 0)
+            // (StaticPrefs::layout_css_letter_spacing_model(): 0, as in release Firefox; Nightly and early
+            // beta have 2)
             let before: nscoord = 0;
             let after: nscoord = self.mLetterSpacing;
 
@@ -6462,6 +6468,43 @@ mod tests {
         let stop = ((aW + minAdvance) / tabWidth).ceil() * tabWidth;
         let expected = stop + W(f[1], "b") as f64;
         assert!((f[1].GetSize().width as f64 - expected).abs() <= 1.0, "{} vs {}", f[1].GetSize().width, expected);
+    }
+
+    #[test]
+    fn tab_size_sets_the_distance_of_the_tab_stops() {
+        // CSS Text 3 7.2: a number counts spaces (with their letter- and word-spacing), a length is the distance itself.
+        let width = |aStyle: &str| {
+            let f = paragraph(&format!("white-space:pre;{aStyle}"), 800, "a\tb");
+            reflow(f[0]);
+            (ComputeTabWidthAppUnits(f[1]), f[1].GetSize().width as f64 - W(f[1], "b") as f64)
+        };
+        let (eight, _) = width("");
+        let (four, end) = width("tab-size:4");
+        assert!((four * 2.0 - eight).abs() <= 1.0, "{four} vs {eight}");
+        assert!((end - four).abs() <= 1.0, "{end} vs {four}");
+        let (length, end) = width("tab-size:100px");
+        assert_eq!(length, (100 * PX) as f64);
+        assert!((end - length).abs() <= 1.0, "{end} vs {length}");
+        assert_eq!(width("-moz-tab-size:4").0, four);
+        assert_eq!(width("tab-size:0").0, 0.0);
+    }
+
+    #[test]
+    fn the_shortest_tab_is_half_a_zero_of_the_texts_own_font() {
+        let f = paragraph("white-space:pre;font-family:monospace;tab-size:0", 800, "a\tb0");
+        reflow(f[0]);
+        let run = nsTextFrame(f[1]).GetTextRun(nsTextFrame_TextRunType::eInflated).unwrap();
+        assert!((GetMinTabAdvanceAppUnits(&run) - W(f[1], "0") as f64 / 2.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn a_tab_at_the_start_does_not_change_the_font() {
+        let heights = ["ab", "\tab"].map(|text| {
+            let f = paragraph("white-space:pre;font-family:monospace", 800, text);
+            reflow(f[0]);
+            (f[1].GetSize().height, f[1].GetPosition().y)
+        });
+        assert_eq!(heights[0], heights[1]);
     }
 
     #[test]

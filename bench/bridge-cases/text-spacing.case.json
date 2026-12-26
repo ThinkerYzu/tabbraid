@@ -1,0 +1,9 @@
+{
+  "about": "letter-spacing, word-spacing and tab-size (GAPS B610): the widths and character positions of text at the start, in the middle and at the end of lines, in shrink-to-fit boxes, and what CSSOM says of tab-size. The letter spacing is all after the letter, as in release Firefox (Nightly and early beta put half on each side)",
+  "profile": {
+    "perms": [],
+    "prefs": {
+      "layout.css.letter-spacing.model": 0
+    }
+  }
+}

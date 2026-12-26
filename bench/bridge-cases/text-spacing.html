@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>letter-spacing, word-spacing and tab-size (GAPS B610)</title>
+<style>body { margin: 0; width: 600px; font: 16px/20px monospace } pre { margin: 0; font: inherit } .f { float: left }</style>
+<div id="hidden" style="display: none"></div>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root"), hidden = document.getElementById("hidden");
+const r = v => Math.round(v * 10) / 10;
+const texts = () => { const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), all = []; while (w.nextNode()) all.push(w.currentNode); return all; };
+// The rectangles of every text node, the left edge of each of its characters, and the boxes of class t.
+const say = (name, html) => {
+  if (html !== undefined) root.innerHTML = html;
+  const range = document.createRange(), p = root.getBoundingClientRect(), rect = b => `${r(b.left - p.left)},${r(b.top - p.top)} ${r(b.width)}`;
+  const out = texts().map(t => {
+    range.selectNodeContents(t); const lines = [...range.getClientRects()].map(rect).join(" / ");
+    const at = [...t.data].map((c, i) => { range.setStart(t, i); range.setEnd(t, i + 1); const b = range.getBoundingClientRect(); return `${r(b.left - p.left)}+${r(b.width)}`; });
+    return `${JSON.stringify(t.data)} ${lines} [${at.join(" ")}]`;
+  });
+  L.push(`${name}: ${out.join("; ")} | ${[...root.querySelectorAll(".t")].map(e => rect(e.getBoundingClientRect())).join("; ")}`);
+};
+
+// letter-spacing and word-spacing
+const ls = "letter-spacing: 3px";
+say("one line", `<div class="f t" style="${ls}">ab cd ef</div>`);
+say("with word-spacing", `<div class="f t" style="${ls}; word-spacing: 7px">ab cd ef</div>`);
+say("word-spacing alone", `<div class="f t" style="word-spacing: 7px">ab cd ef</div>`);
+say("negative", `<div class="f t" style="letter-spacing: -2px">ab cd ef</div>`);
+say("odd", `<div class="f t" style="letter-spacing: 0.25px">ab cd ef</div>`);
+say("wrapped", `<div style="${ls}; width: 80px">ab cd ef gh ij</div>`);
+say("min-content", `<div class=t style="${ls}; width: min-content">ab cdef gh</div>`);
+say("max-content", `<div class=t style="${ls}; width: max-content">ab cdef gh</div>`);
+say("spans at the start, middle and end", `<div class=t style="width: max-content"><span class=t style="${ls}">ab</span>cd<span class=t style="${ls}">ef</span>gh<span class=t style="${ls}">ij</span></div>`);
+say("spans that wrap", `<div style="width: 70px">ab <span class=t style="${ls}">cd ef gh</span> ij</div>`);
+say("right-aligned", `<div style="${ls}; width: 200px; text-align: right">ab cd</div>`);
+say("right to left", `<div dir=rtl style="${ls}; width: 200px">ab cd</div>`);
+say("break anywhere", `<div style="${ls}; width: 50px; overflow-wrap: anywhere">abcdefgh</div>`);
+say("pre with newlines", `<pre class="f t" style="${ls}">ab\ncd e\n f</pre>`);
+say("in a cell", `<table cellspacing=0 cellpadding=0><tr><td class=t style="${ls}">ab<td class=t>cd</table>`);
+
+// tab-size
+const pre = (style, text = "a\tb  ") => `<pre class="f t" style="${style}">${text}</pre>`;
+for (const v of ["8", "4", "1", "2.5", "0", "100px", "0px", "2em", "-1", "auto"]) say(`tab-size ${v}`, pre(`tab-size: ${v}`));
+say("-moz-tab-size", pre("-moz-tab-size: 3"));
+say("tabs", pre("tab-size: 4", "\ta\tbcd\tefgh\t\ti\n\t\tj\tk"));
+say("tabs and letter-spacing", pre(`tab-size: 4; ${ls}`, "\ta\tbcd\te"));
+say("tabs and word-spacing", pre("tab-size: 4; word-spacing: 5px", "\ta\tb c\te"));
+say("inherited", `<div style="tab-size: 4">${pre("", "a\tb")}</div>`);
+say("on a span", pre("tab-size: 4", "a\tb<span style='tab-size: 6'>\tc\td</span>\te"));
+say("pre-wrap", `<div style="white-space: pre-wrap; width: 90px; tab-size: 4">ab\tcd\tef\tgh</div>`);
+say("pre-line", `<div class="f t" style="white-space: pre-line; tab-size: 4">a\tb\n\tc</div>`);
+say("collapsed", `<div class="f t" style="tab-size: 4">a\tb</div>`);
+say("min-content tabs", `<pre class=t style="tab-size: 4; width: min-content">a\tb</pre>`);
+{ root.innerHTML = pre("", "a\tb"); const e = root.querySelector("pre"); for (const v of ["4", "50px", "0", ""]) { e.style.tabSize = v; say(`changed to ${JSON.stringify(v)}`); } }
+
+// CSSOM
+for (const [p, v] of [["tab-size", "4"], ["tab-size", "10px"], ["tab-size", "calc(2 * 3)"], ["tab-size", "-1"], ["tab-size", "50%"], ["-moz-tab-size", "4"], ["-moz-tab-size", "1em"]]) {
+  const e = document.createElement("div"); e.style.setProperty(p, v); hidden.append(e); const s = getComputedStyle(e);
+  L.push(`${p} ${v}: supports ${CSS.supports(p, v)}, style ${JSON.stringify(e.style.cssText)}, computed ${s.tabSize} ${s.MozTabSize} ${s.getPropertyValue("-moz-tab-size")}`);
+}
+L.push("end");
+</script>

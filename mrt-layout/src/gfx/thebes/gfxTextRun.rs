@@ -2751,7 +2751,10 @@ impl gfxFontGroup {
         };
 
         let mut prevCh: u32 = 0;
-        let mut prevFont: Option<Rc<gfxFont>> = None;
+        // initialize prevFont to the group's primary font, so that this will be
+        // used for string-initial control chars, etc rather than risk hitting font
+        // fallback for these (bug 716229)
+        let mut prevFont: Option<Rc<gfxFont>> = Some(self.GetFirstValidFont(' ' as u32, None, None));
         let mut i: u32 = 0;
         while i < aLength {
             let mut ch: u32 = aString[i as usize].to_u32();
