@@ -1721,6 +1721,7 @@ bench/bridge-cases/scroll-into-view-slotted.html
 bench/wpt/tests/driver-keys.html
 bench/wpt/tests/driver-slotted.html
 bench/wpt/tests/driver-submit.html
+bench/wpt/tests/line-separator-names.html
 bench/bridge-cases/lang-restyle.html
 bench/bridge-cases/pseudo-computed-style.html
 bench/bridge-cases/pseudo-names.html

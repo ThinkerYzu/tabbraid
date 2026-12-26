@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>9360b: test names that hold line separators other than a line feed</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+// JSON.stringify leaves the first three as they are, so they are in the result line itself.
+for (const c of ["\u0085", "\u2028", "\u2029", "\v", "\f", "\x1c", "\r", "\n"]) test(() => {}, `a${c}b`);
+</script>

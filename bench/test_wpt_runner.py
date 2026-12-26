@@ -87,6 +87,14 @@ class WptRunner(unittest.TestCase):
         r = self.run_test("/dom/nodes/Document-contentType/contentType/contenttype_mimeheader_01.html")
         self.assertEqual((r["status"], len(passed(r))), ("OK", 1), r)
 
+    def test_names_with_line_separators(self):
+        """A test's name can hold U+0085, U+2028 or U+2029, which the result line keeps as they are:
+        only a line feed ends that line (task 9360bb22)."""
+        r = self.run_test("/mrt-tests/line-separator-names.html")
+        self.assertEqual((r["status"], len(r["subtests"])), ("OK", 8), r)
+        for separator in "\x85\u2028\u2029":
+            self.assertIn(f"a{separator}b", passed(r), r)
+
     def test_dedicated_worker_variant(self):
         r = self.run_test("/dom/abort/AbortSignal.any.worker.html")
         self.assertEqual((r["status"], len(passed(r))), ("OK", 2), r)
