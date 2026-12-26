@@ -30,7 +30,9 @@ they run one at a time. The MCP tests need tools/requirements-mcp.txt: --mcp-pyt
 has it, when this one does not.
 
 Everything is written under --work (or TABBRAID_TEST_WORK, or the system's temporary folder): scratch
-files, deleted at the end, and logs/<run>/ with results.json and the log of each failure. With eatmydata
+files, deleted at the end, and logs/<run>/ with results.json and the log of each failure. Only the timing
+checks have their scratch files in memory (--timing-work): on a busy hard disk, making or renaming a file
+can wait for many seconds, and a check then fails on its limit. With eatmydata
 installed, fsync does nothing in the tests: Firefox and SQLite call it often, and on a hard disk several
 Firefox at once then wait mostly for each other.
 """
@@ -108,6 +110,9 @@ def listed(table, stem, name):
 FIREFOX_FILES = ("test_checkpoints_firefox",)
 # WebGL does not work in a headless Firefox: these get an X server (xvfb-run) instead.
 NEEDS_DISPLAY = "test_browser_webgl*"
+
+# A folder in memory, where there is one: the default of --timing-work.
+MEMORY = f"/dev/shm/tabbraid-tests-{os.getuid()}" if os.access("/dev/shm", os.W_OK) else ""
 
 UNLOADED = "File.cannot_be_loaded"  # stands for the tests of a file that Python cannot import
 MARK = "TABBRAID_TEST_PIECE"  # in the environment of everything a test starts
@@ -253,14 +258,9 @@ class Run:
     def __init__(self, args):
         self.args = args
         base = Path(args.work).resolve()
-        base.mkdir(parents=True, exist_ok=True)
-        for old in base.glob("s[0-9]*"):  # (of a run that was killed)
-            if old.name[1:].isdigit() and not Path("/proc", old.name[1:]).exists():
-                end_processes_of(old)
-                shutil.rmtree(old, ignore_errors=True)
         # (short: a Unix socket's path in it has at most 107 bytes)
-        self.scratch = base / f"s{os.getpid()}"
-        self.scratch.mkdir()
+        self.scratch = self.scratch_in(base)
+        self.timing_scratch = self.scratch_in(Path(args.timing_work).resolve()) if args.timing_work else self.scratch
         self.logs = base / "logs" / (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
         self.count = 0
         self.lock = threading.Lock()
@@ -270,11 +270,28 @@ class Run:
                                                capture_output=True, text=True, check=True).stdout.strip()
         self.own_network = subprocess.run([*OWN_NETWORK, "true"], capture_output=True).returncode == 0
 
-    def child(self, tag, arguments, timeout, path, network=False, display=False, env=()):
+    def scratch_in(self, base):
+        """Make this run's scratch folder in `base`, and delete those of runs that were killed"""
+        base.mkdir(parents=True, exist_ok=True)
+        for old in base.glob("s[0-9]*"):
+            if old.name[1:].isdigit() and not Path("/proc", old.name[1:]).exists():
+                end_processes_of(old)
+                shutil.rmtree(old, ignore_errors=True)
+        scratch = base / f"s{os.getpid()}"
+        scratch.mkdir(exist_ok=True)
+        return scratch
+
+    def clean(self):
+        """End what still runs, and delete the scratch files"""
+        for scratch in {self.scratch, self.timing_scratch}:
+            end_processes_of(scratch)
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def child(self, tag, arguments, timeout, path, network=False, display=False, env=(), timing=False):
         """Run this script again for one test or listing: (exit status, folder, seconds, processes left)"""
         with self.lock:
             self.count += 1
-            folder = self.scratch / str(self.count)
+            folder = (self.timing_scratch if timing else self.scratch) / str(self.count)
         tmp = folder / "t"
         tmp.mkdir(parents=True)
         env = {**os.environ, "TMPDIR": str(tmp), MARK: str(folder), "PYTHONDONTWRITEBYTECODE": "1", **dict(env)}
@@ -325,7 +342,7 @@ class Run:
             return
         code, folder, seconds, left = self.child(
             "--run-one", [test.name, str(self.args.timeout)], self.args.timeout + 5, test.path, network=test.browser, display=test.display,
-            env={"VIEWER_BROWSER": "1"} if test.browser else {})
+            env={"VIEWER_BROWSER": "1"} if test.browser else {}, timing=test.timing)
         if self.stopping:
             return
         try:
@@ -473,6 +490,7 @@ def main():
     p.add_argument("--timing-jobs", type=int, default=min(2, max(1, (os.cpu_count() or 4) // 8)), help="the other timing checks at once, except ALONE (%(default)s)")
     p.add_argument("--timeout", type=int, default=240, help="seconds one test may take (%(default)s)")
     p.add_argument("--work", default=os.environ.get("TABBRAID_TEST_WORK") or os.path.join(tempfile.gettempdir(), "tabbraid-tests"), help="folder for scratch files and logs (%(default)s)")
+    p.add_argument("--timing-work", metavar="PATH", default=MEMORY, help="folder for the timing checks' scratch files; empty for that of --work (%(default)s)")
     p.add_argument("--mcp-python", metavar="PATH", help="a Python with tools/requirements-mcp.txt, for test_mcp*.py and the tests with Firefox")
     p.add_argument("--files", nargs="+", metavar="FILE", help="look for tests in these files instead")
     p.add_argument("--list", action="store_true", help="print the names of the tests, and run none")
@@ -549,8 +567,7 @@ def main():
         raise
     finally:
         run.stopping = True
-        end_processes_of(run.scratch)
-        shutil.rmtree(run.scratch, ignore_errors=True)
+        run.clean()
 
 
 if __name__ == "__main__":
