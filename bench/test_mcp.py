@@ -303,8 +303,15 @@ class Service(unittest.TestCase):
             return rid, (await self.frames(client, rid, count=1))["main"]["document_id"]
 
         async def text(rid, doc):
-            page = await self.ok(client, "page.read", runtime_id=rid, document_id=doc)
-            return page["title"], " ".join(item["text"] for item in page["items"] if item["type"] == "text")
+            # (a call stops after 0.3 s, on a busy machine before the end of the page)
+            items, more = [], {}
+            while True:
+                page = await self.ok(client, "page.read", runtime_id=rid, document_id=doc, **more)
+                items += page["items"]
+                if not page["has_more"]:
+                    break
+                more = {"cursor": page["next_cursor"]}
+            return page["title"], " ".join(item["text"] for item in items if item["type"] == "text")
 
         # a control: a whole pair is one character and is left alone
         rid, doc = await open_page("whole.html")

@@ -32,7 +32,8 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from test_runtime_control import FIXTURES
+import runtime_control
+import test_runtime_control
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -55,7 +56,7 @@ class Driver(unittest.TestCase):
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(site)))
-        for name, text in FIXTURES.items():
+        for name, text in test_runtime_control.FIXTURES.items():
             (site / name).write_text(text.replace("@PORT@", str(self.server.server_port)))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://localhost:{self.server.server_port}/"
@@ -136,6 +137,15 @@ class Driver(unittest.TestCase):
         value, error = await self.call(client, tool, **args)
         self.assertFalse(error, value)
         return value
+
+    async def read(self, client, **args):
+        """One answer of page.read, made again while the call's time limit cut it short, as
+        test_runtime_control.Read.read does and explains"""
+        for _ in range(5):
+            out = await self.ok(client, "page.read", **args)
+            if not test_runtime_control.Read.cut_by_time(out, args.get("max_chars", runtime_control.READ_CHARS)):
+                break
+        return out
 
     async def fails(self, client, tool, code, **args):
         value, error = await self.call(client, tool, **args)
@@ -292,7 +302,7 @@ class Endpoint(Driver):
                 self.assertNotIn("operation_id", tool.input_schema["properties"])
                 info, doc = await self.open(client, "read-login.html")
                 where = {"runtime_id": info["runtime_id"], "document_id": doc}
-                out = await self.ok(client, "page.read", **where)
+                out = await self.read(client, **where)
                 self.assertEqual((out["runtime_id"], out["frame_id"], out["document_id"], out["title"], out["has_more"], out["next_cursor"]),
                                  (info["runtime_id"], "main", doc, "login", False, None))
                 items = out["items"]
@@ -302,17 +312,17 @@ class Endpoint(Driver):
                 self.assertEqual((items[2]["required"], items[2]["value"], items[4]["filled"]), (True, "", False))
                 for ref, text in ((items[2]["node_ref"], "me@example.com"), (items[4]["node_ref"], "hunter2-SECRET")):
                     await self.ok(client, "page.type", **where, operation_id=self.op(), target={"node_ref": ref}, text=text)
-                out = await self.ok(client, "page.read", **where)
+                out = await self.read(client, **where)
                 self.assertEqual((out["items"][2]["value"], out["items"][4]["filled"]), ("me@example.com", True))
                 self.assertNotIn("SECRET", json.dumps(out))
                 await self.ok(client, "page.click", **where, operation_id=self.op(), target={"node_ref": items[5]["node_ref"]})
                 # a field in a frame that shares the page's runtime, by the page's own ids
                 await self.evaluate(client, info, doc, "() => new Promise(done => { const f = document.createElement('iframe'); f.onload = () => done(true); "
                                                        "f.srcdoc = '<!DOCTYPE html><input aria-label=\"Code\">'; document.body.append(f); })")
-                frame = next(i for i in (await self.ok(client, "page.read", **where))["items"] if i["type"] == "frame")
-                code = (await self.ok(client, "page.read", **where, frame_ref=frame["frame_ref"]))["items"][0]
+                frame = next(i for i in (await self.read(client, **where))["items"] if i["type"] == "frame")
+                code = (await self.read(client, **where, frame_ref=frame["frame_ref"]))["items"][0]
                 await self.ok(client, "page.type", **where, operation_id=self.op(), target={"node_ref": code["node_ref"]}, text="123")
-                self.assertEqual((await self.ok(client, "page.read", **where, frame_ref=frame["frame_ref"]))["items"][0]["value"], "123")
+                self.assertEqual((await self.read(client, **where, frame_ref=frame["frame_ref"]))["items"][0]["value"], "123")
                 # a long page in parts
                 await self.evaluate(client, info, doc, "() => { for (let i = 0; i < 200; i++) { const p = document.createElement('p'); "
                                                        "p.textContent = 'line ' + i; document.body.append(p); } }")
