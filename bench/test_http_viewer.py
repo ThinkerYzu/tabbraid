@@ -892,6 +892,31 @@ class Protocol(unittest.TestCase):
                     Service(address, viewer)
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_copy_sandbox(self):
+        """Firefox runs the viewer's listeners in a frame without allow-scripts, so the copy's sandbox
+        stays as it is and the copy is loaded once (WebKit: test_viewer_webkit.py)"""
+        from marionette_driver.marionette import Marionette
+        import firefox_exit
+        viewer = Viewer("demo", "https://example.test/", [800, 600])
+        service = Service("127.0.0.1:0", viewer).start()
+        loads, headers = [], service.response_headers
+        service.response_headers = lambda path, *args: loads.append(path) or headers(path, *args)
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        try:
+            browser.start_session()
+            browser.navigate(service.url)
+            end = time.monotonic() + 10
+            while not viewer.session and time.monotonic() < end:
+                time.sleep(0.03)
+            self.assertTrue(viewer.session, "no attachment")
+            self.assertEqual(browser.execute_script("return [...document.querySelectorAll('iframe')].map(f => [f.id, f.getAttribute('sandbox')])"),
+                             [["page", "allow-same-origin"]])
+            self.assertEqual(loads.count("/frame"), 1)
+        finally:
+            firefox_exit.close(browser)
+            service.close()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
     def test_browser_parent_relay(self):
         """A cross-origin parent relays a tokenless iframe's API over its backend connection."""
         try:

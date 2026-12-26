@@ -1,6 +1,7 @@
 "use strict";
 // Only this service's code runs in the outer page. The mirrored document lives
-// in a frame with scripts, forms, popups and navigation privileges disabled.
+// in a frame with scripts, forms, popups and navigation privileges disabled. In WebKit its scripts are
+// stopped by the CSP of /frame alone (allowListeners).
 const token = new URL(location.href).searchParams.get("token") || "";
 const frame = document.getElementById("page"), status = document.getElementById("status");
 const select = document.getElementById("runtime"), connect = document.getElementById("attach"), disconnect = document.getElementById("detach");
@@ -1658,8 +1659,38 @@ async function loadRuntimes() {
   select.replaceChildren(...runtimes.map(rt => new Option(rt.id, rt.id)));
   if (chosen) select.value = chosen;
 }
+// Whether this browser calls a listener that this page adds inside a frame with the copy's sandbox.
+//
+// WebKit does not (https://bugs.webkit.org/show_bug.cgi?id=218086): it takes the listener for a script
+// of the frame, which has no allow-scripts. All input would be lost, and the load events of the copy's
+// frames, images and media. The behaviour is tried, in an empty frame that loads nothing, as a
+// browser's name does not tell: Safari on an iPad says it is a Mac, and Chrome there is WebKit too.
+function sandboxedListenersRun() {
+  const probe = document.createElement("iframe");
+  probe.hidden = true;
+  probe.setAttribute("sandbox", "allow-same-origin");
+  document.body.append(probe);
+  let ran = false;
+  probe.contentWindow.addEventListener("click", () => { ran = true; });
+  probe.contentWindow.dispatchEvent(new Event("click"));
+  probe.remove();
+  return ran;
+}
+// Give the copy a sandbox in which this page's listeners run, and wait for its document.
+//
+// With allow-scripts only the CSP keeps the page's content from running script in this service's
+// origin: /frame has script-src 'none', and the frames inside the copy inherit it.
+async function allowListeners() {
+  frame.sandbox.add("allow-scripts");
+  // A sandbox counts for the documents loaded after it is set. Taking the element out and putting it
+  // back drops the first load, so that the next load event is the new document's.
+  const loaded = new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+  frame.replaceWith(frame);
+  await loaded;
+}
 (async () => {
-  if (!frame.contentDocument?.body) await new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+  if (!sandboxedListenersRun()) await allowListeners();
+  else if (!frame.contentDocument?.body) await new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
   listen(frame.contentWindow);
   try {
     await attach();

@@ -1819,7 +1819,10 @@ class BaseService:
 
     @staticmethod
     def _media_reply(code, headers=(), body=b""):
-        headers = list(headers) + [("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer")]
+        # (the bytes are the site's, at this service's origin: should one ever be opened as a document,
+        # HTML or SVG, it runs no script and has an origin of its own)
+        headers = list(headers) + [("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
+                                   ("Content-Security-Policy", "script-src 'none'; sandbox")]
         if not any(k == "Content-Length" for k, _ in headers):
             headers.append(("Content-Length", str(len(body))))
         yield code, headers
