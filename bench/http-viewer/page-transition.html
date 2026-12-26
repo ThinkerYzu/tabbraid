@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>page-transition</title>
+<!-- View transitions between two documents (tab-hibernation task f2ecb, B611). Each case of the list `cases` is
+     a page, `side=a`, that navigates to another, `side=b`; both log their events and the transition's
+     promises to /report, and then the next case starts. test_http_viewer.py compares the log with
+     page-transition.firefox.txt, which tab-hibernation's tools/page-transitions-f2ecb.py records. -->
+<body><div id=x>x</div><div id=y>y</div><div id=z>z</div>
+<script>
+// (in a block, and listeners that act for their own document only: in TabBraid a frame's next document
+// gets the window of the one before, with its names and listeners, GAPS B379)
+{
+const AUTO = "@view-transition { navigation: auto }";
+const NAMES = { a: "#x { view-transition-name: x; view-transition-class: one } #y { view-transition-name: y }",
+  b: "#y { view-transition-name: y } #z { view-transition-name: z }" };
+const query = new URLSearchParams(location.search), side = query.get("side") || "start";
+const cases = (query.get("cases") || "").split(","), name = cases[0], home = query.get("home") || location.origin;
+const at = (which, list = cases, origin = location.origin) => `${origin}${location.pathname}?side=${which}&cases=${list.join()}&home=${encodeURIComponent(home)}`;
+const NEXT = at("b"), $ = id => document.getElementById(id);
+const own = document, on = (type, f) => addEventListener(type, e => { if (document === own) f(e); });
+const go = url => { location.href = url; };
+const once = f => { const key = `${name} ${side}`; if (!sessionStorage[key]) { sessionStorage[key] = 1; f(); } };
+// A case: the pages' own style, what a does once it is drawn (`go`), and what each does as it is parsed
+const CASES = {
+  "push": {},
+  "replace": { go: () => location.replace(NEXT) },
+  "link": { go: () => { const a = document.createElement("a"); a.href = NEXT; document.body.append(a); a.click(); } },
+  "form": { go: () => { const f = document.createElement("form"); f.method = "post"; f.action = NEXT; document.body.append(f); f.submit(); } },
+  "types": { a: "@view-transition { navigation: auto; types: s t }", b: "@view-transition { types: u v; navigation: auto }" },
+  "old-out": { a: "" },
+  "new-out": { b: "" },
+  "last-rule": { a: AUTO + "@view-transition { navigation: none }" },
+  "media": { a: "@media print { @view-transition { navigation: none } }" + AUTO + "@media print { @view-transition { navigation: none } }" },
+  "script-rule": { a: "", early: { a: () => on("load", () => document.styleSheets[0].insertRule(AUTO)) } },
+  "reload": { reloads: true, go: () => once(() => location.reload()) },
+  "back": { go: () => once(() => go(NEXT)), last: "a", back: () => once(() => setTimeout(() => history.back(), 600)) },
+  "skip-in-swap": { early: { a: () => on("pageswap", e => e.viewTransition.skipTransition()) } },
+  "skip-in-reveal": { early: { b: () => on("pagereveal", e => e.viewTransition.skipTransition()) } },
+  "duplicate-old": { a: AUTO + "#z { view-transition-name: x }" },
+  "duplicate-new": { b: AUTO + "#x { view-transition-name: z }" },
+  "name-in-swap": { early: { a: () => on("pageswap", () => { $("z").style.viewTransitionName = "late"; }) } },
+  "rule-in-swap": { early: { a: () => on("pageswap", () => document.querySelector("style").remove()) } },
+  "rule-in-reveal": { early: { b: () => on("pagereveal", () => document.querySelector("style").remove()) } },
+  "active-old": { go: () => {
+    const t = document.startViewTransition(() => new Promise(() => {}));
+    t.ready.catch(e => log(`startViewTransition ready rejected ${e.name}: ${e.message}`));
+    setTimeout(() => go(NEXT), 100);
+  } },
+  "active-new": { early: { b: () => {
+    const t = document.startViewTransition(() => log("startViewTransition callback"));
+    t.ready.then(() => log("startViewTransition ready"), e => log(`startViewTransition ready rejected ${e.name}: ${e.message}`));
+  } } },
+  "cross-origin": { go: () => go(at("b", cases, location.origin.replace("localhost", "127.0.0.1"))) },
+  "redirect": { go: () => go(`${location.pathname}/redirect?to=${encodeURIComponent(NEXT)}`) },
+  "redirect-cross": { go: () => go(`${location.origin.replace("localhost", "127.0.0.1")}${location.pathname}/redirect?to=${encodeURIComponent(NEXT)}`) },
+  "frame": { frame: true },
+  "frame-src": { frame: true, go: () => { parent.document.querySelector("iframe").src = NEXT; } },
+  "frame-reload": { frame: true, reloads: true, go: () => once(() => location.reload()) },
+  "frame-blank": { frame: true, blank: true },
+};
+const lines = [];
+let over = false;
+const log = s => { if (!over) lines.push(`${side} ${s}`); };
+const send = () => { if (lines.length) navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify([name, performance.timeOrigin, lines.splice(0)])); };
+// (Firefox sends no beacon to another site as a page is left, so nothing more is logged there)
+const following = () => { send(); over = location.origin !== home; top.location.href = at("start", cases.slice(1), home); };
+function watch(e) {
+  const t = e.viewTransition;
+  log(`${e.type} ${[e.isTrusted, e.bubbles, e.cancelable, e.target === window, document.visibilityState]} transition ${t && `[${[...t.types]}]`} ` +
+    `active ${document.activeViewTransition === t} ${document.documentElement.matches(":active-view-transition")}`);
+  if (t) for (const p of ["updateCallbackDone", "ready", "finished"]) {
+    t[p].then(() => log(p + (p === "ready" ? ": " + document.getAnimations().map(a => `${a.effect.pseudoElement} ${a.animationName}`).join(", ") : "")),
+      r => log(`${p} rejected ${r.name}: ${r.message}`));
+  }
+}
+const test = CASES[name];
+if (side === "start") {
+  // between two cases: a page that takes part in no transition
+  if (test && test.frame) {
+    const frame = document.createElement("iframe");
+    if (!test.blank) frame.src = at("a");
+    document.body.append(frame);
+    if (test.blank) {
+      const blank = frame.contentDocument;
+      for (const type of ["pagereveal", "pageswap"]) frame.contentWindow.addEventListener(type, e => { if (frame.contentDocument === blank) log(`blank ${type} ${e.viewTransition}`); });
+      on("load", () => setTimeout(() => { frame.src = NEXT; setTimeout(send, 400); }, 100));
+    }
+  } else if (test) on("load", () => setTimeout(() => go(at("a")), 50));
+  else navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify(["", 0, []]));
+} else {
+  const style = document.createElement("style");
+  style.textContent = (test[side] ?? AUTO) + NAMES[side];
+  document.head.append(style);
+  on("pageswap", watch);
+  on("pagereveal", watch);
+  // (the unload listener keeps the page out of Firefox's back/forward cache; TabBraid has none)
+  on("unload", () => {});
+  // (a frame's pagehide is GAPS B384: its lines go at the pageswap)
+  on(window === top ? "pagehide" : "pageswap", e => { if (window === top) log("pagehide"); setTimeout(send); queueMicrotask(() => queueMicrotask(send)); });
+  requestAnimationFrame(() => log("frame"));
+  if (test.early && test.early[side]) test.early[side]();
+  on("load", () => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+    const visited = sessionStorage[`${name} ${side}`];
+    if (side === "a" && !visited) (test.go || (() => go(NEXT)))();
+    else if (side === "b" && test.back) test.back();
+    if (side === (test.last || (test.reloads ? "a" : "b")) && (side === "b" || visited)) setTimeout(following, 600);
+  }, 50))));
+}
+}
+</script>

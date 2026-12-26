@@ -2439,6 +2439,7 @@ class Runtime:
         self.told_stop = False      # its wait was answered with the session's stop
         self.killed = False         # killed by the stop watch (Frames.watch_stop)
         self.ended_unloading = False    # its output ended in Frames.unload_page
+        self.left_transition = None     # what its view transition captured for the next document (navigateDone's)
         self.error = None
         self.steps = 0              # step requests it sent
         self.since = 0              # when it began to wait (the driver's count of steps), for ties
@@ -2867,6 +2868,7 @@ class Frames:
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
                        "noStore": no_store(doc["ok"].get("headers")),
                        **({"postedAnswer": doc["ok"]["postedAnswer"], "redirected": bool(doc["ok"].get("redirected"))} if doc["ok"].get("postedAnswer") else {}),
+                       **({"crossOriginRedirect": True} if doc["ok"].get("crossOriginRedirect") else {}),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
@@ -3907,13 +3909,14 @@ class Frames:
             self.loading = None
             timer.cancel()
 
-    def unload_page(self, rt):
-        """Answer the page's `navigate` now and serve the page until its pagehide and unload listeners
+    def unload_page(self, rt, same_origin):
+        """Answer the page's `navigate` now (`same_origin`: the next document is of the page's origin and
+        came by no other, so there can be a view transition between the two) and serve the page until its pagehide and unload listeners
         have run. Its `navigateDone` stays unanswered: the caller's answer is that one's. Returns
         whether the navigation goes on: not if the stop watch killed the page meanwhile. A page that
         ended by itself is left all the same (rt.ended_unloading)."""
         try:
-            rt.reply({"ok": {"committed": True}})
+            rt.reply({"ok": {"committed": True, "sameOrigin": same_origin}})
             while line := rt.proc.stdout.readline():
                 req = self.read_request(rt, line)
                 reply = self.handle(rt, req)
@@ -5616,7 +5619,7 @@ def run(name, url, app=None):
             # The old document unloads before the new one's scripts run, which get what its pagehide and
             # unload listeners left in storage (B529) and controls (B497), as in Firefox. Only now: what
             # can refuse the response is behind.
-            if not frames.unload_page(rt):
+            if not frames.unload_page(rt, origin == rt.origin != "null" and not got.get("crossOriginRedirect")):
                 return None, "the page was stopped"
             kept_url, controls, kept_frames = entry_controls.get(index, (None, None, {}))
             if kind == 0 or kept_url != entries[index]:
@@ -5643,6 +5646,9 @@ def run(name, url, app=None):
             new.referrer = got.get("referrer") or ""
             new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, **returned}, "type": kind,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
+            # (what the old document captured for the new one's view transition, task f2ecb: bridge.js pageSwap)
+            if rt.left_transition is not None:
+                new.navigation["viewTransition"] = rt.left_transition
             # (a redirect can lead to another origin than the one the states are from)
             if controls and same_origin(kept_url, dest):
                 new.navigation["controls"] = controls
@@ -5724,6 +5730,7 @@ def run(name, url, app=None):
             def left(done):
                 # what the old document's pagehide and unload listeners changed (its navigateDone)
                 keep_session(done)
+                rt.left_transition = done["viewTransition"] if isinstance(done.get("viewTransition"), str) else None
                 if "state" in done and leaving in entry_states:
                     entry_states[leaving] = dict(entry_states[leaving], state=done["state"])
                 if isinstance(done.get("controls"), dict) and leaving in entry_controls:

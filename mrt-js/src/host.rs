@@ -1277,19 +1277,17 @@ impl Host {
         rects
     }
 
-    /// The elements of `node`'s document that a view transition captures (`view_transition_names`
-    /// below), or the `animated` pseudo-elements' animations when it is the root element
-    /// (`view_transition_animations`), style and layout flushed first.
-    fn view_transition(&mut self, node: NodeId, animated: bool) -> String {
-        let none = "[]".to_string();
-        let Some(doc) = self.layout_document(node) else { return none };
+    /// The answer to `query` about the document of `node` and its view transitions, style and layout
+    /// flushed first; `none` when the document has no layout.
+    fn view_transition(&mut self, node: NodeId, query: ViewTransitionQuery, none: &str) -> String {
+        let Some(doc) = self.layout_document(node) else { return none.into() };
         if !self.flush_document(doc) {
-            return none;
+            return none.into();
         }
-        let Some(thread) = &self.shells[&doc].layout_thread else { return none };
-        let (dom, rows) = thread.view_transition(std::mem::take(&mut self.dom), animated.then_some(node));
+        let Some(thread) = &self.shells[&doc].layout_thread else { return none.into() };
+        let (dom, answer) = thread.view_transition(std::mem::take(&mut self.dom), query);
         self.dom = dom;
-        rows
+        answer
     }
 
     /// The keyframes of the CSS animation called `name` on `node` or its pseudo-element
@@ -1678,6 +1676,15 @@ struct LayoutRequest {
     element_scroll: Vec<(NodeId, (i32, i32))>,
 }
 
+/// What a ViewTransition message asks: what a view transition captures now (`view_transition_names`),
+/// the animations of the active one of the document with this root element
+/// (`view_transition_animations`), or the document's `@view-transition` rule (`view_transition_rule`).
+enum ViewTransitionQuery {
+    Names,
+    Animations(NodeId),
+    Rule,
+}
+
 /// What it gives back: the DOM, and unless the layout panicked the boxes and what the restyle
 /// recorder reads (the selector flags, the styled elements).
 struct LayoutReply {
@@ -1730,9 +1737,8 @@ enum LayoutMessage {
     /// A range's client rectangles right after a flush (`range_rects`), with the DOM as for
     /// ComputedValue.
     RangeRects { dom: Dom, range: mrt_layout::driver::RangeBoundaries, union: bool },
-    /// What a view transition captures (`view_transition_names`), or with a root element the animations
-    /// of its document's (`view_transition_animations`), with the DOM as for ComputedValue.
-    ViewTransition { dom: Dom, animated: Option<NodeId> },
+    /// A question about view transitions, with the DOM as for ComputedValue.
+    ViewTransition { dom: Dom, query: ViewTransitionQuery },
     /// A CSS animation's keyframes (`css_animation_keyframes`), with the DOM as for ComputedValue.
     Keyframes { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
     /// A mouse event's offset from its target right after a flush (`offset_coords`), with the DOM as
@@ -1828,10 +1834,11 @@ impl LayoutThread {
                             let (dom, computed) = range_rects(&mut state, dom, range, union);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
-                        LayoutMessage::ViewTransition { dom, animated } => {
-                            let (dom, computed) = match animated {
-                                None => view_transition_names(&mut state, dom),
-                                Some(root) => view_transition_animations(&mut state, dom, root),
+                        LayoutMessage::ViewTransition { dom, query } => {
+                            let (dom, computed) = match query {
+                                ViewTransitionQuery::Names => view_transition_names(&mut state, dom),
+                                ViewTransitionQuery::Animations(root) => view_transition_animations(&mut state, dom, root),
+                                ViewTransitionQuery::Rule => view_transition_rule(&mut state, dom),
                             };
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
@@ -1939,8 +1946,8 @@ impl LayoutThread {
         (reply.dom, reply.computed)
     }
 
-    fn view_transition(&self, dom: Dom, animated: Option<NodeId>) -> (Dom, String) {
-        let reply = self.ask(LayoutMessage::ViewTransition { dom, animated });
+    fn view_transition(&self, dom: Dom, query: ViewTransitionQuery) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::ViewTransition { dom, query });
         (reply.dom, reply.computed)
     }
 
@@ -2555,6 +2562,20 @@ fn css_animation_keyframes(state: &mut LayoutState, dom: Dom, node: NodeId, pseu
         format!("[{}]", rows.collect::<Vec<_>>().join(","))
     });
     (state.style.as_mut().unwrap().detach_dom(), rows.unwrap_or_default())
+}
+
+/// The types of the document's `@view-transition` rule, on the layout thread
+/// (`StyleDom::view_transition_rule`), each with a NUL after it; "none" when the document makes no view
+/// transition with another one, and after a panic.
+fn view_transition_rule(state: &mut LayoutState, dom: Dom) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, "none".to_string());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let types = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sd.view_transition_rule())).unwrap_or_default();
+    let types = types.map_or("none".to_string(), |types| types.iter().map(|t| format!("{t}\0")).collect());
+    (state.style.as_mut().unwrap().detach_dom(), types)
 }
 
 /// A mouse event's offset from its target on the layout thread (mrt_layout::GetOffsetCoords): "x y",
@@ -4683,9 +4704,9 @@ extern "C" fn mrt_dom_computed_style(
             String::new()
         }
         // what a view transition captures in the document of element `id`
-        16 => if valid(h, id) { h.view_transition(id, false) } else { "[]".to_string() },
+        16 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Names, "[]") } else { "[]".to_string() },
         // the animations of the active view transition of the document whose root element is `id`
-        17 => if valid(h, id) { h.view_transition(id, true) } else { "[]".to_string() },
+        17 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Animations(id), "[]") } else { "[]".to_string() },
         // the keyframes of the CSS animation `name` on element `id` or its pseudo-element, "" for none
         18 => match computed_style_pseudo(pseudo) {
             Ok(pseudo) if valid(h, id) => h.css_animation_keyframes(id, pseudo, name),
@@ -4709,6 +4730,8 @@ extern "C" fn mrt_dom_computed_style(
             if valid(h, id) { h.set_view_transition_animations(id, animations); }
             String::new()
         }
+        // whether a navigation from or to the document of element `id` makes a view transition
+        20 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Rule, "none") } else { "none".to_string() },
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

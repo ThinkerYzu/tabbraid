@@ -384,6 +384,8 @@ pub fn ensure_prefs() {
         // `font-format()` and `font-tech()` in @supports and CSS.supports: always parsed in Gecko
         // (pref!(..., gecko = true)); answered as Gecko's gfxPlatform does (vendor/stylo)
         static_prefs::set_pref!("layout.css.font-tech.enabled", true);
+        // `@view-transition`, which Firefox 162 has on
+        static_prefs::set_pref!("dom.viewTransitions.cross-document.enabled", true);
     });
 }
 
@@ -1431,6 +1433,18 @@ impl StyleDom {
             found.push(NamedElement { id, name, classes, group_style: captured.group_style(&computed) });
         }
         found
+    }
+
+    /// The types of the document's last `@view-transition` rule in effect, if it says `navigation: auto`:
+    /// whether a navigation from or to the document makes a view transition. The sheets are up to date.
+    // Gecko: Document::ResolveViewTransitionRule
+    pub fn view_transition_rule(&self) -> Option<Vec<String>> {
+        use style::stylesheets::NavigationType;
+        let descriptors = &self.stylist.last_view_transition_rule()?.descriptors;
+        if descriptors.navigation != Some(NavigationType::Auto) {
+            return None;
+        }
+        Some(descriptors.types.iter().flat_map(|types| types.0.value.iter()).map(|name| name.0.to_string()).collect())
     }
 
     /// The CSS animations that the pseudo-elements of the active view transition have, `root` being its

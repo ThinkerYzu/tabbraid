@@ -647,6 +647,26 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
       std::string member = std::string(what) + ": 'dataTransfer' member of " + kEventNames[i - IFACE_Event] + "Init";
       if (!CheckDataTransfer(cx, v, member.c_str())) return false;
     }
+    // PageSwapEventInit's activation is a NavigationActivation?, its and PageRevealEventInit's
+    // viewTransition a ViewTransition?
+    if (i == IFACE_PageRevealEvent || i == IFACE_PageSwapEvent) {
+      const char* member = kEventNames[i - IFACE_Event];
+      if (v.isNullOrUndefined()) {
+        v.setNull();
+      } else if (!v.isObject()) {
+        return ThrowTypeError(cx, "%s: '%s' member of %sInit is not an object.", what, m->name, member);
+      } else {
+        const char* iface = strcmp(m->name, "activation") ? "ViewTransition" : "NavigationActivation";
+        JS::RootedString name(cx, JS_NewStringCopyZ(cx, iface));
+        if (!name) return false;
+        JS::RootedValueArray<2> args(cx);
+        args[0].set(v);
+        args[1].setString(name);
+        JS::RootedValue yes(cx);
+        if (!CallMrtHook(cx, "implementsInterface", args, &yes)) return false;
+        if (!yes.isTrue()) return ThrowTypeError(cx, "%s: '%s' member of %sInit does not implement interface %s.", what, m->name, member, iface);
+      }
+    }
     // CommandEventInit's command is a DOMString, its source an Element?
     if (i == IFACE_CommandEvent) {
       if (!strcmp(m->name, "command")) {
@@ -1610,6 +1630,8 @@ static const EventMember kCommandEventMembers[] = {EV_FIELD("command", D_EMPTY),
 
 // (made by ClipboardEventData: a page's init dictionary has no clipboardData)
 static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData", D_NULL), EV_END};
+static const EventMember kPageRevealEventMembers[] = {EV_FIELD("viewTransition", D_NULL), EV_END};
+static const EventMember kPageSwapEventMembers[] = {EV_FIELD("activation", D_NULL), EV_FIELD("viewTransition", D_NULL), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
 #define MRT_EVENT_MEMBERS(name, parent, consts, constructible) k##name##Members,

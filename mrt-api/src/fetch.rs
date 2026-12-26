@@ -926,6 +926,8 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
     // basic, cors or opaque; once cors or opaque it stays so across redirects
     let mut tainting = "basic";
     let mut tainted_origin = false;
+    // whether a redirect went to another origin (the response's has-cross-origin-redirects)
+    let mut crossed_origin = false;
     let mut url_list: Vec<Url> = Vec::new();
     let mut total_ms = 0.0;
     // the page's top-level site, and whether the initiator is itself cross-site (a frame's runtime)
@@ -1255,6 +1257,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                 tainted_origin = true;
             }
             if origin_of(&next) != origin_of(&url) {
+                crossed_origin = true;
                 r.headers.retain(|(k, _)| k != "authorization");
             }
             // the redirect's Referrer-Policy becomes the request's
@@ -1320,6 +1323,10 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                            "headers": listed, "body": text, "bodyBase64": text64, "took": total_ms });
         if r.navigation.is_some() {
             reply["referrer"] = json!(sent_referrer.unwrap_or_default());
+            // (such a document gets no view transition from the one before it)
+            if crossed_origin {
+                reply["crossOriginRedirect"] = json!(true);
+            }
             // (the document is a POST's answer, after any redirects: `handle` keeps it)
             if !matches!(r.method.as_str(), "GET" | "HEAD") {
                 reply["_posted"] = json!(true);

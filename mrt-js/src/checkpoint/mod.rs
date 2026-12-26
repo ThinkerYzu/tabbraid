@@ -635,6 +635,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js viewTransition.callbacks", "busy:active view transition"),
     ("bridge.js viewTransition.canceled", "busy:active view transition"),
     ("bridge.js viewTransitionBox", "rebuild"),
+    // (task f2ecb) whether an animation frame has shown the document, and what the document before it
+    // captured, for its pagereveal event; the windows that wait for one, made with each window
+    ("bridge.js pageRevealed", "save"),
+    ("bridge.js inboundTransition", "save"),
+    ("prelude.js reveals.docs", "rebuild"),
+    ("prelude.js shared.reveals.docs", "rebuild"),
+    ("prelude.js reveals.at", "rebuild"),
+    ("prelude.js shared.reveals.at", "rebuild"),
     ("prelude.js viewTransitions.docs", "rebuild"),
     ("prelude.js viewTransitions.suppressed", "busy:active view transition"),
     ("bridge.js shared.viewTransitions.docs", "rebuild"),
@@ -967,6 +975,7 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("CSSLayerStatementRule", "save"),
     ("CSSPositionTryRule", "save"),
     ("CSSMarginRule", "save"),
+    ("CSSViewTransitionRule", "save"),
     // a port (task 5da5c), with its state: made again by bridge.js's makePort for its id
     ("MessagePort", "save"),
     // (task 355af) its state is bridge.js's, read by workerState and made again by makeWorker

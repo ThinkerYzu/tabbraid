@@ -3535,7 +3535,7 @@
         const callback = field("callback");
         if (field("networkPoll")) throw new Error(spec.runtime.rules["prelude.js timers[].networkPoll"].slice(5));
         if (callback instanceof Debugger.Object && callback.script && isRuntimeScript(callback.script) &&
-            ["refreshTick", "pollWebSockets", "pollNativeIdb"].includes(callback.name)) {
+            ["refreshTick", "revealTick", "pollWebSockets", "pollNativeIdb"].includes(callback.name)) {
           continue;
         }
         const saved = { kind: null, callback: ["u"], args: [], source: null, at: number(field("at")), delay: number(field("delay")),

@@ -3703,7 +3703,7 @@
       global.__mrt.defineEventHandlers(proto, own.filter(n => !Object.prototype.hasOwnProperty.call(proto, n)), "all");
     });
   }
-  const WINDOW_EVENT_HANDLERS = ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onabort", "onblur", "onfocus", "oncancel", "onauxclick", "onbeforeinput", "onbeforematch", "onbeforetoggle", "oncanplay", "oncanplaythrough", "onchange", "onclick", "onclose", "oncontentvisibilityautostatechange", "oncontextlost", "oncontextmenu", "oncommand", "oncontextrestored", "oncopy", "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend", "ondragenter", "ondragexit", "ondragleave", "ondragover", "ondragstart", "ondrop", "ondurationchange", "onemptied", "onended", "onformdata", "oninput", "oninvalid", "onkeydown", "onkeypress", "onkeyup", "onload", "onloadeddata", "onloadedmetadata", "onloadstart", "onmousedown", "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover", "onmouseup", "onwheel", "onpaste", "onpause", "onplay", "onplaying", "onprogress", "onratechange", "onreset", "onresize", "onscroll", "onscrollend", "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect", "onslotchange", "onstalled", "onsubmit", "onsuspend", "ontimeupdate", "onvolumechange", "onwaiting", "onselectstart", "onselectionchange", "ontoggle", "onpointercancel", "onpointerdown", "onpointerup", "onpointermove", "onpointerout", "onpointerover", "onpointerenter", "onpointerleave", "ongotpointercapture", "onlostpointercapture", "onmozfullscreenchange", "onmozfullscreenerror", "onanimationcancel", "onanimationend", "onanimationiteration", "onanimationstart", "ontransitioncancel", "ontransitionend", "ontransitionrun", "ontransitionstart", "onwebkitanimationend", "onwebkitanimationiteration", "onwebkitanimationstart", "onwebkittransitionend", "onerror", "onafterprint", "onbeforeprint", "onbeforeunload", "onhashchange", "onlanguagechange", "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpageshow", "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload", "ongamepadconnected", "ongamepaddisconnected"];
+  const WINDOW_EVENT_HANDLERS = ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onabort", "onblur", "onfocus", "oncancel", "onauxclick", "onbeforeinput", "onbeforematch", "onbeforetoggle", "oncanplay", "oncanplaythrough", "onchange", "onclick", "onclose", "oncontentvisibilityautostatechange", "oncontextlost", "oncontextmenu", "oncommand", "oncontextrestored", "oncopy", "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend", "ondragenter", "ondragexit", "ondragleave", "ondragover", "ondragstart", "ondrop", "ondurationchange", "onemptied", "onended", "onformdata", "oninput", "oninvalid", "onkeydown", "onkeypress", "onkeyup", "onload", "onloadeddata", "onloadedmetadata", "onloadstart", "onmousedown", "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover", "onmouseup", "onwheel", "onpaste", "onpause", "onplay", "onplaying", "onprogress", "onratechange", "onreset", "onresize", "onscroll", "onscrollend", "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect", "onslotchange", "onstalled", "onsubmit", "onsuspend", "ontimeupdate", "onvolumechange", "onwaiting", "onselectstart", "onselectionchange", "ontoggle", "onpointercancel", "onpointerdown", "onpointerup", "onpointermove", "onpointerout", "onpointerover", "onpointerenter", "onpointerleave", "ongotpointercapture", "onlostpointercapture", "onmozfullscreenchange", "onmozfullscreenerror", "onanimationcancel", "onanimationend", "onanimationiteration", "onanimationstart", "ontransitioncancel", "ontransitionend", "ontransitionrun", "ontransitionstart", "onwebkitanimationend", "onwebkitanimationiteration", "onwebkitanimationstart", "onwebkittransitionend", "onerror", "onafterprint", "onbeforeprint", "onbeforeunload", "onhashchange", "onlanguagechange", "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpagereveal", "onpageshow", "onpageswap", "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload", "ongamepadconnected", "ongamepaddisconnected"];
   global.__mrt.defineEventHandlers(global, WINDOW_EVENT_HANDLERS.filter(n => !Object.prototype.hasOwnProperty.call(global, n)));
 
   const URL_ATTRS = ["src", "href", "action", "poster", "data"];
@@ -4894,11 +4894,16 @@
   class CSSPositionTryRule extends CSSRule {}
   class CSSNestedDeclarations extends CSSRule {}
   class CSSMarginRule extends CSSRule {}
+  class CSSViewTransitionRule extends CSSRule {
+    get navigation() { return this._d.v; }
+    get types() { return this._types || (this._types = objectFreeze([...this._d.y])); }
+  }
   for (const C of [CSSRule, CSSGroupingRule, CSSConditionRule, CSSStyleRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule,
     CSSMozDocumentRule, CSSLayerBlockRule, CSSScopeRule, CSSStartingStyleRule, CSSPageRule, CSSImportRule, CSSNamespaceRule,
     CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSCounterStyleRule, CSSFontFeatureValuesRule, CSSFontPaletteValuesRule,
-    CSSPropertyRule, CSSLayerStatementRule, CSSPositionTryRule, CSSNestedDeclarations, CSSMarginRule]) {
+    CSSPropertyRule, CSSLayerStatementRule, CSSPositionTryRule, CSSNestedDeclarations, CSSMarginRule, CSSViewTransitionRule]) {
     ruleClasses[C.name] = C;
+    if (C !== CSSRule) defineOwn(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     // (Window-only interfaces, as CSSRule's subclasses are in Gecko)
     if (C !== CSSRule && !isWorker) define(global, C.name, C);
   }
@@ -7505,9 +7510,9 @@
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
     "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
-    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent"]) {
+    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if ((name === "DragEvent" || name === "FormDataEvent" || name === "CommandEvent" || name === "ClipboardEvent") && isWorker) continue;
+    if (["DragEvent", "FormDataEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent"].includes(name) && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -11541,9 +11546,10 @@
     state: currentState,
     go(delta = 0) {
       delta = mathTrunc(Number(delta)) || 0;
-      const to = historyState.index + delta;
-      if (delta === 0 || to < 0 || to >= historyEntries().length) return;
-      if (historyEntries()[to].other) { navigateTo(historyEntries()[to].url, { traverse: to, delta }); return; }
+      // (first the entries, which set the index when they are made: this may be the page's first use of them)
+      const known = historyEntries(), to = historyState.index + delta;
+      if (delta === 0 || to < 0 || to >= known.length) return;
+      if (known[to].other) { navigateTo(known[to].url, { traverse: to, delta }); return; }
       global.__mrt.queueTask(() => {
         const entries = historyEntries();
         if (to >= entries.length || entries[to].other) return;
@@ -12313,6 +12319,7 @@
       return;
     }
     if (!reply || !reply.committed) return;
+    const captured = global.__mrt.pageSwap(!!reply.sameOrigin && !nav.reload);
     // the old document's unloading (nsDocumentViewer::PageHide, then Unload); a listener's
     // exception is reported by dispatchEvent
     global.dispatchEvent(trustEvent(new PageTransitionEvent("pagehide", { persisted: false })));
@@ -12320,6 +12327,7 @@
     // What those listeners changed: the controls' states, which Gecko takes after them
     // (Document::RemovedFromDocShell), and sessionStorage (GAPS B497, B529)
     const changed = {}, states = controlStates(), stored = sessionItems();
+    if (captured !== null) changed.viewTransition = captured;
     if (jsonStringify(states) !== jsonStringify(controls)) changed.controls = states;
     if (jsonStringify(stored) !== jsonStringify(items)) changed.sessionStorage = { origin: pageURL.origin, items: stored };
     // The entry's history.state too, but not over a reload, as in Firefox (GAPS B579)
@@ -12330,6 +12338,7 @@
     try {
       bridge("navigateDone", changed);
     } catch (e) {
+      global.__mrt.pageStays();
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigateDone: /, "")]);
     }
   }
@@ -15013,6 +15022,7 @@
   //   an item             { file, type, data }: `data` a string, or for a `file` the File
   // The list and the FileList are live: their members are written again at each change (syncTransfer).
   const TRANSFER_INTERFACES = ["DataTransfer", "DataTransferItemList", "DataTransferItem"];
+  global.__mrt.implementsInterface = implementsInterface;
   global.__mrt.isDataTransfer = v => implementsInterface(v, "DataTransfer");
   // The clipboardData of a new ClipboardEvent (native_events.h; ClipboardEvent::Constructor): a
   // DataTransfer with `data` as its string of type `dataType`, or empty when that is "". Throws what
@@ -15978,17 +15988,24 @@
   // resolves); one that is skipped goes to "done" at once, and its update callback still runs. Animation frames wait from the capture until the update
   // callback's promise settles, as Gecko then suppresses rendering.
   // The groups' size and place are those of the elements at the last tick, from layout.
-  // Not here: transitions between documents.
+  // A transition between documents (pageSwap and pageReveal below) is two objects: the old document's
+  // captures the old state after its pageswap event, and the new one's starts from that, its update
+  // callback already done, and is activated after the pagereveal event.
   const viewTransitionStates = new WeakMap();
   const viewTransitionTypeSets = new WeakMap();
   // This window's document's: its active transition (or undefined), those whose update callback is to be called, and the
   // events of pseudo-elements that are gone (rows of animationEvents)
   const viewTransition = { active: undefined, callbacks: [], canceled: [] };
+  // Whether an animation frame has shown this window's document, and what the document before it
+  // captured for a view transition between the two (JSON from its pageSwap), until then
+  let pageRevealed = false;
+  let inboundTransition = null;
   if (!isWorker) {
     const documentHiddenOf = objectGetOwnPropertyDescriptor(Document.prototype, "hidden").get;
     const promiseThen = Promise.prototype.then;
-    // (starts a transition, once the piece has made the interfaces)
-    const viewTransitionBox = { __proto__: null, start: null };
+    // (start: startViewTransition's; leave, captured, arrive, activate and drop: those of transitions between
+    // documents; once the piece has made the interfaces)
+    const viewTransitionBox = { __proto__: null, start: null, leave: null, captured: null, arrive: null, activate: null, drop: null };
     const makeViewTransitions = lazyGlobals(["ViewTransition", "ViewTransitionTypeSet"], () => {
     // @PIECE view-transitions
     const VIEW_TRANSITION_TIMEOUT_MS = 10000;
@@ -16298,29 +16315,78 @@
       },
     }]);
 
-    // Document::StartViewTransition
-    viewTransitionBox.start = (doc, callback, types) => {
+    const make = (phase, callback, types) => {
       const transition = brand(objectCreate(ViewTransition.prototype));
-      const st = { phase: "pending-capture", callback, types: new Set(), typeSet: null, failed: false, viewport: "", timer: null,
+      const st = { phase, callback, types: new Set(), typeSet: null, failed: false, viewport: "", timer: null,
         root: null, captured: [], animations: [] };
       for (let i = 0; i < types.length; i++) backing.set.add(st.types, types[i]);
       for (const name of ["updateCallbackDone", "ready", "finished"]) {
         st[name] = new Promise((resolve, reject) => { st[name + "Resolve"] = resolve; st[name + "Reject"] = reject; });
       }
       viewTransitionStates.set(transition, st);
-      // (a document without a window is always hidden)
-      if (doc !== global.document || reflectApply(documentHiddenOf, doc, [])) {
-        skipForHidden(transition, st);
-        return transition;
-      }
+      return transition;
+    };
+    // Makes `transition` this document's active one, in place of any other
+    const setActive = transition => {
       if (viewTransition.active !== undefined) {
         skip(viewTransition.active, stateOf(viewTransition.active),
           () => new DOMException("Skipped ViewTransition due to another transition starting", "AbortError"));
       }
+      const st = stateOf(transition);
       viewTransition.active = transition;
-      st.root = doc.documentElement;
+      st.root = global.document.documentElement;
       tellStyle(st, false);
       return transition;
+    };
+    // Document::StartViewTransition
+    viewTransitionBox.start = (doc, callback, types) => {
+      const transition = make("pending-capture", callback, types);
+      // (a document without a window is always hidden)
+      if (doc !== global.document || reflectApply(documentHiddenOf, doc, [])) {
+        skipForHidden(transition, stateOf(transition));
+        return transition;
+      }
+      return setActive(transition);
+    };
+    // The transition of the document that is left, for its pageswap event, and after the event what it
+    // captured, for the next document: null when it was skipped, or is now for two elements of one name.
+    // Its `ready` stays pending: the new document's transition goes on from here.
+    viewTransitionBox.leave = types => {
+      const transition = make("update-callback-called", null, types);
+      settle(stateOf(transition), "updateCallbackDone", "resolve");
+      return setActive(transition);
+    };
+    viewTransitionBox.captured = transition => {
+      const st = stateOf(transition);
+      if (st.phase === "done") return null;
+      st.viewport = viewportNow();
+      if (!capture(st, false)) {
+        skip(transition, st, () => new DOMException("Duplicate view-transition-name value while capturing old state", "InvalidStateError"));
+        return null;
+      }
+      return { viewport: st.viewport, names: st.captured.map(({ name, classes }) => [name, ...classes]) };
+    };
+    // The new document's transition from what the old one captured (ViewTransition::CreateCrossDocument),
+    // for its pagereveal event; it is activated after the event.
+    viewTransitionBox.arrive = ({ viewport, names }, types) => {
+      const transition = make("update-callback-called", null, types), st = stateOf(transition);
+      st.viewport = viewport;
+      st.captured = names.map(([name, ...classes]) => ({ name, classes, old: true, element: null }));
+      settle(st, "updateCallbackDone", "resolve");
+      return setActive(transition);
+    };
+    viewTransitionBox.activate = transition => activate(transition, stateOf(transition));
+    // This document's transition is over: it stays though its pageswap event was sent, or (`gone`) this
+    // window has another document now, and nothing of the old one's hears of it
+    viewTransitionBox.drop = gone => {
+      const transition = viewTransition.active;
+      if (transition === undefined) return;
+      if (!gone) { skipForHidden(transition, stateOf(transition)); return; }
+      suppressRendering(false);
+      clearActive();
+      viewTransition.callbacks.length = viewTransition.canceled.length = 0;
+      clearTimeoutTimer(stateOf(transition));
+      stateOf(transition).phase = "done";
     };
     // @END view-transitions
     }, ["ViewTransition", "ViewTransitionTypeSet"]);
@@ -16355,6 +16421,74 @@
       },
     });
     global.__mrt.activeViewTransition = () => viewTransition.active ?? null;
+
+    // The types of the document's @view-transition rule, or null when it makes no transition with
+    // another document (Document::ResolveViewTransitionRule)
+    const navigationTransitionTypes = () => {
+      const { document } = global, root = document.documentElement;
+      if (root === null || reflectApply(documentHiddenOf, document, [])) return null;
+      const types = __mrtComputed(20, root, "", "");
+      return types === "none" ? null : types.split("\0").slice(0, -1);
+    };
+    // The event's members are set after it is made: a page may have replaced the window's interfaces
+    const sendPageEvent = (iface, type, viewTransition) => {
+      const event = events.create(iface, type, null);
+      events.setFields(event, { viewTransition });
+      global.dispatchEvent(trustEvent(event));
+    };
+    // The document's first animation frame (Document::Reveal), from the reveal tick (prelude.js)
+    const pageReveal = () => {
+      if (pageRevealed) return;
+      pageRevealed = true;
+      const inbound = inboundTransition;
+      inboundTransition = null;
+      let transition = null;
+      if (inbound !== null && viewTransition.active === undefined) {
+        const types = navigationTransitionTypes();
+        if (types !== null) {
+          makeViewTransitions();
+          transition = viewTransitionBox.arrive(jsonParse(inbound), types);
+        }
+      }
+      sendPageEvent("PageRevealEvent", "pagereveal", transition);
+      if (transition !== null) viewTransitionBox.activate(transition);
+    };
+    const waitForReveal = () => { reveals.docs.push({ win: global, run: pageReveal }); };
+    const reveals = share("reveals", () => ({ docs: [], at: -1 }));
+    waitForReveal();
+    // The document is left for another one, which has come: its pageswap event. Returns what its view
+    // transition captured, as JSON for the next document's pageArrival, or null without one.
+    //
+    // `mayTransition`: the next document is of this origin, came by no other, and is no reload. The
+    // event's `activation` is null: there is no Navigation API here (GAPS B613).
+    global.__mrt.pageSwap = mayTransition => {
+      // (Firefox draws a first frame while it waits for the next document, and we ran nothing meanwhile)
+      if (!pageRevealed && !reflectApply(documentHiddenOf, global.document, [])) pageReveal();
+      const types = mayTransition ? navigationTransitionTypes() : null;
+      let transition = null;
+      if (types !== null) {
+        makeViewTransitions();
+        transition = viewTransitionBox.leave(types);
+      }
+      sendPageEvent("PageSwapEvent", "pageswap", transition);
+      if (transition === null) return null;
+      // (what its promises tell the page of a refused capture comes before pagehide)
+      global.__mrt.enterCallback();
+      try {
+        const captured = viewTransitionBox.captured(transition);
+        return captured === null ? null : jsonStringify(captured);
+      } finally { global.__mrt.leaveCallback(); }
+    };
+    global.__mrt.pageArrival = captured => { inboundTransition = captured; };
+    // (the document stays after its pageswap: the next one did not load)
+    global.__mrt.pageStays = () => { if (viewTransitionBox.drop !== null) viewTransitionBox.drop(false); };
+    // (this window gets another document: frameNavigated)
+    global.__mrt.pageReplaced = () => {
+      if (viewTransitionBox.drop !== null) viewTransitionBox.drop(true);
+      inboundTransition = null;
+      if (pageRevealed) waitForReveal();
+      pageRevealed = false;
+    };
     defineOwn(Document.prototype, "startViewTransition", startViewTransition);
     defineOwn(Document.prototype, "activeViewTransition", activeViewTransition);
   }
@@ -20012,6 +20146,11 @@
         restoreState(env.navigation.state);
         delete env.navigation.state;
       }
+      // (what the page before this one captured for a view transition from it to this one)
+      if (!isFrameWindow && env.navigation && typeof env.navigation.viewTransition === "string") {
+        global.__mrt.pageArrival(env.navigation.viewTransition);
+        delete env.navigation.viewTransition;
+      }
       // (a page that was reloaded or gone back to: its states are made before its scripts run, and a
       // checkpoint, which leaves out entries never made, has them)
       if (!isFrameWindow && env.navigation && env.navigation.history && env.navigation.history.own) historyEntries();
@@ -20025,6 +20164,7 @@
     // that is not its element's attribute, else null; `answer`: a form's answer, as answerOf gives it)
     // (`base`: an about:blank document's base URL, null for its parent's now)
     frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null) {
+      global.__mrt.pageReplaced();
       documentReferrer = referrer;
       documentNoStore = noStore;
       documentSource = source;
@@ -20577,7 +20717,21 @@
     if (win && win.__mrt && win.__mrt.frameLoadRequest) win.__mrt.frameLoadRequest(el);
   }
   const framePolicy = el => ({ referrerPolicy: (readAttribute(el, "referrerpolicy") || "").toLowerCase(), metaReferrer: docMetaReferrer() });
-  const loadFrameDocument = global.__mrt.loadFrame;
+  // The document that frame element `el` has here is left for one of `origin`, which has come: its
+  // pageswap event. Returns what goes to the new window's pageArrival. `again`: the frame reloads, or
+  // the document came through another origin, so there is no view transition.
+  const leaveFrameDocument = (el, origin, again) => {
+    const win = frameWindowOf(el);
+    if (!win || crossOriginWindowsHeld.has(win) || !win.__mrt) return null;
+    return win.__mrt.pageSwap(!again && origin !== "null" && win.origin === origin);
+  };
+  const loadFrameHere = global.__mrt.loadFrame;
+  const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
+    const captured = html === null ? null : leaveFrameDocument(el, global.origin, again);
+    loadFrameHere(el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base);
+    const win = captured === null ? null : frameWindowOf(el);
+    if (win && win.__mrt) win.__mrt.pageArrival(captured);
+  };
   // The submission each frame element loads (beginSubmission's record). A new one, or none for
   // another navigation, ends the one before
   const frameSubmissions = new WeakMap();
@@ -20653,13 +20807,13 @@
         arrived(() => {
           closeRemoteFrame(el);
           const noStore = hasNoStore(r.headers);
-          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, answerOf(r), language);
-          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, answerOf(r), language);
+          if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, bytes, global.origin, type, docURL, r.referrer, unblock, noStore, answerOf(r), language, null, !!(request && request.reload) || !!r.crossOriginRedirect);
+          else loadFrameDocument(el, bytes, docURL, unblock, type, sameOrigin, r.referrer, noStore, answerOf(r), language, null, !!r.crossOriginRedirect);
         });
       });
       return;
     }
-    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock, false, null, "", base);
+    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock, false, null, "", base, !!(request && request.reload));
     else loadFrameDocument(el, html, url, unblock, "", false, "", false, null, "", base);
   };
   // Asks for the document of frame element `el` with `request` of kind `op`, and calls `use` with the
@@ -20761,12 +20915,14 @@
   }
   // A frame's document in a new window of `origin` in this runtime, which takes the place of the
   // window the frame had; the browsing context keeps its name
-  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "", base = null) {
-    const before = frameWindowOf(el);
+  // (`again`: leaveFrameDocument's)
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "", base = null, again = false) {
+    const captured = leaveFrameDocument(el, origin, again), before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base);
+    if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -21104,7 +21260,7 @@
   function showSameSiteFrame(el, r, unblock, answered) {
     if (!r || r.loaded === false) { unblock(); return; }
     answered();
-    const before = frameWindowOf(el);
+    const captured = leaveFrameDocument(el, r.origin, !!r.crossOriginRedirect), before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
     const win = __mrtWindows(10, el, body, r.origin, r.secure, r.isolated, r.type || "", r.url, r.language || "");
@@ -21113,6 +21269,7 @@
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
     win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r));
+    if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();
@@ -22537,7 +22694,7 @@
   const GUARDED_INTERFACES = [
     "BroadcastChannel", "Location", "Navigator", "CSSRule", "CSSGroupingRule", "CSSConditionRule", "CSSMediaRule", "CSSSupportsRule",
     "CSSContainerRule", "CSSLayerBlockRule", "CSSStyleRule", "CSSImportRule", "CSSNamespaceRule", "CSSKeyframesRule",
-    "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
+    "CSSKeyframeRule", "CSSPageRule", "CSSScopeRule", "CSSStartingStyleRule", "CSSViewTransitionRule", "CSSRuleList", "StyleSheet", "CSSStyleSheet",
     "Crypto", "DOMStringList", "FileList", "FileReader", "FontFace", "FontFaceSet", "FormData", "Headers",
     "IDBCursor", "IDBCursorWithValue", "IDBDatabase", "IDBFactory", "IDBIndex", "IDBKeyRange", "IDBObjectStore", "IDBRequest",
     "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaList", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",

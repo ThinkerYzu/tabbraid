@@ -47,6 +47,7 @@ changes switch Gecko's own code on, they do not reimplement it.
 | `servo/selector_parser.rs`, `rule_collector.rs`, `selector_map.rs`, `dom.rs`, `values/specified/animation.rs` | View transitions (tab-hibernation task 68ec668a, GAPS B603). `:active-view-transition` and `:active-view-transition-type()` parse; the Servo build dropped every rule whose list named one. The dynamic rules of the `::view-transition-*` pseudo-elements are collected as in the gecko feature. `:only-child` after one of them matches through `TElement::styles_only_child_pseudo_element`, because the selectors crate matches no such pseudo-class on a lazy pseudo-element; Gecko has elements for them. `ViewTransitionNameKeyword::as_atom` is new |
 | `properties/longhands.toml` | `-moz-tab-size` is an alias of `tab-size` in the Servo build too, as in Firefox (tab-hibernation task 24ffe52d, GAPS B610) |
 | `shared_lock.rs` | `Locked::is_read_with` says whether a guard is for the lock of the data. mrt-style reads `@keyframes` of the page's and of the browser's sheets, which have different locks, to give `getKeyframes()` (tab-hibernation task 676e794f, GAPS B612) |
+| `stylesheets/view_transition_rule.rs` | `types` in `@view-transition` refuses a name that starts with `-ua-`, as Firefox 162 does (tab-hibernation task f2ecbc2d, GAPS B611). mrt-style turns the rule on with its pref, `dom.viewTransitions.cross-document.enabled` |
 
 To see every change: `diff -r ~/.cargo/registry/src/index.crates.io-*/stylo-0.22.0 vendor/stylo` (and `stylo_atoms-0.22.0` against `vendor/stylo_atoms`).
 

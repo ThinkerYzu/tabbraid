@@ -415,6 +415,9 @@
   // Gecko's Document::PerformPendingViewTransitionOperations, and hidden()), and those whose animation
   // frames wait for a transition's update callback (Document::RenderingSuppressedForViewTransitions).
   const viewTransitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
+  // The windows with a document that no animation frame has shown yet (bridge.js: each entry's run(),
+  // Gecko's Document::Reveal), and when the tick that reveals them runs (-1: none queued)
+  const reveals = share("reveals", () => ({ docs: [], at: -1 }));
   // a frame window's own `resize` listener or handler: its size changes are looked for at each tick
   const watchResize = (target, type) => {
     if (type === "resize" && target === global && isFrameWindow) refresh.watchers++;
@@ -1313,7 +1316,21 @@
       try { node.dispatchEvent(event); } catch (e) { reportException(e, "uncaught exception in an animation event:"); }
     }
   }
+  // The reveal phase of a document's first animation frame, before its frame callbacks: a task of its
+  // own here, ahead of the callbacks due at its time (its order is below every other's)
+  function revealTick() {
+    reveals.at = -1;
+    if (visibility.background) return;
+    for (const d of reveals.docs.splice(0)) if (!windowClosed(d.win)) d.run();
+  }
   function nextDueTimer() {
+    if (reveals.docs.length > 0 && reveals.at < 0 && !visibility.background) {
+      let at = clock.now + 16;
+      for (const t of timers.values()) if (t.frame && t.at < at) at = t.at;
+      reveals.at = at;
+      // (due as early as the first frame callback, also when that is late)
+      objectAssign(timers.get(runtimeTask(addTimer(revealTick, 0, [], false))), { at, order: -1 });
+    }
     if (refreshWanted()) {
       let at = clock.now + 16;
       if (clock.ranFrame) at = clock.now;
@@ -1352,7 +1369,7 @@
     }
     // the owner's input goes ahead of a task queued before it came (queueInputTask), but not of the
     // refresh driver's (Gecko's Vsync priority is above InputHigh)
-    if (next && next[1].ahead === undefined && !next[1].frame && next[1].callback !== refreshTick) {
+    if (next && next[1].ahead === undefined && !next[1].frame && next[1].callback !== refreshTick && next[1].callback !== revealTick) {
       for (const [id, t] of timers) if (t.ahead !== undefined && next[1].order < t.ahead) { next = [id, t, t.at]; break; }
     }
     const w = workerTask();

@@ -8,13 +8,14 @@
 
 use crate::derives::*;
 use crate::error_reporting::ContextualParseError;
-use crate::parser::ParserContext;
+use crate::parser::{Parse, ParserContext};
 use crate::properties::view_transition::{DescriptorParser, Descriptors};
 use crate::shared_lock::DeepCloneWithLock;
 use crate::shared_lock::{SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};
+use crate::values::specified::animation::ViewTransitionClass;
 use cssparser::{Parser, RuleBodyParser, SourceLocation};
 use std::fmt::{self, Write};
-use style_traits::{CssStringWriter, CssWriter, ToCss};
+use style_traits::{CssStringWriter, CssWriter, ParseError, StyleParseErrorKind, ToCss};
 
 /// A view-transition rule
 #[derive(Clone, Debug, MallocSizeOf, ToShmem)]
@@ -78,4 +79,20 @@ pub enum NavigationType {
 /// The `types` descriptor value: `none | <custom-ident>+`
 ///
 /// <https://drafts.csswg.org/css-view-transitions-2/#typedef-pt-name-selector-list>
-pub use crate::values::specified::animation::ViewTransitionClass as TransitionTypes;
+///
+/// A name that starts with `-ua-` makes the descriptor invalid, as in Firefox 162.
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToCss, ToShmem)]
+pub struct TransitionTypes(pub ViewTransitionClass);
+
+impl Parse for TransitionTypes {
+    fn parse(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        let types = ViewTransitionClass::parse(context, input)?;
+        if types.value.iter().any(|name| name.0.starts_with("-ua-")) {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(Self(types))
+    }
+}

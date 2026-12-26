@@ -130,7 +130,9 @@ static const NativeConst kDOMExceptionConsts[] = {
   X(DeviceOrientationEvent, IFACE_Event, nullptr, true)              \
   X(DeviceMotionEvent, IFACE_Event, nullptr, true)                   \
   X(CommandEvent, IFACE_Event, nullptr, true)                        \
-  X(ClipboardEvent, IFACE_Event, nullptr, true)
+  X(ClipboardEvent, IFACE_Event, nullptr, true)                      \
+  X(PageRevealEvent, IFACE_Event, nullptr, true)                     \
+  X(PageSwapEvent, IFACE_Event, nullptr, true)
 
 enum {
   IFACE_DOM_EXCEPTION,

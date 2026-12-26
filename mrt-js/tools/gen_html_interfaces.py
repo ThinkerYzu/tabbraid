@@ -116,6 +116,12 @@ open(os.path.join(GLUE, "html_interfaces.h"), "w").write("\n".join(out) + "\n")
 
 # ---- glue/html_interfaces.js ----
 
+# what Firefox 162 has and the tree (154) lacks
+for name in ("HTMLBodyElement", "HTMLFrameSetElement"):
+    attrs = interfaces[name][1]
+    if "onpageswap" not in own_attributes(name):
+        attrs.append("onpageswap")
+
 owners = {}
 for name in ["HTMLElement"] + order:
     for a in own_attributes(name):

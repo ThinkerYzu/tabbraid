@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>page-transition-api</title>
+<!-- B611 (task f2ecb): the objects of view transitions between documents. Logged lines are compared with Firefox.
+     Not here: PageSwapEvent's activation with an object, which needs the Navigation API. -->
+<body onpagereveal="log('body attribute ' + event.type)">
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const show = v => v instanceof Error || v instanceof DOMException ? `${v.name}: ${v.message}` : typeof v === "object" && v !== null ? Object.prototype.toString.call(v) : String(v);
+const attempt = (label, f) => { let r; try { r = show(f()); } catch (e) { r = "threw " + show(e); } log(`${label}: ${r}`); };
+
+const order = [];
+requestAnimationFrame(() => order.push("frame"));
+addEventListener("pagereveal", e => {
+  order.push(`${e.type} ${e.constructor.name} ${[e.isTrusted, e.bubbles, e.cancelable, e.composed, e.target === window, e.viewTransition]}`);
+});
+document.addEventListener("pagereveal", () => order.push("at the document"));
+
+for (const name of ["PageRevealEvent", "PageSwapEvent", "CSSViewTransitionRule"]) {
+  const C = window[name];
+  log(`${name} ${typeof C} length ${C.length} extends ${Object.getPrototypeOf(C).name}`);
+  for (const key of Reflect.ownKeys(C.prototype).sort((a, b) => String(a) < String(b) ? -1 : 1)) {
+    const d = Object.getOwnPropertyDescriptor(C.prototype, key), f = d.value || d.get;
+    log(`  ${String(key)} ${d.enumerable} ${d.configurable} ${d.writable} ${typeof f === "function" ? f.name + " " + f.length : f} ${typeof d.set}`);
+  }
+}
+for (const name of ["onpagereveal", "onpageswap"]) {
+  log(`${name} window ${Object.hasOwn(window, name)} document ${name in document} element ${name in HTMLElement.prototype} ` +
+    `body ${Object.hasOwn(HTMLBodyElement.prototype, name)} frameset ${Object.hasOwn(HTMLFrameSetElement.prototype, name)}`);
+}
+document.body.setAttribute("onpageswap", "log('swap ' + event.viewTransition)");
+attempt("body forwards onpageswap", () => typeof window.onpageswap + " " + (document.body.onpageswap === window.onpageswap));
+attempt("it is called", () => window.dispatchEvent(new PageSwapEvent("pageswap")));
+
+for (const C of [PageRevealEvent, PageSwapEvent]) {
+  const init = { bubbles: true, cancelable: true };
+  attempt(`${C.name} members`, () => { const e = new C("x", init); return [e.type, e.bubbles, e.cancelable, e.isTrusted, e.viewTransition, e.activation]; });
+  attempt(`${C.name} no type`, () => new C());
+  attempt(`${C.name} without new`, () => C("x"));
+  attempt(`${C.name} init 1`, () => new C("x", 1));
+  for (const v of [undefined, null, 1, "a", {}, document]) attempt(`${C.name} viewTransition ${show(v)}`, () => new C("x", { viewTransition: v }).viewTransition);
+  attempt(`${C.name} createEvent`, () => document.createEvent(C.name));
+  attempt(`${C.name} reads`, () => { const got = []; new C("x", new Proxy({}, { get(t, k) { got.push(k); } })); return got.join(); });
+  attempt(`${C.name} getter`, () => Object.getOwnPropertyDescriptor(C.prototype, "viewTransition").get.call(new Event("x")));
+}
+for (const v of [undefined, null, 1, {}, document]) attempt(`PageSwapEvent activation ${show(v)}`, () => new PageSwapEvent("x", { activation: v }).activation);
+const transition = document.startViewTransition();
+transition.ready.catch(() => {});
+attempt("a transition", () => [PageRevealEvent, PageSwapEvent].map(C => new C("x", { viewTransition: transition }).viewTransition === transition));
+transition.skipTransition();
+
+attempt("new CSSViewTransitionRule", () => new CSSViewTransitionRule());
+const style = document.createElement("style");
+document.head.append(style);
+for (const text of ["@view-transition {}", "@view-transition { navigation: auto }", "@view-transition { types: a b; navigation: none }", "@view-transition { types: none }",
+  "@view-transition { types: -ua-x }", "@view-transition { types: a -ua-x }", "@view-transition { types: -uA-x }", "@view-transition { types: a none }", "@view-transition { types: inherit }",
+  "@view-transition { navigation: auto; navigation: none }", "@view-transition { navigation: auto; navigation: x }", "@view-transition { NAVIGATION: AUTO; foo: bar }",
+  '@view-transition { types: a "q" }', "@view-transition { types: a\\ b é }", "@view-transition { types: A a A }", "@view-transition { navigation: auto !important }", "@VIEW-transition { navigation: auto }",
+  "@view-transition x {}", "@view-transition;", "@media all { @view-transition { navigation: auto } }", "@layer q { @view-transition { types: a } }",
+  "@supports (top: 0) { @view-transition { types: a } }", "p { @view-transition { navigation: auto } }"]) {
+  style.textContent = text;
+  let rule = style.sheet.cssRules[0];
+  const css = rule && rule.cssText.replace(/\s+/g, " ");
+  while (rule && rule.cssRules && rule.cssRules.length) rule = rule.cssRules[0];
+  log(`${text} -> ${css}` + (rule instanceof CSSViewTransitionRule ? ` ${show(rule)} ` +
+    JSON.stringify([rule.navigation, rule.types, Object.isFrozen(rule.types), rule.types === rule.types, rule.type]) : ""));
+}
+attempt("readonly", () => { const r = style.sheet.insertRule("@view-transition { navigation: auto; types: a }"), rule = style.sheet.cssRules[r]; rule.navigation = "none"; rule.types = []; return `${rule.navigation} ${rule.types}`; });
+attempt("insertRule with a prelude", () => style.sheet.insertRule("@view-transition x {}"));
+attempt("supports", () => CSS.supports("at-rule(@view-transition)"));
+
+(async () => {
+  await new Promise(r => addEventListener("load", r));
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  for (const s of order) log(s);
+  // the same in a frame, whose document came with it, and a listener added too late hears nothing
+  const frame = document.createElement("iframe");
+  frame.srcdoc = "<script>parent.seen = []; for (const t of ['pagereveal', 'pageswap']) addEventListener(t, e => parent.seen.push(t + ' ' + e.viewTransition)); requestAnimationFrame(() => parent.seen.push('frame'));<\/script>";
+  document.body.append(frame);
+  await new Promise(r => { frame.onload = r; });
+  await new Promise(r => setTimeout(r, 100));
+  log(`frame: ${window.seen}`);
+  // an empty frame's first document too
+  const empty = document.createElement("iframe"), heard = [];
+  document.body.append(empty);
+  for (const type of ["pagereveal", "pageswap"]) empty.contentWindow.addEventListener(type, e => heard.push(`${e.type} ${e.viewTransition}`));
+  await new Promise(r => setTimeout(r, 100));
+  log(`empty frame: ${heard}`);
+  empty.srcdoc = "<p>x";
+  await new Promise(r => { empty.onload = r; });
+  log(`empty frame after srcdoc: ${heard}`);
+  let late = 0;
+  addEventListener("pagereveal", () => late++);
+  await new Promise(r => setTimeout(r, 100));
+  log(`late: ${late}`);
+  window.__done = true;
+})();
+</script>

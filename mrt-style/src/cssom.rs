@@ -465,7 +465,7 @@ fn json_string(s: &str, out: &mut String) {
 
 /// A rule for bridge.js's CSSRule objects: `{"i": interface, "t": type, "c": cssText}` and what its
 /// interface reads: `s` selectorText, `m` media text, `x` conditionText, `n` name, `h` href, `p`
-/// prefix, `u` namespace URI, `k` keyText, `r` the child rules (CSSGroupingRule's and
+/// prefix, `u` namespace URI, `k` keyText, `v` navigation, `y` types, `r` the child rules (CSSGroupingRule's and
 /// CSSKeyframesRule's `cssRules`). `type` is CSSOM's number; the rules after CSSOM's list report 0.
 fn rule_json(rule: &CssRule, guard: &SharedRwLockReadGuard, out: &mut String) {
     let (iface, ty) = match rule {
@@ -550,6 +550,17 @@ fn rule_json(rule: &CssRule, guard: &SharedRwLockReadGuard, out: &mut String) {
             let url = css(&|w| r.read_with(guard).url.to_css(w));
             let written = url.strip_prefix("url(\"").and_then(|u| u.strip_suffix("\")")).map(|u| u.replace("\\\"", "\"").replace("\\\\", "\\"));
             field(out, "h", &written.unwrap_or(url));
+        }
+        CssRule::ViewTransition(r) => {
+            field(out, "v", &r.descriptors.navigation.map(|n| css(&|w| n.to_css(w))).unwrap_or_default());
+            out.push_str(",\"y\":[");
+            for (i, name) in r.descriptors.types.iter().flat_map(|types| types.0.value.iter()).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_string(&name.0.to_string(), out);
+            }
+            out.push(']');
         }
         CssRule::Namespace(r) => {
             field(out, "p", &r.prefix.as_ref().map(|p| p.to_string()).unwrap_or_default());

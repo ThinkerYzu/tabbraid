@@ -36,6 +36,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import http_viewer
+import page_transition
 from http_viewer import Service, Viewer
 if os.environ.get("VIEWER_FRONTEND") == "asgi":
     from viewer_asgi import Service
@@ -1821,6 +1822,8 @@ class Runtime(unittest.TestCase):
         self.media_release = threading.Event()
         # (task a5bfb) media-long.mp4: 6.5 MiB, read by the viewer in 1 MiB chunks
         self.media_long = bytes(range(256)) * (26 * 1024)
+        # (task f2ecb) what page-transition.html logged, for the tests that open it
+        self.transitions = page_transition.Log()
         # the navigation test's document requests, as its server saw them
         self.nav_requests = []
         self.slow_requested = threading.Event()
@@ -2008,6 +2011,18 @@ class Runtime(unittest.TestCase):
                     return False
                 return True
 
+            def page_transition(self, body=b""):
+                """Whether the request was for page-transition.html, which this then answered"""
+                if (answer := runtime.transitions.answer(self.path, body)) is None:
+                    return False
+                status, headers, data = answer
+                self.send_response(status)
+                for k, v in {**headers, "Content-Length": str(len(data))}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+                return True
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/slow-beacon":
@@ -2015,7 +2030,7 @@ class Runtime(unittest.TestCase):
                     runtime.beacon_release.wait(10)
                     self.send_response(204); self.end_headers()
                     return
-                if not self.navigation(body):
+                if not self.navigation(body) and not self.page_transition(body):
                     self.send_response(405); self.send_header("Content-Length", "0"); self.end_headers()
 
             def websocket(self):
@@ -2164,6 +2179,8 @@ class Runtime(unittest.TestCase):
                 if self.path.startswith(("/proxy-res/", "/proxy-resources.html")):
                     return self.proxy_resource()
                 if self.path.startswith("/nav-") and self.navigation():
+                    return
+                if self.page_transition():
                     return
                 if self.path.startswith("/ws/"):
                     return self.websocket()
@@ -2458,6 +2475,8 @@ class Runtime(unittest.TestCase):
             page = "nav-start"
         if self._testMethodName == "test_navigation_post_redirect_chain":
             page = "nav-post-start"
+        if self._testMethodName in self.TRANSITION_CASES:
+            page = "page-transition?cases=" + ",".join(self.TRANSITION_CASES[self._testMethodName])
         if self._testMethodName in ("test_windows", "test_browser_windows"):
             page = "nav-win-start"
         if self._testMethodName == "test_encoded_urls":
@@ -9036,6 +9055,26 @@ onmessage = e => {{
                 browser.switch_to_frame()
         finally:
             firefox_exit.close(browser)
+
+    # (task f2ecb) view transitions between documents: the cases of page-transition.html by test
+    TRANSITION_CASES = {
+        "test_page_transition_navigations": ["push", "replace", "link", "form", "reload", "back", "cross-origin", "redirect", "redirect-cross"],
+        "test_page_transition_rules": ["types", "old-out", "new-out", "last-rule", "media", "script-rule", "rule-in-swap", "rule-in-reveal"],
+        "test_page_transition_skips": ["skip-in-swap", "skip-in-reveal", "duplicate-old", "duplicate-new", "name-in-swap", "active-old", "active-new"],
+        "test_page_transition_frames": ["frame", "frame-src", "frame-reload", "frame-blank"],
+    }
+
+    def page_transitions(self):
+        """The pages' logs are Firefox's (page-transition.firefox.txt), case by case."""
+        self.assertTrue(self.transitions.done.wait(60), self.transitions.text(self.TRANSITION_CASES[self._testMethodName]))
+        expected = "".join("== " + part for part in (HERE / "http-viewer" / "page-transition.firefox.txt").read_text().split("== ")
+                           if part.split("\n")[0] in self.TRANSITION_CASES[self._testMethodName])
+        cases = [name for name in self.transitions.cases() if name in self.TRANSITION_CASES[self._testMethodName]]
+        self.maxDiff = None
+        self.assertEqual(self.transitions.text(cases), expected)
+
+    test_page_transition_navigations = test_page_transition_rules = page_transitions
+    test_page_transition_skips = test_page_transition_frames = page_transitions
 
     def test_navigation(self):
         port = self.server.server_port

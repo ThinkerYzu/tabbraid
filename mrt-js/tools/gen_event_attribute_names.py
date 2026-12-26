@@ -27,6 +27,9 @@ def main():
             names.append(name)
             if macro in ("FORWARDED_EVENT", "WINDOW_EVENT", "ERROR_EVENT", "BEFOREUNLOAD_EVENT"):
                 forwarded.append(name)
+    # (Firefox 162 has it; the tree, 154, does not)
+    names.append("pageswap")
+    forwarded.append("pageswap")
     names = sorted(set(names))
     forwarded = sorted(set(forwarded))
     with open(OUT, "w") as f:

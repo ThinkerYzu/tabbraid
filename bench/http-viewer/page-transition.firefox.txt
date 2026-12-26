@@ -1,0 +1,347 @@
+== push
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== replace
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== link
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== form
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== types
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [s,t] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [u,v] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [u,v] active true true
+  b updateCallbackDone
+  b pagehide
+== old-out
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== new-out
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition null active true false
+  b pagehide
+== last-rule
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== media
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== script-rule
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== reload
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagehide
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+== back
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+  a pagereveal true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(z) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(x) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter
+  a frame
+  a finished
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+== skip-in-swap
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a ready rejected AbortError: Skipped ViewTransition due to skipTransition() call
+  a finished
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== skip-in-reveal
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready rejected AbortError: Skipped ViewTransition due to skipTransition() call
+  b finished
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== duplicate-old
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a ready rejected InvalidStateError: Duplicate view-transition-name value while capturing old state
+  a finished
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== duplicate-new
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready rejected InvalidStateError: Duplicate view-transition-name value while capturing new state
+  b finished
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready rejected InvalidStateError: Duplicate view-transition-name value while capturing old state
+  b finished
+  b pagehide
+== name-in-swap
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(late) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== rule-in-swap
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== rule-in-reveal
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition null active true false
+  b pagehide
+== active-old
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a startViewTransition ready rejected AbortError: Skipped ViewTransition due to another transition starting
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== active-new
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active false true
+  b frame
+  b startViewTransition callback
+  b startViewTransition ready
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== cross-origin
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+== redirect
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  a pagehide
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== redirect-cross
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagehide
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame
+  b pageswap true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b pagehide
+== frame
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+== frame-src
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition [] active true true
+  a updateCallbackDone
+  b pagereveal true,false,false,true,visible transition [] active true true
+  b updateCallbackDone
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b frame
+  b finished
+== frame-reload
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+  a pageswap true,false,false,true,visible transition null active true false
+  a pagereveal true,false,false,true,visible transition null active true false
+  a frame
+== frame-blank
+  start blank pagereveal null
+  start blank pageswap null
+  b pagereveal true,false,false,true,visible transition null active true false
+  b frame

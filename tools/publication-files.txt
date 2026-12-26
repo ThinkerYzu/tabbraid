@@ -2403,3 +2403,8 @@ bench/http-viewer/script-integrity.js
 bench/bridge-cases/text-spacing.case.json
 bench/bridge-cases/text-spacing.firefox.json
 bench/bridge-cases/text-spacing.html
+bench/bridge-cases/page-transition-api.case.json
+bench/bridge-cases/page-transition-api.html
+bench/http-viewer/page-transition.html
+bench/http-viewer/page-transition.firefox.txt
+bench/page_transition.py

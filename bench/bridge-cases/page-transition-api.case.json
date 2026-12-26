@@ -1,0 +1,3 @@
+{
+  "about": "View transitions between documents (GAPS B611), what one page shows of them: PageRevealEvent, PageSwapEvent, CSSViewTransitionRule and @view-transition in the CSSOM, onpagereveal and onpageswap, and when pagereveal is sent. The navigations themselves are in http-viewer/page-transition.html"
+}
