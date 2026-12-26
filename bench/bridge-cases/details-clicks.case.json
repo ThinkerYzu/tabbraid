@@ -1,0 +1,3 @@
+{
+  "about": "clicks and keys at a <details>' summary, some canceled by the page: it toggles once, with its toggle event, also in the tab, where a hidden text cannot be clicked (B615)"
+}

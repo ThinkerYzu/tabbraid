@@ -1366,6 +1366,13 @@ const OWN = {
 };
 const TYPES = "pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture mouseover mouseenter mousemove mousedown mouseup mouseout mouseleave click auxclick dblclick contextmenu wheel keydown keypress keyup focus blur focusin focusout beforeinput input change copy cut paste submit reset select scroll scrollend".split(" ");
 const idOf = n => n && ids.has(n) ? ids.get(n) : null;
+// Whether this Firefox would toggle a <details> for a click with this composed path: one at its
+// summary, but not at interactive content inside that (HTMLSummaryElement::PostHandleEvent).
+const INTERACTIVE = "a[href], button, details, embed, iframe, input:not([type=hidden i]), label, select, textarea, audio[controls], video[controls], img[usemap], object[usemap]";
+function togglesDetails(path) {
+  const at = path.findIndex(n => n.localName === "summary" && n.parentNode?.localName === "details");
+  return at >= 0 && !path.slice(0, at).some(n => n.nodeType === 1 && n.matches(INTERACTIVE));
+}
 function capture(e) {
   if (e.type === "copy" && takeCopy(e)) return;
   const path = e.composedPath(), target = idOf(path[0]);
@@ -1378,6 +1385,8 @@ function capture(e) {
   if (e.type === "submit" || (e.type === "click" && !box && path.some(n => ["a", "area"].includes(n.localName) || (n.localName === "button" && n.form)))) e.preventDefault();
   // (a button's popover or command is the runtime's to open: showPopovers)
   if (e.type === "click" && !box && path.some(n => ["button", "input"].includes(n.localName) && (n.hasAttribute("popovertarget") || n.hasAttribute("commandfor")))) e.preventDefault();
+  // (a <details> is the runtime's to toggle: the page may cancel the click or its key, task 0e8e9)
+  if (e.type === "click" && togglesDetails(path)) e.preventDefault();
   // (GAPS B437) with --proxy-resources a link's href is "about:blank#" and its target (bridge.js
   // proxyAttrs): a middle click must not open about:blank in a new tab of this browser
   if (e.type === "auxclick" && path.some(n => n.nodeType === 1 && (n.getAttribute("href") ?? n.getAttribute("xlink:href"))?.startsWith("about:blank#"))) e.preventDefault();

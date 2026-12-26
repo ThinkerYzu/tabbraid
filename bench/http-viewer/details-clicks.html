@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>Details clicks</title>
+<style>body{margin:8px;font:14px sans-serif} details{margin:2px 0} p{margin:2px 0}</style>
+<details id="plain"><summary id="plains"><b id="plainb">plain</b></summary><p>text</p></details>
+<details id="shown" open><summary id="showns">shown</summary><p>text</p></details>
+<details id="no"><summary id="nos">cancelled</summary><p>text</p></details>
+<details id="noshown" open><summary id="noshowns">cancelled, shown</summary><p>text</p></details>
+<details id="up"><summary id="ups">cancelled above</summary><p>text</p></details>
+<details id="once"><summary id="onces">cancelled once</summary><p>text</p></details>
+<details id="own"><summary id="owns">opened by script</summary><p>text</p></details>
+<details id="kdown"><summary id="kdowns">keydown</summary><p>text</p></details>
+<details id="kup"><summary id="kups">keyup</summary><p>text</p></details>
+<details id="kpress"><summary id="kpresss">keypress</summary><p>text</p></details>
+<details id="parts"><summary id="partss"><a id="link" href="#followed">link</a> <button id="button">button</button> <input type="checkbox" id="box"><label id="label" for="box">label</label> <span id="span">span</span></summary><p>text</p></details>
+<details id="two"><summary id="twos">first</summary><summary id="second">second</summary></details>
+<details id="g1" name="g"><summary id="g1s">group 1</summary><p>text</p></details>
+<details id="g2" name="g"><summary id="g2s">group 2</summary><p>text</p></details>
+<a id="around" href="#around"><details id="linked"><summary id="linkeds">in a link</summary></details></a>
+<label id="outer"><input type="checkbox" id="outerbox"><details id="labelled"><summary id="labelleds">in a label</summary></details></label>
+<iframe id="frame" width="200" height="60" srcdoc="<!doctype html><body style='margin:4px'><details id=framed><summary id=frameds>framed</summary></details><details id=framedno><summary id=framednos>cancelled</summary></details>"></iframe>
+<script>
+// Task 0e8e9: what a page sees of the owner's click or key at a <summary>. Every click and toggle is
+// logged with which <details> are open at that moment; test_browser_details_clicks gives this page the
+// same input in Firefox and in the viewer and compares the logs and the open attributes.
+const $ = id => document.getElementById(id);
+const all = [...document.querySelectorAll("details")];
+window.seen = [];
+const say = s => { seen.push(s); console.log("DETAILS " + s); };
+const state = () => all.filter(d => d.open).map(d => d.id).join();
+const report = e => say(`${e.type} ${e.target.id} trusted=${e.isTrusted} canceled=${e.defaultPrevented}${e.type === "toggle" ? " " + e.oldState + ">" + e.newState : ""} on=${state()}`);
+document.addEventListener("click", report);
+for (const id of ["nos", "noshowns", "ups"]) (id === "ups" ? $("up") : $(id)).addEventListener("click", e => e.preventDefault());
+$("onces").addEventListener("click", e => e.preventDefault(), { once: true });
+$("owns").addEventListener("click", e => { e.preventDefault(); $("own").open = !$("own").open; });
+for (const [type, id] of [["keydown", "kdowns"], ["keyup", "kups"], ["keypress", "kpresss"]])
+  $(id).addEventListener(type, e => { e.preventDefault(); say(`${type} ${id} cancelled`); });
+$("frame").addEventListener("load", () => {
+  const doc = $("frame").contentDocument;
+  doc.getElementById("framednos").addEventListener("click", e => e.preventDefault());
+  doc.addEventListener("click", e => setTimeout(() => say(`${e.target.id} ${[...doc.querySelectorAll("details")].map(d => d.open)}`)));
+  // (the toggle of a <details> open at load is not the owner's: Firefox and this runtime differ, B341)
+  setTimeout(() => { document.addEventListener("toggle", e => { if (e.target.id !== "own") report(e); }, true); say("ready"); }, 100);
+});
+addEventListener("hashchange", () => say("followed " + location.hash));
+</script>

@@ -2501,6 +2501,8 @@ class Runtime(unittest.TestCase):
             page = "clipboard.html"
         if self._testMethodName == "test_browser_box_clicks":
             page = "box-clicks.html"
+        if self._testMethodName == "test_browser_details_clicks":
+            page = "details-clicks.html"
         if self._testMethodName == "test_browser_canceled_press":
             page = "canceled-press.html"
         if self._testMethodName == "test_browser_canceled_focus_keys":
@@ -8649,6 +8651,95 @@ onmessage = e => {{
             for ops, state in (([["c", 0, [box]], ["v", 1, "on", True, True]], [True, True]), ([["v", 1, "on", False]], [False, False])):
                 browser.execute_script(bridge_tab_apply(), script_args=(ops,), sandbox="mirror", new_sandbox=False)
                 self.assertEqual(browser.execute_script('const b = document.getElementById("box"); return [b.checked, b.matches(":indeterminate")]'), state)
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_details_clicks(self):
+        # Task 0e8e9: the owner clicks a <details>' summary with the mouse and the keyboard. The page's
+        # <details> toggles once, with its toggle event, and not when the page cancels the click or the
+        # key; the copy shows the same ones open. The log is the one the page gives in this Firefox.
+        from marionette_driver.by import By
+        from marionette_driver.keys import Keys
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.maxDiff = None
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        shown = """const framed = document.getElementById("frame").contentDocument;
+            return [document, framed].map(d => [...d.querySelectorAll("details")].filter(e => e.open).map(e => e.id).join())"""
+        find = lambda name: browser.find_element(By.ID, name)
+
+        def key(name, value):
+            browser.execute_script("document.getElementById(arguments[0]).focus()", script_args=(name,))
+            find(name).send_keys(value)
+
+        def quick(name, count):
+            """Clicks with no wait for the page's answer between them"""
+            mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
+            mouse.pointer_move(0, 0, origin=find(name))
+            for _ in range(count):
+                mouse.pointer_down(0).pointer_up(0)
+            mouse.perform()
+
+        def framed(name):
+            browser.switch_to_frame(find("frame"))
+            find(name).click()
+            browser.switch_to_parent_frame()
+
+        clicks = lambda *names: [(name, lambda name=name: find(name).click()) for name in names]
+        keys = lambda value, *names: [(f"{name} {value!r}", lambda name=name: key(name, value)) for name in names]
+        steps = [("load", lambda: None)]
+        steps += clicks("plains", "plainb", "showns", "showns", "nos", "nos", "noshowns", "ups", "onces", "onces", "owns", "owns")
+        for value in (" ", Keys.ENTER):
+            steps += keys(value, "plains", "plains", "nos", "noshowns", "onces", "kdowns", "kups", "kpresss")
+        steps += clicks("kdowns", "kups", "kpresss", "link", "button", "box", "label", "span", "span", "twos", "second", "linkeds", "labelleds", "g1s", "g2s", "g1s", "g1s")
+        steps += [("plains twice", lambda: quick("plains", 2)), ("plains three times", lambda: quick("plains", 3)), ("nos twice", lambda: quick("nos", 2))]
+        steps += [(name, lambda name=name: framed(name)) for name in ("frameds", "framednos", "frameds")]
+        marks = lambda: re.findall(r"DETAILS (.*)", log.read_text())
+        # (a toggle event is a task of its own: Enter's keyup can come before it or after it)
+        ordered = lambda seen: sorted(seen, key=lambda s: s.startswith("toggle"))
+
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/details-clicks.html")
+            self.until(lambda: browser.execute_script("return window.wrappedJSObject.seen.length") == 1)
+            firefox, last = [], 1
+            for name, act in steps:
+                act()
+                time.sleep(0.1)
+                seen = browser.execute_script("return window.wrappedJSObject.seen")
+                firefox.append((name, ordered(seen[last:]), browser.execute_script(shown)))
+                last = len(seen)
+
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
+            browser.switch_to_frame(find("page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: marks() == ["ready"])
+            viewer, last = [], 1
+            for name, act in steps:
+                expected = firefox[len(viewer)]
+                act()
+                try:
+                    self.until(lambda: len(marks()) - last >= len(expected[1]) and browser.execute_script(shown) == expected[2], 1.5)
+                except AssertionError:
+                    pass
+                # (nothing comes late: no second toggle, and the copy keeps its state)
+                time.sleep(0.3)
+                seen = marks()
+                viewer.append((name, ordered(seen[last:]), browser.execute_script(shown)))
+                last = len(seen)
+            # (only the steps that differ: a diff of the whole lists takes a minute)
+            self.assertEqual([v for v, f in zip(viewer, firefox) if v != f], [f for v, f in zip(viewer, firefox) if v != f])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

@@ -14302,8 +14302,8 @@
   //
   // Called after the click was dispatched. A click that went through clickDispatch has its
   // activation target recorded there, from the path as it was at dispatch (null when the click was
-  // canceled); any other click (the owner's input the tab replays, which made its own label clicks
-  // and toggles) has it worked out here from the tree as it is now. `buttons`: submit and reset
+  // canceled); any other click (the owner's input the tab replays, which made its own label
+  // clicks) has it worked out here from the tree as it is now. `buttons`: submit and reset
   // buttons too (the HTTP viewer's frame has no forms, the WPT runner has no tab; the bridge tab
   // fires submit itself). A link or a submission in a frame's window navigates that frame (B427).
   // Each dispatch of a click activates, so a click event the page dispatches again does it again; the
@@ -14314,7 +14314,8 @@
     try { runActivation(target, e, user, buttons); } finally { endSubmitClick(e); }
   }
   function runActivation(target, e, user, buttons) {
-    if (e.defaultPrevented || e.button !== 0) return;
+    // (consumed: it toggled a <details>, so a link around that is not followed)
+    if (e.defaultPrevented || e.button !== 0 || clickFlag(e, "_consumed")) return;
     const el = clickOutcome.has(e) ? clickOutcome.get(e) : firefoxClickOutcome(clickPath(target, e), e);
     if (!el) return;
     if (isLink(el)) {
@@ -14651,7 +14652,9 @@
     return arrayFrom(details.children).find(c => isHTMLElement(c) && c.localName === "summary") === summary ? details : null;
   }
   // A summary's activation behavior: toggle its details when it is their first summary child (the
-  // details' summary), then queue the details' toggle event
+  // details' summary), then queue the details' toggle event. Opening one closes the others of its
+  // name in the tree (HTMLDetailsElement::CloseOtherElementsIfNeeded); script setting the open
+  // attribute does not yet (GAPS B341).
   function activateSummary(summary, path, event) {
     const details = summaryDetails(summary);
     if (!details) return;
@@ -14661,6 +14664,13 @@
     if (wasOpen) deleteAttribute(details, "open");
     else writeAttribute(details, "open", "");
     queueToggle("details", details, wasOpen ? "open" : "closed", wasOpen ? "closed" : "open", null);
+    const name = wasOpen ? null : readAttribute(details, "name");
+    if (!name) return;
+    for (const other of details.getRootNode().querySelectorAll("details[open][name]")) {
+      if (other === details || !isHTMLElement(other) || readAttribute(other, "name") !== name) continue;
+      deleteAttribute(other, "open");
+      queueToggle("details", other, "open", "closed", null);
+    }
   }
   // HTML's "queue a details toggle event task" and the same for a popover and a dialog (`kind`): a
   // ToggleEvent toggle, one per task, a pending one replaced and its old state kept (the toggle task
@@ -22080,7 +22090,8 @@
   }
   function fireInputDefault(target, e, ev) {
     // (before the page's listeners, which can change the tree: what the tab did on its copy)
-    const labelled = ev.type === "click" && !ev.driver ? labelClickInTab(clickPath(target, e), e) : null;
+    const path = ev.type === "click" && !ev.driver ? clickPath(target, e) : null;
+    const labelled = path && labelClickInTab(path, e);
     // (a mouse event's page position follows the page's scroll until it was dispatched, then it stays)
     const { fixed } = events.recordOf(e), positioned = isMouseEvent(e);
     if (positioned && fixed) { delete fixed.pageX; delete fixed.pageY; }
@@ -22089,10 +22100,11 @@
     target.dispatchEvent(e);
     if (positioned) keepPagePoint(e);
     if (labelled) tabLabelClick = { control: labelled, canceled: e.defaultPrevented };
-    // (the tab has toggled the <details> of the summary clicked)
-    if (ev.type === "click" && e.button === 0 && !e.defaultPrevented && !ev.driver) {
-      const path = clickPath(target, e), summary = path.find(el => isHTMLElement(el) && el.localName === "summary");
-      if (summary && summaryDetails(summary) && !startsInInteractive(path, summary)) setClickFlag(e, "_consumed");
+    // (the tab leaves the summary's <details> to this runtime, since the page may cancel the click or
+    // its key: togglesDetails in viewer.js and INPUT_CAPTURE, task 0e8e9. It gets the open attribute)
+    if (path && e.button === 0 && !e.defaultPrevented) {
+      const summary = path.find(el => isHTMLElement(el) && el.localName === "summary" && summaryDetails(el));
+      if (summary) activateSummary(summary, path, e);
     }
     if (e.defaultPrevented) {
       if (ev.driver === true && ev.type === "keyup" && ev.fields.key === " ") spaceHeld = null;

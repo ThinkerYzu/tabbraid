@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>details-clicks</title>
+<!-- The owner's clicks and keys at a summary (B615): the page may cancel them, so this runtime, not
+     the tab, toggles the <details>. The button in each is clicked where the tab shows it. -->
+<style>summary { margin: 6px; }</style>
+<details id="plain"><summary id="plains">plain</summary><button id="plainb">inside</button></details>
+<details id="no" open><summary id="nos">cancelled</summary><button id="nob">inside</button></details>
+<details id="key" open><summary id="keys">key cancelled</summary><button id="keyb">inside</button></details>
+<button id="done">done</button>
+<script>
+const log = window.__log = [];
+const state = () => [...document.querySelectorAll("details")].filter(d => d.open).map(d => d.id).join();
+document.addEventListener("click", e => log.push(`click ${e.target.id} canceled ${e.defaultPrevented} open ${state()}`));
+document.getElementById("nos").addEventListener("click", e => e.preventDefault());
+document.getElementById("keys").addEventListener("keydown", e => e.preventDefault());
+addEventListener("load", () => setTimeout(() => document.addEventListener("toggle", e => log.push(`toggle ${e.target.id} ${e.oldState} ${e.newState} open ${state()}`), true), 100));
+document.getElementById("done").addEventListener("click", () => setTimeout(() => log.push("end"), 100));
+</script>

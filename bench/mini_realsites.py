@@ -912,6 +912,7 @@ let task = 0, lastType = "";
 const startsTask = type => (type.startsWith("pointer") && !lastType.startsWith("pointer")) || type === "keydown" || type === "keyup" || type === "wheel"
   || type === "scroll" || type === "scrollend";
 const fieldsOf = iface => { const out = []; for (let i = iface; OWN[i]; i = OWN[i][0]) out.push(...OWN[i][1]); return out; };
+const INTERACTIVE = "a[href], button, details, embed, iframe, input:not([type=hidden i]), label, select, textarea, audio[controls], video[controls], img[usemap], object[usemap]";
 const isSubmit = n => (n.localName === "button" && (n.getAttribute("type") || "submit").toLowerCase() === "submit" && n.form)
   || (n.localName === "input" && ["submit", "image"].includes((n.getAttribute("type") || "").toLowerCase()) && n.form);
 const listener = e => {
@@ -967,6 +968,9 @@ const listener = e => {
   queue.push(ev);
   if ((e.type === "click" && e.button === 0 && !box && path.some(n => n.nodeType === 1 && (((n.localName === "a" || n.localName === "area") && n.hasAttribute("href")) || isSubmit(n))))
       || e.type === "submit") e.preventDefault();
+  // (a <details> is the runtime's to toggle, as in viewer.js togglesDetails: task 0e8e9)
+  const summary = e.type === "click" ? path.findIndex(n => n.localName === "summary" && n.parentNode?.localName === "details") : -1;
+  if (summary >= 0 && !path.slice(0, summary).some(n => n.nodeType === 1 && n.matches(INTERACTIVE))) e.preventDefault();
 };
 for (const type of TYPES) window.addEventListener(type, listener, true);
 // the tab hidden or shown (task e83d): not an event for the page, but the driver's `hidden`, which
