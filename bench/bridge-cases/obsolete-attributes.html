@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Obsolete and other plain reflected attributes (GAPS B547)</title>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root");
+const show = v => typeof v === "string" ? JSON.stringify(v) : String(v);
+const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+// [tags, property, content attribute] ...
+const STRINGS = [
+  ["body", "text link vLink aLink bgColor background"],
+  ["table", "bgColor cellPadding cellSpacing frame rules summary border align width"],
+  ["td th", "bgColor vAlign ch:char chOff:charoff axis abbr headers scope align width height"],
+  ["tr", "bgColor vAlign ch:char chOff:charoff align"],
+  ["thead tbody tfoot col colgroup", "vAlign ch:char chOff:charoff align"],
+  ["hr", "color size align width"],
+  ["marquee", "behavior bgColor direction width height"],
+  ["br", "clear"], ["html", "version"], ["meta", "scheme"], ["param", "valueType"],
+  ["object", "archive code codeType standby border align"], ["img", "border align"],
+  ["a area", "coords shape download hreflang"], ["a link", "rev"], ["link", "hreflang imageSrcset imageSizes"],
+  ["script", "event htmlFor:for"], ["ins del time", "dateTime"], ["iframe", "allow"], ["track", "kind srclang label"],
+];
+const BOOLS = [["td th", "noWrap"], ["hr", "noShade"], ["area", "noHref"], ["object", "declare"], ["marquee", "trueSpeed"],
+  ["dl dir menu ol ul", "compact"]];
+const each = (table, fn) => {
+  for (const [tags, props] of table) for (const tag of tags.split(" ")) for (const p of props.split(" ")) {
+    const [prop, attr = prop.toLowerCase()] = p.split(":");
+    fn(tag, prop, attr);
+  }
+};
+// The accessor of the prototype that has it, and whether it takes another object
+const accessor = (el, prop) => {
+  let o = el;
+  while (o && !Object.hasOwn(o, prop)) o = Object.getPrototypeOf(o);
+  if (!o) return "none";
+  const d = Object.getOwnPropertyDescriptor(o, prop);
+  return `${o.constructor.name} ${typeof d.get} ${typeof d.set} ${d.enumerable} ${d.configurable} ${attempt(() => d.get.call(document))}`;
+};
+each(STRINGS, (tag, prop, attr) => {
+  const el = document.createElement(tag), out = [show(el[prop])];
+  for (const v of ["x", null, undefined, "", " Row ", 7, "\ud800a"]) {
+    el[prop] = v;
+    out.push(`${show(el[prop])}/${show(el.getAttribute(attr))}`);
+  }
+  el.setAttribute(attr, "ABC");
+  out.push(show(el[prop]));
+  el.removeAttribute(attr);
+  out.push(show(el[prop]));
+  L.push(`${tag}.${prop}: ${prop in el} ${accessor(el, prop)}: ${out.join(" ")}`);
+});
+each(BOOLS, (tag, prop, attr) => {
+  const el = document.createElement(tag), out = [show(el[prop])];
+  for (const v of [true, false, "x", "", 1, null]) {
+    el[prop] = v;
+    out.push(`${show(el[prop])}/${show(el.getAttribute(attr))}`);
+  }
+  el.setAttribute(attr, "false");
+  out.push(show(el[prop]));
+  L.push(`${tag}.${prop}: ${prop in el} ${accessor(el, prop)}: ${out.join(" ")}`);
+});
+// The enumerated ones
+for (const [tag, prop, values] of [["td", "scope", "row COL RowGroup colgroup cell"], ["track", "kind", "subtitles Captions DESCRIPTIONS chapters metadata other"],
+  ["marquee", "behavior", "scroll SLIDE Alternate other"], ["marquee", "direction", "left RIGHT Up down other"]]) {
+  const el = document.createElement(tag);
+  L.push(`${tag}.${prop}: ` + values.split(" ").map(v => { el[prop] = v; return `${v} ${show(el[prop])}`; }).join(", "));
+}
+// codeBase is a URL
+{
+  const el = document.createElement("object");
+  L.push("codeBase: " + ["", "a/b", "/é", "http://other.example/x", "http://[bad"].map(v => { el.codeBase = v; return show(el.codeBase).replace(/^"http:\/\/localhost:\d+/, '"PAGE'); }).join(" "));
+}
+// marquee's methods
+{
+  const m = document.createElement("marquee"), P = HTMLMarqueeElement.prototype;
+  root.append(m);
+  L.push("marquee: " + ["start", "stop"].map(n => `${n} ${typeof m[n]} ${P[n].length} ${P[n].name} ${m[n]()} ${attempt(() => P[n].call(root))}`).join(", "));
+  m.remove();
+}
+// Setting one makes a mutation record, and the attribute's style applies (not compared: the color of body.text and the
+// vertical-align of td.vAlign, which differ from Firefox for the attributes too)
+{
+  root.innerHTML = "<table><tr><td>a</td></tr></table><hr>";
+  const table = root.querySelector("table"), tr = root.querySelector("tr"), td = root.querySelector("td"), hr = root.querySelector("hr");
+  const o = new MutationObserver(() => {});
+  o.observe(root, { attributes: true, subtree: true, attributeOldValue: true });
+  td.bgColor = "#010203"; tr.bgColor = "red"; table.bgColor = "00ff00"; document.body.bgColor = "#040506"; document.body.text = "#070809";
+  table.cellPadding = 7; table.cellSpacing = "3"; td.vAlign = "bottom"; td.noWrap = true; hr.color = "blue"; hr.noShade = true;
+  L.push("records: " + o.takeRecords().map(r => `${r.target.localName}.${r.attributeName} ${show(r.oldValue)}`).join(", "));
+  const s = getComputedStyle(td), t = getComputedStyle(table);
+  L.push(`style: ${s.backgroundColor} ${getComputedStyle(tr).backgroundColor} ${t.backgroundColor} ${getComputedStyle(document.body).backgroundColor}`);
+  L.push(`style: ${s.paddingLeft} ${s.paddingTop} ${t.borderSpacing} ${s.whiteSpace} ${getComputedStyle(hr).color}`);
+  L.push("markup: " + root.innerHTML);
+}
+L.push("end");
+</script>

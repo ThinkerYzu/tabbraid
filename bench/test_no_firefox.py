@@ -743,6 +743,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_obsolete_attributes(self):
+        """Task b0290005 (B547): the plain reflected attributes of body, table, hr, marquee and others, as in
+        Firefox 162 (obsolete-attributes.firefox.json, the log of compare_bridge.py obsolete-attributes)."""
+        name = "obsolete-attributes.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("obsolete-attributes")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "obsolete-attributes.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/obsolete-attributes.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_cell_nowrap_quirks(self):
         """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
         (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""

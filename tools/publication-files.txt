@@ -168,6 +168,9 @@ bench/bridge-cases/node-tree.html
 bench/bridge-cases/noscript.html
 bench/bridge-cases/notification-worker.js
 bench/bridge-cases/notification.html
+bench/bridge-cases/obsolete-attributes.case.json
+bench/bridge-cases/obsolete-attributes.firefox.json
+bench/bridge-cases/obsolete-attributes.html
 bench/bridge-cases/offsets.html
 bench/bridge-cases/onload-a.js
 bench/bridge-cases/onload-b.js

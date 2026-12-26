@@ -3822,6 +3822,36 @@
     nativeReflect(proto, "face", ["string", "face"]);
     nativeReflect(proto, "size", ["string", "size"]);
   });
+  // The plain reflected attributes that the lists around here leave out, most of them obsolete
+  // (HTML*Element.webidl; GAPS B547)
+  if (!isWorker) {
+    // the names whose interfaces do not all reflect in one way
+    onHTMLInterface("HTMLHRElement", ({ prototype: proto }) => {
+      for (const name of ["color", "size"]) nativeReflect(proto, name, ["string", name]);
+    });
+    onHTMLInterface("HTMLBodyElement", ({ prototype: proto }) => nativeReflect(proto, "text", ["string", "text", "null-empty"]));
+    onHTMLInterface("HTMLTrackElement", ({ prototype: proto }) => nativeReflect(proto, "label", ["string", "label"]));
+    onHTMLInterface("HTMLScriptElement", ({ prototype: proto }) => nativeReflect(proto, "htmlFor", ["string", "for"]));
+    onHTMLInterface("HTMLMarqueeElement", ({ prototype: proto }) => {
+      nativeReflect(proto, "behavior", ["enum", "behavior", "scroll slide alternate", "scroll"]);
+      nativeReflect(proto, "bgColor", ["string", "bgcolor"]);
+      nativeReflect(proto, "direction", ["enum", "direction", "left right up down", "left"]);
+      for (const name of ["start", "stop"]) lazyMember(proto, name, "method", 0, LAZY_HTML_MEMBERS);
+    });
+    for (const [prop, attr] of objectEntries({ link: "link", vLink: "vlink", aLink: "alink", bgColor: "bgcolor",
+      cellPadding: "cellpadding", cellSpacing: "cellspacing" })) reflectAs(prop, ["string", attr, "null-empty"]);
+    for (const [prop, attr] of objectEntries({ background: "background", clear: "clear", version: "version", scheme: "scheme",
+      frame: "frame", rules: "rules", summary: "summary", headers: "headers", abbr: "abbr", axis: "axis",
+      ch: "char", chOff: "charoff", vAlign: "valign", archive: "archive", code: "code", codeType: "codetype", standby: "standby",
+      valueType: "valuetype", event: "event", coords: "coords", shape: "shape", rev: "rev", hreflang: "hreflang", download: "download",
+      dateTime: "datetime", allow: "allow", srclang: "srclang" })) reflectAs(prop, ["string", attr]);
+    for (const [prop, attr] of objectEntries({ imageSrcset: "imagesrcset", imageSizes: "imagesizes" })) reflectAs(prop, ["string", attr, "usv"]);
+    for (const [prop, attr] of objectEntries({ compact: "compact", noShade: "noshade", noWrap: "nowrap", noHref: "nohref",
+      declare: "declare", trueSpeed: "truespeed" })) reflectAs(prop, ["bool", attr]);
+    reflectAs("codeBase", ["url", "codebase", "true"]);
+    reflectAs("scope", ["enum", "scope", "row col rowgroup colgroup", ""]);
+    reflectAs("kind", ["enum", "kind", "subtitles captions descriptions chapters metadata", "subtitles", "metadata"]);
+  }
   // Numeric reflected attributes (GAPS B11), as Gecko's getters read the attribute its element's
   // ParseAttribute stored: an integer (nsContentUtils::ParseHTMLInteger: whitespace, a sign, digits,
   // anything after them ignored), a non-negative or positive one, a clamped one, a dimension (the
@@ -3950,6 +3980,8 @@
   // leading digits of "10px", "50%", "+100"; 0 when there are none). Each on the interfaces that
   // declare it, except sizes, which is a DOMTokenList on <link>. x and y need the layout (GAPS B139).
   if (!isWorker) {
+    // ([LegacyNullToEmptyString] on an image's and an object's border, not on a table's)
+    for (const name of ["HTMLImageElement", "HTMLObjectElement"]) onHTMLInterface(name, ({ prototype: proto }) => nativeReflect(proto, "border", ["string", "border", "null-empty"]));
     for (const [prop, attr] of objectEntries({ align: "align", border: "border", useMap: "usemap", srcset: "srcset" })) reflectAs(prop, ["string", attr]);
     for (const name of ["HTMLImageElement", "HTMLSourceElement"]) onHTMLInterface(name, C => {
       if (!Object.prototype.hasOwnProperty.call(C.prototype, "sizes")) nativeReflect(C.prototype, "sizes", ["string", "sizes"]);
@@ -4188,6 +4220,8 @@
       const dialogInvalid = (member, message) => new DOMException(`HTMLDialogElement.${member}: ${message}`, "InvalidStateError");
       def("HTMLDialogElement", "returnValue", function () { return dialogReturn.get(this) ?? ""; },
         function (v) { dialogReturn.set(this, String(v)); });
+      // (a marquee does not move in the runtime, so there is nothing to start or stop: GAPS B547)
+      for (const name of ["start", "stop"]) defM("HTMLMarqueeElement", name, function () {}, 0);
       defM("HTMLDialogElement", "show", function () {
         if (hasAttribute(this, "open")) {
           if (isModal(this)) throw dialogInvalid("show", "Cannot call show() on an open modal dialog.");

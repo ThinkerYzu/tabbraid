@@ -254,7 +254,8 @@ def run_one(test, ports, work, timeout=None):
         entry["checkpoint"] = ("restored" if "realsite: restored from" in log else "restore failed") if "checkpoint: restoring by exec" in log else \
             "refused: " + refused[0] if refused else "none"
     m = None
-    for line in log.splitlines():
+    # (not splitlines: a test's name can hold U+2028 or U+0085, which JSON.stringify leaves as they are)
+    for line in log.split("\n"):
         if "WPTRESULT " in line:
             m = line.split("WPTRESULT ", 1)[1]
     if m:
