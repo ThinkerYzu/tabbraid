@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>Cancelled presses</title>
+<style>body{margin:8px;font:14px sans-serif} p{margin:6px 0} div{width:120px;height:24px;background:#ddd;margin:6px 0} iframe{border:1px solid}</style>
+<p><input id="field"><input id="other"><input id="mfield"></p>
+<p><button id="plain">plain</button><button id="pdown">pointerdown</button><button id="mdown">mousedown</button><button id="refocus">refocus</button></p>
+<p><label id="label" for="other">label</label><label id="mlabel" for="other">mousedown</label></p>
+<div id="area">area</div><div id="marea">mousedown</div>
+<p id="edit" contenteditable>hello</p>
+<iframe id="frame" width="500" height="50" srcdoc="<!doctype html><body style='margin:4px'><input id=ffield><button id=fplain>plain</button><button id=fpdown>pointerdown</button><button id=fmdown>mousedown</button><label id=fmlabel for=ffield>label</label>"></iframe>
+<script>
+// Task e747c: what a page sees of a press whose pointerdown or mousedown it cancels. Firefox then moves
+// no focus, and a cancelled pointerdown is followed by no mousedown, mousemove or mouseup.
+// test_browser_canceled_press gives this page the same input in Firefox and in the viewer and compares the logs.
+const $ = id => document.getElementById(id);
+const nameOf = n => n ? n.id || n.nodeName : "none";
+window.seen = [];
+const say = s => { seen.push(s); console.log("PRESS " + s); };
+const report = e => {
+  // (nor the focus of the window itself, which the document gets, and which the viewer's page has all along)
+  if ((e.type === "mousemove" && !e.buttons) || e.target.nodeType === 9) return;
+  const inner = $("frame").contentDocument;
+  const line = `${e.type} ${nameOf(e.target)} on=${nameOf(document.activeElement)},${nameOf(inner.activeElement)}` +
+    ("relatedTarget" in e && e.type !== "click" ? ` related=${nameOf(e.relatedTarget)}` : "");
+  if (e.type === "input" || e.type === "change") return say(`${line} value=${e.target.value ?? e.target.textContent}`);
+  // (how many moves a drag has differs by side)
+  if (e.type === "mousemove" && seen[seen.length - 1] === line) return;
+  say(line);
+};
+const TYPES = ["pointerdown", "mousedown", "mousemove", "pointerup", "mouseup", "click", "auxclick", "contextmenu", "dblclick", "focus", "blur", "focusin", "focusout", "input", "change"];
+const cancel = (doc, id, type) => doc.getElementById(id).addEventListener(type, e => e.preventDefault());
+for (const type of TYPES) document.addEventListener(type, report, true);
+document.addEventListener("contextmenu", e => e.preventDefault());
+cancel(document, "pdown", "pointerdown");
+for (const id of ["mdown", "mfield", "marea", "mlabel"]) cancel(document, id, "mousedown");
+// (a page that cancels the press and moves the focus itself)
+$("refocus").addEventListener("mousedown", e => { e.preventDefault(); $("other").focus(); });
+$("frame").addEventListener("load", () => {
+  const inner = $("frame").contentDocument;
+  for (const type of TYPES) inner.addEventListener(type, report, true);
+  cancel(inner, "fpdown", "pointerdown");
+  for (const id of ["fmdown", "fmlabel"]) cancel(inner, id, "mousedown");
+  say("ready");
+});
+</script>

@@ -363,6 +363,15 @@ let elementSeqs = new WeakMap(), elementEchoes = new WeakMap(), elementWanted = 
 // the element while it cannot take the focus yet (not laid out), tried again after each batch until
 // it has it or the owner moves the focus. Its focus and blur events here are not the owner's.
 let focusSeq = 0, focusWanted = null, pageFocusing = false;
+// The owner's presses of the last PRESS_KEPT ms and what had the focus in the copy before each
+// (capture): {task, at, type, moving, focus, caret}. The page may cancel one in the runtime, after this
+// Firefox moved the focus and the caret (task e747c): the runtime says so with a "pc" op naming the task
+// of the pointerdown or mousedown, and they are put back (undoPress), unless the focus moved again
+// since. After another press (a double click) they are what that one goes back to. `moving` while the
+// focus events of the press itself come. pressUndone is the last such task taken, sent with each
+// event: from then on the copy's focus is the page's again.
+const PRESS_KEPT = 5000;
+let presses = [], pressUndone = 0;
 // A form control's value and selection when a key went down on it (capture), and its value after
 // that key's edit (`after`). The page may cancel the key in the runtime, after Firefox made the edit
 // here (task 464ad): the runtime says so with a "kc" op naming the keydown's task, and the edit is
@@ -423,7 +432,35 @@ function focusedIn(doc) {
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
   return el;
 }
+// The focused element of the whole copy, inside its frames
+function focusedDeep() {
+  let el = focusedIn(frame.contentDocument);
+  for (;;) {
+    const doc = el?.contentDocument, inner = doc && focusedIn(doc);
+    if (!inner || inner === doc.body) return el;
+    el = inner;
+  }
+}
+// Undoes the press of the input task `task`. The caret it put back, in an editing host, or null.
+function undoPress(task) {
+  pressUndone = Math.max(pressUndone, task);
+  const at = presses.findLastIndex(p => p.task <= task);
+  if (at < 0) return null;
+  const {focus, caret} = presses[at], next = presses[at + 1];
+  presses = presses.slice(at + 1);
+  if (next) { next.focus = focus; next.caret = caret; return null; }
+  const top = frame.contentDocument, now = focusedDeep();
+  pageFocusing = true;
+  try {
+    if (focus && focus !== top.body) { if (focus !== now && focus.isConnected) focus.focus({preventScroll: true}); }
+    // (in a frame: its element there, then the frame itself)
+    else if (now && now !== top.body) { now.blur(); if (now.ownerDocument !== top) focusedIn(top)?.blur(); }
+  } finally { pageFocusing = false; }
+  if (caret) restoreEditableSelection(caret.host.ownerDocument, caret);
+  return caret;
+}
 function pageFocus() {
+  presses = [];
   const doc = frame.contentDocument, node = focusWanted, active = focusedIn(doc);
   if (node && !node.isConnected) { focusWanted = null; return; }
   pageFocusing = true;
@@ -1188,7 +1225,7 @@ function preload(doc, url, crossOrigin, referrerPolicy) {
 }
 function apply(batch) {
   const doc = frame.contentDocument, win = frame.contentWindow;
-  const caret = batch.snapshot ? null : editableSelection(doc);
+  let caret = batch.snapshot ? null : editableSelection(doc);
   for (const op of batch.ops) if (op[0] === "u") pageURL = op[1]; else if (op[0] === "base") pageBase = op[1];
   for (const op of batch.ops) if (op[0] === "lang") documentLanguage(doc, op[1]);
   if (doc.head) resourceBase(doc.head);
@@ -1230,6 +1267,11 @@ function apply(batch) {
     if (kind === "c2d") { c2d?.apply(id); continue; }
     if (kind === "focus") { focusSeq = arg; focusWanted = id ? nodes.get(id) ?? null : null; pageFocus(); continue; }
     if (kind === "kc") { undoKey(id); keyScrollCanceled(id); continue; }
+    if (kind === "pc") {
+      const before = undoPress(id);
+      if (before?.host.ownerDocument === doc) caret = before;
+      continue;
+    }
     if (kind === "mode") continue;
     if (kind === "pick") { openPicker(id, arg, fourth, fifth, !batch.snapshot); continue; }
     if (kind === "clip") { clipboardOp(id, arg, fourth, fifth); continue; }
@@ -1353,14 +1395,15 @@ function capture(e) {
   if (["focus", "blur", "focusin", "focusout"].includes(e.type)) {
     if (pageFocusing) return;
     focusWanted = null;
-  }
+    if (!presses.at(-1)?.moving) presses = [];
+  } else if (presses.length && e.type !== "change") presses.at(-1).moving = false;
   // (the page's document, or a frame's: its own focus and selection; the page's scroll)
   const top = frame.contentDocument, win = frame.contentWindow;
   const doc = path[0].nodeType === 9 ? path[0] : path[0].ownerDocument, view = doc.defaultView || win;
   const iface = Object.prototype.toString.call(e).slice(8, -1), fields = {};
   for (let i = iface; OWN[i]; i = OWN[i][0]) for (const f of OWN[i][1]) fields[f] = e[f];
   const ev = {type: e.type, iface, target, active: idOf(focusedIn(doc)), task: ++task, bubbles: e.bubbles,
-    cancelable: e.cancelable, composed: e.composed, fields, scroll: [win.scrollX, win.scrollY], scrollSeq, focusSeq, at: Date.now()};
+    cancelable: e.cancelable, composed: e.composed, fields, scroll: [win.scrollX, win.scrollY], scrollSeq, focusSeq, pressUndone, at: Date.now()};
   if (doc !== top) ev.outerActive = idOf(focusedIn(top));
   if (element) ev.elementScroll = [element.scrollLeft, element.scrollTop, elementSeqs.get(element) ?? 0];
   else if (scrolled && keyScroll?.canceled) {
@@ -1380,6 +1423,16 @@ function capture(e) {
   const sel = view.getSelection();
   if (sel) ev.selection = [sel.type, sel.toString(), idOf(sel.anchorNode), sel.anchorOffset, idOf(sel.focusNode), sel.focusOffset];
   const caret = editableSelection(doc);
+  if (e.type === "pointerdown" || e.type === "mousedown") {
+    // (the mousedown after a pointerdown is the same press)
+    const last = presses.at(-1);
+    if (e.type === "mousedown" && last?.type === "pointerdown") { last.type = "mousedown"; last.moving = true; }
+    else {
+      const focus = focusedDeep();
+      presses = presses.filter(p => ev.at - p.at < PRESS_KEPT);
+      presses.push({task: ev.task, at: ev.at, type: e.type, moving: true, focus, caret: focus?.isContentEditable ? editableSelection(focus.ownerDocument) : null});
+    }
+  }
   if (caret) {
     ev.editSelection = {host: idOf(caret.host), anchor: caret.anchor, focus: caret.focus, a: caret.a, f: caret.f};
     // (the edit's target ranges, which the runtime's beforeinput gets: InputEvent.getTargetRanges, B423)
@@ -1462,7 +1515,7 @@ async function attach() {
   if (session) await api("detach", {session}).catch(() => {});
   ready = false; inputPending = false; events = []; hover = {}; after = 0; syncedViewport = null; restoring = null; scrollEcho = null;
   imageFailures = []; chosenFiles = []; closePicker(); forgetClipboard();
-  focusSeq = 0; focusWanted = null; keyScroll = null;
+  focusSeq = 0; focusWanted = null; keyScroll = null; presses = [];
   navigating = null; notice = ""; noticeSeq = 0;
   showSlowScript(null); showQuestion(null);
   historyState = null; historyPending = null; historyControls();

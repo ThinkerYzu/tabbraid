@@ -1,0 +1,3 @@
+{
+  "about": "clicks at buttons that cancel pointerdown or mousedown: no mouse events after a cancelled pointerdown, and the focus stays, also in the tab, where the next keys go (B606)"
+}

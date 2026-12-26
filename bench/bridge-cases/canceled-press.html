@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>canceled-press</title>
+<!-- Presses the page cancels (B606): Firefox fires no mousedown or mouseup after a cancelled
+     pointerdown, and moves no focus for it or for a cancelled mousedown. canceled-press.actions.json
+     clicks each button, first with nothing focused, then with a field that has just been edited. -->
+<style>button, input { margin: 6px; }</style>
+<input id="field"><button id="pdown">pointerdown</button><button id="mdown">mousedown</button><button id="plain">plain</button>
+<script>
+const log = window.__log = [];
+const nameOf = n => n ? n.id || n.nodeName : "none";
+for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu", "focus", "blur", "focusin", "focusout", "input", "change"])
+  document.addEventListener(type, e => {
+    if (e.target === document) return;
+    log.push(`${type} ${nameOf(e.target)} active ${nameOf(document.activeElement)}` + (e instanceof FocusEvent ? ` related ${nameOf(e.relatedTarget)}` : "") + (type === "input" || type === "change" ? ` value ${e.target.value}` : ""));
+  }, true);
+document.addEventListener("contextmenu", e => e.preventDefault());
+document.getElementById("pdown").addEventListener("pointerdown", e => e.preventDefault());
+document.getElementById("mdown").addEventListener("mousedown", e => e.preventDefault());
+let plain = 0;
+document.getElementById("plain").addEventListener("click", () => { if (++plain === 2) setTimeout(() => log.push("end"), 100); });
+</script>

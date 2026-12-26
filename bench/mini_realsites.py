@@ -774,12 +774,29 @@ for (const op of ops) {
     // the element the page focused (id, or 0 for none, then seq): the tab's copy takes the focus; its
     // focus and blur events are not the owner's (INPUT_CAPTURE)
     globalThis.mirrorFocusSeq = arg;
+    globalThis.mirrorPress = null;
     const el = id ? nodes.get(id) : null;
     let active = doc.activeElement;
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     globalThis.mirrorPageFocus = true;
     try {
       if (el) el.focus({ preventScroll: true });
+      else if (active && active !== doc.body) active.blur();
+    } finally { globalThis.mirrorPageFocus = false; }
+    continue;
+  }
+  if (kind === "pc") {
+    // the page cancelled the owner's press of that task (INPUT_CAPTURE's `mirrorPress`): the focus it
+    // moved in the tab goes back, unless there was another press or the focus moved again since
+    const press = globalThis.mirrorPress;
+    globalThis.mirrorPressUndone = id;
+    if (!press || id < press.task) continue;
+    globalThis.mirrorPress = null;
+    let active = doc.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    globalThis.mirrorPageFocus = true;
+    try {
+      if (press.focus && press.focus !== doc.body) { if (press.focus !== active && press.focus.isConnected) press.focus.focus({ preventScroll: true }); }
       else if (active && active !== doc.body) active.blur();
     } finally { globalThis.mirrorPageFocus = false; }
     continue;
@@ -912,7 +929,14 @@ const listener = e => {
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   const ev = { type: e.type, iface, target, active: idOf(active), task, bubbles: e.bubbles,
     cancelable: e.cancelable, composed: e.composed, fields, scroll: [window.scrollX, window.scrollY],
-    scrollSeq: globalThis.mirrorScrollSeq || 0, focusSeq: globalThis.mirrorFocusSeq || 0, at: Date.now() };
+    scrollSeq: globalThis.mirrorScrollSeq || 0, focusSeq: globalThis.mirrorFocusSeq || 0,
+    pressUndone: globalThis.mirrorPressUndone || 0, at: Date.now() };
+  // the owner's press and the focus before it, for a page that cancels it (the "pc" op)
+  const press = globalThis.mirrorPress;
+  if (e.type === "pointerdown" || (e.type === "mousedown" && press?.type !== "pointerdown")) globalThis.mirrorPress = { task, type: e.type, focus: active, moving: true };
+  else if (e.type === "mousedown") press.type = "mousedown";
+  else if (["focus", "blur", "focusin", "focusout"].includes(e.type)) { if (!press?.moving) globalThis.mirrorPress = null; }
+  else if (press && e.type !== "change") press.moving = false;
   // the tab's events of the page's own scroll (MIRROR_APPLY), which the runtime fired itself: the
   // first scroll at the offset it went to, and the scrollend after it
   const echo = globalThis.mirrorScrollEcho;

@@ -18601,6 +18601,8 @@
   //   ["adopted", text]             the document's adopted sheets, as one <style> in the tab
   //   ["escroll", id, x, y, seq]    an element scroll container the page scrolled (elementScroll)
   //   ["focus", id, seq]            the element the page focused, or 0 for none (focus)
+  //   ["pc", task]                  the page cancelled the press of that input task: the tab puts its
+  //                                 focus back (refusePress)
   //   ["v", id, value, checked]     a form control's value and checkedness, once they are not what
   //                                 its attributes and text give; for a file input with files, their
   //                                 names follow, for an indeterminate checkbox true
@@ -18628,7 +18630,8 @@
   // Unlike `sent` it outlives a detach, so input queued before one still reaches its frame.)
   const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, resend: null, fileHolders: new Map(), copies: [], clipboardRequests: new Map(),
     full: true, removed: [], controls: new Set(), frames: new Set(), roots: new Set(), resync: new Set(), templates: new WeakMap(),
-    images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap() }));
+    images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap(),
+    press: { prevented: false, released: false, refusing: false, lost: null, gained: null, from: null }, focusRefused: 0, pressesCanceled: [] }));
   // A frame runtime of the HTTP viewer (B201, task d0ea9; the driver's env `remoteFrame`, its frame
   // id): its document is a frame of the page's copy, which has one id space for every runtime, so its
   // ids start at its own base (http_viewer.py REMOTE_BASE), and its flush sends its document as
@@ -19478,6 +19481,8 @@
     } else mirrorChanges(dirty, ops);
     // a key the page cancelled (editCanceled), for the viewer to undo the edit its Firefox made
     if (mirror.keyCanceled) { ops.push(["kc", mirror.keyCanceled]); mirror.keyCanceled = 0; }
+    // (before the "focus" op: a page that cancels the press may move the focus itself)
+    for (const task of mirror.pressesCanceled.splice(0)) ops.push(["pc", task]);
     // editing hosts whose edit in the tab the page cancelled (droppedEdit): the tab gets the
     // runtime's children and text back, which its own editor changed
     for (const host of mirror.resync) {
@@ -19603,6 +19608,8 @@
       mirrorHighlights(rec, ops);
     }
     if (mirror.keyCanceled) { ops.push(["kc", mirror.keyCanceled]); mirror.keyCanceled = 0; }
+    // (before the "focus" op: a page that cancels the press may move the focus itself)
+    for (const task of mirror.pressesCanceled.splice(0)) ops.push(["pc", task]);
     for (const host of mirror.resync) {
       if (mirrorRootOf(host) !== document) continue;
       mirror.resync.delete(host);
@@ -20224,7 +20231,90 @@
     }
     return [make(n, at, r.endContainer, r.endOffset)];
   }
-  const tabHasFocus = ev => isFrameWindow || (ev.focusSeq ?? 0) === focus.seq;
+  const tabHasFocus = ev => !tabKeepsPress(ev) && (isFrameWindow || (ev.focusSeq ?? 0) === focus.seq);
+  // The owner's press the page cancels (task e747c, B606).
+  //
+  // Firefox fires no mousedown, mousemove or mouseup after a cancelled pointerdown until the buttons
+  // are up again (PointerEventHandler's mPreventMouseEventByContent), and a press whose mousedown is
+  // cancelled, or was not fired, moves neither the focus nor the selection. The tab runs no page
+  // script, so it has done all of that by the time the page cancels. Those events are dropped here,
+  // the page keeps its focus, and the tab is told to put its own back (the "pc" op).
+  //
+  // mirror.press, shared with the frames' windows, since a press in one moves the focus of another:
+  //   prevented: the page cancelled the pointerdown; released: its pointerup has come, so the next
+  //   mouseup is the last event dropped; refusing: the focus events that come next are the press's
+  // mirror.focusRefused: the task of the last press refused. Until the tab says that it has undone it
+  // (`pressUndone`), or the owner moves the focus otherwise, its focus and selection are not the page's.
+  //
+  // When the owner moves the focus before the tab has undone it (a quick click at a label, whose click
+  // focuses its control), the tab moves it from where the refused press had put it. The page's own
+  // focused element gets its blur here then (leaveFocus), and the tab's is not fired. In mirror.press:
+  //   lost: the element whose blur was not fired, for its focusout; gained: the one that has got the
+  //   focus and from: the id of the page's element that lost it, for the relatedTarget of both events
+  const FOCUS_EVENTS = new Set(["focus", "blur", "focusin", "focusout"]);
+  const tabKeepsPress = ev => mirror.focusRefused > (ev.pressUndone ?? 0);
+  function refusePress(ev) {
+    mirror.press.refusing = true;
+    mirror.focusRefused = ev.task;
+    mirror.pressesCanceled.push(ev.task);
+  }
+  // Notes what the owner's event `e`, now dispatched, means for the rest of its press
+  function pressCanceled(ev, e) {
+    if (!e.defaultPrevented) return;
+    if (ev.type === "mousedown") refusePress(ev);
+    // (a touch's mouse events come after its pointerup, and are not this pointer's)
+    else if (ev.type === "pointerdown" && ev.fields && ev.fields.isPrimary && ev.fields.pointerType !== "touch") {
+      mirror.press.prevented = true;
+      mirror.press.released = false;
+    }
+  }
+  // The owner's focus event `ev`, which is of no refused press: true when the page does not get it,
+  // because the tab has not undone the last refused press yet
+  function movedEarly(ev, target) {
+    const { press } = mirror, early = tabKeepsPress(ev);
+    if (ev.type === "focusout") {
+      const lost = press.lost === target;
+      press.lost = null;
+      return lost;
+    }
+    if (ev.type === "focusin") {
+      if (press.gained === target) ev.related = press.from;
+      press.gained = press.from = null;
+      return false;
+    }
+    press.lost = press.gained = press.from = null;
+    if (!early) { mirror.focusRefused = 0; return false; }
+    if (ev.type === "blur") {
+      press.lost = target;
+      // (else the focus event comes next)
+      if (ev.related === null || ev.related === undefined) { mirror.focusRefused = 0; global.__mrt.leaveFocus(null); }
+      return true;
+    }
+    mirror.focusRefused = 0;
+    press.gained = target;
+    ev.related = press.from = global.__mrt.leaveFocus(target);
+    return false;
+  }
+  // Whether `ev` is an event of a cancelled press that Firefox would not have fired
+  function droppedPress(ev, target) {
+    const { press } = mirror, moves = FOCUS_EVENTS.has(ev.type);
+    if (press.refusing && (moves || ev.type === "change")) {
+      input.dropped++;
+      // (the field keeps the focus, so its change is still due)
+      if (ev.type === "change" && isControl(target)) (mirror.windows.get(target) || global).__mrt.oweChange(target);
+      return true;
+    }
+    press.refusing = false;
+    if (moves && movedEarly(ev, target)) { input.dropped++; return true; }
+    if (!press.prevented) return false;
+    if (ev.type === "pointerup") press.released = true;
+    else if (ev.type === "pointerdown" || (ev.type === "pointermove" && press.released)) press.prevented = false;
+    if (!["mousedown", "mousemove", "mouseup"].includes(ev.type) || !press.prevented) return false;
+    if (ev.type === "mousedown") refusePress(ev);
+    if (ev.type === "mouseup" && press.released) press.prevented = false;
+    input.dropped++;
+    return true;
+  }
   // The tab's document offset an input event carries (`scroll`, at the page's scroll number
   // `scrollSeq`), as the runtime takes it: the tab's when it had the page's last scroll; with the
   // adjustments scroll anchoring made since added when only they came after (B433); else null.
@@ -20249,7 +20339,8 @@
     offset.moved = x !== rootScroll.x || y !== rootScroll.y;
     return offset;
   }
-  function fireInput(ev) {
+  // (`passed`: from the page's window, which has looked at the event's press: fireViewerInput)
+  function fireInput(ev, passed = false) {
     // (not the owner's input: an <img> of the copy that its browser could not load, GAPS B229)
     if (env.httpViewer && ev.type === "viewer-image") {
       const el = mirror.byId.get(ev.target), win = el && mirror.windows.get(el);
@@ -20362,6 +20453,7 @@
     const target = node(ev.target);
     if (!target) { input.missed++; return; }
     input.events++;
+    if (!passed && droppedPress(ev, target)) return;
     // (task ded77) the owner's click on a frame the ad pilot holds asks for it
     if (ev.type === "click") frameLoadByInput(target);
     // a node of a frame's document: its window dispatches the event, with its own focus, selection
@@ -20441,13 +20533,13 @@
         }
       }
     }
-    if (ev.selection) {
+    if (ev.selection && !tabKeepsPress(ev)) {
       const [type, text, anchor, anchorOffset, focusNode, focusOffset] = ev.selection;
       selection._set(type, node(anchor), anchorOffset, node(focusNode), focusOffset, text);
     }
     // A controlled editor may have replaced the text nodes since the browser
     // captured the event. Resolve positions inside the stable editing host.
-    if (ev.editSelection) {
+    if (ev.editSelection && !tabKeepsPress(ev)) {
       const {host: hostId, anchor, focus: end, a: anchorPoint, f: focusPoint} = ev.editSelection;
       const host = node(hostId);
       if (host && host.isContentEditable && host.contains(target) && numberIsSafeInteger(anchor) && numberIsSafeInteger(end) && anchor >= 0 && end >= 0) {
@@ -20473,6 +20565,10 @@
     const isClipboard = ev.iface === "ClipboardEvent" && ["copy", "cut", "paste"].includes(ev.type);
     if (isClipboard && arrayIsArray(ev.range) && isControl(target) && hasTextSelection(target)) setTextSelection(target, ...ev.range);
     if (ev.type === "keydown") clipboard.pasted = null;
+    // a change the tab fired for a cancelled press is due now, before the blur (oweChange); once the
+    // field is edited again, or fires its own, the tab's Firefox takes care of it
+    if (ev.type === "blur") commitTyped(target);
+    else if ((ev.type === "input" || ev.type === "change") && typedField && typedField.field === target) typedField = null;
     const C = INPUT_INTERFACES.has(ev.iface) && global[ev.iface] ? global[ev.iface] : Event;
     const init = { bubbles: ev.bubbles, cancelable: ev.cancelable, composed: ev.composed };
     if (C !== Event && C !== global.SubmitEvent && !isClipboard) init.view = global;
@@ -20511,6 +20607,7 @@
     } finally { navigation.input--; }
     editCanceled(ev, e, target);
     keyClickCanceled(ev, e);
+    pressCanceled(ev, e);
   }
   // The value of a control after the edit the tab made from `base` to `edited`, made on the runtime's
   // value `current` instead (task 464ad): `base` is what the tab had, which differs from the
@@ -20713,6 +20810,7 @@
     }
     else if (ev.type === "keypress" && env.httpViewer) {
       if (enterKey && enterKey.field === target) enterKey.submits = true;
+      if (e.key === "Enter" && target.localName === "input") commitTyped(target);
       implicitSubmit(target, e, true, true);
     } else if (ev.type === "keydown" && e.key === "Escape") closeRequest();
     else if (ev.driver === true && ev.iface === "KeyboardEvent") driverKeyDefault(target, ev.type, ev.fields.key);
@@ -20751,7 +20849,8 @@
     if (ev.after) ev.after(e);
   }
   // The field the driver last typed in and its value before that, { field, value }, until its change
-  // event is due; null when there is none (Gecko's mFocusedValue and mUserChangedSinceFocus).
+  // event is due; null when there is none (Gecko's mFocusedValue and mUserChangedSinceFocus). For the
+  // owner's typing the tab fires that event, unless the page refused it (oweChange: `value` is null).
   let typedField = null;
   function beforeTyping(el) {
     if (!typedField || typedField.field !== el) typedField = { field: el, value: controlValue(el) };
@@ -21466,7 +21565,24 @@
     mirrorAttrsOf: el => mirrorAttrs(el),
     // (HTTP viewer) an input event on a node of this frame's document, from the page's window's
     // queue (fireInput), run here as the page's window runs its own
-    fireViewerInput(ev) { fireInput(ev); },
+    fireViewerInput(ev) { fireInput(ev, true); },
+    // a field of this window that owes its change event, which came with a focus move the page
+    // refused (droppedPress): it is fired when the field loses the focus (commitTyped)
+    oweChange(field) { typedField = { field, value: null }; },
+    // takes the focus from this window's focused element, or from the one in the focused frame, for
+    // `to` (or nothing), with its change, blur and focusout. The id of the element, or null when there
+    // is none or it is of another document than `to`
+    leaveFocus(to) {
+      const old = focusedElement(), win = old && frameWindowOf(old);
+      if (win && !crossOriginWindowsHeld.has(win) && !__mrtWindows(5, win)) return win.__mrt.leaveFocus(to);
+      if (!old || old === document.body || old === to) return null;
+      const related = to && to.ownerDocument === old.ownerDocument ? to : null;
+      focus.element = null;
+      commitTyped(old);
+      fireFocus(old, "blur", related);
+      fireFocus(old, "focusout", related);
+      return related ? mirror.ids.get(old) ?? null : null;
+    },
     // (HTTP viewer control) the default action the runtime makes after an input event it fired
     // itself (fireInputDefault: a link followed, a form submitted, Enter's implicit submission),
     // for event `e` a driver helper dispatched at `target` as basic input
@@ -21523,6 +21639,10 @@
       mirror.full = true;
       mirror.href = ""; mirror.adopted = "";
       mirror.snapshot = session;
+      // (another viewer counts its input tasks anew)
+      mirror.press.prevented = mirror.press.refusing = false;
+      mirror.focusRefused = 0;
+      mirror.pressesCanceled.length = 0;
       rootScroll.sent = -1;
       for (const state of elementScroll.byElement.values()) state.sent = -1;
       elementScroll.changed = true;
