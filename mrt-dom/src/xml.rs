@@ -170,6 +170,7 @@ impl XmlParser {
         // inside a <template> (a template's own contents into that document's owner)
         let doc = dom.node_document(parent);
         dom.set_new_node_document(node, doc);
+        dom.keep_color_scheme(node);
         dom.insert_child(parent, node, NONE);
         if let Some(o) = observer.as_deref_mut() {
             o.inserted(node);

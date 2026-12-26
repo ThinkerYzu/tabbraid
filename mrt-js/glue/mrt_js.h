@@ -314,8 +314,10 @@ int32_t mrt_dom_is_rtl(void* host, uint32_t id, const char* value, size_t len);
 void mrt_dom_hard_wrap(const char* s, size_t s_len, uint32_t cols, const char** out, size_t* len);
 // Whether `v` is a valid value of an input of type `t`: number, date, time or datetime-local.
 int32_t mrt_dom_input_value_is_valid(const char* t, size_t t_len, const char* v, size_t v_len);
-// The value of a color input for the string `v`, valid until the next call: flags 1 alpha, 2 display-p3.
+// The value of a color input for the string `v`, valid until the next call: flags 1 alpha, 2 display-p3, 4 its default value.
 void mrt_dom_color_value(void* host, uint32_t id, int32_t flags, const char* v, size_t v_len, const char** out, size_t* len);
+// A form reset of the input: the color scheme its default value goes by is its document's now.
+void mrt_dom_keep_color_scheme(void* host, uint32_t id);
 // The value an input has from its value attribute, valid until the next call; 0 for a number input whose
 // attribute is a number at most in its language: ask with `sample`, 1.5 as that language writes it.
 int32_t mrt_dom_default_input_value(void* host, uint32_t id, const char* sample, size_t sample_len, const char** out, size_t* len);

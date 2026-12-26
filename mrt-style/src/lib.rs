@@ -2159,6 +2159,13 @@ pub fn document_color_scheme(dom: &Dom, doc: NodeId, preferred: PrefersColorSche
     default_color_scheme(meta_color_scheme(dom, &metas), preferred)
 }
 
+/// Whether `document_color_scheme` is dark for a document with these `<meta>` elements, in tree order
+/// (mrt-dom's `METAS_ARE_DARK`).
+pub fn metas_are_dark(dom: &Dom, metas: &[NodeId], prefers_dark: bool) -> bool {
+    let preferred = if prefers_dark { PrefersColorScheme::Dark } else { PrefersColorScheme::Light };
+    default_color_scheme(meta_color_scheme(dom, metas), preferred) == PrefersColorScheme::Dark
+}
+
 /// The scheme of what has `color-scheme: normal` in a document whose `<meta>` elements name `meta`
 /// and which prefers `preferred`.
 fn default_color_scheme(meta: ColorSchemeFlags, preferred: PrefersColorScheme) -> PrefersColorScheme {

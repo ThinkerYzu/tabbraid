@@ -372,6 +372,7 @@ impl PresShell {
 
 impl Host {
     pub fn new(dom: Dom) -> Host {
+        mrt_style::mrt_dom::METAS_ARE_DARK.get_or_init(|| mrt_style::metas_are_dark);
         let mut shells = BTreeMap::new();
         shells.insert(mrt_style::mrt_dom::DOCUMENT, PresShell::new(NONE, Some(crate::viewport())));
         Host {
@@ -637,6 +638,7 @@ impl Host {
             shell.resize_size = None;
             shell.awaits_first_size = true;
         }
+        self.new_document_prefers(doc, shell.color_scheme);
         self.shells.insert(doc, shell);
     }
 
@@ -655,7 +657,17 @@ impl Host {
         shell.color_scheme = color_scheme;
         shell.resize_size = None;
         shell.awaits_first_size = true;
+        self.new_document_prefers(doc, color_scheme);
         self.shells.insert(doc, shell);
+    }
+
+    /// Document `doc`, just parsed for a frame, prefers `scheme`. The parser did not know that, so the
+    /// default values of its color inputs are computed again.
+    fn new_document_prefers(&mut self, doc: NodeId, scheme: PrefersColorScheme) {
+        if scheme == PrefersColorScheme::Dark {
+            self.dom.dark_documents.insert(doc);
+            self.dom.keep_color_schemes_of_new(doc);
+        }
     }
 
     /// A frame window closed: its document's layout goes (Gecko destroys its PresShell).
@@ -671,6 +683,7 @@ impl Host {
         }
         self.resizes.retain(|&d| d != doc);
         self.media_changes.retain(|&d| d != doc);
+        self.dom.dark_documents.remove(&doc);
     }
 
     /// The document whose layout a change of `node` goes to: the one whose tree has it (a node outside
@@ -1181,6 +1194,7 @@ impl Host {
             return;
         }
         shell.color_scheme = scheme;
+        if scheme == PrefersColorScheme::Dark { self.dom.dark_documents.insert(doc) } else { self.dom.dark_documents.remove(&doc) };
         shell.boxes = None;
         shell.reads = LayoutReads::default();
         self.media_changed(doc);
@@ -3766,7 +3780,7 @@ extern "C" fn mrt_dom_default_input_value(h: *mut c_void, id: u32, sample: *cons
         mrt_style::mrt_dom::local_number(attribute("value").unwrap_or(""), unsafe { text(sample, sample_len) }, &digit_value)
     } else if attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
         let display_p3 = attribute("colorspace").is_some_and(|c| c.eq_ignore_ascii_case("display-p3"));
-        Some(color_value(h, id, attribute("alpha").is_some(), display_p3, attribute("value").unwrap_or("")))
+        Some(color_value(h, id, attribute("alpha").is_some(), display_p3, true, attribute("value").unwrap_or("")))
     } else {
         h.dom.default_input_value(id)
     };
@@ -3787,20 +3801,35 @@ extern "C" fn mrt_dom_number_language(h: *mut c_void, id: u32, nth: u32, out: *m
 }
 
 /// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`). The
-/// colors are those of its node document.
-fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, value: &str) -> String {
+/// colors are those of its node document: as it is now, or, for the input's `default` value, as it was
+/// when that was computed (`Dom::keep_color_scheme`).
+fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, default: bool, value: &str) -> String {
     let (width, height) = crate::viewport();
     let doc = h.dom.node_document(id);
-    let scheme = mrt_style::document_color_scheme(&h.dom, doc, h.preferred_color_scheme(doc));
+    let scheme = match default {
+        true if h.dom.form_state(id) & mrt_style::mrt_dom::FORM_COLOR_DARK != 0 => PrefersColorScheme::Dark,
+        true => PrefersColorScheme::Light,
+        false => mrt_style::document_color_scheme(&h.dom, doc, h.preferred_color_scheme(doc)),
+    };
     mrt_style::cssom::color_well_value(value, alpha, display_p3, (width as f32, height as f32), scheme)
 }
 
-/// `color_value` for bridge.js: `flags` 1 for an `alpha` attribute, 2 for colorspace=display-p3.
+/// `color_value` for bridge.js: `flags` 1 for an `alpha` attribute, 2 for colorspace=display-p3, 4 for the
+/// default value.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_color_value(h: *mut c_void, id: u32, flags: i32, value: *const c_char, value_len: usize, out: *mut *const c_char, out_len: *mut usize) {
     let h = unsafe { host(h) };
-    let color = color_value(h, id, flags & 1 != 0, flags & 2 != 0, unsafe { text(value, value_len) });
+    let color = color_value(h, id, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, unsafe { text(value, value_len) });
     h.give(color, out, out_len);
+}
+
+/// The default value of the input `id` is computed again, for a form reset (`Dom::keep_color_scheme`).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_keep_color_scheme(h: *mut c_void, id: u32) {
+    let h = unsafe { host(h) };
+    if valid(h, id) {
+        h.dom.keep_color_scheme(id);
+    }
 }
 
 /// `matches` (closest 0: `id` or 0) and `closest` (1: the nearest inclusive ancestor matching, or 0);

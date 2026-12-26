@@ -2002,6 +2002,8 @@ bench/bridge-cases/clipboard-event.html
 bench/bridge-cases/color-scheme-frame-child.html
 bench/bridge-cases/color-scheme-frame.case.json
 bench/bridge-cases/color-scheme-frame.html
+bench/bridge-cases/color-input-scheme.case.json
+bench/bridge-cases/color-input-scheme.html
 bench/bridge-cases/color-scheme-meta-child.html
 bench/bridge-cases/color-scheme-meta.case.json
 bench/bridge-cases/color-scheme-meta.html

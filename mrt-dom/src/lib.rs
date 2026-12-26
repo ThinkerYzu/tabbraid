@@ -439,6 +439,9 @@ pub struct Dom {
     /// The open popovers and modal dialogs: the elements with `FORM_SHOWN`. Made from
     /// `form_state`; not saved.
     pub shown_elements: Vec<NodeId>,
+    /// The documents that prefer a dark color scheme, as mrt-js's host tells (`keep_color_scheme`). Not
+    /// saved: the layout that decides it is made again.
+    pub dark_documents: HashSet<NodeId>,
     /// The form owners only the parser knows (forms.rs). Page state, kept through hibernation.
     pub parser_forms: ParserForms,
     /// The names in each element's `ElementInternals.states`, which `:state()` matches; none empty.
@@ -645,6 +648,7 @@ impl Dom {
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
             shown_elements: Vec::new(),
+            dark_documents: HashSet::new(),
             parser_forms: ParserForms::default(),
             custom_states: HashMap::new(),
             view_transitions: HashMap::new(),
@@ -774,7 +778,10 @@ impl Dom {
     /// tree), `doc` as node document, and each template's contents `doc`'s template contents owner,
     /// as Gecko makes a copy in its document (nsINode::CloneAndAdopt clones a template's children into
     /// the copy's contents owner). A document `root` is its own: its children are placed in it.
+    ///
+    /// The values of its color inputs are computed there, unless `root` is a document.
     pub fn place_in(&mut self, root: NodeId, doc: NodeId) {
+        let is_document = self.node(root).kind == Kind::Document;
         let mut stack = vec![(root, doc)];
         while let Some((n, doc)) = stack.pop() {
             if self.node(n).kind == Kind::Document {
@@ -784,6 +791,9 @@ impl Dom {
                 continue;
             }
             self.set_node_document(n, doc);
+            if !is_document {
+                self.keep_color_scheme(n);
+            }
             stack.extend(self.children(n).map(|c| (c, doc)));
             if let Some(&contents) = self.template_contents.get(&n) {
                 let owner = self.template_contents_owner(doc);
@@ -1977,16 +1987,19 @@ impl Dom {
         if ns == 0 {
             self.parser_forms_follow_attribute(id, local);
         }
+        let color = if ns == 0 { self.color_attribute(id, local) } else { None };
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         if let Some(i) = self.find_attr_ns(id, ns, local) {
             self.attrs[i].value_off = off;
             self.attrs[i].value_len = value.len() as u32;
+            self.color_attribute_changed(id, local, color);
             return true;
         }
         let prefix = self.prefix_number(prefix);
         let attr = Attr { name: self.names.intern(local), value_off: off, value_len: value.len() as u32, ns, prefix };
         self.add_attributes(id, &[attr]);
+        self.color_attribute_changed(id, local, color);
         true
     }
 
@@ -1997,8 +2010,10 @@ impl Dom {
         let name = self.attr_qualified_name(&self.attrs[i]).into_owned();
         let end = (self.node(id).data + self.node(id).len) as usize;
         self.radio_groups_follow_attribute(id, local);
+        let color = if ns == 0 { self.color_attribute(id, local) } else { None };
         self.attrs.copy_within(i + 1..end, i);
         self.nodes[id as usize].len -= 1;
+        self.color_attribute_changed(id, local, color);
         Some(name)
     }
 
@@ -2032,6 +2047,9 @@ impl Dom {
         // the copy belongs to the original's document (nsNodeUtils::CloneNodeImpl)
         let doc = self.node_document(id);
         self.place_in(copy, doc);
+        if self.node(copy).kind == Kind::Document {
+            self.keep_color_schemes_of_new(copy);
+        }
         self.copy_background_urls(id, copy, deep);
         // (Document::CloneDocHelper; a <meta> that was copied has set the copy's already)
         if let Some(language) = self.content_languages.get(&id).cloned() {
@@ -2130,7 +2148,7 @@ impl Dom {
                     _ => None,
                 },
                 started: n.flags & EL_SCRIPT_STARTED != 0,
-                controls: Some((id, self.form_state(id) & forms::FORM_CLONED)).filter(|&(_, bits)| bits != 0),
+                controls: Some((id, self.form_state(id) & if all_shadow_roots { forms::FORM_CLONED | forms::FORM_COLOR_DARK } else { forms::FORM_CLONED })).filter(|&(_, bits)| bits != 0),
             },
             Kind::Text if n.flags & TEXT_CDATA != 0 => Owned::CData(self.text_of(id).to_string()),
             Kind::Text => Owned::Text(self.text_of(id).to_string()),
@@ -2449,16 +2467,18 @@ impl Dom {
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         self.radio_groups_follow_attribute(id, name);
         self.parser_forms_follow_attribute(id, name);
+        let color = self.color_attribute(id, name);
         let off = self.text.len() as u32;
         self.text.extend_from_slice(value.as_bytes());
         // an existing attribute of that qualified name keeps its namespace (Element::SetAttribute)
         if let Some(i) = self.find_attr_by_qualified_name(id, name) {
             self.attrs[i].value_off = off;
             self.attrs[i].value_len = value.len() as u32;
-            return;
+        } else {
+            let attr = Attr { name: self.names.intern(name), value_off: off, value_len: value.len() as u32, ns: 0, prefix: 0 };
+            self.add_attributes(id, &[attr]);
         }
-        let attr = Attr { name: self.names.intern(name), value_off: off, value_len: value.len() as u32, ns: 0, prefix: 0 };
-        self.add_attributes(id, &[attr]);
+        self.color_attribute_changed(id, name, color);
     }
 
     /// `element.removeAttribute(name)`; the list stays contiguous by shifting its tail down.
@@ -2467,8 +2487,10 @@ impl Dom {
         let end = (n.data + n.len) as usize;
         if let Some(i) = self.find_attr_by_qualified_name(id, name) {
             self.radio_groups_follow_attribute(id, name);
+            let color = self.color_attribute(id, name);
             self.attrs.copy_within(i + 1..end, i);
             self.nodes[id as usize].len -= 1;
+            self.color_attribute_changed(id, name, color);
         }
     }
 
@@ -3038,7 +3060,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, shown_elements, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, shown_elements, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----

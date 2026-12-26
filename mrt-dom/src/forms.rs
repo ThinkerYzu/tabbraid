@@ -15,9 +15,15 @@
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-/// `Dom::form_state` bits, written by bridge.js.
+/// Whether a document with these `<meta>` elements, in tree order, gives dark colors to what has
+/// `color-scheme: normal`; the last argument: whether it is in `Dom::dark_documents` (mrt-style's
+/// `metas_are_dark`, which parses the elements' CSS). The program that has
+/// the style system sets it; without it every document is light.
+pub static METAS_ARE_DARK: OnceLock<fn(&Dom, &[NodeId], bool) -> bool> = OnceLock::new();
+
+/// `Dom::form_state` bits, written by bridge.js (`FORM_COLOR_DARK` here).
 /// An input in the value mode or a textarea has a dirty value (set by script or typed): its value is
 /// not the default one.
 pub const FORM_VALUE_DIRTY: u32 = 1 << 0;
@@ -49,13 +55,15 @@ pub const FORM_CUSTOM_CONTROL: u32 = 1 << 10;
 pub const FORM_POPOVER_OPEN: u32 = 1 << 11;
 pub const FORM_MODAL: u32 = 1 << 12;
 pub const FORM_SHOWN: u32 = 1 << 13;
+/// The default value of a color input was computed with a dark color scheme (`Dom::keep_color_scheme`).
+pub const FORM_COLOR_DARK: u32 = 1 << 14;
 /// The validity flags `ElementInternals.setValidity` gave such an element, but customError, which is
 /// `FORM_CUSTOM_ERROR` as for the other controls. (Bits 16 and 17 are `mrt_dom_form_state`'s.)
 pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
 /// typeMismatch, patternMismatch, tooLong, tooShort, rangeUnderflow, rangeOverflow, stepMismatch and
 /// badInput, in this order.
 pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
-pub const FORM_STATE_ALL: u32 = ((1 << 14) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
+pub const FORM_STATE_ALL: u32 = ((1 << 15) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
 
 /// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
 /// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
@@ -404,6 +412,71 @@ impl Dom {
             }
             n == root
         })
+    }
+
+    /// Computes the default value of `id` again if it is a color input: keeps the color scheme its node
+    /// document has now, which the value's system colors and `light-dark()` go by until the next call.
+    ///
+    /// Gecko computes the value once and keeps the string (HTMLInputElement::SetDefaultValueAsValue): when
+    /// the input is made, when its type, value, alpha or colorspace changes, and at a form reset. The arena
+    /// keeps only the scheme, and whoever reads the value computes it from the attributes.
+    pub fn keep_color_scheme(&mut self, id: NodeId) {
+        self.keep_color_scheme_of(id, None);
+    }
+
+    /// `keep_color_scheme` for every color input of `doc`, a document just copied or parsed: each goes by
+    /// the `<meta>` elements before it, since Gecko makes the nodes in tree order, a copied shadow tree's
+    /// before its host's children (nsINode::CloneAndAdopt).
+    pub fn keep_color_schemes_of_new(&mut self, doc: NodeId) {
+        let (mut metas, mut stack) = (Vec::new(), vec![(doc, false)]);
+        while let Some((n, in_shadow)) = stack.pop() {
+            if !in_shadow && self.is_html_element(n, "meta") {
+                metas.push(n);
+            }
+            self.keep_color_scheme_of(n, Some(&metas));
+            let first = stack.len();
+            stack.extend(self.children(n).map(|c| (c, in_shadow)));
+            stack[first..].reverse();
+            stack.extend(self.shadow_roots.get(&n).map(|&root| (root, true)));
+        }
+    }
+
+    /// `keep_color_scheme`, by these `<meta>` elements, or None for all of the node document's.
+    fn keep_color_scheme_of(&mut self, id: NodeId, metas: Option<&[NodeId]>) {
+        if self.html_tag(id) != Some("input") || !self.attr_in(id, 0, "type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
+            return;
+        }
+        // (no scheme changes a #rrggbb or a missing value: the document is not searched for its <meta>)
+        let fixed = self.attr_in(id, 0, "value").is_none_or(|v| v.is_empty() || v.starts_with('#'));
+        let doc = self.node_document(id);
+        let prefers_dark = self.dark_documents.contains(&doc);
+        let dark = !fixed
+            && METAS_ARE_DARK.get().is_some_and(|are_dark| match metas {
+                Some(metas) => are_dark(self, metas, prefers_dark),
+                None => are_dark(self, &self.descendants(doc).filter(|&n| self.is_html_element(n, "meta")).collect::<Vec<_>>(), prefers_dark),
+            });
+        self.set_form_state(id, FORM_COLOR_DARK, if dark { FORM_COLOR_DARK } else { 0 });
+    }
+
+    /// What `keep_color_scheme` needs of an attribute before it is set or removed: None when no change of
+    /// attribute `name` of `id` computes a color input's value again, else its value now.
+    pub(crate) fn color_attribute(&self, id: NodeId, name: &str) -> Option<Option<String>> {
+        let counts = matches!(name, "type" | "value" | "alpha" | "colorspace") && self.html_tag(id) == Some("input");
+        counts.then(|| self.attr_in(id, 0, name).map(str::to_string))
+    }
+
+    /// After that change; `old` is what `color_attribute` gave. An attribute set to the value it had
+    /// computes nothing (Gecko's OnAttrSetButNotChanged), nor does a type in other letter case.
+    pub(crate) fn color_attribute_changed(&mut self, id: NodeId, name: &str, old: Option<Option<String>>) {
+        let Some(old) = old else { return };
+        let new = self.attr_in(id, 0, name);
+        let same = match (old.as_deref(), new) {
+            (Some(a), Some(b)) if name == "type" => a.eq_ignore_ascii_case(b),
+            (a, b) => a == b,
+        };
+        if !same {
+            self.keep_color_scheme(id);
+        }
     }
 
     /// Whether an element is a custom control (`FORM_CUSTOM_CONTROL`).
@@ -1460,5 +1533,44 @@ mod tests {
         assert!(out.contains(&a) && out.contains(&b));
         let out = d.form_state_dependents(a, d.node(a).parent, None, |_| true, |_, _| true);
         assert!(out.contains(&f));
+    }
+
+    /// The scheme a color input's default value goes by is that of when it was last computed (task 52bdd0a0).
+    #[test]
+    fn kept_color_scheme() {
+        METAS_ARE_DARK.get_or_init(|| |d, metas, prefers_dark| prefers_dark || metas.iter().any(|&m| d.get_attribute(m, "content") == Some("dark")));
+        let input = "<input type=color value=canvas>";
+        let mut d = Dom::parse(&format!("{input}<div><meta content=dark></div>{input}<input type=color value=#ffffff><input value=canvas>"));
+        let inputs = |d: &Dom, root| d.descendants(root).filter(|&n| d.is_html_element(n, "input")).collect::<Vec<_>>();
+        let dark = |d: &Dom, ids: &[NodeId]| ids.iter().map(|&i| d.form_state(i) & FORM_COLOR_DARK != 0).collect::<Vec<_>>();
+        let ids = inputs(&d, DOCUMENT);
+        assert_eq!(dark(&d, &ids), [false, true, false, false]);
+        // kept in the saved page, and computed again in a copy
+        assert_eq!(dark(&Dom::from_bytes(&d.to_bytes()).unwrap(), &ids), [false, true, false, false]);
+        let copy = d.clone_node(ids[0], false);
+        assert_eq!(dark(&d, &[copy]), [true]);
+        let copy = d.clone_node(DOCUMENT, true);
+        assert_eq!(dark(&d, &inputs(&d, copy)), [false, true, false, false]);
+        // the same value computes nothing, another one does
+        d.set_attribute(ids[0], "value", "canvas");
+        assert_eq!(dark(&d, &ids[..1]), [false]);
+        d.set_attribute(ids[0], "alpha", "");
+        d.set_attribute(ids[3], "type", "color");
+        assert_eq!(dark(&d, &ids), [true, true, false, true]);
+        let meta = d.descendants(DOCUMENT).find(|&n| d.is_html_element(n, "meta")).unwrap();
+        d.set_attribute(meta, "content", "light");
+        assert_eq!(dark(&d, &ids), [true, true, false, true]);
+        d.remove_attribute(ids[0], "alpha");
+        d.keep_color_scheme(ids[1]);
+        assert_eq!(dark(&d, &ids), [false, false, false, true]);
+        // a frame's document whose frame prefers dark
+        let doc = d.parse_frame_document(input);
+        let ids = inputs(&d, doc);
+        assert_eq!(dark(&d, &ids), [false]);
+        d.dark_documents.insert(doc);
+        d.keep_color_schemes_of_new(doc);
+        assert_eq!(dark(&d, &ids), [true]);
+        d.dark_documents.remove(&doc);
+        assert_eq!(dark(&d, &ids), [true]);
     }
 }

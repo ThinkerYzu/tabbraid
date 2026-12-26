@@ -1,0 +1,3 @@
+{
+  "about": "The value a color input has from its value attribute keeps the system colors of when it was computed: when the input was made, one of its type, value, alpha and colorspace changed, or its form was reset (GAPS B573)"
+}

@@ -9071,10 +9071,11 @@
         fire("change", false);
       } finally { if (!byDriver) navigation.input--; }
     };
-    const sanitizeColor = (el, v) => {
+    // (`isDefault`: `v` is the value attribute, whose colors are those of when Gecko computed the value)
+    const sanitizeColor = (el, v, isDefault) => {
       const flags = (hasAttribute(el, "alpha") ? 1 : 0) + (/^display-p3$/i.test(readAttribute(el, "colorspace") || "") ? 2 : 0);
       if (!flags && (v === "" || /^#[0-9a-f]{6}$/i.test(v))) return v.toLowerCase() || "#000000";
-      return formControlNative(25, el, flags, v);
+      return formControlNative(25, el, flags + (isDefault ? 4 : 0), v);
     };
     // A number input's value goes through the number format of its language (ICUUtils): `format` as the
     // input shows a number, `point` its decimal separator. null for a language ICU does not know.
@@ -9123,7 +9124,7 @@
     const sanitizeFor = (el, t, v, read = false) => {
       switch (t) {
         case "range": return sanitizeRange(el, v);
-        case "color": return sanitizeColor(el, v);
+        case "color": return sanitizeColor(el, v, read);
         case "number": return sanitizeNumber(el, v, read);
         case "date":
         case "time": return v === "" || formControlNative(20, el, t, v) ? v : "";
@@ -9216,6 +9217,7 @@
       const old = controlText(el);
       inputValues.delete(el);
       rangeValues.delete(el);
+      formControlNative(26, el);
       dropFiles(el);
       setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED, 0);
       textValueSet(el, old);

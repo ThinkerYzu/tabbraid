@@ -346,6 +346,7 @@ extern "C" fn create_element(ctx: *mut c_void, ns: i32, name: *const u16, name_l
     if ns == crate::NS_HTML as i32 && d.tag(id) == "template" {
         d.add_template_contents(id);
     }
+    d.keep_color_scheme(id);
     unsafe { (*(ctx as *mut Ctx)).form_of_new = (form != NONE).then_some((id, form)) };
     id
 }

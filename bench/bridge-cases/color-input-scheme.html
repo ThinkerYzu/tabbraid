@@ -1,0 +1,99 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>color inputs and the color scheme</title></head><body>
+<input type="color" id="early" value="canvas"><input type="color" id="unread" value="light-dark(red, blue)"><input type="COLOR" id="alpha" value="canvas" alpha>
+<form id="form"><input type="color" id="inform" value="canvas"></form><input id="text" value="canvas"><input type="range" id="range" value="canvas">
+<template id="template"><input type="color" value="canvas"></template>
+<div><meta name="color-scheme" content="dark" id="meta"></div>
+<input type="color" id="late" value="canvas"><div id="host"></div>
+<script>
+window.__log = [];
+(async () => {
+  const log = window.__log, $ = id => document.getElementById(id), meta = $("meta");
+  const T = async (name, f) => { let r; try { r = await f(); } catch (e) { r = String(e); } log.push(name + ": " + (typeof r === "string" ? r : JSON.stringify(r))); };
+  const dark = () => { meta.content = "dark"; }, light = () => { meta.content = "light"; };
+  // a color input with that value attribute, made now
+  const make = (value = "canvas", doc = document) => { const i = doc.createElement("input"); i.type = "color"; i.setAttribute("value", value); return i; };
+  // the value of an input made in a light document, after `f` did something to it in a dark one
+  const changed = (f, value) => { light(); const i = make(value); dark(); const r = f(i); const out = [i.value, r]; light(); out.push(i.value); dark(); return out; };
+
+  await T("parsed before and after the meta", () => ["early", "unread", "alpha", "inform", "late"].map(id => $(id).value));
+  await T("a light page again", () => { light(); return ["early", "unread", "alpha", "inform", "late"].map(id => $(id).value); });
+  await T("made in each scheme", () => { const a = make(); dark(); const b = make(); const r = [a.value, b.value]; light(); return [r, a.value, b.value]; });
+  await T("not read before the change", () => changed(() => {}));
+  await T("the meta removed", () => { dark(); const i = make(), at = meta.parentNode; meta.remove(); const r = [i.value, make().value]; at.append(meta); return r; });
+
+  await T("value set to the same", () => changed(i => i.setAttribute("value", "canvas")));
+  await T("value set to another", () => changed(i => i.setAttribute("value", "Canvas")));
+  await T("defaultValue", () => changed(i => { i.defaultValue = "canvastext"; }));
+  await T("value removed", () => changed(i => i.removeAttribute("value")));
+  await T("setAttributeNS", () => changed(i => i.setAttributeNS(null, "value", "canvas ")));
+  await T("in a namespace", () => changed(i => i.setAttributeNS("urn:x", "x:value", "red")));
+  await T("an Attr node", () => changed(i => { i.getAttributeNode("value").value = " canvas"; }));
+  await T("alpha", () => changed(i => i.setAttribute("alpha", "")));
+  await T("alpha property", () => changed(i => { i.alpha = true; }));
+  await T("alpha to the same", () => { light(); const i = make(); i.setAttribute("alpha", ""); dark(); i.setAttribute("alpha", ""); const a = i.value; i.setAttribute("alpha", "x"); return [a, i.value]; });
+  await T("alpha removed, absent", () => changed(i => i.removeAttribute("alpha")));
+  await T("alpha removed", () => { light(); const i = make(); i.setAttribute("alpha", ""); dark(); i.removeAttribute("alpha"); return i.value; });
+  await T("colorspace", () => changed(i => i.setAttribute("colorspace", "display-p3")));
+  await T("colorspace to an unknown one", () => changed(i => i.setAttribute("colorspace", "x")));
+  await T("another attribute", () => changed(i => { i.id = "x"; i.setAttribute("min", "1"); i.disabled = true; i.className = "c"; }));
+  await T("type to the same", () => changed(i => i.setAttribute("type", "color")));
+  await T("type in capitals", () => changed(i => i.setAttribute("type", "COLOR")));
+  await T("type to text and back", () => changed(i => { i.type = "text"; const v = i.value; i.type = "color"; return v; }));
+  await T("type to hidden and back", () => changed(i => { i.type = "hidden"; const v = [i.value, i.getAttribute("value")]; i.type = "color"; return v; }));
+  await T("type to range", () => changed(i => { i.type = "range"; return i.value; }));
+  await T("a text input", () => { light(); const i = $("text"); i.type = "color"; dark(); return i.value; });
+  await T("a range", () => { light(); const i = $("range"); i.type = "color"; dark(); return i.value; });
+
+  await T("set by script", () => changed(i => { i.value = "canvas"; }));
+  await T("set by script before", () => { light(); const i = make(); i.value = "canvas"; dark(); return i.value; });
+  await T("reset", () => { light(); const i = $("inform"); i.setAttribute("value", "canvas "); const a = i.value; dark(); const b = i.value; $("form").reset(); return [a, b, i.value]; });
+  await T("set, then reset", () => { light(); const i = $("inform"); i.value = "red"; $("form").reset(); const a = i.value; i.value = "red"; dark(); $("form").reset(); return [a, i.value]; });
+  await T("the attribute under a set value", () => { light(); const i = $("inform"); i.value = "red"; dark(); i.setAttribute("value", "canvas"); light(); const a = i.value; $("form").reset(); return [a, i.value]; });
+  await T("submitted", () => { light(); const f = $("form"), i = $("inform"); i.name = "c"; i.setAttribute("value", " canvas"); dark(); return [...new FormData(f)]; });
+
+  await T("inserted and moved", () => changed(i => { document.body.append(i); const a = i.value; $("form").append(i); i.remove(); return a; }));
+  await T("cloned", () => changed(i => { const c = i.cloneNode(); const a = c.value; light(); const b = c.value; dark(); return [a, b]; }));
+  await T("cloned under a parent", () => changed(i => { const d = document.createElement("div"); d.append(i); return d.cloneNode(true).firstChild.value; }));
+  await T("a set value cloned", () => { light(); const i = make(); i.value = "canvas"; dark(); return i.cloneNode().value; });
+  await T("innerHTML", () => { dark(); const d = document.createElement("div"); d.innerHTML = "<input type=color value=canvas>"; light(); const a = d.firstChild.value; d.innerHTML = "<input type=color value=canvas>"; dark(); return [a, d.firstChild.value]; });
+  await T("in a shadow tree", () => { light(); const r = $("host").attachShadow({ mode: "open" }); r.innerHTML = "<input type=color value=canvas>"; dark(); return r.firstChild.value; });
+  await T("a template", () => { dark(); const c = $("template").content; return [c.firstChild.value, document.importNode(c, true).firstChild.value, c.cloneNode(true).firstChild.value]; });
+
+  await T("another document", () => {
+    dark();
+    const d = document.implementation.createHTMLDocument("x"), a = make("canvas", d), i = make();
+    const r = [a.value, document.importNode(a).value, d.importNode(i).value];
+    d.body.append(i); document.body.append(a);
+    r.push(i.value, a.value);
+    a.remove(); return r;
+  });
+  const parsed = "<!DOCTYPE html><body><input type=color value=canvas><meta name=color-scheme content=dark><input type=color value=canvas>";
+  const values = d => [...d.querySelectorAll("input")].map(i => i.value);
+  await T("DOMParser", () => { const d = new DOMParser().parseFromString(parsed, "text/html"), r = [values(d)]; d.querySelector("meta").remove(); r.push(values(d), values(d.cloneNode(true))); return r; });
+  await T("DOMParser, XHTML", () => values(new DOMParser().parseFromString("<html xmlns='http://www.w3.org/1999/xhtml'><body><input type='color' value='canvas'/><meta name='color-scheme' content='dark'/><input type='color' value='canvas'/></body></html>", "application/xhtml+xml")));
+  await T("a document cloned", () => values(new DOMParser().parseFromString(parsed, "text/html").cloneNode(true)));
+  await T("a frame", async () => {
+    const f = document.createElement("iframe"); f.srcdoc = parsed;
+    await new Promise(r => { f.onload = r; document.body.append(f); });
+    const d = f.contentDocument, r = [values(d)];
+    d.querySelector("meta").content = "light"; r.push(values(d));
+    d.open(); d.write(parsed); d.close(); r.push(values(d));
+    f.remove(); return r;
+  });
+  // a page that leaves the choice to what its frame prefers
+  await T("a frame's preference", async () => {
+    const f = document.createElement("iframe"), both = "<!DOCTYPE html><body><input type=color value=canvas><meta name=color-scheme content='light dark'><input type=color value=canvas>";
+    light(); f.style.colorScheme = "dark"; f.srcdoc = "<body>first";
+    const load = go => new Promise(r => { f.onload = r; go(); });
+    const prefers = () => { void f.offsetWidth; return f.contentWindow.matchMedia("(prefers-color-scheme: dark)").matches; };
+    await load(() => document.body.append(f)); const r = [prefers()];
+    await load(() => { f.srcdoc = both; }); prefers();
+    const d = f.contentDocument, i = make("canvas", d); d.body.append(i);
+    r.push(values(d)); f.style.colorScheme = "light"; r.push(prefers(), values(d), make("canvas", d).value, i.cloneNode().value);
+    i.setAttribute("value", "Canvas"); r.push(i.value);
+    f.style.colorScheme = "dark"; r.push(prefers(), i.value, make("canvas", d).value);
+    f.remove(); return r;
+  });
+  log.push("done");
+})();
+</script></body></html>

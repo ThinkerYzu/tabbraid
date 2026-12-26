@@ -5423,7 +5423,10 @@ class Read(Service):
                   for start in ({}, {"min": "0.1", "max": "0.9", "step": "0.1"}, {"min": "-1", "max": "1", "step": "any"}, {"step": "ANY"}, {"step": "0"},
                                 {"min": "10", "max": "5"}, {"min": "1e-7", "max": "3e-7", "step": "1e-7"}, {"max": "1e21", "step": "7"}, {"min": "x", "max": "y", "step": "z"})]
         ranges += [[None, {}, {"min": "60"}], [None, {"min": "60"}, {"min": "0"}], ["70", {}, {"max": "20"}], ["33", {}, {"step": "10"}], ["bad", {"max": "10"}, {"max": "100"}]]
-        expected = self.value(info, """([cases, ranges]) => { document.body.replaceChildren(...cases.map(([type, value, lang, more], i) => {
+        # (the page is dark while the inputs are made, and light when they are read: a color keeps the scheme, task 52bdd0a0)
+        expected = self.value(info, """([cases, ranges]) => {
+            document.head.insertAdjacentHTML('beforeend', '<meta name=color-scheme content=dark>');
+            document.body.replaceChildren(...cases.map(([type, value, lang, more], i) => {
             const div = document.createElement('div'), input = document.createElement('input');
             if (lang) div.lang = lang;
             input.type = type; input.name = 'n' + i; input.setAttribute('value', value); if (more) input.setAttribute(more, '');
@@ -5431,12 +5434,12 @@ class Read(Service):
             for (const [value, start, then] of ranges) {
                 const input = document.createElement('input'), set = o => { for (const k in o) input.setAttribute(k, o[k]); };
                 if (value !== null) input.setAttribute('value', value); set(start); input.type = 'range'; document.body.append(input); set(then); }
-            document.head.insertAdjacentHTML('beforeend', '<meta name=color-scheme content=dark>');
+            document.querySelector('meta[name=color-scheme]').content = 'light';
             return [...document.querySelectorAll('input')].map(i => i.value); }""", "make", args=[cases, ranges])["value"]
         at = lambda *case: expected[cases.index(list(case))]
         self.assertEqual((at("date", "bad", "", ""), at("number", "bad", "", ""), at("number", "1,5", "de", ""), at("number", "1,5", "", "")), ("", "", "1.5", ""))
         self.assertEqual((at("datetime-local", "2024-02-29 12:30", "", ""), at("email", " a@b , c@d ", "", "multiple")), ("2024-02-29T12:30", "a@b,c@d"))
-        self.assertNotEqual(at("color", "buttonface", "", ""), "#e9e9ed")   # (the page is dark)
+        self.assertNotEqual(at("color", "buttonface", "", ""), "#e9e9ed")   # (the page was dark)
         cases += [["range", *case] for case in ranges]
         for case, value in (([None, {}, {}], "50"), (["bad", {}, {}], "50"), (["500", {}, {}], "100"), (["50.50", {}, {}], "50.50"), (["33", {}, {"step": "10"}], "33"),
                             ([None, {"min": "0.1", "max": "0.9", "step": "0.1"}, {}], "0.5"), ([None, {"min": "60"}, {"min": "0"}], "80"), (["70", {}, {"max": "20"}], "20")):
