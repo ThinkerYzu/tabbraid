@@ -191,6 +191,12 @@ class WptRunner(unittest.TestCase):
         r = self.run_test("/mrt-tests/activation-behavior.html")
         self.assertEqual((r["status"], len(passed(r))), ("OK", 4), r)
 
+    def test_frame_goes_back_to_a_data_document(self):
+        """bench/wpt/tests' check of a frame that goes from a data: document to another one and back
+        (GAPS B673). Not measured: Firefox 162's content process crashed there."""
+        r = self.run_test("/mrt-tests/frame-data-history.html")
+        self.assertEqual((r["status"], len(passed(r))), ("OK", 1), r)
+
     def test_document_write_parser(self):
         """bench/wpt/tests' regression of B54 (1a22b): document.write parsed as it is written. During
         the load a write goes at the parser's place and its scripts run before write returns;

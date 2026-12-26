@@ -3475,7 +3475,9 @@ static void NotifyMutationObservers(uint32_t aNode, F&& aNotify) {
 // (the iterator XPathResults, the other observers of these notifications: below)
 static void InvalidateXPathResults(uint32_t aNode);
 
+static void FrameSrcdocWillChange(uint32_t aElement);
 static void NotifyAttributeWillChange(uint32_t aElement, const std::string& aNamespace, const std::string& aAttribute) {
+  if (aAttribute == "srcdoc" && aNamespace.empty() && !tJs->windows.empty()) FrameSrcdocWillChange(aElement);
   NotifyMutationObservers(aElement, [&](nsMutationReceiver* r) { Receiver_AttributeWillChange(r, aElement, aNamespace, aAttribute); });
   InvalidateXPathResults(aElement);
 }
@@ -12460,6 +12462,17 @@ static void FrameAttributeChanged(uint32_t aElement, const std::string& aName) {
   if (!parent || !Wrap(cx, aElement, &el)) return;
   const char* hook = aName == "name" ? "frameNameChanged" : aName == "loading" ? "frameLoadingChanged" : "frameSrcChanged";
   CallWindowHook(cx, parent, hook, JS::HandleValueArray(el));
+}
+
+// The srcdoc of iframe `aElement` is about to change: the parent window's __mrt.frameSrcdocWillChange keeps
+// the text of the document that the frame has, which going back to it needs (GAPS B673).
+static void FrameSrcdocWillChange(uint32_t aElement) {
+  if (!IsIFrameElement(aElement) || !OpenWindowOfFrame(aElement)) return;
+  JSContext* cx = tJs->cx;
+  JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
+  JS::RootedValue el(cx);
+  if (!parent || !Wrap(cx, aElement, &el)) return;
+  CallWindowHook(cx, parent, "frameSrcdocWillChange", JS::HandleValueArray(el));
 }
 
 // Frame element `aFrame` left its document: its embedding window's __mrt.frameRemoved (bridge.js

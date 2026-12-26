@@ -10395,6 +10395,17 @@
   // its src loads or waits, or when that failed
   if (!isWorker) global.__mrt.holdsDocument = () => loadGeneration > 0;
   const isSrcdocURL = url => /^about:srcdoc([?#]|$)/i.test(url);
+  // (the C++ layer, before frame element `el`'s srcdoc changes) The text of the document that the frame has is
+  // kept, as going back to it needs it.
+  if (!isWorker) {
+    global.__mrt.frameSrcdocWillChange = el => {
+      const win = frameWindowOf(el);
+      if (win && !crossOriginWindowsHeld.has(win) && win.__mrt) win.__mrt.keepDocumentSource(readAttribute(el, "srcdoc"));
+    };
+    global.__mrt.keepDocumentSource = text => {
+      if (documentSource === null && isSrcdocURL(pageURL.href) && global.__mrt.holdsDocument()) documentSource = text;
+    };
+  }
   // the text `html` of the document `el` loads at `url`, as its window's documentSource
   const frameSource = (el, html, url) => (isSrcdocURL(url) && html !== readAttribute(el, "srcdoc") ? html : null);
   // The documents this document's frames had when it was left, by their elements' keys, until each
@@ -12709,6 +12720,11 @@
   // What this frame's document is loaded again from when the frame goes back to it: its origin, a space, and
   // JSON. Its entries all have this text, and no other document's have it, as `id` is of one of them.
   const leftDocument = () => {
+    // (the attribute may have another text by then: frameSrcdocWillChange kept this one's if it has now)
+    if (documentSource === null && isSrcdocURL(pageURL.href)) {
+      const el = ownFrame();
+      global.__mrt.keepDocumentSource(el && readAttribute(el, "srcdoc"));
+    }
     const { referrer, controls, srcdoc, answer } = jsonParse(global.__mrt.windowStates());
     return `${global.origin} ${jsonStringify({ id: entryId(historyEntries()[historyState.index]), referrer, controls, srcdoc, answer, base: blankBase,
       scrollRestoration: historyState.scrollRestoration })}`;
@@ -23514,7 +23530,7 @@
   function replacesEntry(el, html, url) {
     const win = crossFrameOf.has(el) ? null : frameWindowOf(el);
     let same = false;
-    try { same = html === null && !!win && resolve(url, pageURL.href) === win.__mrt.documentURL(); } catch (e) {}
+    try { same = !!win && (html === null ? resolve(url, pageURL.href) : url) === win.__mrt.documentURL(); } catch (e) {}
     return same || !!(frameLoads.get(el) || {}).replaces;
   }
   // The value of header `name`, in lower case, of a response's `headers`; "" when it has none

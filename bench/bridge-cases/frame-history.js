@@ -175,6 +175,19 @@
     await step("a", go("a"));
     await step("back to srcdoc", () => { win().history.back(); });
     log.push(`text ${win().document.body.textContent.trim()}`);
+    const text = () => log.push(`text ${win().document.body.textContent.trim()}`);
+    await step("another srcdoc", () => { frame.srcdoc = "<p>second"; });
+    await step("a2", go("a2"));
+    await step("a third srcdoc", () => { frame.srcdoc = "<p>third"; });
+    await step("back to the second", () => { win().history.go(-2); });
+    text();
+    await step("to the third", () => { win().history.go(2); });
+    text();
+    frame.src = url("a3");
+    await step("no srcdoc", () => { frame.removeAttribute("srcdoc"); });
+    await step("back to the third", () => { win().history.back(); });
+    text();
+    // (not to a data: document and back: Firefox 162's content process crashes)
     await step("about:blank", () => { win().location.href = "about:blank"; });
     await step("b", go("b"));
     await step("back to about:blank", () => { win().history.back(); });

@@ -43,81 +43,98 @@ a: loads 1 ?a [0 about:srcdoc k6 i7 false null] [1 ?a k8 i9 true null] at 1 true
 back to srcdoc: loads 1 about:srcdoc [0 about:srcdoc k6 i7 true null] [1 ?a k8 i9 false null] at 0 false,true length 1 state null type 2 referrer 
     activation traverse [1 ?a k8 i9 false null] true
 text srcdoc
-about:blank: loads 1 about:blank [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 true null] at 1 true,false length 1 state null type 0 referrer 
-    activation push [0 about:srcdoc k6 i7 false null] true
-b: loads 1 ?b [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 false null] [2 ?b k12 i13 true null] at 2 true,false length 2 state null type 0 referrer ?top
-    activation push [1 about:blank k10 i11 false null] true
-back to about:blank: loads 1 about:blank [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 true null] [2 ?b k12 i13 false null] at 1 true,true length 2 state null type 2 referrer 
-    activation traverse [2 ?b k12 i13 false null] true
-forward from about:blank: loads 1 ?b [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 false null] [2 ?b k12 i13 true null] at 2 true,false length 2 state null type 2 referrer ?top
-    activation traverse [1 about:blank k10 i11 false null] true
-POST: loads 1 /frame?answer [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 false null] [2 ?b k12 i13 false null] [3 /frame?answer k14 i15 true null] at 3 true,false length 3 state null type 0 referrer ?b
-    activation push [2 ?b k12 i13 false null] true
-c: loads 1 ?c [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 false null] [2 ?b k12 i13 false null] [3 /frame?answer k14 i15 false null] [4 ?c k16 i17 true null] at 4 true,false length 4 state null type 0 referrer ?top
-    activation push [3 /frame?answer k14 i15 false null] true
-back over the answer: loads 1 ?b [0 about:srcdoc k6 i7 false null] [1 about:blank k10 i11 false null] [2 ?b k12 i13 true null] [3 /frame?answer k14 i15 false null] [4 ?c k16 i17 false null] at 2 true,true length 4 state null type 2 referrer ?top
-    activation traverse [4 ?c k16 i17 false null] true
+another srcdoc: loads 1 about:srcdoc [0 about:srcdoc k6 i10 true null] [1 ?a k8 i9 false null] at 0 false,true length 1 state null type 0 referrer 
+    activation replace [-1 about:srcdoc k6 i7 false null] true
+a2: loads 1 ?a2 [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 true null] at 1 true,false length 1 state null type 0 referrer ?top
+    activation push [0 about:srcdoc k6 i10 false null] true
+a third srcdoc: loads 1 about:srcdoc [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 true null] at 2 true,false length 2 state null type 0 referrer 
+    activation push [1 ?a2 k11 i12 false null] true
+back to the second: loads 1 about:srcdoc [0 about:srcdoc k6 i10 true null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] at 0 false,true length 2 state null type 2 referrer 
+    activation traverse [2 about:srcdoc k13 i14 false null] true
+text second
+to the third: loads 1 about:srcdoc [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 true null] at 2 true,false length 2 state null type 2 referrer 
+    activation traverse [0 about:srcdoc k6 i10 false null] true
+text third
+no srcdoc: loads 1 ?a3 [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 ?a3 k15 i16 true null] at 3 true,false length 3 state null type 0 referrer ?top
+    activation push [2 about:srcdoc k13 i14 false null] true
+back to the third: loads 1 about:srcdoc [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 true null] [3 ?a3 k15 i16 false null] at 2 true,true length 3 state null type 2 referrer 
+    activation traverse [3 ?a3 k15 i16 false null] true
+text third
+about:blank: loads 1 about:blank [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 true null] at 3 true,false length 3 state null type 0 referrer 
+    activation push [2 about:srcdoc k13 i14 false null] true
+b: loads 1 ?b [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 false null] [4 ?b k19 i20 true null] at 4 true,false length 4 state null type 0 referrer ?top
+    activation push [3 about:blank k17 i18 false null] true
+back to about:blank: loads 1 about:blank [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 true null] [4 ?b k19 i20 false null] at 3 true,true length 4 state null type 2 referrer 
+    activation traverse [4 ?b k19 i20 false null] true
+forward from about:blank: loads 1 ?b [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 false null] [4 ?b k19 i20 true null] at 4 true,false length 4 state null type 2 referrer ?top
+    activation traverse [3 about:blank k17 i18 false null] true
+POST: loads 1 /frame?answer [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 false null] [4 ?b k19 i20 false null] [5 /frame?answer k21 i22 true null] at 5 true,false length 5 state null type 0 referrer ?b
+    activation push [4 ?b k19 i20 false null] true
+c: loads 1 ?c [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 false null] [4 ?b k19 i20 false null] [5 /frame?answer k21 i22 false null] [6 ?c k23 i24 true null] at 6 true,false length 6 state null type 0 referrer ?top
+    activation push [5 /frame?answer k21 i22 false null] true
+back over the answer: loads 1 ?b [0 about:srcdoc k6 i10 false null] [1 ?a2 k11 i12 false null] [2 about:srcdoc k13 i14 false null] [3 about:blank k17 i18 false null] [4 ?b k19 i20 true null] [5 /frame?answer k21 i22 false null] [6 ?c k23 i24 false null] at 4 true,true length 6 state null type 2 referrer ?top
+    activation traverse [6 ?c k23 i24 false null] true
 length after 0
 ---- another origin
-src: loads 1 ?a [0 ?a k18 i19 true null] at 0 false,false length 0 state null type 0 referrer ?top
+src: loads 1 ?a [0 ?a k25 i26 true null] at 0 false,false length 0 state null type 0 referrer ?top
     activation null
-b: loads 1 ?b [0 ?a k18 i19 false null] [1 ?b k20 i21 true null] at 1 true,false length 1 state null type 0 referrer ?top
-    activation push [0 ?a k18 i19 false null] true
-site: loads 1 SITE?s [0 SITE?s k22 i23 true null] at 0 false,false length 2 state null type 0
+b: loads 1 ?b [0 ?a k25 i26 false null] [1 ?b k27 i28 true null] at 1 true,false length 1 state null type 0 referrer ?top
+    activation push [0 ?a k25 i26 false null] true
+site: loads 1 SITE?s [0 SITE?s k29 i30 true null] at 0 false,false length 2 state null type 0
     activation push  true
-c: loads 1 ?c [0 ?c k24 i25 true null] at 0 false,false length 3 state null type 0 referrer ?top
+c: loads 1 ?c [0 ?c k31 i32 true null] at 0 false,false length 3 state null type 0 referrer ?top
     activation push  true
-d: loads 1 ?d [0 ?c k24 i25 false null] [1 ?d k26 i27 true null] at 1 true,false length 4 state null type 0 referrer ?top
-    activation push [0 ?c k24 i25 false null] true
-back over the site: loads 1 ?b [0 ?a k18 i19 false null] [1 ?b k20 i21 true null] at 1 true,false length 4 state null type 2 referrer ?top
+d: loads 1 ?d [0 ?c k31 i32 false null] [1 ?d k33 i34 true null] at 1 true,false length 4 state null type 0 referrer ?top
+    activation push [0 ?c k31 i32 false null] true
+back over the site: loads 1 ?b [0 ?a k25 i26 false null] [1 ?b k27 i28 true null] at 1 true,false length 4 state null type 2 referrer ?top
     activation traverse  true
-back within its side: loads 1 ?a [0 ?a k18 i19 true null] [1 ?b k20 i21 false null] at 0 false,true length 4 state null type 2 referrer ?top
-    activation traverse [1 ?b k20 i21 false null] true
-to the site: loads 1 SITE?s [0 SITE?s k22 i23 true null] at 0 false,false length 4 state null type 2
+back within its side: loads 1 ?a [0 ?a k25 i26 true null] [1 ?b k27 i28 false null] at 0 false,true length 4 state null type 2 referrer ?top
+    activation traverse [1 ?b k27 i28 false null] true
+to the site: loads 1 SITE?s [0 SITE?s k29 i30 true null] at 0 false,false length 4 state null type 2
     activation traverse  true
-a new src: loads 1 ?e [0 ?e k28 i29 true null] at 0 false,false length 3 state null type 0 referrer ?top
+a new src: loads 1 ?e [0 ?e k35 i36 true null] at 0 false,false length 3 state null type 0 referrer ?top
     activation push  true
-back to the site: loads 1 SITE?s [0 SITE?s k22 i23 true null] at 0 false,false length 3 state null type 2
+back to the site: loads 1 SITE?s [0 SITE?s k29 i30 true null] at 0 false,false length 3 state null type 2
     activation traverse  true
 length after 0
 ---- replaced by another origin
-src: loads 1 ?a [0 ?a k30 i31 true null] at 0 false,false length 0 state null type 0 referrer ?top
+src: loads 1 ?a [0 ?a k37 i38 true null] at 0 false,false length 0 state null type 0 referrer ?top
     activation null
-the site: loads 1 SITE?s [0 SITE?s k32 i33 true null] at 0 false,false length 0 state null type 255
+the site: loads 1 SITE?s [0 SITE?s k39 i40 true null] at 0 false,false length 0 state null type 255
     activation replace  true
 length after 0
 ---- fields
-srcdoc: loads 1 about:srcdoc [0 about:srcdoc k34 i35 true null] at 0 false,false length 0 state null type 0 referrer 
+srcdoc: loads 1 about:srcdoc [0 about:srcdoc k41 i42 true null] at 0 false,false length 0 state null type 0 referrer 
     activation null
-a: loads 1 ?a [0 about:srcdoc k34 i35 false null] [1 ?a k36 i37 true null] at 1 true,false length 1 state null type 0 referrer ?top
-    activation push [0 about:srcdoc k34 i35 false null] true
-back: loads 1 about:srcdoc [0 about:srcdoc k34 i35 true null] [1 ?a k36 i37 false null] at 0 false,true length 1 state null type 2 referrer  field typed
-    activation traverse [1 ?a k36 i37 false null] true
-forward: loads 1 ?a [0 about:srcdoc k34 i35 false null] [1 ?a k36 i37 true null] at 1 true,false length 1 state null type 2 referrer ?top
-    activation traverse [0 about:srcdoc k34 i35 false null] true
+a: loads 1 ?a [0 about:srcdoc k41 i42 false null] [1 ?a k43 i44 true null] at 1 true,false length 1 state null type 0 referrer ?top
+    activation push [0 about:srcdoc k41 i42 false null] true
+back: loads 1 about:srcdoc [0 about:srcdoc k41 i42 true null] [1 ?a k43 i44 false null] at 0 false,true length 1 state null type 2 referrer  field typed
+    activation traverse [1 ?a k43 i44 false null] true
+forward: loads 1 ?a [0 about:srcdoc k41 i42 false null] [1 ?a k43 i44 true null] at 1 true,false length 1 state null type 2 referrer ?top
+    activation traverse [0 about:srcdoc k41 i42 false null] true
 length after 0
 ---- its load and the page's
-while the page loads: src: loads 0 ?early2 [0 ?early2 k38 i39 true null] at 0 false,false length NaN state null type 0 referrer ?top
-    activation replace [-1 ?early1 k38 i40 false null] true
-while the page loads: link: loads 0 ?early2 [0 ?early1 k41 i42 false null] [1 ?early2 k43 i44 true null] at 1 true,false length NaN state null type 0 referrer ?early1
-    activation push [0 ?early1 k41 i42 false null] true
-two navigations: loads 1 ?a [0 ?a k45 i46 true null] at 0 false,false length 0 state null type 0 referrer ?top
+while the page loads: src: loads 0 ?early2 [0 ?early2 k45 i46 true null] at 0 false,false length NaN state null type 0 referrer ?top
+    activation replace [-1 ?early1 k45 i47 false null] true
+while the page loads: link: loads 0 ?early2 [0 ?early1 k48 i49 false null] [1 ?early2 k50 i51 true null] at 1 true,false length NaN state null type 0 referrer ?early1
+    activation push [0 ?early1 k48 i49 false null] true
+two navigations: loads 1 ?a [0 ?a k52 i53 true null] at 0 false,false length 0 state null type 0 referrer ?top
     activation null
-in the load event: loads 2 ?c [0 ?a k45 i46 false null] [1 ?c k47 i48 true null] at 1 true,false length 1 state null type 255 referrer ?top
-    activation replace [-1 ?b k47 i49 false null] true
-a script's: loads not counted ?d [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 true null] at 2 true,false length 2 state null type 255 referrer ?top
-    activation replace [-1 about:srcdoc k50 i52 false null] true
-src in the load event: loads 2 ?h [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 true null] at 3 true,false length 3 state null type 0 referrer ?top
-    activation replace [-1 ?g k53 i55 false null] true
-a link in the load event: loads 2 ?j [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 false null] [4 ?i k56 i57 false null] [5 ?j k58 i59 true null] at 5 true,false length 5 state null type 0 referrer ?i
-    activation push [4 ?i k56 i57 false null] true
-src before the load: loads 1 ?l [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 false null] [4 ?i k56 i57 false null] [5 ?j k58 i59 false null] [6 ?l k60 i61 true null] at 6 true,false length 6 state null type 0 referrer ?top
-    activation replace [-1 about:srcdoc k60 i62 false null] true
-src twice: loads 1 ?f [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 false null] [4 ?i k56 i57 false null] [5 ?j k58 i59 false null] [6 ?l k60 i61 false null] [7 ?f k63 i64 true null] at 7 true,false length 7 state null type 0 referrer ?top
-    activation push [6 ?l k60 i61 false null] true
-the same src: loads 1 ?f [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 false null] [4 ?i k56 i57 false null] [5 ?j k58 i59 false null] [6 ?l k60 i61 false null] [7 ?f k63 i65 true null] at 7 true,false length 7 state null type 0 referrer ?top
-    activation replace [-1 ?f k63 i64 false null] true
-a link to the same URL: loads 1 ?f [0 ?a k45 i46 false null] [1 ?c k47 i48 false null] [2 ?d k50 i51 false null] [3 ?h k53 i54 false null] [4 ?i k56 i57 false null] [5 ?j k58 i59 false null] [6 ?l k60 i61 false null] [7 ?f k63 i66 true null] at 7 true,false length 7 state null type 0 referrer ?f
-    activation replace [-1 ?f k63 i65 false null] true
+in the load event: loads 2 ?c [0 ?a k52 i53 false null] [1 ?c k54 i55 true null] at 1 true,false length 1 state null type 255 referrer ?top
+    activation replace [-1 ?b k54 i56 false null] true
+a script's: loads not counted ?d [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 true null] at 2 true,false length 2 state null type 255 referrer ?top
+    activation replace [-1 about:srcdoc k57 i59 false null] true
+src in the load event: loads 2 ?h [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 true null] at 3 true,false length 3 state null type 0 referrer ?top
+    activation replace [-1 ?g k60 i62 false null] true
+a link in the load event: loads 2 ?j [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 false null] [4 ?i k63 i64 false null] [5 ?j k65 i66 true null] at 5 true,false length 5 state null type 0 referrer ?i
+    activation push [4 ?i k63 i64 false null] true
+src before the load: loads 1 ?l [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 false null] [4 ?i k63 i64 false null] [5 ?j k65 i66 false null] [6 ?l k67 i68 true null] at 6 true,false length 6 state null type 0 referrer ?top
+    activation replace [-1 about:srcdoc k67 i69 false null] true
+src twice: loads 1 ?f [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 false null] [4 ?i k63 i64 false null] [5 ?j k65 i66 false null] [6 ?l k67 i68 false null] [7 ?f k70 i71 true null] at 7 true,false length 7 state null type 0 referrer ?top
+    activation push [6 ?l k67 i68 false null] true
+the same src: loads 1 ?f [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 false null] [4 ?i k63 i64 false null] [5 ?j k65 i66 false null] [6 ?l k67 i68 false null] [7 ?f k70 i72 true null] at 7 true,false length 7 state null type 0 referrer ?top
+    activation replace [-1 ?f k70 i71 false null] true
+a link to the same URL: loads 1 ?f [0 ?a k52 i53 false null] [1 ?c k54 i55 false null] [2 ?d k57 i58 false null] [3 ?h k60 i61 false null] [4 ?i k63 i64 false null] [5 ?j k65 i66 false null] [6 ?l k67 i68 false null] [7 ?f k70 i73 true null] at 7 true,false length 7 state null type 0 referrer ?f
+    activation replace [-1 ?f k70 i72 false null] true
 length after 0
 done

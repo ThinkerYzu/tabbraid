@@ -431,6 +431,7 @@ bench/wpt/firefox-160.json
 bench/wpt/results-hibernate.json
 bench/wpt/serve/testdriver-vendor.js
 bench/wpt/serve/testharnessreport.js
+bench/wpt/tests/frame-data-history.html
 bench/wpt/tests/EventListener-addEventListener-cross-origin-window.sub.html
 bench/wpt/tests/document-domain-frame.sub.html
 bench/wpt/tests/document-domain.sub.html
