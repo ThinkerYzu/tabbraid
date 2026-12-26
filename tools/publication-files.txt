@@ -146,6 +146,8 @@ bench/bridge-cases/link-members.html
 bench/bridge-cases/link-preload.css
 bench/bridge-cases/link-preload.html
 bench/bridge-cases/link-preload.js
+bench/bridge-cases/link-sheet-states.case.json
+bench/bridge-cases/link-sheet-states.html.in
 bench/bridge-cases/link-sheets-a.css
 bench/bridge-cases/link-sheets-b.css
 bench/bridge-cases/link-sheets-late.css

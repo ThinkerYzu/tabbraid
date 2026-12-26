@@ -5666,10 +5666,11 @@
   if (!isWorker) define(global, "StyleSheet", StyleSheet);
   define(global, "CSSRule", CSSRule);
   const sheets = share("sheets", () => new WeakMap());
-  // the links whose sheet loaded (loadLinkSheet): a link has a sheet only then, as in Gecko a failed
-  // load or an alternate link without a title leaves `sheet` null
+  // the links whose load has ended (applyLinkSheet): only they have a sheet, an empty one when the load
+  // failed. For a link that loads or asks for none, a preload say, `sheet` is null
+  // (LinkStyle::GetSheetForBindings).
   const loadedLinks = share("loadedLinks", () => new WeakSet());
-  const isSheetOwner = el => el.tagName === "STYLE" || (el.tagName === "LINK" && loadedLinks.has(el));
+  const isSheetOwner = el => el.namespaceURI === XHTML && (el.localName === "style" || (el.localName === "link" && loadedLinks.has(el)));
   // Inert documents also own sheets, e.g. CSS parsed in createHTMLDocument.
   const inDocument = n => { const doc = n.ownerDocument; for (; n; n = n.parentNode) if (n === doc) return true; return false; };
   // (a new object each time the element got a new sheet: CSSOM.generation)
@@ -5752,7 +5753,9 @@
     return { url, request: cors ? { url, method: "GET", headers: [["accept", "text/css,*/*;q=0.1"]], body: null, mode: "cors", credentials, ...checked }
       : { url, script: true, dest: "style", ...checked } };
   };
-  // The link's sheet: fetched, then kept or removed; the event type its load ends with.
+  // The link's sheet: fetched, then kept; the event type its load ends with. A failed load keeps a sheet
+  // without rules, which document.styleSheets lists and script can add rules to, as in Gecko, where the
+  // sheet that LoadStyleLink made stays with the link.
   // (`parsed`: a link the parser inserted, whose fetch the preload scan may have started)
   const fetchLinkSheet = (el, parsed = false) => {
     const { url, request } = linkSheetRequest(el);
@@ -5763,13 +5766,20 @@
     }
     return { url, r };
   };
+  const dropLinkSheet = el => { __mrtLinkSheet(el, null); loadedLinks.delete(el); };
   const applyLinkSheet = (el, { url, r }) => {
     const failed = url === null || sheetLoadFailed(url, r);
-    if (failed) { __mrtLinkSheet(el, null); loadedLinks.delete(el); }
-    else { __mrtLinkSheet(el, r.url || url, r.body || ""); loadedLinks.add(el); }
+    if (url === null) dropLinkSheet(el);
+    else {
+      __mrtLinkSheet(el, failed ? url : r.url || url, failed ? "" : r.body || "");
+      loadedLinks.add(el);
+    }
     return failed ? "error" : "load";
   };
-  const loadLinkSheet = el => applyLinkSheet(el, fetchLinkSheet(el, true));
+  // The answer for a link of the page's own HTML is there while the parser runs. Its sheet applies at once,
+  // and its event waits in `events`; one whose media does not match (`defer`) applies only with its event,
+  // as in Firefox, where it still loads.
+  const endParsedSheet = (el, defer, events, f) => events.push([el, defer ? () => applyLinkSheet(el, f) : applyLinkSheet(el, f)]);
   // A <link rel=preload> fetches its resource and fires load or error at the link when the fetch ends
   // (HTMLLinkElement::BindToTree, PreloadService::PreloadLinkElement, PreloaderBase::NotifyStop).
   // Pages wait for that event: React holds back a commit that needs a new stylesheet until the
@@ -5866,6 +5876,9 @@
     if (parsedSheets.has(el)) dropParsedSheet(el);
     if (nodeTypeOf(el) !== 7) startPreload(el);
     if (!linkLoadsSheet(el)) return;
+    // (a failed link loads again, and has no sheet meanwhile; Gecko has the sheet of one that loaded in
+    // its cache, and gives it at once)
+    if (loadedLinks.has(el) && __mrtCssom(CSSOM.sourceText, el) === "") dropLinkSheet(el);
     const unblock = blockInsertedLoad("sheet " + (nodeTypeOf(el) === 7 ? piSheetURL(el) : readAttribute(el, "href")), el, sheetDefers(el) ? "defers" : "blocks");
     loadSheetBeside(el, unblock, f => {
       if (unblock.dropped()) return;
@@ -6476,8 +6489,8 @@
     : JSON.stringify(["href", "rel", "type", "disabled"].map(name => readAttribute(el, name))));
   // Loads the sheet of a link the load's parser met, beside the page's work; false without live jobs.
   //
-  // An answer that is there already is applied at once, and its event waits in `events` (parsedLinkEvents
-  // or deferredLinkEvents). Otherwise the sheet applies, and its event fires, in the task that sees the
+  // An answer that is there already goes to endParsedSheet, with `events` parsedLinkEvents or
+  // deferredLinkEvents. Otherwise the sheet applies, and its event fires, in the task that sees the
   // answer. The load event waits for it, and unless its media does not match (`defer`), so do the
   // scripts after it that block the parser and the deferred ones.
   function loadParsedSheet(el, defer, events) {
@@ -6496,7 +6509,7 @@
       if (id === undefined && !start()) return false;
       if (!r) try { r = bridge("fetch", { call: "poll", id }); } catch (e) { r = null; }
       if (!r?.job) {
-        events.push([el, applyLinkSheet(el, { url, r: r?.failed ? null : r })]);
+        endParsedSheet(el, defer, events, { url, r: r?.failed ? null : r });
         startHeldSheets();
         return true;
       }
@@ -6700,7 +6713,7 @@
     const defer = sheetDefers(el);
     if (writtenParsing) { loadWrittenSheet(el, !defer); return; }
     const events = defer ? deferredLinkEvents : parsedLinkEvents;
-    if (!loadParsedSheet(el, defer, events)) events.push([el, loadLinkSheet(el)]);
+    if (!loadParsedSheet(el, defer, events)) endParsedSheet(el, defer, events, fetchLinkSheet(el, true));
   };
   // While the parser waits, tasks run: the events of the sheets that have loaded are due
   const queueParsedLinkEvents = () => { if (parsedLinkEvents.length !== 0) global.__mrt.queueTask(fireParsedLinkEvents); };
@@ -21547,7 +21560,7 @@
       document.dispatchEvent(trustEvent(new Event("DOMContentLoaded", { bubbles: true })));
       const deferred = deferredLinkEvents;
       deferredLinkEvents = [];
-      for (const [el, type] of deferred) el.dispatchEvent(trustEvent(new Event(type)));
+      for (const [el, apply] of deferred) el.dispatchEvent(trustEvent(new Event(apply())));
     },
     // Web IDL's immutable prototypes of the global's chain (#interface-prototype-object: the
     // window's interface prototype objects, and the window): after the missing-API log, which
@@ -23972,7 +23985,7 @@
     };
     for (const iface of ["HTMLElement", "SVGElement"]) { lazyDefM(iface, "focus", focus_); lazyDefM(iface, "blur", blur_); }
     for (const iface of HTML_ATTRIBUTE_OWNERS.sheet || ["Element"]) {
-      lazyDef(iface, "sheet", function () { return isSheetOwner(this) ? ownerSheet(this) : undefined; });
+      lazyDef(iface, "sheet", function () { return isSheetOwner(this) ? ownerSheet(this) : null; });
     }
     for (const iface of ["HTMLIFrameElement", "HTMLFrameElement"]) {
       lazyDef(iface, "contentWindow", function () {

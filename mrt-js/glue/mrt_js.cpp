@@ -7311,7 +7311,8 @@ NATIVE(Global_mrtCssom) {
   return NewString(cx, out, len, args.rval());
 }
 
-// __mrtLinkSheet(link, url, css): a stylesheet <link>'s load ended, with the sheet's URL and text;
+// __mrtLinkSheet(link, url, css): a stylesheet <link>'s load ended, with the sheet's URL and text
+// ("" if it failed);
 // __mrtLinkSheet(link, null): it has no sheet. The text goes to the runtime's linked-sheet cache,
 // outside the arena (SPEC decision 13).
 NATIVE(Global_mrtLinkSheet) {

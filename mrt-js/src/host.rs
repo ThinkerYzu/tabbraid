@@ -3992,7 +3992,7 @@ pub fn linked_sheets_bytes() -> (usize, usize) {
 }
 
 /// A stylesheet `<link>`'s load ended: with the sheet's URL and text, its sheet (from the cache, the
-/// same text shared); without, it has none (failed, or no longer loads one).
+/// same text shared), or with no text if the load failed; without, it has none.
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_link_sheet(h: *mut c_void, id: u32, url: *const c_char, url_len: usize, css: *const c_char, css_len: usize, loaded: i32) {
     let h = unsafe { host(h) };
@@ -4000,6 +4000,8 @@ extern "C" fn mrt_dom_link_sheet(h: *mut c_void, id: u32, url: *const c_char, ur
         let (url, css) = (unsafe { text(url, url_len) }, unsafe { text(css, css_len) });
         let mut cache = LINKED_SHEETS.lock().unwrap();
         let sheet = match cache.get(url) {
+            // (a failed load: the text another page has for the URL stays)
+            _ if css.is_empty() => Arc::from(""),
             Some(s) if &**s == css => s.clone(),
             _ => {
                 let s: Arc<str> = Arc::from(css);

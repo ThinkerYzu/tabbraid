@@ -1,0 +1,91 @@
+<!doctype html>
+<!-- link.sheet and document.styleSheets by what became of the link, against release Firefox:
+     bench/compare_bridge.py link-sheet-states. ws_echo.py's /h gives the resources of another origin. -->
+<html><head><meta charset="utf-8"><title>link-sheet-states</title>
+<link class="parsed" title="" id="p-loaded" rel="stylesheet" href="link-sheets-a.css">
+<link class="parsed" id="p-404" rel="stylesheet" href="link-sheet-states-none.css">
+<link class="parsed" id="p-type" rel="stylesheet" href="script-integrity.js">
+<link class="parsed" id="p-integrity" rel="stylesheet" href="link-sheets-b.css" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=">
+<link class="parsed" id="p-other-404" rel="stylesheet" href="http://localhost:@WS_PORT@/h?status=404&amp;type=text/css&amp;body=x">
+<link class="parsed" id="p-print-404" rel="stylesheet" media="print" href="link-sheet-states-none.css?print">
+<link class="parsed" id="p-preload" rel="preload" as="style" href="link-sheets-late.css">
+<link class="parsed" id="p-icon" rel="icon" href="data:,">
+<link class="parsed" id="p-no-href" rel="stylesheet">
+<link class="parsed" id="p-empty-href" rel="stylesheet" href="">
+<link class="parsed" id="p-bad-type" rel="stylesheet" type="text/plain" href="link-sheets-a.css">
+<link class="parsed" id="p-disabled" rel="stylesheet" disabled href="link-sheets-a.css">
+<link class="parsed" id="p-untitled-alternate" rel="alternate stylesheet" href="link-sheets-a.css">
+<style id="p-style">#s { width: 60px }</style>
+</head><body><p id="b">link sheet states</p>
+<script>
+addEventListener("load", async () => {
+  const log = [], own = location.href, other = "http://localhost:@WS_PORT@";
+  const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+  const kind = v => (v === null || v === undefined ? String(v) : v instanceof CSSStyleSheet ? "sheet" : typeof v);
+  const listed = el => Array.from(document.styleSheets).filter(s => s.ownerNode === el).length;
+  const state = el => `${kind(el.sheet)}, listed ${listed(el)}`;
+  const shown = url => String(url).replaceAll(other, "OTHER").replaceAll(location.origin, "OWN").replace(/^(OWN\/).*\//, "$1");
+  const contents = el => {
+    const s = el.sheet;
+    if (!s) return;
+    log.push(`  same ${s === el.sheet}, owner ${s.ownerNode === el}, href ${shown(s.href)}, type ${s.type}, media "${s.media.mediaText}", title ${s.title}, disabled ${s.disabled}, parent ${s.parentStyleSheet}`);
+    // (the rules of another origin's sheet without CORS are not for the page to read)
+    if (new URL(el.href || own).origin !== location.origin && !el.hasAttribute("crossorigin")) return;
+    log.push(`  rules ${attempt(() => s.cssRules.length)}, insertRule ${attempt(() => s.insertRule("#b { width: 201px }", 0))}, then ${attempt(() => s.cssRules.length)}, deleteRule ${attempt(() => s.deleteRule(0))}, then ${attempt(() => s.cssRules.length)}`);
+  };
+  try {
+    for (const el of document.querySelectorAll(".parsed, style")) { log.push(`${el.id}: ${state(el)}`); contents(el); }
+    log.push(`listed in all ${document.styleSheets.length}`);
+
+    // an inserted link before its insertion, while it loads, after its event, and out of the document
+    const css = `${other}/h?type=text/css&body=%23i%7Bwidth%3A9px%7D`;
+    const inserted = {
+      loaded: { href: "link-sheets-b.css?i" }, "other origin": { href: css },
+      "other origin, cors": { href: css + "&acao=*", crossorigin: "" },
+      404: { href: "link-sheet-states-none.css?i" }, "404 with rules": { href: css + "&acao=*&status=404", crossorigin: "" },
+      "wrong type": { href: "script-integrity.js?i" }, "network error": { href: "http://link-sheet-states.invalid/x.css", crossorigin: "" },
+      "bad integrity": { href: "link-sheets-b.css?i2", integrity: "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" },
+      "cors refused": { href: css + "&c", crossorigin: "" },
+      "media, 404": { href: "link-sheet-states-none.css?m", media: "print" },
+      "title, 404": { href: "link-sheet-states-none.css?t", title: "T" },
+    };
+    const results = await Promise.all(Object.entries(inserted).map(([name, attributes]) => new Promise(resolve => {
+      const el = document.createElement("link");
+      el.rel = "stylesheet";
+      for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+      const before = state(el);
+      const done = event => { resolve({ name, el, before, loading, event, at: state(el) }); };
+      el.onload = el.onerror = e => done(e.type);
+      document.head.append(el);
+      const loading = kind(el.sheet);
+      setTimeout(done, 3000, "no event");
+    })));
+    for (const { name, el, before, loading, event, at } of results) {
+      log.push(`inserted, ${name}: before ${before}; loading ${loading}; ${event}: ${at}`);
+      contents(el);
+    }
+    // an edited sheet of a failed link styles the page, and goes with its link
+    const failed = results.find(r => r.name === "404").el, sheet = failed.sheet, width = () => getComputedStyle(document.getElementById("b")).width;
+    const natural = width();
+    log.push(`edit: ${attempt(() => sheet.insertRule("#b { width: 202px !important }", 0))}, applies ${width() === "202px"}`);
+    if (sheet) { sheet.disabled = true; log.push(`disabled: applies ${width() === "202px"}, listed ${listed(failed)}`); sheet.disabled = false; }
+    failed.remove();
+    log.push(`removed: ${state(failed)}, back ${width() === natural}, owner ${sheet && sheet.ownerNode}`);
+    // the same link in the document again loads again
+    const again = new Promise(r => { failed.onload = failed.onerror = e => r(e.type); });
+    document.head.append(failed);
+    log.push(`again, loading: ${kind(failed.sheet)}`);
+    log.push(`again: ${await again}, ${state(failed)}, new sheet ${failed.sheet !== sheet}`);
+    const good = results.find(r => r.name === "loaded").el;
+    good.remove();
+    log.push(`loaded, removed: ${state(good)}`);
+    const clone = failed.cloneNode();
+    log.push(`clone: ${state(clone)}`);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "link"), div = document.createElement("div");
+    log.push(`svg link ${kind(svg.sheet)} ${"sheet" in svg}, div ${kind(div.sheet)}, detached style ${kind(document.createElement("style").sheet)}`);
+    const xhtml = new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml"><head><style>p { width: 1px }</style><link rel="preload"/></head></html>', "application/xhtml+xml");
+    log.push(`xhtml style ${attempt(() => kind(xhtml.querySelector("style").sheet) + " " + (xhtml.querySelector("style").sheet instanceof CSSStyleSheet))}, link ${kind(xhtml.querySelector("link").sheet)}, listed ${xhtml.styleSheets.length}`);
+  } catch (e) { log.push(`threw ${e} ${e.stack}`); }
+  window.__log = log;
+});
+</script></body></html>
