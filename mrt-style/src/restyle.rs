@@ -91,6 +91,11 @@ impl RestyleRecorder {
         self.restyled_as_whole_container.clear();
     }
 
+    /// Whether the last style build left `element` style data. One inside a `display: none` subtree has none.
+    pub fn is_styled(&self, element: NodeId) -> bool {
+        self.styled.contains(&element)
+    }
+
     /// Whether nothing was recorded since the last style build.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()

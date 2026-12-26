@@ -255,6 +255,11 @@ struct PresShell {
     /// What the DOM's changes since the last flush do to the frames (FrameOp); the next flush hands them
     /// to the layout thread with the restyle ops.
     frame_ops: Vec<FrameOp>,
+    /// How many of `frame_ops` the layout thread's side tables have already (`sync_unstyled`).
+    synced_frame_ops: usize,
+    /// How many of `frame_ops`, from the first, are known to leave style and frames as they are: each is
+    /// looked at once, however many flushes are skipped before one that takes them.
+    quiet_frame_ops: usize,
     /// The thread that styles and lays the document out, keeping its style data (and the parsed sheets,
     /// GAPS B41) from one flush to the next: computed results, not page state, dropped by
     /// `drop_kept_style` but for the parsed sheets (SPEC decision 22). Started by the first flush; a
@@ -297,10 +302,23 @@ struct PresShell {
 struct LayoutReads {
     offsets: HashMap<NodeId, Option<(NodeId, [i32; 4])>>,
     client_rects: HashMap<NodeId, String>,
-    computed: HashMap<(NodeId, Option<mrt_style::style::selector_parser::PseudoElement>, String), String>,
+    computed: ComputedReads,
+    /// Those of elements without style data (inside a `display: none` subtree). Their style is resolved
+    /// at each read, so any attribute change can alter it, one that skips the flush too.
+    computed_unstyled: ComputedReads,
 }
 
+/// Computed values by element, pseudo-element and property name.
+type ComputedReads = HashMap<(NodeId, Option<mrt_style::style::selector_parser::PseudoElement>, String), String>;
+
 impl PresShell {
+    /// The frame ops since the last flush; the log starts again.
+    fn take_frame_ops(&mut self) -> Vec<FrameOp> {
+        self.synced_frame_ops = 0;
+        self.quiet_frame_ops = 0;
+        std::mem::take(&mut self.frame_ops)
+    }
+
     /// The document's size is current, its parent's layout flushed: if it is its first one, another
     /// is a change from now on, with a `resize`. (A parent with nothing to flush gives no size:
     /// set_frame_size is not called then.)
@@ -317,6 +335,8 @@ impl PresShell {
             awaits_first_size: false,
             restyle: RestyleRecorder::default(),
             frame_ops: Vec::new(),
+            synced_frame_ops: 0,
+            quiet_frame_ops: 0,
             layout_thread: None,
             kept_sheets: None,
             animation_time: 0.0,
@@ -416,7 +436,7 @@ impl Host {
                 self.dom = thread.drop_style(std::mem::take(&mut self.dom));
             }
             shell.restyle.reset(HashMap::new(), Default::default());
-            shell.frame_ops.clear();
+            shell.take_frame_ops();
         }
     }
 
@@ -440,7 +460,7 @@ impl Host {
                 shell.kept_sheets = thread.join();
             }
             shell.restyle.reset(HashMap::new(), Default::default());
-            shell.frame_ops.clear();
+            shell.take_frame_ops();
             shell.boxes = None;
             shell.reads = LayoutReads::default();
         }
@@ -781,7 +801,7 @@ impl Host {
         if self.flushes >= self.max_flushes {
             for shell in self.shells.values_mut() {
                 shell.restyle.everything();
-                shell.frame_ops.clear();
+                shell.take_frame_ops();
             }
         }
         self.generation += 1;
@@ -882,7 +902,8 @@ impl Host {
         // Only attribute changes since the last flush that neither restyle, reframe nor touch a form
         // control (B222: Google sets one before each of its getComputedStyle reads): the flush would
         // leave style and frames as they are, as Gecko's does with nothing dirty, so the last flush's
-        // boxes stay; the ops wait for the next flush.
+        // boxes stay; the ops wait for the next flush. An element without style data records no restyle,
+        // so its computed values are read again (B601; `sync_unstyled` readies the style tree for that).
         let unchanged = stale
             && shell.boxes.as_ref().is_some_and(|b| b.1 == Some(viewport))
             && shell.boxes_scroll == scroll
@@ -890,7 +911,7 @@ impl Host {
             && shell.layout_thread.is_some()
             && shell.restyle.is_empty()
             && !shell.frame_ops.is_empty()
-            && shell.frame_ops.iter().all(|op| match op {
+            && shell.frame_ops[shell.quiet_frame_ops..].iter().all(|op| match op {
                 FrameOp::AttrChanged(n, name) => {
                     attribute_reframes(&self.dom, *n, name).is_none() && form_control_ancestor(&self.dom, self.dom.node(*n).parent).is_none()
                 }
@@ -898,9 +919,12 @@ impl Host {
             });
         if unchanged {
             let generation = self.generation;
-            if let Some(b) = self.shells.get_mut(&doc).unwrap().boxes.as_mut() {
+            let shell = self.shells.get_mut(&doc).unwrap();
+            if let Some(b) = shell.boxes.as_mut() {
                 b.0 = generation;
             }
+            shell.quiet_frame_ops = shell.frame_ops.len();
+            shell.reads.computed_unstyled.clear();
         } else if stale && shell.boxes.is_some() && self.flushes >= self.max_flushes {
             self.stale_reads += 1;
         } else if stale {
@@ -916,7 +940,7 @@ impl Host {
                 dom: std::mem::take(&mut self.dom),
                 link_sheets: self.link_sheets.clone(),
                 ops: shell.restyle.take_ops(),
-                frame_ops: std::mem::take(&mut shell.frame_ops),
+                frame_ops: shell.take_frame_ops(),
                 flush: self.flushes,
                 scroll,
                 element_scroll: self.element_scroll.iter().map(|(&n, &o)| (n, o)).collect(),
@@ -974,6 +998,33 @@ impl Host {
             self.update_frame_sizes(doc);
         }
         true
+    }
+
+    /// Bring the style tree of `doc` up to the attributes changed since its last flush, for a read that
+    /// resolves the style of an element without style data. Call it after `flush_document`.
+    ///
+    /// Selectors and presentational hints read the DOM itself, except for what the tree keeps parsed:
+    /// `id`, `style` and the URL of `background`. A change of any other attribute costs nothing here.
+    fn sync_unstyled(&mut self, doc: NodeId) {
+        let shell = self.shells.get_mut(&doc).unwrap();
+        let synced = std::mem::replace(&mut shell.synced_frame_ops, shell.frame_ops.len());
+        let (mut parsed, mut background) = (Vec::new(), false);
+        for op in shell.frame_ops[synced..].iter() {
+            match op {
+                FrameOp::AttrChanged(n, name) if matches!(name.as_str(), "id" | "style") => parsed.push(*n),
+                FrameOp::AttrChanged(_, name) if name == "background" => background = true,
+                _ => {}
+            }
+        }
+        if background {
+            self.resolve_backgrounds(doc);
+        }
+        if parsed.is_empty() {
+            return;
+        }
+        if let Some(thread) = &self.shells[&doc].layout_thread {
+            self.dom = thread.sync_attributes(std::mem::take(&mut self.dom), parsed);
+        }
     }
 
     /// The `background` attributes set in `doc` since the last call, resolved against its base URL now.
@@ -1150,8 +1201,14 @@ impl Host {
             return String::new();
         }
         let key = (node, pseudo.clone(), name.to_string());
-        if let Some(v) = self.shells[&doc].reads.computed.get(&key) {
+        let shell = &self.shells[&doc];
+        let styled = shell.restyle.is_styled(node);
+        let reads = if styled { &shell.reads.computed } else { &shell.reads.computed_unstyled };
+        if let Some(v) = reads.get(&key) {
             return v.clone();
+        }
+        if !styled {
+            self.sync_unstyled(doc);
         }
         let Some(thread) = &self.shells[&doc].layout_thread else {
             return String::new();
@@ -1160,7 +1217,8 @@ impl Host {
         self.dom = dom;
         let shell = self.shells.get_mut(&doc).unwrap();
         if shell.boxes.is_some() {
-            shell.reads.computed.insert(key, value.clone());
+            let reads = if styled { &mut shell.reads.computed } else { &mut shell.reads.computed_unstyled };
+            reads.insert(key, value.clone());
         }
         value
     }
@@ -1178,6 +1236,7 @@ impl Host {
         if !self.flush_document(doc) {
             return String::new();
         }
+        self.sync_unstyled(doc);
         let Some(thread) = &self.shells[&doc].layout_thread else { return String::new() };
         let (dom, value) = thread.svg_geometry(std::mem::take(&mut self.dom), node, text);
         self.dom = dom;
@@ -1571,6 +1630,9 @@ enum LayoutMessage {
     /// `getComputedStyle(node, pseudo).getPropertyValue(name)` right after a flush: the DOM is the one
     /// the flush gave back, unchanged since, and goes back with the value.
     ComputedValue { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
+    /// The side tables of these elements' attributes brought up to the DOM (`Host::sync_unstyled`), which
+    /// goes back.
+    SyncAttributes { dom: Dom, nodes: Vec<NodeId> },
     /// An SVG element's geometry for script (`svg_geometry`), with the DOM as for ComputedValue.
     SvgGeometry { dom: Dom, node: NodeId, text: Option<(usize, usize)> },
     /// An element's client rectangles right after a flush (`client_rects`), with the DOM as for
@@ -1645,6 +1707,17 @@ impl LayoutThread {
                         LayoutMessage::ComputedValue { dom, node, pseudo, name } => {
                             let (dom, computed) = computed_value(&mut state, dom, node, pseudo, &name);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::SyncAttributes { dom, nodes } => {
+                            let dom = match state.style.as_mut() {
+                                Some(sd) => {
+                                    sd.attach_dom_unchanged(dom);
+                                    sd.tree.sync_attributes_of(&nodes);
+                                    sd.detach_dom()
+                                }
+                                None => dom,
+                            };
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::SvgGeometry { dom, node, text } => {
                             let (dom, computed) = svg_geometry(&mut state, dom, node, text);
@@ -1733,6 +1806,10 @@ impl LayoutThread {
     fn computed_value(&self, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::ComputedValue { dom, node, pseudo, name: name.to_string() });
         (reply.dom, reply.computed)
+    }
+
+    fn sync_attributes(&self, dom: Dom, nodes: Vec<NodeId>) -> Dom {
+        self.ask(LayoutMessage::SyncAttributes { dom, nodes }).dom
     }
 
     fn svg_geometry(&self, dom: Dom, node: NodeId, text: Option<(usize, usize)>) -> (Dom, String) {

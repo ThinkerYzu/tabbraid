@@ -531,6 +531,25 @@ impl Tree {
         }
     }
 
+    /// Bring the `id` and `style=""` tables up to the DOM for these elements only, between two calls of
+    /// `sync_tables`. For elements whose attributes changed without a style build (GAPS B601).
+    pub fn sync_attributes_of(&mut self, nodes: &[NodeId]) {
+        let quirks = quirks_of(self.mode());
+        for &node in nodes {
+            let Some(slot) = self.slot_index(node) else { continue };
+            let id = self.dom.get_attribute(node, "id").map(Atom::from);
+            set_in_table(&mut self.id_atoms, slot, id);
+            let block = self.dom.get_attribute(node, "style").map(|text| match self.style_blocks.get(text) {
+                Some(b) => b.clone(),
+                None => {
+                    // (not kept in `style_blocks`: a script that writes many values would fill it)
+                    ServoArc::new(self.guard.wrap(parse_style_attribute(text, &self.url_data, None, quirks, CssRuleType::Style)))
+                }
+            });
+            set_in_table(&mut self.style_attrs, slot, block);
+        }
+    }
+
     /// The compatibility mode of the document styled.
     pub fn mode(&self) -> i32 {
         self.dom.document_mode(self.doc)
@@ -544,6 +563,18 @@ impl Tree {
     /// Give back the DOM.
     pub fn into_dom(self) -> Dom {
         self.dom
+    }
+}
+
+/// Set, replace or remove (None) the entry of `slot` in a side table sorted by slot index.
+fn set_in_table<T>(table: &mut Vec<(u32, T)>, slot: u32, value: Option<T>) {
+    match (table.binary_search_by_key(&slot, |e| e.0), value) {
+        (Ok(i), Some(value)) => table[i].1 = value,
+        (Ok(i), None) => {
+            table.remove(i);
+        }
+        (Err(i), Some(value)) => table.insert(i, (slot, value)),
+        (Err(_), None) => {}
     }
 }
 
@@ -823,7 +854,8 @@ impl StyleDom {
     }
 
     /// Put back the DOM `detach_dom` took, for a style or layout read between two flushes: the side
-    /// tables and the caches are as they were, but for the atoms of names the DOM interned since.
+    /// tables and the caches are as they were, but for the atoms of names the DOM interned since
+    /// (`Tree::sync_attributes_of` brings chosen elements' entries up to date).
     /// A flush skipped for attribute changes (task dcb24) can leave an attribute with a new name, and
     /// a read that styles an element or matches a selector looks its attributes up by name (B223,
     /// task fa72f).

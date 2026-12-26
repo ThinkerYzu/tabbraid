@@ -2142,6 +2142,9 @@ bench/bridge-cases/svg-geometry.html
 bench/bridge-cases/tag-names.html
 bench/bridge-cases/text-selection.html
 bench/bridge-cases/textarea-wrap.html
+bench/bridge-cases/undisplayed-style-changes.case.json
+bench/bridge-cases/undisplayed-style-changes.firefox.json
+bench/bridge-cases/undisplayed-style-changes.html
 bench/bridge-cases/wasm-streaming-bad-child.wasm
 bench/bridge-cases/wasm-streaming-child.bin
 bench/bridge-cases/wasm-streaming-child.wasm

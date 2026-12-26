@@ -687,6 +687,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_undisplayed_style_changes(self):
+        """Task 5c3a8720 (B601): getComputedStyle after attribute changes in a display: none subtree, as in Firefox 162
+        (undisplayed-style-changes.firefox.json, the log of compare_bridge.py undisplayed-style-changes)."""
+        name = "undisplayed-style-changes.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("undisplayed-style-changes")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "undisplayed-style-changes.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/undisplayed-style-changes.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_cell_nowrap_quirks(self):
         """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
         (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""

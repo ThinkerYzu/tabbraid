@@ -1,0 +1,3 @@
+{
+  "about": "getComputedStyle after attribute changes that only an element in a display: none subtree sees (GAPS B601): its own class, id, style, data-*, lang, width, bgcolor and background, those of its parent, sibling and container, its ::before, and displayed elements beside it"
+}

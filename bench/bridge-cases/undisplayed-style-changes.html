@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>getComputedStyle after a change of attributes in a display: none subtree (GAPS B601)</title>
+<style>
+  body { margin: 0; width: 400px }
+  .c { width: 31px } #named { width: 32px } [data-w="1"] { width: 33px } [data-w="2"] { width: 34px }
+  .up .in { width: 35px } .before + .t { width: 36px } .c::before { content: "x"; width: 37px }
+  .big { font-size: 40px } .t:lang(fr) { width: 38px } [hidden] { width: 39px } .c.d { width: 41px }
+</style>
+<div id="shown"></div>
+<div id="none" style="display: none"></div>
+<svg id="svg" width="50" height="50" style="display: none"><rect width="10" height="10"/></svg>
+<script>
+const L = window.__log = [], $ = id => document.getElementById(id);
+const width = e => getComputedStyle(e).width;
+
+// Each change is read through a style object made before it and through a new one, in a displayed and
+// in an undisplayed parent. Nothing else touches the document in between.
+const steps = (name, html, read, changes) => {
+  for (const where of ["shown", "none"]) {
+    const parent = $(where); parent.innerHTML = html;
+    const t = parent.querySelector(".t"), kept = getComputedStyle(t), got = [read(t, kept)];
+    for (const change of changes) { change(t, parent); got.push(`${read(t, kept)}/${read(t, getComputedStyle(t))}`); }
+    L.push(`${name}, ${where}: ${got.join(" ")}`); parent.innerHTML = "";
+  }
+};
+const w = (t, s) => s.width, inner = "<div class='o'><i></i><div class='t in'></div></div>";
+steps("class", inner, w, [t => t.className = "t c", t => t.classList.add("d"), t => t.className = "t", t => t.removeAttribute("class")]);
+steps("id", inner, w, [t => t.id = "named", t => t.id = "other", t => t.id = "named", t => t.removeAttribute("id")]);
+steps("style attribute", inner, w, [t => t.setAttribute("style", "width: 51px"), t => t.setAttribute("style", "width: 52px"), t => t.removeAttribute("style")]);
+steps("style object", inner, w, [t => t.style.width = "53px", t => t.style.width = "54px", t => t.style.setProperty("width", "55px", "important"), t => t.style.cssText = "", t => t.style.width = "53px"]);
+steps("style and class", inner, w, [t => { t.className = "t c"; t.style.width = "56px"; }, t => t.style.width = "", t => { t.id = "named"; t.style.height = "1px"; }]);
+steps("data", inner, w, [t => t.setAttribute("data-w", "1"), t => t.dataset.w = "2", t => t.dataset.w = "3", t => delete t.dataset.w]);
+steps("hidden", inner, (t, s) => s.width + s.display, [t => t.hidden = true, t => t.hidden = false]);
+steps("lang", inner, w, [t => t.lang = "fr", t => t.lang = "de", t => t.parentNode.lang = "fr", t => t.lang = ""]);
+steps("an attribute no rule reads", inner, w, [t => t.setAttribute("aria-label", "a"), t => t.className = "t c", t => t.setAttribute("aria-label", "b")]);
+steps("parent's class", inner, w, [t => t.parentNode.className = "up", t => t.parentNode.className = ""]);
+steps("parent's style", inner, (t, s) => s.fontSize + s.color, [t => t.parentNode.className = "big", t => t.parentNode.style.color = "red", t => t.parentNode.style.color = "blue", t => t.parentNode.removeAttribute("class")]);
+steps("sibling's class", inner, w, [t => t.previousSibling.className = "before", t => t.previousSibling.className = ""]);
+steps("container's class", inner, w, [(t, p) => p.className = "up", (t, p) => p.className = ""]);
+steps("pseudo-element", inner, t => { const s = getComputedStyle(t, "::before"); return s.content + s.width; }, [t => t.className = "t c", t => t.className = "t"]);
+steps("table width", "<table class=t><tr><td>a</td></tr></table>", w, [t => t.setAttribute("width", "61"), t => t.setAttribute("width", "62"), t => t.removeAttribute("width")]);
+steps("img width", "<img class=t>", w, [t => t.width = 63, t => t.width = 64, t => t.removeAttribute("width")]);
+steps("bgcolor", "<table class=t></table>", (t, s) => s.backgroundColor, [t => t.setAttribute("bgcolor", "red"), t => t.setAttribute("bgcolor", "#00ff00"), t => t.removeAttribute("bgcolor")]);
+const file = s => s.backgroundImage.replace(/.*\//, "");
+steps("background", "<table class=t></table>", (t, s) => file(s), [t => t.setAttribute("background", "a.png"), t => t.setAttribute("background", "b.png"), t => t.removeAttribute("background")]);
+
+// displayed and undisplayed elements read in turn, one changed at a time
+{
+  $("shown").innerHTML = $("none").innerHTML = "<div class=c></div><div></div>";
+  const all = [...$("shown").children, ...$("none").children], say = what => L.push(`mixed, ${what}: ${all.map(width).join(" ")}`);
+  say("start");
+  all[3].className = "c"; say("undisplayed class");
+  all[1].className = "c"; say("displayed class");
+  all[2].id = "named"; all[1].setAttribute("data-w", "2"); say("both");
+  all[3].style.width = "71px"; say("undisplayed style");
+  all[3].style.width = "72px"; all[0].setAttribute("aria-label", "x"); say("undisplayed style again");
+  $("none").style.display = "block"; say("displayed now");
+  $("none").style.display = "none"; all[3].style.width = "73px"; say("undisplayed again");
+  all[3].style.width = "74px"; say("and changed");
+}
+
+// many elements, each changed before its read, with ids in no order
+{
+  $("none").innerHTML = "<p></p>".repeat(40); const list = [...$("none").children]; list.map(width);
+  const got = list.map((e, i) => { const o = list[i * 7 % 40]; o.id = "p" + i; o.style.width = 100 + i + "px"; return parseInt(width(o)); });
+  L.push(`many: ${got}`); L.push(`many, read again: ${list.map(e => parseInt(width(e)))}`);
+  for (let i = 0; i < 40; i += 2) { list[i].removeAttribute("style"); list[i].id = "named"; width(list[i]); }
+  L.push(`many, half back: ${list.map(e => parseInt(width(e)))}`);
+}
+
+// a child of <head>, and an element of an undisplayed <svg>
+{
+  const t = document.querySelector("title"), r = $("svg").firstChild, fill = () => getComputedStyle(r).fill; let got = [width(t)];
+  t.className = "c"; got.push(width(t)); t.style.width = "81px"; got.push(width(t)); L.push(`title: ${got}`);
+  got = [fill()]; r.style.fill = "red"; got.push(fill()); r.style.fill = "lime"; got.push(fill()); L.push(`rect: ${got}`);
+}
+L.push("end");
+</script>
