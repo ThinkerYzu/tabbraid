@@ -26,7 +26,7 @@ What is compared (all in MB, 1 MB = 2^20 bytes):
 Allocation-site splits are sampled (one sample per 2 KB allocated): good to a few percent for items over
 0.2 MB, noisy below. Totals are exact (counting allocator).
 """
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from recorded_tests import require_recordings

@@ -5,7 +5,7 @@ firefox_realsites.py with KEEP_REPORTS=1, without EXTRA=1)
 Classes from split_realsites.py; the unknown split by ff_unknown.py; heap-unclassified divided by
 task 178d's DMD owners (state = DOM + JS, fixed = per process, the rest rebuildable).
 """
-import os, re, statistics, subprocess, sys
+import os, statistics, subprocess, sys
 
 res, rep = sys.argv[1], sys.argv[2]
 ORDER = ["facebook", "instagram", "gdocs", "gmail", "x", "youtube", "gmaps", "reddit", "amazon", "cnn"]
