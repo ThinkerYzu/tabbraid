@@ -1996,6 +1996,9 @@ bench/bridge-cases/client-rects.case.json
 bench/bridge-cases/client-rects.html
 bench/bridge-cases/clipboard-event.case.json
 bench/bridge-cases/clipboard-event.html
+bench/bridge-cases/color-scheme-frame-child.html
+bench/bridge-cases/color-scheme-frame.case.json
+bench/bridge-cases/color-scheme-frame.html
 bench/bridge-cases/color-scheme-meta-child.html
 bench/bridge-cases/color-scheme-meta.case.json
 bench/bridge-cases/color-scheme-meta.html

@@ -14,7 +14,7 @@ const WINDOW_ONLY = new Set(["Window", "Node", "Element", "HTMLElement", "Charac
   "ProcessingInstruction", "Document", "DocumentType", "DocumentFragment", "ShadowRoot", "MutationObserver", "MutationRecord",
   "CustomElementRegistry", "customElements", "document", "window", "__mrtStyle", "__mrtComputed", "__mrtParseFragment",
   "__mrtCEReactions", "__mrtLink", "__mrtParseDocument", "__mrtSheet", "__mrtCssom", "__mrtBorderBox",
-  "__mrtClientScroll", "__mrtViewport", "__mrtRefresh", "__mrtLinkSheet", "__mrtModuleScript", "__mrtModuleStats",
+  "__mrtClientScroll", "__mrtViewport", "__mrtPrefersDark", "__mrtRefresh", "__mrtLinkSheet", "__mrtModuleScript", "__mrtModuleStats",
   "__mrtReplaceChildren", "__mrtSessionStorage", "__mrtWindows", "__mrtPostMessage"]);
 const isWin = n => n === "global[]" || WINDOW_ONLY.has(n) || /^(HTML|SVG)\w*Element$/.test(n);
 const ast = Reflect.parse(src, { loc: true });

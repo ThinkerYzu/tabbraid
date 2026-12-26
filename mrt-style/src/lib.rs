@@ -40,6 +40,7 @@ use style::shared_lock::Locked;
 use style::stylesheets::CssRuleType;
 use style::selector_parser::SnapshotMap;
 use style::queries::values::PrefersColorScheme;
+use style::values::specified::color::ColorSchemeFlags;
 use style::device::servo::FontMetricsProvider;
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
@@ -249,8 +250,10 @@ pub struct StyleDom {
     sheet_cache: SheetCache,
     /// The viewport the device was made for (a new stylist needs a new device).
     viewport: (f32, f32),
+    /// The scheme the document prefers (`set_preferred_color_scheme`).
+    preferred_color_scheme: PrefersColorScheme,
     /// See `meta_color_scheme`.
-    default_color_scheme: PrefersColorScheme,
+    meta_color_scheme: ColorSchemeFlags,
     /// Which sheets the stylist and the shadow trees' author styles were built from, by tree (the
     /// document is `DOCUMENT`): a style build whose sheets are the same keeps them.
     sheets_signature: Vec<(NodeId, usize)>,
@@ -724,17 +727,18 @@ impl StyleDom {
     /// style build of the page (Gecko parses a sheet once and keeps it; a style build here starts
     /// from a new stylist, GAPS B9). Take the cache back with `take_sheet_cache` for the next build.
     pub fn with_sheet_cache(dom: Dom, viewport: (f32, f32), link_sheets: HashMap<NodeId, std::sync::Arc<str>>, sheet_cache: SheetCache) -> StyleDom {
-        Self::for_document(DOCUMENT, dom, viewport, link_sheets, sheet_cache)
+        Self::for_document(DOCUMENT, dom, viewport, PrefersColorScheme::Light, link_sheets, sheet_cache)
     }
 
     /// As `with_sheet_cache`, for document `doc` of the DOM: a frame's document, styled at its
-    /// viewport (DESIGN, "The frames' layout (S5)"; Gecko gives each document its own style set).
-    pub fn for_document(doc: NodeId, dom: Dom, viewport: (f32, f32), link_sheets: HashMap<NodeId, std::sync::Arc<str>>, mut sheet_cache: SheetCache) -> StyleDom {
+    /// viewport (DESIGN, "The frames' layout (S5)"; Gecko gives each document its own style set) and
+    /// with the scheme it prefers (`set_preferred_color_scheme`).
+    pub fn for_document(doc: NodeId, dom: Dom, viewport: (f32, f32), preferred_color_scheme: PrefersColorScheme, link_sheets: HashMap<NodeId, std::sync::Arc<str>>, mut sheet_cache: SheetCache) -> StyleDom {
         ensure_prefs();
         let quirks = quirks_of(dom.document_mode(doc));
         sheet_cache.used.clear();
         let tree = Tree::for_document(doc, dom, sheet_cache.guard.clone());
-        let device = make_device(quirks, viewport, PrefersColorScheme::Light);
+        let device = make_device(quirks, viewport, preferred_color_scheme, PrefersColorScheme::Light);
         let mut sd = StyleDom {
             tree,
             stylist: Stylist::new(device, quirks),
@@ -746,7 +750,8 @@ impl StyleDom {
             sheet_invalidations: false,
             sheet_cache,
             viewport,
-            default_color_scheme: PrefersColorScheme::Light,
+            preferred_color_scheme,
+            meta_color_scheme: ColorSchemeFlags::empty(),
             sheets_signature: Vec::new(),
             markers: Mutex::default(),
             animation_events: Vec::new(),
@@ -793,7 +798,8 @@ impl StyleDom {
         self.sheet_invalidations = false;
 
         let quirks = quirks_of(self.tree.mode());
-        self.stylist = Stylist::new(make_device(quirks, self.viewport, self.default_color_scheme), quirks);
+        let default_scheme = default_color_scheme(self.meta_color_scheme, self.preferred_color_scheme);
+        self.stylist = Stylist::new(make_device(quirks, self.viewport, self.preferred_color_scheme, default_scheme), quirks);
         let ua_sheets = FIREFOX_UA.iter().filter(|(name, _)| *name != "quirk.css" || quirks == QuirksMode::Quirks);
         self.ua_parse_errors.clear();
         for (name, sheet, errors) in ua_sheets_for(&self.tree, ua_sheets) {
@@ -916,6 +922,33 @@ impl StyleDom {
         if self.viewport != viewport {
             self.viewport = viewport;
             self.sheets_signature.clear();
+        }
+    }
+
+    /// The scheme the document prefers, for `prefers-color-scheme` and `color-scheme: light dark`:
+    /// light, but for a frame's document the one its frame element gives it (`embedded_color_scheme`).
+    /// A new one restyles everything at the next restyle, as a new viewport does.
+    pub fn set_preferred_color_scheme(&mut self, scheme: PrefersColorScheme) {
+        if self.preferred_color_scheme != scheme {
+            self.preferred_color_scheme = scheme;
+            self.sheets_signature.clear();
+        }
+    }
+
+    /// The scheme that frame element `id`, styled, makes its document prefer: the one that its
+    /// `color-scheme` names, or else the document's `<meta>`, or else the one this document prefers.
+    // Gecko: nsSubDocumentFrame::MaybeUpdateEmbedderColorScheme's mPreferred
+    // (LookAndFeel::ColorSchemeForStyle with ColorSchemeMode::Preferred)
+    pub fn embedded_color_scheme(&self, id: NodeId) -> PrefersColorScheme {
+        let own = self.computed(id).map_or(ColorSchemeFlags::empty(), |style| style.clone_color_scheme().bits);
+        let named = own & (ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK);
+        let named = if named.is_empty() { self.meta_color_scheme & (ColorSchemeFlags::LIGHT | ColorSchemeFlags::DARK) } else { named };
+        if named == ColorSchemeFlags::DARK {
+            PrefersColorScheme::Dark
+        } else if named == ColorSchemeFlags::LIGHT {
+            PrefersColorScheme::Light
+        } else {
+            self.preferred_color_scheme
         }
     }
 
@@ -1214,8 +1247,8 @@ impl StyleDom {
         let mut metas = Vec::new();
         let owners = Self::sheet_owners(&self.tree.dom, self.tree.doc, &self.link_sheets, &mut metas);
         let scheme = meta_color_scheme(&self.tree.dom, &metas);
-        if scheme != self.default_color_scheme {
-            self.default_color_scheme = scheme;
+        if scheme != self.meta_color_scheme {
+            self.meta_color_scheme = scheme;
             self.sheets_signature.clear();
         }
         for id in owners {
@@ -2091,9 +2124,9 @@ fn ua_sheets_for<'a>(tree: &Tree, sheets: impl Iterator<Item = &'a (&'static str
 }
 
 /// The device for a style build (Gecko's nsPresContext's): a screen of `viewport` CSS px at a device
-/// pixel ratio of 1, for a desktop. What has `color-scheme: normal` gets the colors of
-/// `default_color_scheme`.
-fn make_device(quirks: QuirksMode, viewport: (f32, f32), default_color_scheme: PrefersColorScheme) -> Device {
+/// pixel ratio of 1, for a desktop, whose user prefers `preferred_color_scheme`. What has
+/// `color-scheme: normal` gets the colors of `default_color_scheme`.
+fn make_device(quirks: QuirksMode, viewport: (f32, f32), preferred_color_scheme: PrefersColorScheme, default_color_scheme: PrefersColorScheme) -> Device {
     let mut initial = ComputedValues::initial_values_with_font_override(Font::initial_values());
     if default_color_scheme == PrefersColorScheme::Dark {
         // (nsStyleText's DefaultColor: the pref browser.display.foreground_color.dark)
@@ -2109,7 +2142,7 @@ fn make_device(quirks: QuirksMode, viewport: (f32, f32), default_color_scheme: P
         euclid::Scale::new(1.0),
         Box::new(NoFontMetrics),
         initial,
-        PrefersColorScheme::Light,
+        preferred_color_scheme,
         // a desktop: a mouse
         Default::default(),
         Default::default(),
@@ -2119,27 +2152,32 @@ fn make_device(quirks: QuirksMode, viewport: (f32, f32), default_color_scheme: P
 }
 
 /// The scheme for what has `color-scheme: normal` in document `doc` (Gecko's
-/// Document::DefaultColorScheme), read from its tree as it is now.
-pub fn document_color_scheme(dom: &Dom, doc: NodeId) -> PrefersColorScheme {
+/// Document::DefaultColorScheme), read from its tree as it is now. The document prefers `preferred`.
+pub fn document_color_scheme(dom: &Dom, doc: NodeId, preferred: PrefersColorScheme) -> PrefersColorScheme {
     let mut metas = Vec::new();
     StyleDom::sheet_owners(dom, doc, &HashMap::new(), &mut metas);
-    meta_color_scheme(dom, &metas)
+    default_color_scheme(meta_color_scheme(dom, &metas), preferred)
 }
 
-/// The scheme that a document's `<meta>` elements, in tree order, give what has `color-scheme:
-/// normal`: that of the first `<meta name=color-scheme>` whose content is a valid `color-scheme`
-/// value (Gecko's Document::RecomputeColorScheme). Dark when it names dark and not light; the user
-/// always prefers light here.
-fn meta_color_scheme(dom: &Dom, metas: &[NodeId]) -> PrefersColorScheme {
-    use style::values::specified::color::ColorSchemeFlags;
-    let flags = metas
-        .iter()
-        .filter(|&&m| dom.attr_in(m, 0, "name").is_some_and(|n| n.eq_ignore_ascii_case("color-scheme")))
-        .find_map(|&m| cssom::parse_color_scheme(dom.attr_in(m, 0, "content")?));
-    match flags {
-        Some(f) if f.contains(ColorSchemeFlags::DARK) && !f.contains(ColorSchemeFlags::LIGHT) => PrefersColorScheme::Dark,
+/// The scheme of what has `color-scheme: normal` in a document whose `<meta>` elements name `meta`
+/// and which prefers `preferred`.
+fn default_color_scheme(meta: ColorSchemeFlags, preferred: PrefersColorScheme) -> PrefersColorScheme {
+    match (meta.contains(ColorSchemeFlags::LIGHT), meta.contains(ColorSchemeFlags::DARK)) {
+        (true, true) => preferred,
+        (false, true) => PrefersColorScheme::Dark,
         _ => PrefersColorScheme::Light,
     }
+}
+
+/// The schemes that a document's `<meta>` elements, in tree order, name for what has `color-scheme:
+/// normal`: those of the first `<meta name=color-scheme>` whose content is a valid `color-scheme`
+/// value (Gecko's Document::RecomputeColorScheme).
+fn meta_color_scheme(dom: &Dom, metas: &[NodeId]) -> ColorSchemeFlags {
+    metas
+        .iter()
+        .filter(|&&m| dom.attr_in(m, 0, "name").is_some_and(|n| n.eq_ignore_ascii_case("color-scheme")))
+        .find_map(|&m| cssom::parse_color_scheme(dom.attr_in(m, 0, "content")?))
+        .unwrap_or(ColorSchemeFlags::empty())
 }
 
 /// The children of `node` in the flattened tree (Gecko: StyleChildrenIterator): a host's shadow

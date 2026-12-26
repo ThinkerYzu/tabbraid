@@ -166,7 +166,7 @@ pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f
     crate::ensure_prefs();
     let url_data = url_data();
     let context = author_value_context(&url_data);
-    let device = crate::make_device(style::context::QuirksMode::NoQuirks, viewport, color_scheme);
+    let device = crate::make_device(style::context::QuirksMode::NoQuirks, viewport, color_scheme, color_scheme);
     let parsed = style::values::specified::Color::parse_and_compute(&context, &mut cssparser::Parser::new(value), Some(&device));
     let color = parsed.map_or(AbsoluteColor::BLACK, |c| c.resolve_to_absolute(&AbsoluteColor::BLACK));
     let mut color = color.to_color_space(if display_p3 { ColorSpace::DisplayP3 } else { ColorSpace::Srgb });

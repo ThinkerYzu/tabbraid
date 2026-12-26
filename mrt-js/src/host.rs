@@ -10,6 +10,7 @@ use mrt_layout::driver::{BoundingClientRectInCSSPixels, ClientAreaAndScrollSize,
 use mrt_layout::{nsPoint, nsRect, nsSize};
 use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN, NONE};
 use mrt_style::restyle::{RestyleOp, RestyleRecorder};
+use mrt_style::style::queries::values::PrefersColorScheme;
 use mrt_style::{element_state_bits, match_selector, query_selector, SheetCache, StyleDom};
 
 /// The Rust half of a page: the DOM and what the callbacks need between calls.
@@ -104,6 +105,8 @@ pub struct Host {
     /// The frame documents whose size changed since the last resize steps (Gecko's
     /// PresShell::mResizeEventPending), in the order the changes were found.
     resizes: Vec<NodeId>,
+    /// See `take_media_changes`.
+    media_changes: Vec<NodeId>,
     /// Stage 6's bridge: requests out on stdout, replies in on stdin (one JSON line each).
     pub bridge: bool,
     pub(crate) checkpoint_services: bool,
@@ -233,6 +236,15 @@ enum SheetKey {
 /// case frame-layout).
 const INITIAL_FRAME_SIZE: (i32, i32) = (300, 150);
 
+/// What a frame element gives the document in it.
+#[derive(Clone, Copy)]
+struct Subdocument {
+    /// Its size in CSS px (nsSubDocumentFrame::GetSubdocumentSize).
+    size: (i32, i32),
+    /// The scheme it prefers (`StyleDom::embedded_color_scheme`).
+    color_scheme: PrefersColorScheme,
+}
+
 /// A document's layout, Gecko's PresShell: its style data and frames on a layout thread of its own
 /// (mrt-style and mrt-layout keep one document per thread), its viewport, and what the DOM's changes
 /// since its last flush invalidate.
@@ -244,6 +256,9 @@ struct PresShell {
     /// content box, nsSubDocumentFrame); None while the frame element has no frame (display: none),
     /// when Gecko's document has no pres shell: no boxes, and `innerWidth` 0.
     viewport: Option<(i32, i32)>,
+    /// The scheme the document prefers. A frame's comes from its parent's last flush, as its size
+    /// does, and stays while the frame element has no frame; the page's from `set_page_color_scheme`.
+    color_scheme: PrefersColorScheme,
     /// The size a frame's document has for its `resize` events: INITIAL_FRAME_SIZE when its window
     /// opens, None while its next size comes with a new pres shell, without an event: after its frame
     /// element had no frame, and for a new document until its first layout.
@@ -291,8 +306,8 @@ struct PresShell {
     boxes_scroll: (i32, i32),
     /// The element scroll generation the boxes were read at.
     boxes_element_scroll: u64,
-    /// The size each frame element of the document gives its own document, from the last flush.
-    subdocument_sizes: HashMap<NodeId, (i32, i32)>,
+    /// What each frame element of the document gives its own document, from the last flush.
+    subdocuments: HashMap<NodeId, Subdocument>,
     /// The offset rectangles and computed values read since the flush `boxes` is for, kept and
     /// dropped with them (task dcb24: one of Google Images' tasks reads ~1600 of them, each a round
     /// trip to the layout thread, with nothing changed in between).
@@ -333,6 +348,7 @@ impl PresShell {
         PresShell {
             frame,
             viewport,
+            color_scheme: PrefersColorScheme::Light,
             resize_size: Some(INITIAL_FRAME_SIZE),
             awaits_first_size: false,
             restyle: RestyleRecorder::default(),
@@ -349,7 +365,7 @@ impl PresShell {
             boxes_scroll: (0, 0),
             reads: LayoutReads::default(),
             boxes_element_scroll: 0,
-            subdocument_sizes: HashMap::new(),
+            subdocuments: HashMap::new(),
         }
     }
 }
@@ -390,6 +406,7 @@ impl Host {
             element_scroll_generation: 0,
             scroll_adjustments: Vec::new(),
             resizes: Vec::new(),
+            media_changes: Vec::new(),
             bridge: false,
             checkpoint_services: false,
             checkpoint_graph: None,
@@ -616,6 +633,7 @@ impl Host {
         // docshell, and so the size its document had, are the frame's (window_document_changed)
         if let Some(old) = self.shells.values().find(|s| frame != NONE && s.frame == frame) {
             shell.viewport = old.viewport;
+            shell.color_scheme = old.color_scheme;
             shell.resize_size = None;
             shell.awaits_first_size = true;
         }
@@ -629,11 +647,12 @@ impl Host {
     /// the size that gives is the new document's first one, not a change (no `resize`, task 0ed87).
     pub fn window_document_changed(&mut self, old: NodeId, doc: NodeId) {
         let Some(shell) = self.shells.get(&old) else { return };
-        let (frame, viewport) = (shell.frame, shell.viewport);
+        let (frame, viewport, color_scheme) = (shell.frame, shell.viewport, shell.color_scheme);
         self.window_closed(old);
         self.document_urls.remove(&old);
         self.dom.bases.documents.remove(&old);
         let mut shell = PresShell::new(frame, viewport);
+        shell.color_scheme = color_scheme;
         shell.resize_size = None;
         shell.awaits_first_size = true;
         self.shells.insert(doc, shell);
@@ -651,6 +670,7 @@ impl Host {
             }
         }
         self.resizes.retain(|&d| d != doc);
+        self.media_changes.retain(|&d| d != doc);
     }
 
     /// The document whose layout a change of `node` goes to: the one whose tree has it (a node outside
@@ -999,6 +1019,7 @@ impl Host {
                 animation_time: (shell.animation_time != self.animation_time).then_some(self.animation_time),
                 doc,
                 viewport,
+                color_scheme: shell.color_scheme,
                 dom: std::mem::take(&mut self.dom),
                 link_sheets: self.link_sheets.clone(),
                 ops: shell.restyle.take_ops(),
@@ -1056,8 +1077,8 @@ impl Host {
             shell.reads = LayoutReads::default();
             shell.boxes_scroll = scroll;
             shell.boxes_element_scroll = self.element_scroll_generation;
-            shell.subdocument_sizes = subdocuments;
-            self.update_frame_sizes(doc);
+            shell.subdocuments = subdocuments;
+            self.update_frames(doc);
         }
         true
     }
@@ -1116,13 +1137,16 @@ impl Host {
     }
 
     /// After a flush of `parent`: each frame document whose frame element is in it gets the size the
-    /// flush gave it (nsSubDocumentFrame::Reflow's SetPositionAndSize).
-    fn update_frame_sizes(&mut self, parent: NodeId) {
+    /// flush gave it (nsSubDocumentFrame::Reflow's SetPositionAndSize), and the scheme it prefers.
+    fn update_frames(&mut self, parent: NodeId) {
         let frames: Vec<(NodeId, NodeId)> = self.shells.iter().filter(|(_, s)| s.frame != NONE).map(|(&d, s)| (d, s.frame)).collect();
         for (doc, frame) in frames {
             if doc != parent && self.dom.shadow_including_root(frame) == parent {
-                let size = self.shells[&parent].subdocument_sizes.get(&frame).copied();
-                self.set_frame_size(doc, size);
+                let given = self.shells[&parent].subdocuments.get(&frame).copied();
+                self.set_frame_size(doc, given.map(|s| s.size));
+                if let Some(given) = given {
+                    self.set_color_scheme(doc, given.color_scheme);
+                }
             }
         }
     }
@@ -1142,9 +1166,55 @@ impl Host {
                 if !self.resizes.contains(&doc) {
                     self.resizes.push(doc);
                 }
+                self.media_changed(doc);
             }
             _ => {}
         }
+    }
+
+    /// Document `doc` prefers `scheme` from now on. Another one than before restyles it at its next
+    /// flush, and its media query lists are looked at in the next refresh tick.
+    // Gecko: nsPresContext::SetColorSchemeOverride
+    fn set_color_scheme(&mut self, doc: NodeId, scheme: PrefersColorScheme) {
+        let shell = self.shells.get_mut(&doc).unwrap();
+        if shell.color_scheme == scheme {
+            return;
+        }
+        shell.color_scheme = scheme;
+        shell.boxes = None;
+        shell.reads = LayoutReads::default();
+        self.media_changed(doc);
+    }
+
+    /// What the media queries of `doc` are about changed: see `take_media_changes`.
+    fn media_changed(&mut self, doc: NodeId) {
+        if !self.media_changes.contains(&doc) {
+            self.media_changes.push(doc);
+        }
+    }
+
+    /// The scheme the page prefers: dark for a frame in a runtime of its own whose frame element, in
+    /// its embedder's runtime, gives it that (`prefers_dark` there).
+    pub fn set_page_color_scheme(&mut self, dark: bool) {
+        self.set_color_scheme(mrt_style::mrt_dom::DOCUMENT, if dark { PrefersColorScheme::Dark } else { PrefersColorScheme::Light });
+    }
+
+    /// Whether document `doc` prefers a dark scheme, its parent's layout flushed as for `viewport_of`.
+    /// For a frame element, whether it makes its document prefer one; None when it has no frame.
+    pub fn prefers_dark(&mut self, doc: NodeId) -> Option<bool> {
+        self.viewport_of(doc);
+        let scheme = if self.dom.node(doc).kind == Kind::Element {
+            let parent = self.layout_document(doc)?;
+            self.shells[&parent].subdocuments.get(&doc)?.color_scheme
+        } else {
+            self.preferred_color_scheme(doc)
+        };
+        Some(scheme == PrefersColorScheme::Dark)
+    }
+
+    /// The scheme `doc` prefers, as its parent's last flush left it: light for one without a layout.
+    fn preferred_color_scheme(&self, doc: NodeId) -> PrefersColorScheme {
+        self.shells.get(&doc).map_or(PrefersColorScheme::Light, |s| s.color_scheme)
     }
 
     /// The boxes of `node` (see PresShell::boxes): its document's layout flushed first. None when it
@@ -1189,7 +1259,7 @@ impl Host {
         if self.dom.node(doc).kind == Kind::Element {
             let parent = self.layout_document(doc)?;
             self.flush_document(parent);
-            return self.shells[&parent].subdocument_sizes.get(&doc).copied();
+            return self.shells[&parent].subdocuments.get(&doc).map(|s| s.size);
         }
         if doc == mrt_style::mrt_dom::DOCUMENT {
             return Some(crate::viewport());
@@ -1212,6 +1282,17 @@ impl Host {
     /// The frame documents whose size changed since the last call (the resize steps of a refresh tick).
     pub fn take_resizes(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.resizes)
+    }
+
+    /// The documents whose size or preferred scheme changed since the last call: a refresh tick
+    /// evaluates their media query lists (Document::EvaluateMediaQueriesAndReportChanges).
+    pub fn take_media_changes(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.media_changes)
+    }
+
+    /// Whether a document waits for `take_media_changes`.
+    pub fn media_changes_pending(&self) -> bool {
+        !self.media_changes.is_empty()
     }
 
     /// Whether a resize is waiting for the resize steps.
@@ -1748,6 +1829,8 @@ struct LayoutRequest {
     /// The document laid out (Tree::doc) and its viewport.
     doc: NodeId,
     viewport: (i32, i32),
+    /// The scheme the document prefers.
+    color_scheme: PrefersColorScheme,
     dom: Dom,
     link_sheets: HashMap<NodeId, Arc<str>>,
     /// What the changes since the last flush invalidate (mrt_style::restyle).
@@ -1790,8 +1873,8 @@ struct LayoutReply {
     /// On a Flush: until when its refresh ticks need not restyle it (see
     /// `StyleDom::throttled_animations_until`), None when they must.
     throttled_until: Option<f64>,
-    /// The size each frame element gives its document (nsSubDocumentFrame::GetSubdocumentSize).
-    subdocuments: HashMap<NodeId, (i32, i32)>,
+    /// What each frame element gives its document.
+    subdocuments: HashMap<NodeId, Subdocument>,
     /// The answer to an OffsetRect query.
     offsets: Option<(NodeId, [i32; 4])>,
     /// The answer to a ResizeObserverBoxes query, one per node asked.
@@ -2384,10 +2467,11 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
             sd.attach_dom_only(request.dom, request.link_sheets);
             // a frame resized: its media queries again, and everything restyled and reframed
             sd.set_viewport((width as f32, height as f32));
+            sd.set_preferred_color_scheme(request.color_scheme);
         }
         None => {
             let sheets = state.sheets.take().unwrap_or_default();
-            state.style = Some(Box::new(StyleDom::for_document(doc, request.dom, (width as f32, height as f32), request.link_sheets, sheets)))
+            state.style = Some(Box::new(StyleDom::for_document(doc, request.dom, (width as f32, height as f32), request.color_scheme, request.link_sheets, sheets)))
         }
     }
     let LayoutState { frames, style, .. } = state;
@@ -2453,7 +2537,11 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
         let t6 = std::time::Instant::now();
         // (the boxes are read as they are asked for, Boxes; all of them only to check the flush)
         let boxes = if verify { read_boxes(f) } else { HashMap::new() };
-        let subdocuments = f.SubdocumentSizes().into_iter().collect::<HashMap<_, _>>();
+        let subdocuments = f
+            .SubdocumentSizes()
+            .into_iter()
+            .map(|(node, size)| (node, Subdocument { size, color_scheme: sd.embedded_color_scheme(node) }))
+            .collect::<HashMap<_, _>>();
         let t7 = std::time::Instant::now();
         add_task_times(|tt| {
             tt.attach_ms += ms(t0, t1);
@@ -2491,7 +2579,7 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
                 let dump = |n: NodeId| {
                     frames.and_then(|f| f.ElementFrames().into_iter().find(|e| e.0 == n)).map(|e| mrt_layout::driver::DumpFrameTree(e.1, depth)).unwrap_or_default()
                 };
-                verify_flush(request.flush, doc, (width, height), &boxes, dom, link_sheets, &dump);
+                verify_flush(request.flush, doc, (width, height), request.color_scheme, &boxes, dom, link_sheets, &dump);
             }
             let t8 = std::time::Instant::now();
             let sd = state.style.as_mut().unwrap();
@@ -2783,7 +2871,7 @@ pub fn replay_flushes(dir: &std::path::Path, range: std::ops::RangeInclusive<usi
                 let mut state = LayoutState::default();
                 for (i, &flush) in list.iter().enumerate() {
                     let r = crate::flushrec::read_flush(&dir, flush);
-                    let request = LayoutRequest { animation_time: None, doc: mrt_style::mrt_dom::DOCUMENT, viewport: crate::viewport(), dom: r.dom, link_sheets: r.sheets, ops: r.ops, frame_ops: r.frame_ops, flush, scroll: (0, 0), element_scroll: Vec::new() };
+                    let request = LayoutRequest { animation_time: None, doc: mrt_style::mrt_dom::DOCUMENT, viewport: crate::viewport(), color_scheme: PrefersColorScheme::Light, dom: r.dom, link_sheets: r.sheets, ops: r.ops, frame_ops: r.frame_ops, flush, scroll: (0, 0), element_scroll: Vec::new() };
                     let (_, panicked) = layout_flush(&mut state, request);
                     if panicked {
                         return (i + 1, true);
@@ -2809,7 +2897,7 @@ pub fn replay_flushes(dir: &std::path::Path, range: std::ops::RangeInclusive<usi
 /// MRT_VERIFY_INCREMENTAL: the boxes of `dom` styled and laid out from scratch, against the flush's.
 /// The layout from scratch runs on a thread of its own: the frame tree is per thread, and this one keeps
 /// the page's.
-fn verify_flush(flush: usize, doc: NodeId, viewport: (i32, i32), boxes: &HashMap<NodeId, [f64; 8]>, dom: Dom, link_sheets: HashMap<NodeId, Arc<str>>, dump_incremental: &dyn Fn(NodeId) -> String) {
+fn verify_flush(flush: usize, doc: NodeId, viewport: (i32, i32), color_scheme: PrefersColorScheme, boxes: &HashMap<NodeId, [f64; 8]>, dom: Dom, link_sheets: HashMap<NodeId, Arc<str>>, dump_incremental: &dyn Fn(NodeId) -> String) {
     // MRT_VERIFY_DUMP=N: the frames under the first element that differs, N levels deep, both ways
     let dump_depth: Option<usize> = std::env::var("MRT_VERIFY_DUMP").ok().and_then(|v| v.parse().ok());
     let boxes_for_thread = boxes.clone();
@@ -2817,7 +2905,7 @@ fn verify_flush(flush: usize, doc: NodeId, viewport: (i32, i32), boxes: &HashMap
         .name("verify".into())
         .stack_size(2 << 30)
         .spawn(move || {
-            let mut fresh = StyleDom::for_document(doc, dom, (viewport.0 as f32, viewport.1 as f32), link_sheets, SheetCache::default());
+            let mut fresh = StyleDom::for_document(doc, dom, (viewport.0 as f32, viewport.1 as f32), color_scheme, link_sheets, SheetCache::default());
             fresh.resolve();
             let mut layout = ConstructFramesTrackingMode(&fresh, viewport.0, viewport.1, false, true);
             ReflowFrames(&mut layout);
@@ -3678,7 +3766,7 @@ extern "C" fn mrt_dom_default_input_value(h: *mut c_void, id: u32, sample: *cons
         mrt_style::mrt_dom::local_number(attribute("value").unwrap_or(""), unsafe { text(sample, sample_len) }, &digit_value)
     } else if attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
         let display_p3 = attribute("colorspace").is_some_and(|c| c.eq_ignore_ascii_case("display-p3"));
-        Some(color_value(&h.dom, id, attribute("alpha").is_some(), display_p3, attribute("value").unwrap_or("")))
+        Some(color_value(h, id, attribute("alpha").is_some(), display_p3, attribute("value").unwrap_or("")))
     } else {
         h.dom.default_input_value(id)
     };
@@ -3700,9 +3788,10 @@ extern "C" fn mrt_dom_number_language(h: *mut c_void, id: u32, nth: u32, out: *m
 
 /// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`). The
 /// colors are those of its node document.
-fn color_value(dom: &Dom, id: NodeId, alpha: bool, display_p3: bool, value: &str) -> String {
+fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, value: &str) -> String {
     let (width, height) = crate::viewport();
-    let scheme = mrt_style::document_color_scheme(dom, dom.node_document(id));
+    let doc = h.dom.node_document(id);
+    let scheme = mrt_style::document_color_scheme(&h.dom, doc, h.preferred_color_scheme(doc));
     mrt_style::cssom::color_well_value(value, alpha, display_p3, (width as f32, height as f32), scheme)
 }
 
@@ -3710,7 +3799,7 @@ fn color_value(dom: &Dom, id: NodeId, alpha: bool, display_p3: bool, value: &str
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_color_value(h: *mut c_void, id: u32, flags: i32, value: *const c_char, value_len: usize, out: *mut *const c_char, out_len: *mut usize) {
     let h = unsafe { host(h) };
-    let color = color_value(&h.dom, id, flags & 1 != 0, flags & 2 != 0, unsafe { text(value, value_len) });
+    let color = color_value(h, id, flags & 1 != 0, flags & 2 != 0, unsafe { text(value, value_len) });
     h.give(color, out, out_len);
 }
 
@@ -5277,24 +5366,33 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
     }
 }
 
-/// The refresh tick's state for the frames: `op` 0 whether a resize is pending, 1 the DOM's generation,
+/// Whether document or frame element `node` prefers, or gives, a dark scheme (Host::prefers_dark): 1 or
+/// 0, or -1 for a frame element without a frame.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_prefers_dark(h: *mut c_void, node: u32) -> i32 {
+    let h = unsafe { host(h) };
+    h.prefers_dark(node).map_or(-1, i32::from)
+}
+
+/// The refresh tick's state for the frames: `op` 0 whether a resize or a media change is pending, 1 the DOM's generation,
 /// 2 flush the documents that have frames (Host::flush_frame_parents), 3 take the documents whose size
 /// changed into `out` (at most `max`; returns how many), 4 give the new frame documents their first
 /// size (Host::settle_first_sizes), 5 the generation of the tree and its attributes
-/// (Host::members_generation), 6 that of the tree alone (Host::tree_generation), 64 plus a set of
+/// (Host::members_generation), 6 that of the tree alone (Host::tree_generation), 7 as 3 for the
+/// documents whose media queries may have changed (Host::take_media_changes), 64 plus a set of
 /// attributes that of the tree and those attributes (Host::named_generation).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_refresh(h: *mut c_void, op: i32, out: *mut u32, max: usize) -> f64 {
     let h = unsafe { host(h) };
     match op {
-        0 => h.resizes_pending() as i32 as f64,
+        0 => (h.resizes_pending() || h.media_changes_pending()) as i32 as f64,
         1 => h.generation() as f64,
         2 => {
             h.flush_frame_parents();
             0.0
         }
-        3 => {
-            let docs = h.take_resizes();
+        3 | 7 => {
+            let docs = if op == 3 { h.take_resizes() } else { h.take_media_changes() };
             let n = docs.len().min(max);
             unsafe { std::ptr::copy_nonoverlapping(docs.as_ptr(), out, n) };
             n as f64

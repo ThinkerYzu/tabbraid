@@ -78,6 +78,12 @@
   // (after #one's width changed and the page's tasks ran: ro1 reported #one alone, once)
   fx.resized = () => {
     if (fx.seen.join(" ") !== delivered + " io2:two=true ro3:four ro1:one=120") fail("resized " + fx.seen.join(" "));
+    if (fx.media.length !== 0) fail("media query list " + fx.media);
+    return true;
+  };
+  // (after the test made the viewport 600px wide)
+  fx.narrowed = () => {
+    if (fx.media.join() !== "(max-width: 700px)=true") fail("media query list " + fx.media);
     return true;
   };
 }

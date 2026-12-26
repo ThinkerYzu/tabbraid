@@ -794,6 +794,11 @@ fn take_input(page: &mut Page, reply: &str, hib: &mut Hibernation, upkeep: &mut 
     if width > 0 && height > 0 {
         page.resize_viewport(width, height);
     }
+    // (a frame runtime: the color scheme its frame element gives it)
+    match page.eval_number(&format!("[false, true].indexOf((({reply}).ok || {{}}).prefersDark)"), "driver") as i32 {
+        dark @ 0..=1 => page.set_prefers_dark(dark == 1),
+        _ => {}
+    }
     // Queue accepted input before snapshot/visibility bookkeeping so the old
     // node map survives until those tasks complete; snapshots defer to them.
     page.eval(&format!("__mrt.inputEvents((({reply}).ok || {{}}).events || [])"), "driver");
@@ -1010,6 +1015,10 @@ fn run(html: String, encoding: String, url: String, content_type: Option<String>
         },
         _ => Page::with_global(dom, &global),
     };
+    // (a frame runtime, whose frame element gives its document a dark color scheme to prefer)
+    if std::env::args().any(|a| a == "--prefers-dark") {
+        page.set_prefers_dark(true);
+    }
     // whether the parser stopped at a script that is still loading
     let mut parsing = false;
     if restore.is_none() {
@@ -1390,7 +1399,7 @@ fn main() {
     set_arena_max();
     watch_driver();
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: realsite <document.html> <url> [--console] [--timer-limit MS] [--max-flushes N] [--render] [--origin O] [--secure-context 0|1] [--cross-origin-isolated 0|1] [--viewport W H] [--frame START_MS] [--interactive] [--content-type T] [--bytes]";
+    let usage = "usage: realsite <document.html> <url> [--console] [--timer-limit MS] [--max-flushes N] [--render] [--origin O] [--secure-context 0|1] [--cross-origin-isolated 0|1] [--viewport W H] [--prefers-dark] [--frame START_MS] [--interactive] [--content-type T] [--bytes]";
     let file = args.get(1).expect(usage).clone();
     let url = args.get(2).expect(usage).clone();
     let echo = args.iter().any(|a| a == "--console");

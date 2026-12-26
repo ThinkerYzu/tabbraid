@@ -216,6 +216,7 @@ void mrt_dom_window_document_changed(void* host, uint32_t old_doc, uint32_t doc)
 void mrt_dom_document_url(void* host, uint32_t doc, const char* url, size_t url_len, const char* inherited, size_t inherited_len);
 void mrt_dom_window_closed(void* host, uint32_t doc);
 int32_t mrt_dom_viewport(void* host, uint32_t doc, int32_t out[2]);
+int32_t mrt_dom_prefers_dark(void* host, uint32_t node);
 void mrt_dom_set_root_scroll(void* host, double x, double y);
 void mrt_dom_set_element_scroll(void* host, uint32_t id, double x, double y);
 // The offsets scroll anchoring moved since the last call (flush: the page's layout flushed first): up

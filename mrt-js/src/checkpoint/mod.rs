@@ -793,9 +793,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // promise's resolving functions, refused by the pending-promise check.
     ("bridge.js imageStates", "objects"),
     ("bridge.js shared.imageStates", "objects"),
-    // (task cdad1) a MediaQueryList's query; a document's FontFaceSet ([SameObject]), by document, and
+    // (task cdad1) a MediaQueryList's query and whether it matched; a document's FontFaceSet ([SameObject]), by document, and
     // each set's document
     ("bridge.js mediaQueryStates", "objects"),
+    // (task 40d2c) the lists with a `change` listener: the graph's mediaQueries, put back through
+    // bridge.js's restoreMediaQueries; when to look for those without one starts again
+    ("bridge.js watchedMediaQueries", "rebuild"),
+    ("bridge.js mediaQueryLimit", "rebuild"),
     ("bridge.js fontSets", "nodes"),
     ("bridge.js fontSetDocuments", "objects"),
     // (task 4881e) the faces a set holds, by set; a FontFace's state (its status, descriptors, the
@@ -5123,7 +5127,8 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
 
     // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered:
     // [[realm, [object record...]]...], each realm once, each observer once among a kind's lists.
-    for key in ["resizeObservers", "intersectionObservers"] {
+    // (task 40d2c) `mediaQueries`: the media query lists with a `change` listener, in the same form.
+    for key in ["resizeObservers", "intersectionObservers", "mediaQueries"] {
         let lists = graph[key].as_array().filter(|l| l.len() as u64 <= frame_count + 1).ok_or_else(invalid)?;
         let (mut realms, mut seen) = (HashSet::new(), HashSet::new());
         for entry in lists {
@@ -5301,7 +5306,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         return Err(invalid());
     }
     // (task 64af4) the frames whose documents run in other runtimes: [the driver's id, the frame
-    // element's node record, its size, the realm of the window that opened it], each id once
+    // element's node record, its size and whether it prefers a dark scheme, the realm of the window that opened it], each id once
     let remote = graph["remoteFrames"].as_array().filter(|r| r.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
     let mut remote_ids = HashSet::new();
     for entry in remote {
@@ -5311,7 +5316,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         if (el as usize) >= count || types_of[el as usize] != types::NODE {
             return Err(invalid());
         }
-        e[2].as_array().filter(|s| s.len() == 2 && s.iter().all(|n| n.as_f64().is_some_and(|n| (0.0..=1e6).contains(&n)))).ok_or_else(invalid)?;
+        e[2].as_array().filter(|s| s.len() == 3 && s[2].is_boolean() && s[..2].iter().all(|n| n.as_f64().is_some_and(|n| (0.0..=1e6).contains(&n)))).ok_or_else(invalid)?;
         e[3].as_u64().filter(|&realm| realm <= frame_count).ok_or_else(invalid)?;
     }
     // (task 64af4) the root windows: [the driver's frame id, a frame window's realm, its context],

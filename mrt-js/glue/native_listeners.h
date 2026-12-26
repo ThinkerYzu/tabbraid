@@ -463,10 +463,9 @@ static bool Listeners_placeHandler(JSContext* cx, unsigned argc, JS::Value* vp) 
   }
   return true;
 }
-// hasActiveListener(target, type): whether `target` has a listener (or handler) of `type` that is
-// not passive (the WebDriver executor's cancelability of a trusted wheel or touch event)
-static bool Listeners_hasActiveListener(JSContext* cx, unsigned argc, JS::Value* vp) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+// Whether args[0] has a listener (or handler) of type args[1], one that is passive only if `allowed` is
+// LF_PASSIVE.
+static bool HasListener(JSContext* cx, const JS::CallArgs& args, uint32_t allowed) {
   args.rval().setBoolean(false);
   JS::RootedObject target(cx, ListenerTargetOf(args.get(0)));
   JS::RootedString typeString(cx, args.get(1).isString() ? args[1].toString() : nullptr);
@@ -480,12 +479,21 @@ static bool Listeners_hasActiveListener(JSContext* cx, unsigned argc, JS::Value*
   if (!listObj) return true;
   if (!JS_StringToId(cx, typeString, &type)) return false;
   for (const auto& e : ListOf(listObj)->entries) {
-    if (e.type.get() == type && !(e.flags & LF_PASSIVE)) {
+    if (e.type.get() == type && !(e.flags & LF_PASSIVE & ~allowed)) {
       args.rval().setBoolean(true);
       break;
     }
   }
   return true;
+}
+// hasActiveListener(target, type): whether `target` has a listener (or handler) of `type` that is
+// not passive (the WebDriver executor's cancelability of a trusted wheel or touch event)
+static bool Listeners_hasActiveListener(JSContext* cx, unsigned argc, JS::Value* vp) {
+  return HasListener(cx, JS::CallArgsFromVp(argc, vp), 0);
+}
+// hasListener(target, type): whether `target` has a listener (or handler) of `type`
+static bool Listeners_hasListener(JSContext* cx, unsigned argc, JS::Value* vp) {
+  return HasListener(cx, JS::CallArgsFromVp(argc, vp), LF_PASSIVE);
 }
 // listenersKey(): the symbol the lists are kept under
 static bool Listeners_key(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -499,6 +507,7 @@ static bool Listeners_key(JSContext* cx, unsigned argc, JS::Value* vp) {
 static const JSFunctionSpec kListenerAdapters[] = {
     JS_FN("placeHandler", Listeners_placeHandler, 4, 0),
     JS_FN("hasActiveListener", Listeners_hasActiveListener, 2, 0),
+    JS_FN("hasListener", Listeners_hasListener, 2, 0),
     JS_FN("listenersKey", Listeners_key, 0, 0),
     JS_FN("addEventListener", EventTarget_addEventListener, 2, 0),
     JS_FN("removeEventListener", EventTarget_removeEventListener, 2, 0),

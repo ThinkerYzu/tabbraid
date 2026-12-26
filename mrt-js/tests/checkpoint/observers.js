@@ -6,7 +6,7 @@
 //   its first entries; the page keeps an entry of each.
 // - B (`phaseB()`, then one task at a time until io2's entries are queued): io2 (runtime only)
 //   observes #two; the save finds its entries waiting for their delivery task.
-// - C (`phaseC()`): ro3 (runtime only) observes #four, not looked at yet (a tick is asked for); and
+// - C (`phaseC()`): a media query list (runtime only, kept by its `change` listener); ro3 (runtime only) observes #four, not looked at yet (a tick is asked for); and
 //   idle callbacks requested and not run yet: one without a timeout, one whose timeout is far off
 //   (its idle task runs first and cancels it), one whose timeout is due now (it runs first, timed
 //   out), and one cancelled; the page keeps their handles. And scheduler.postTask tasks queued,
@@ -41,6 +41,8 @@ var observersFixture = (() => {
       .observe(document.getElementById("two"));
   };
   fx.phaseC = () => {
+    fx.media = [];
+    matchMedia("(max-width: 700px)").addEventListener("change", e => fx.media.push(e.media + "=" + e.matches));
     new ResizeObserver(entries => seen.push("ro3:" + ids(entries))).observe(document.getElementById("four"));
     const idle = name => deadline => {
       const remaining = deadline.timeRemaining();

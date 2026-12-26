@@ -1,0 +1,7 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>child</title>
+<style>
+  p { color: light-dark(red, blue); }
+  #both { color-scheme: light dark; color: light-dark(red, blue); background-color: canvas; }
+  #media { color: red; }
+  @media (prefers-color-scheme: dark) { #media { color: blue; } }
+</style></head><body><p id="plain">plain</p><p id="both">both</p><p id="media">media</p></body></html>

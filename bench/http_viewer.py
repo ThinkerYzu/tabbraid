@@ -407,12 +407,13 @@ class Viewer:
         if self.observer:
             self.observer.frame_added(fid)
 
-    def frame_viewport(self, fid, viewport):
-        """A frame runtime's frame was laid out at a new size: its next wait resizes its viewport."""
+    def frame_viewport(self, fid, viewport, dark):
+        """A frame runtime's frame was laid out at a new size, or gives its document another color scheme
+        to prefer (`dark` or not): its next wait tells it."""
         with self.lock:
             ch = self.frames.get(fid)
             if ch is not None:
-                ch["viewport"] = list(viewport)
+                ch["viewport"], ch["prefersDark"] = list(viewport), bool(dark)
                 self._notify_all()
 
     def remove_frame(self, fid):
@@ -1492,7 +1493,7 @@ class Viewer:
                      "mediaBackend": {"epoch": self.media_epoch, "attached": bool(self.session)}, "media": ch["media"]}
             ch["media"] = []
             if ch.get("viewport"):
-                state["viewport"] = ch["viewport"]
+                state["viewport"], state["prefersDark"] = ch["viewport"], ch["prefersDark"]
             if ch.get("asked") and ch["awaiting"] and not ch.get("sent_ask"):
                 state["snapshot"] = self.session
                 ch["sent_ask"] = True

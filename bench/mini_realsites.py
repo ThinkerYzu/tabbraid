@@ -1646,6 +1646,11 @@ def env_context(rt, viewer):
     return ctx
 
 
+def scheme_args(rt):
+    """realsite's arguments for the color scheme that frame runtime `rt`'s first window prefers."""
+    return ["--prefers-dark"] if rt.prefers_dark else []
+
+
 def env_grant(env, api, site, top, rt, gen):
     """MRT_DIRECT_ENV (task 3ff29): before viewer runtime `rt` starts, a grant of a connection to its
     API process with what env's reply needs that the process does not have (env_context, and the
@@ -2448,6 +2453,7 @@ class Runtime:
         self.site = None            # its site (Firefox's): the frames of that site run in it
         self.frames = []            # the frames it runs: (frame id, URL), its first window's first
         self.viewport = None        # its first window's inner size, [width, height] (env in the API process)
+        self.prefers_dark = False   # whether its first window prefers a dark color scheme (its frame element's)
         self.csp = []               # its document's Trusted Types directives (env in the API process)
         self.doc = None             # its document's policies over its requests (doc_policies, the API process's fetch)
         # the connections it opened on the launcher's route to an API process, as (bridge generation,
@@ -2584,7 +2590,7 @@ class Frames:
         self.firefox_quit = False
         self.setup_tab = None
         self.frame_url = {}         # frame id -> URL of its <iframe>, for a new tab
-        self.frame_sizes = {}       # frame id -> the size a frameResize gave it while its document loaded (start_standalone)
+        self.frame_sizes = {}       # frame id -> the size, and whether it prefers dark, that a frameResize gave it while its document loaded (start_standalone)
         self.closing = False        # close() began: a frame whose document is still loading starts no runtime
         # each frame's opening and closing, wall time (the background driver's frame inventory, b720e)
         self.frame_log = []
@@ -2760,6 +2766,7 @@ class Frames:
         rt.site = site
         rt.frames.append((fid, url))
         rt.viewport = [w, h]
+        rt.prefers_dark = bool(req.get("dark"))
         # (task 5f15f) what a checkpoint's manifest records of it, as _start_standalone keeps
         rt.secure, rt.isolated = bool(secure), bool(isolated)
         rt.ckpt_partition = f"{site or origin}^{self.page.site or site or origin}"
@@ -2772,7 +2779,7 @@ class Frames:
         html_file = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.html")
         doc_args = write_document(html_file, doc["ok"])
         args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
-                "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", str(req.get("time") or 0)] + doc_args
+                "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", str(req.get("time") or 0)] + scheme_args(rt) + doc_args
         args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--interactive"] if REAL_FRAMES else []) + checkpoint_args(rt.ckpt_partition)
         rt.log_path = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.log")
         log = open(rt.log_path, "w")
@@ -2979,6 +2986,7 @@ class Frames:
         # (task 85de4: and the scripted policy's facts say so)
         if (FRAME_AD_EXPANDED or FRAME_POLICY_SCRIPT) and isinstance(req.get("adFrame"), str) and req["adFrame"]:
             rt.navigation["adFrame"] = req["adFrame"]
+        rt.prefers_dark = bool(req.get("dark"))
         started = self.launch_frame(rt, doc["ok"], w, h)
         if started is None:
             gone()
@@ -3034,7 +3042,7 @@ class Frames:
         # always current. An unused grant expires in the API process after 30 s.
         granted = None
         if self.env_grant:
-            rt.viewport = list(self.frame_sizes.get(fid, (w, h)))
+            rt.viewport = list(self.frame_sizes.get(fid, (w, h))[:2])
             granted = (list(rt.viewport), self.gen)
             self.env_grant(rt, env)
         with self.serving:
@@ -3045,12 +3053,15 @@ class Frames:
                 rt.fetches.close()
                 log.close()
                 return False
-            w, h = self.frame_sizes.pop(fid, (w, h)) if replaces is None else replaces.viewport
+            if replaces is None:
+                w, h, rt.prefers_dark = self.frame_sizes.pop(fid, (w, h, rt.prefers_dark))
+            else:
+                (w, h), rt.prefers_dark = replaces.viewport, replaces.prefers_dark
             rt.viewport = [w, h]
             if granted != ([w, h], self.gen):
                 env.pop("MRT_ENV_GRANT", None)
             args = [REALSITE, html_file, url, "--origin", rt.origin, "--secure-context", str(int(rt.secure)),
-                    "--cross-origin-isolated", str(int(rt.isolated)), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
+                    "--cross-origin-isolated", str(int(rt.isolated)), "--viewport", str(w), str(h), "--frame", "0"] + scheme_args(rt) + doc_args
             args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"] + checkpoint_args(rt.ckpt_partition)
             if replaces is not None:
                 self.move_frame(replaces, rt)
@@ -3533,7 +3544,7 @@ class Frames:
         its URL, origin, site, viewport, partition, policies, the frames it runs), the messages queued
         for each, and the counters the ids go on from."""
         def entry(rt):
-            e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport,
+            e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport, "prefersDark": rt.prefers_dark,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
                  "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted,
                  "referrer": rt.referrer}
@@ -3602,6 +3613,7 @@ class Frames:
             fetches = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w")
             rt = Runtime(None, fid, e["origin"], fetches, parent)
             rt.url, rt.site, rt.viewport, rt.ancestor = e["url"], e["site"], e["viewport"], e["ancestor"]
+            rt.prefers_dark = bool(e.get("prefersDark"))
             rt.secure, rt.isolated, rt.ckpt_partition = e["secure"], e["isolated"], e["partition"]
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
@@ -3619,7 +3631,7 @@ class Frames:
                 self.env_grant(rt, env)
             w, h = e["viewport"] or (300, 150)
             args = [REALSITE, "-", e["url"], "--origin", e["origin"], "--secure-context", str(int(bool(e["secure"]))),
-                    "--cross-origin-isolated", str(int(bool(e["isolated"]))), "--viewport", str(w), str(h), "--frame", "0"]
+                    "--cross-origin-isolated", str(int(bool(e["isolated"]))), "--viewport", str(w), str(h), "--frame", "0"] + scheme_args(rt)
             # (the merged loop of the Firefox bridge steps its frame runtimes: task 5f15f)
             real_clock = NO_FIREFOX or REAL_FRAMES
             args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + (["--interactive"] if real_clock else []) + checkpoint_args(e["partition"], e["image"])
@@ -4197,10 +4209,11 @@ class Frames:
                 target = self.frame_host.get(req.get("to"))
                 if self.viewer and target is not None and target.id == req.get("to") and not target.done:
                     target.viewport = [max(1, int(req["width"])), max(1, int(req["height"]))]
-                    self.viewer.frame_viewport(target.id, target.viewport)
+                    target.prefers_dark = bool(req.get("dark"))
+                    self.viewer.frame_viewport(target.id, target.viewport, target.prefers_dark)
                 elif self.viewer and target is None and req.get("to") in self.frame_parent:
                     # (its runtime starts once its document loaded, at this size)
-                    self.frame_sizes[req.get("to")] = [max(1, int(req["width"])), max(1, int(req["height"]))]
+                    self.frame_sizes[req.get("to")] = [max(1, int(req["width"])), max(1, int(req["height"])), bool(req.get("dark"))]
             return {"ok": None}
         if req["op"] in ("frameMessage", "framePort", "frameLoaded", "frameNavigate"):
             # (a frame runtime's thread and the page's loop share the frame state; a message for a

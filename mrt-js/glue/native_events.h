@@ -667,6 +667,16 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
         if (!yes.isTrue()) return ThrowTypeError(cx, "%s: '%s' member of %sInit does not implement interface %s.", what, m->name, member, iface);
       }
     }
+    // MediaQueryListEventInit's media is a string, its matches a boolean
+    if (i == IFACE_MediaQueryListEvent) {
+      if (!strcmp(m->name, "matches")) {
+        v.setBoolean(JS::ToBoolean(v));
+      } else {
+        JSString* s = JS::ToString(cx, v);
+        if (!s) return false;
+        v.setString(s);
+      }
+    }
     // CommandEventInit's and ToggleEventInit's source is an Element?, their other members a DOMString
     if (i == IFACE_CommandEvent || i == IFACE_ToggleEvent) {
       std::string source = std::string(what) + ": 'source' member of " + kEventNames[i - IFACE_Event] + "Init";
@@ -1633,6 +1643,7 @@ static const EventMember kCommandEventMembers[] = {EV_FIELD("command", D_EMPTY),
 static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData", D_NULL), EV_END};
 static const EventMember kPageRevealEventMembers[] = {EV_FIELD("viewTransition", D_NULL), EV_END};
 static const EventMember kPageSwapEventMembers[] = {EV_FIELD("activation", D_NULL), EV_FIELD("viewTransition", D_NULL), EV_END};
+static const EventMember kMediaQueryListEventMembers[] = {EV_FIELD("media", D_EMPTY), EV_FIELD("matches", D_FALSE), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
 #define MRT_EVENT_MEMBERS(name, parent, consts, constructible) k##name##Members,

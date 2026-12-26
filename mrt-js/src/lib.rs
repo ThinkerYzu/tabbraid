@@ -688,6 +688,12 @@ impl Page {
         }
     }
 
+    /// Whether the page prefers a dark color scheme: a frame in a runtime of its own whose embedder
+    /// gives it that (Host::set_page_color_scheme). Light until then.
+    pub fn set_prefers_dark(&mut self, dark: bool) {
+        self.host.set_page_color_scheme(dark);
+    }
+
     /// Every document laid out (Host::flush_all): each one's boxes by element, by document.
     pub fn flush_all(&mut self) -> std::collections::BTreeMap<NodeId, std::collections::HashMap<NodeId, [f64; 8]>> {
         self.host.flush_all()

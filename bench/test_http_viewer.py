@@ -4676,10 +4676,12 @@ onmessage = e => {{
         self.assertEqual(elements["got"]["text"], f'same http://localhost:{port2} {{"same":1,"trusted":true}}')
         self.assertEqual(elements["port-result"]["text"], "creative ready")
         # the frame laid out at a new size resizes its runtime's viewport (its content box: 420x150, then 500x180)
-        self.assertEqual(elements["child-size"]["text"], "420x150")
+        self.assertEqual((elements["child-size"]["text"], elements["child-scheme"]["text"]), ("420x150", "light"))
         self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [click("grow", 4, "grow")]})
-        batches, elements = self.collect(a, lambda e: e.get("child-size", {}).get("text") == "500x180", batches)
-        self.assertEqual(elements["child-size"]["text"], "500x180")
+        # (B572) and its element's color-scheme is what its document prefers, with a change event
+        grown = lambda e: e.get("child-size", {}).get("text") == "500x180" and e.get("child-scheme", {}).get("text") != "light"
+        batches, elements = self.collect(a, grown, batches)
+        self.assertEqual((elements["child-size"]["text"], elements["child-scheme"]["text"]), ("500x180", "light to dark"))
         # a new viewer: the page's snapshot, then the frame runtime's document again, as it is now
         self.call("detach", {"session": a})
         b = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
@@ -4694,7 +4696,7 @@ onmessage = e => {{
         batches, elements = self.collect(b, moved, batches)
         self.assertTrue(moved(elements), elements["remote"])
         self.assertEqual(elements["child-got"]["text"], "none")
-        self.assertEqual(elements["child-size"]["text"], "500x180")
+        self.assertEqual((elements["child-size"]["text"], elements["child-scheme"]["text"]), ("500x180", "dark"))
         self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("child-send", 2)]})
         batches, elements = self.collect(b, got, batches)
         self.assertEqual(elements["got"]["text"], f'remote http://127.0.0.1:{port} {{"clicks":1,"trusted":true,"own":true}}')

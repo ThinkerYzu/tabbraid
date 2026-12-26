@@ -419,9 +419,11 @@
   // wanted(), false in a restored page that was shown before and in a closed window, and run(), Gecko's
   // Document::Reveal), and when the tick that reveals them runs (-1: none queued)
   const reveals = share("reveals", () => ({ docs: [], at: -1 }));
-  // a frame window's own `resize` listener or handler: its size changes are looked for at each tick
+  // a frame window's own `resize` listener or handler: its size changes are looked for at each tick;
+  // so are they for a media query list's `change` (bridge.js's watchMediaQuery)
   const watchResize = (target, type) => {
     if (type === "resize" && target === global && isFrameWindow) refresh.watchers++;
+    if (type === "change" && !isWorker && global.__mrt.watchMediaQuery(target)) refresh.watchers++;
   };
   // On the global, a handler's accessors run on the global when `this` is undefined or null, and
   // throw for anything that is not a window (Web IDL #dfn-attribute-getter step 1.1.2: Object.create(
@@ -4387,7 +4389,7 @@
       create: eventsNative.create, trustedDispatch: e => recordOf(e)?._trustedDispatch === true,
       // whether `target` has a listener (or handler) of `type` that is not passive: the WebDriver
       // executor's cancelability of a trusted wheel or touch event (bridge.js, task df66f)
-      hasActiveListener: eventsNative.hasActiveListener },
+      hasActiveListener: eventsNative.hasActiveListener, hasListener: eventsNative.hasListener },
     // slotchange at a slot of the signal slot list (the C++ layer's FireSlotChangeEvents)
     slotChange(slot) { return slot.dispatchEvent(trustEvent(new Event("slotchange", { bubbles: true }))); },
     // Before hibernation drops the style data: a flush, so the transitions and animations the
@@ -4675,6 +4677,10 @@
     frameNavigated(url) {},
     // the resize steps reached this window (__mrtRefresh): Gecko's resize event, at the window
     fireResize() { dispatchEvent.call(global, trustEvent(new Event("resize"))); },
+    // the document's size or the color scheme it prefers changed (bridge.js's media query lists)
+    mediaChanged() {},
+    // whether the frame's layout is to be watched for `target`, which gets a `change` listener
+    watchMediaQuery: target => false,
     // The page hibernates (Page::hibernate) as its tab goes to the background: every window of the
     // runtime is in the background at once, and each document is told in a task of its own, in tree
     // order (nsDocShell::ActivenessMaybeChanged on each docshell: SetIsBackground, then

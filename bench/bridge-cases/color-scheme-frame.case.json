@@ -1,0 +1,9 @@
+{
+  "about": "the color scheme that a frame element gives its document: prefers-color-scheme, light dark, light-dark(), the change event of media query lists, nested frames, hidden and navigated ones (GAPS B572). The preference is as in release Firefox: Nightly's prefers-color-scheme follows <meta name=color-scheme> too",
+  "profile": {
+    "perms": [],
+    "prefs": {
+      "layout.css.prefers-color-scheme.meta-tag.enabled": false
+    }
+  }
+}

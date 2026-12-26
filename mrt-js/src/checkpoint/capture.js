@@ -3108,6 +3108,24 @@
     // (bridge.js's entries, each with the window, its observers and its `hook` function) whose window
     // is the realm's; the document's list is `binding` in the hook's scope (prelude.js's lazy-load
     // entry has none, and is skipped). Each observer is saved as a record; returns their IDs.
+    // The media query lists that window `realm`'s bridge.js watches, as references, in its order.
+    function watchedMediaQueries(realm) {
+      const mrt = own(realm.global, "__mrt");
+      const unwrap = v => v instanceof Debugger.Object && !v.isProxy && v.unwrap() ? v.unwrap() : v;
+      const hook = mrt instanceof Debugger.Object ? unwrap(own(mrt, "mediaChanged")) : undefined;
+      const scope = hook instanceof Debugger.Object && hook.script && isRuntimeScript(hook.script) && hook.environment ?
+        hook.environment.find("watchedMediaQueries") : null;
+      const list = scope ? scope.getVariable("watchedMediaQueries") : undefined;
+      if (!(list instanceof Debugger.Object) || list.class !== "Array") return [];
+      const length = own(list, "length"), out = [];
+      if (length > limits.entries) throw new Error("too many entries");
+      for (let i = 0; i < length; i++) {
+        const r = reference(own(list, String(i)));
+        if (r[0] !== "r") throw new Error("watched media query list");
+        out.push(r[1]);
+      }
+      return out;
+    }
     function registeredObservers(realm, name, hook, binding) {
       const mrt = own(realm.global, "__mrt");
       const shared = mrt instanceof Debugger.Object ? own(mrt, "shared") : undefined;
@@ -3842,13 +3860,16 @@
     // (task 80601) The ResizeObservers and IntersectionObservers each window's document registered, in
     // its order (the refresh tick runs them in it): the runtime holds them while they observe, so the
     // page may not reach them. [[realm, [record...]]...]; their states are in "objects" tables.
-    const resizeObservers = [], intersectionObservers = [];
+    const resizeObservers = [], intersectionObservers = [], mediaQueries = [];
     if (!spec.worker) {
       for (const realm of realms) {
         const resize = registeredObservers(realm, "resizeObservers", "notify", "resizeDocObservers");
         if (resize.length) resizeObservers.push([realm.index, resize]);
         const intersection = registeredObservers(realm, "intersectionObservers", "update", "intersectionDocObservers");
         if (intersection.length) intersectionObservers.push([realm.index, intersection]);
+        // (task 40d2c) the media query lists with a `change` listener, which it holds in the same way
+        const queries = watchedMediaQueries(realm);
+        if (queries.length) mediaQueries.push([realm.index, queries]);
       }
     }
     // (task 7858b) The animations in effect (prelude.js's animations, a Set the windows share), in its
@@ -3910,7 +3931,7 @@
       if (sockets) for (const ws of Array.from(sockets())) reference(realm.global.makeDebuggeeValue(ws));
     }
     // (task 64af4) each window's frames whose documents run in other runtimes, [the driver's id, the
-    // frame element, its size, the window's realm], and every proxy of such a window it made
+    // frame element, its size and whether it prefers dark, the window's realm], and every proxy of such a window it made
     const remoteFrames = [];
     for (const realm of realms) {
       const hooks = realm.remote;
@@ -3920,9 +3941,9 @@
       for (const entry of Array.from(state)) {
         const [id, el, size] = Array.from(entry);
         const ref = value(debuggee(el));
-        const [w, h] = Array.from(size);
-        if (!Number.isSafeInteger(id) || id < 0 || ref[0] !== "r" || !Number.isFinite(w) || !Number.isFinite(h)) throw new Error("frame of another runtime");
-        remoteFrames.push([id, ref, [w, h], realm.index]);
+        const [w, h, dark] = Array.from(size);
+        if (!Number.isSafeInteger(id) || id < 0 || ref[0] !== "r" || !Number.isFinite(w) || !Number.isFinite(h) || typeof dark !== "boolean") throw new Error("frame of another runtime");
+        remoteFrames.push([id, ref, [w, h, dark], realm.index]);
       }
       for (const target of Array.from(hooks.targets())) reference(debuggee(hooks.window(target)));
     }
@@ -4423,7 +4444,7 @@
     const heapCells = heapImage(records);
     return {
       graph: { records, shapes, ...(heapCells ? { heapCells } : {}), globals, lexicals, runtime, clock, tables, session, handlers, selection, timers, observers, customElements, blobURLs,
-        resizeObservers, intersectionObservers, webTasks, animations,
+        resizeObservers, intersectionObservers, mediaQueries, webTasks, animations,
         frames, name: realms[0].name, history: realms[0].history, builtins: realms[0].builtins, focus: realms[0].focus, modules: finishModules(modules), portRoutes, portsOut, remotePorts, remoteFrames, rootWindows,
         nestedWorkers: nestedWorkerList() },
       bootstrap: { lazy, hashes: Object.fromEntries(lazy.map(name => [name, hashes[name]])), made: realms[0].made },

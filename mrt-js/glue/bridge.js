@@ -7998,9 +7998,9 @@
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
     "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
-    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent"]) {
+    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if (["DragEvent", "FormDataEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent"].includes(name) && isWorker) continue;
+    if (["DragEvent", "FormDataEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent"].includes(name) && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -8477,7 +8477,7 @@
   class BroadcastChannel extends EventTarget { constructor(name) { super(); brand(this, BroadcastChannel); this.name = name; } postMessage() {} close() {} }
   define(global, "BroadcastChannel", BroadcastChannel);
 
-  // media queries against the layout viewport (layoutSize), a light theme, a mouse
+  // media queries against the layout viewport (layoutSize), the scheme the document prefers, a mouse
   function evalMedia(q) {
     const { width, height } = layoutSize();
     q = String(q).toLowerCase().trim();
@@ -8500,7 +8500,7 @@
         case "max-height": r = height <= px(v); break;
         // portrait when the height is at least the width (Gecko's nsMediaFeatures GetOrientation)
         case "orientation": r = v.trim() === (height >= width ? "portrait" : "landscape"); break;
-        case "prefers-color-scheme": r = v.trim() === "light"; break;
+        case "prefers-color-scheme": r = v === "" || v.trim() === (__mrtPrefersDark(global.document) ? "dark" : "light"); break;
         case "prefers-reduced-motion": r = v.trim() === "no-preference"; break;
         case "hover": r = v.trim() === "hover"; break;
         case "any-hover": r = v.trim() === "hover"; break;
@@ -8515,7 +8515,7 @@
     }));
   }
   // MediaQueryList (Gecko's layout/style/MediaQueryList.cpp), reduced: an EventTarget whose
-  // `matches` evaluates its query at each read, as Gecko's after a flush; no change event is fired.
+  // `matches` evaluates its query at each read, as Gecko's after a flush.
   // addListener and removeListener are the "change" listener's (MediaQueryList::AddListener). Its
   // query is in mediaQueryStates, which a checkpoint saves (task cdad1; it was a plain object with
   // new functions per call).
@@ -8552,9 +8552,49 @@
     mediaQueryMaking = true;
     let mql;
     try { mql = new MediaQueryList(); } finally { mediaQueryMaking = false; }
-    mediaQueryStates.set(mql, { media: String(q) });
+    mediaQueryStates.set(mql, { media: String(q), matched: false });
     return mql;
   } }.matchMedia);
+  // The lists with a `change` listener, in the order they got it. The runtime keeps them alive, as
+  // Gecko does (KeepAliveIfHasListenersFor). `matched` in a list's state: what the last look gave.
+  let watchedMediaQueries = [];
+  // how many of them there are when those that lost their listener are next looked for
+  let mediaQueryLimit = 64;
+  const queryEvents = global.__mrt.events, dispatchQueryEvent = eventTargetProto.dispatchEvent;
+  const dropUnwatchedMediaQueries = () => {
+    watchedMediaQueries = watchedMediaQueries.filter(list => queryEvents.hasListener(list, "change"));
+    mediaQueryLimit = mathMax(64, 2 * watchedMediaQueries.length);
+  };
+  if (!isWorker) objectAssign(global.__mrt, {
+    watchMediaQuery(target) {
+      const st = mediaQueryStates.get(target);
+      if (!st || watchedMediaQueries.includes(target)) return false;
+      if (watchedMediaQueries.length >= mediaQueryLimit) dropUnwatchedMediaQueries();
+      st.matched = evalMedia(st.media);
+      watchedMediaQueries.push(target);
+      return isFrameWindow;
+    },
+    // Document::EvaluateMediaQueriesAndReportChanges: all evaluated first, then the events
+    mediaChanged() {
+      dropUnwatchedMediaQueries();
+      const changed = watchedMediaQueries.filter(list => {
+        const st = mediaQueryStates.get(list), before = st.matched;
+        st.matched = evalMedia(st.media);
+        return st.matched !== before;
+      });
+      for (const list of changed) {
+        const { media, matched } = mediaQueryStates.get(list);
+        const event = queryEvents.create("MediaQueryListEvent", "change", null);
+        queryEvents.setFields(event, { media, matches: matched });
+        reflectApply(dispatchQueryEvent, list, [queryEvents.trust(event)]);
+      }
+    },
+    // (the checkpoint loader's; their states come with the runtime's tables)
+    restoreMediaQueries(lists) {
+      watchedMediaQueries = lists;
+      if (isFrameWindow) shared.refresh.watchers += lists.length;
+    },
+  });
   // ---- form constraint validation (dom/html/ConstraintValidation.cpp), reduced ----
   //
   // A custom error (setCustomValidity) and `required` with an empty value; the type, pattern,
@@ -22159,7 +22199,8 @@
   }
   // the frame elements of the cross-origin frames this runtime opened, by the driver's id
   const crossFrames = new Map();
-  // (HTTP viewer, B201) each one's size as its runtime last had it: a frame element laid out anew
+  // (HTTP viewer, B201) each one's size as its runtime last had it, and whether its document prefers a
+  // dark color scheme: a frame element laid out anew
   // (Google's video panel sizes its YouTube embed after inserting it) resizes its frame runtime's
   // viewport, as BrowserParent::UpdateDimensions resizes a remote frame's
   const crossFrameSizes = new Map();
@@ -22167,10 +22208,10 @@
     if (!env.httpViewer || !crossFrames.size) return;
     for (const [id, el] of crossFrames) {
       if (!el.isConnected) continue;
-      const { width, height } = frameSize(el), last = crossFrameSizes.get(id);
-      if (width < 1 || height < 1 || (last && last[0] === width && last[1] === height)) continue;
-      crossFrameSizes.set(id, [width, height]);
-      try { bridge("frameResize", { to: id, width, height }); } catch (e) {}
+      const { width, height } = frameSize(el), dark = __mrtPrefersDark(el) === true, last = crossFrameSizes.get(id);
+      if (width < 1 || height < 1 || (last && last[0] === width && last[1] === height && last[2] === dark)) continue;
+      crossFrameSizes.set(id, [width, height, dark]);
+      try { bridge("frameResize", { to: id, width, height, dark }); } catch (e) {}
     }
   }
   const crossFrameOf = new WeakMap();
@@ -22236,7 +22277,7 @@
   function remoteFrameState() {
     if (crossFrameUnblocks.size) return null;
     const list = [];
-    for (const [id, el] of crossFrames) list.push([id, el, crossFrameSizes.get(id) || [0, 0]]);
+    for (const [id, el] of crossFrames) list.push([id, el, crossFrameSizes.get(id) || [0, 0, false]]);
     return list;
   }
   function restoreRemoteFrame(id, el, size) {
@@ -22309,7 +22350,7 @@
     },
   });
   function openCrossOriginFrame(el, url, unblock, time, sent, answered, kept) {
-    const { width, height } = frameSize(el);
+    const { width, height } = frameSize(el), dark = __mrtPrefersDark(el) === true;
     // the driver could not fetch its document (Firefox would show an error page; GAPS B57), or
     // Firefox did not load it (tracking protection refused it): the frame keeps its initial
     // about:blank, of this window's origin, and its element gets no load event
@@ -22323,13 +22364,13 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
-    try { r = bridge("frameOpen", { url, width, height, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
+    try { r = bridge("frameOpen", { url, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
     if (kept && r.missing) { kept.missing(); return; }
     // (Firefox's bridge tab: no content, or refused; the frame's document stays)
     if (r.loaded === false) { unblock(); return; }
     remoteFrameNames.set(el, name);
     crossFrames.set(r.id, el);
-    crossFrameSizes.set(r.id, [width, height]);
+    crossFrameSizes.set(r.id, [width, height, dark]);
     crossFrameUnblocks.set(r.id, unblock);
     crossFrameAnswers.set(r.id, answered);
     if (r.fetching) pendingFrames.set(el, r.id);

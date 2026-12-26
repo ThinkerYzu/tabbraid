@@ -2,7 +2,7 @@
 // recorder, as the runtime's DOM funnels make it, the restyled page has the colors a page styled from
 // scratch has. Written from the behaviour of the selectors involved (CSS Selectors 4); each case also
 // checks that the restyle did not restyle everything.
-use mrt_style::mrt_dom::{Dom, Kind, NodeId, NONE};
+use mrt_style::mrt_dom::{Dom, Kind, NodeId, DOCUMENT, NONE};
 use mrt_style::restyle::RestyleRecorder;
 use mrt_style::{SheetCache, StyleDom};
 use style_traits::values::ToCss;
@@ -238,5 +238,38 @@ fn a_color_scheme_meta_restyles_everything() {
         let mut sd = StyleDom::new(dom, (800.0, 600.0));
         sd.resolve();
         assert_eq!(color(&sd, elements(&sd.tree.dom, "b")[0]), text, "{value}");
+    }
+}
+
+// What a frame element gives its document to prefer: the scheme its `color-scheme` names, or else the
+// page's `<meta>`, or else what the page prefers itself (task 40d2c514, B572). That document's media
+// queries and `light dark` follow it.
+#[test]
+fn a_frame_element_gives_its_document_a_scheme() {
+    use style::queries::values::PrefersColorScheme::{self, Dark, Light};
+    let given = |meta: &str, own: &str, preferred: PrefersColorScheme| {
+        let dom = Dom::parse(&format!("<!DOCTYPE html><html><head><meta name=color-scheme content='{meta}'></head><body><iframe style='color-scheme: {own}'></iframe></body></html>"));
+        let mut sd = StyleDom::for_document(DOCUMENT, dom, (800.0, 600.0), preferred, Default::default(), SheetCache::default());
+        sd.resolve();
+        sd.embedded_color_scheme(elements(&sd.tree.dom, "iframe")[0])
+    };
+    for (meta, own, in_light, in_dark) in [
+        ("", "normal", Light, Dark), ("", "dark", Dark, Dark), ("", "light", Light, Light), ("", "light dark", Light, Dark),
+        ("dark", "normal", Dark, Dark), ("light", "normal", Light, Light), ("light dark", "normal", Light, Dark), ("dark", "light", Light, Light),
+    ] {
+        assert_eq!((given(meta, own, Light), given(meta, own, Dark)), (in_light, in_dark), "meta {meta}, own {own}");
+    }
+
+    let page = "<!DOCTYPE html><html><head><style>b { color: red } i { color-scheme: light dark; color: light-dark(red, blue) }
+        @media (prefers-color-scheme: dark) { b { color: blue } }</style></head><body><b>a</b><i>b</i></body></html>";
+    let mut sd = StyleDom::new(Dom::parse(page), (800.0, 600.0));
+    sd.resolve();
+    for (scheme, expected) in [(Light, "rgb(255, 0, 0)"), (Dark, "rgb(0, 0, 255)"), (Light, "rgb(255, 0, 0)")] {
+        sd.set_preferred_color_scheme(scheme);
+        sd.apply_restyle_ops(&[]);
+        sd.resolve();
+        for tag in ["b", "i"] {
+            assert_eq!(color(&sd, elements(&sd.tree.dom, tag)[0]), expected, "{tag}");
+        }
     }
 }

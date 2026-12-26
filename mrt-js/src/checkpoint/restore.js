@@ -1090,6 +1090,8 @@
   // its order (their states are put in the runtime's tables by the tables step, after this).
   for (const [realm, list] of graph.resizeObservers) realmGlobals[realm].__mrt.restoreResizeObservers(list.map(id => cells[id]));
   for (const [realm, list] of graph.intersectionObservers) realmGlobals[realm].__mrt.restoreIntersectionObservers(list.map(id => cells[id]));
+  // (task 40d2c) The media query lists with a `change` listener that each window's runtime watches.
+  for (const [realm, list] of graph.mediaQueries) realmGlobals[realm].__mrt.restoreMediaQueries(list.map(id => cells[id]));
   // (task 80601) The scheduler's queued postTask tasks, made again by each one's window in the loop's
   // order, following their signals; their runnables and delay timers are put back with the timers.
   const webTasks = [];

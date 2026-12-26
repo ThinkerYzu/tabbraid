@@ -1564,6 +1564,11 @@ mod linux {
             run_due(page);
         }
         assert_eq!(page.eval_number("observersFixture.resized() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers resized");
+        let (width, height) = mrt_js::viewport();
+        page.resize_viewport(600, height);
+        wait_for(page, "observersFixture.media.length >= 1");
+        assert_eq!(page.eval_number("observersFixture.narrowed() ? 1 : 0", "checkpoint-observers-verify"), 1.0, "observers narrowed");
+        page.resize_viewport(width, height);
     }
 
     /// The animations fixture (task 7858b) on a bridge page: its document loaded and its load's tasks
@@ -3823,6 +3828,7 @@ mod linux {
             let graph = &image["graph"];
             assert_eq!(graph["resizeObservers"][0][1].as_array().map(Vec::len), Some(3), "{}", graph["resizeObservers"]);
             assert_eq!(graph["intersectionObservers"][0][1].as_array().map(Vec::len), Some(2), "{}", graph["intersectionObservers"]);
+            assert_eq!(graph["mediaQueries"][0][1].as_array().map(Vec::len), Some(1), "{}", graph["mediaQueries"]);
             let delivery = list.iter().position(|t| t[1]["kind"] == "intersections").expect("an intersection delivery");
             let first_io = graph["intersectionObservers"][0][1][0].clone();
             // the postTask tasks: nine queued (one delayed, three with a promise the page sees);
@@ -4030,7 +4036,7 @@ mod linux {
             assert_eq!(changed("/graph/remoteFrames", json!([frame, frame])), "invalid graph");
             assert_eq!(changed("/graph/remoteFrames/0/1", json!(["r", object])), "invalid graph");
             assert_eq!(changed("/graph/remoteFrames/0/3", json!(99)), "invalid graph");
-            assert_eq!(changed("/graph/remoteFrames/0/2", json!([-1, 0])), "invalid graph");
+            assert_eq!(changed("/graph/remoteFrames/0/2", json!([-1, 0, false])), "invalid graph");
             // a proxy of no frame id, and a message that is no object
             assert_eq!(changed(&format!("/graph/records/{window}/target"), json!("top")), "invalid graph");
             // a root window listed twice, of the page's realm, with no viewport

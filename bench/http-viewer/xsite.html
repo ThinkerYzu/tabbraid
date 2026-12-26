@@ -28,6 +28,6 @@ addEventListener("message", e => {
   }
   document.getElementById("got").textContent = from + " " + e.origin + " " + JSON.stringify(e.data);
 });
-document.getElementById("grow").onclick = () => { remote.style.width = "500px"; remote.style.height = "180px"; };
+document.getElementById("grow").onclick = () => { remote.style.width = "500px"; remote.style.height = "180px"; remote.style.colorScheme = "dark"; };
 document.getElementById("ping").onclick = () => remote.contentWindow.postMessage({ping: 1}, "http://127.0.0.1:@PORT@");
 </script>

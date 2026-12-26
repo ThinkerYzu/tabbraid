@@ -5522,6 +5522,18 @@ NATIVE(Global_mrtViewport) {
   args.rval().setObject(*array);
   return true;
 }
+// __mrtPrefersDark(node): whether the document prefers a dark color scheme, or for a frame element,
+// whether it makes its document prefer one: null when it has no frame. The parent's layout is flushed
+// first, as for __mrtViewport.
+NATIVE(Global_mrtPrefersDark) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t id;
+  if (!ArgNode(cx, args, 0, &id)) return false;
+  int32_t dark = mrt_dom_prefers_dark(tJs->host, id);
+  if (dark < 0) args.rval().setNull();
+  else args.rval().setBoolean(dark != 0);
+  return true;
+}
 // __mrtResizeBoxes(elements, flush): for each element, what a ResizeObserver reads of it: 11 numbers
 // each in one flat array (has a frame, border-box inline and block size, content-box inline and block
 // size, device-pixel content-box inline and block size, contentRect x, y, width, height; see
@@ -5631,10 +5643,11 @@ NATIVE(Global_mrtInnerText) {
   return NewString(cx, out, len, args.rval());
 }
 static void CallWindowHook(JSContext* cx, JS::HandleObject global, const char* name, const JS::HandleValueArray& args);
-// __mrtRefresh(op): the refresh tick for the frames (bridge.js). 0: whether a resize is pending; 1: the
+// __mrtRefresh(op): the refresh tick for the frames (bridge.js). 0: whether step 3 has work; 1: the
 // DOM's generation; 2: the documents that have frames flushed (the tick's layout phase); 3: the resize
 // steps, each resized document's window gets its __mrt.fireResize() (PresShell::RunResizeSteps), in
-// the order the sizes changed; returns how many; 4: the new frame documents given their first size;
+// the order the sizes changed, then each document whose size or preferred color scheme changed
+// evaluates its media query lists (__mrt.mediaChanged()); returns how many resized; 4: the new frame documents given their first size;
 // 5: the generation of the tree and its attributes, which a control's form state does not move;
 // 6: that of the tree alone, which an attribute does not move either; 64 plus a set of attributes: that
 // of the tree and those attributes (native_lists.h's ListDepends).
@@ -5648,15 +5661,20 @@ NATIVE(Global_mrtRefresh) {
     else args.rval().setUndefined();
     return true;
   }
-  std::vector<uint32_t> docs(64);
-  size_t n = size_t(mrt_dom_refresh(tJs->host, 3, docs.data(), docs.size()));
-  docs.resize(n);
-  for (uint32_t doc : docs) {
-    JS::RootedObject global(cx, WindowGlobalForDoc(doc));
-    MrtJs::FrameWindow* w = global ? FrameWindowOf(global) : nullptr;
-    if (global && (!w || (!w->closed && w->doc == doc))) CallWindowHook(cx, global, "fireResize", JS::HandleValueArray::empty());
-  }
-  args.rval().setInt32(int32_t(n));
+  auto callEach = [&](int32_t take, const char* hook) {
+    std::vector<uint32_t> docs(64);
+    size_t n = size_t(mrt_dom_refresh(tJs->host, take, docs.data(), docs.size()));
+    docs.resize(n);
+    for (uint32_t doc : docs) {
+      JS::RootedObject global(cx, WindowGlobalForDoc(doc));
+      MrtJs::FrameWindow* w = global ? FrameWindowOf(global) : nullptr;
+      if (global && (!w || (!w->closed && w->doc == doc))) CallWindowHook(cx, global, hook, JS::HandleValueArray::empty());
+    }
+    return n;
+  };
+  size_t resized = callEach(3, "fireResize");
+  callEach(7, "mediaChanged");
+  args.rval().setInt32(int32_t(resized));
   return true;
 }
 static std::vector<MrtJs::FrameWindow*> ChildWindows(uint32_t aDoc);
@@ -9665,6 +9683,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtBorderBox", Global_mrtBorderBox, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtClientScroll", Global_mrtClientScroll, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtViewport", Global_mrtViewport, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtPrefersDark", Global_mrtPrefersDark, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRootScroll", Global_mrtRootScroll, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtElementScroll", Global_mrtElementScroll, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScrollAdjustments", Global_mrtScrollAdjustments, 1, 0) ||

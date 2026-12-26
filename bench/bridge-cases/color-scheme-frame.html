@@ -1,0 +1,94 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>color scheme of a frame</title>
+<style>.dark { color-scheme: dark; }</style></head><body>
+<div id="around"><iframe id="f" src="color-scheme-frame-child.html"></iframe></div>
+<script>
+window.__log = [];
+(async () => {
+  const log = window.__log, $ = id => document.getElementById(id), f = $("f"), DARK = "(prefers-color-scheme: dark)";
+  const T = async (name, fn) => { let r; try { r = await fn(); } catch (e) { r = String(e); } log.push(name + ": " + (typeof r === "string" ? r : JSON.stringify(r))); };
+  const loaded = el => new Promise(r => el.addEventListener("load", r, { once: true }));
+  const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const color = (win, id) => { const s = win.getComputedStyle(win.document.getElementById(id)); return id === "both" ? s.color + " " + s.backgroundColor : s.color; };
+  const see = (el = f) => { const w = el.contentWindow; return [color(w, "plain"), color(w, "both"), color(w, "media"), w.matchMedia(DARK).matches, w.matchMedia("(prefers-color-scheme: light)").matches]; };
+  const well = doc => { const i = doc.createElement("input"); i.type = "color"; i.value = "canvas"; return i.value; };
+  if (f.contentDocument.readyState !== "complete" || f.contentDocument.URL === "about:blank") await loaded(f);
+
+  await T("at first", () => see());
+  await T("the feature alone", () => f.contentWindow.matchMedia("(prefers-color-scheme)").matches);
+  for (const v of ["dark", "light", "light dark", "dark light", "only dark", "normal", "foo", "dark foo"])
+    await T("color-scheme " + v, () => { f.style.colorScheme = v; const r = see(); f.style.colorScheme = ""; return r; });
+  await T("inherited", () => { $("around").className = "dark"; const r = see(); $("around").className = ""; return [r, see()]; });
+  await T("a dark root", () => { document.documentElement.className = "dark"; const r = see(); document.documentElement.className = ""; return r; });
+
+  // the page's <meta>
+  const meta = document.createElement("meta"); meta.name = "color-scheme"; document.head.append(meta);
+  for (const v of ["dark", "light", "light dark", "normal"]) await T("meta " + v, () => { meta.content = v; return [see(), matchMedia(DARK).matches]; });
+  await T("a light frame of a dark page", () => { meta.content = "dark"; f.style.colorScheme = "light"; const r = see(); f.style.colorScheme = ""; meta.content = ""; return r; });
+
+  // the frame's own <meta>, and its color inputs
+  await T("the frame's meta", () => {
+    const m = f.contentDocument.createElement("meta"), out = []; m.name = "color-scheme"; f.contentDocument.head.append(m);
+    for (const own of ["dark", "light", "light dark"]) for (const given of ["dark", "light"]) {
+      m.content = own; f.style.colorScheme = given;
+      out.push([own, given, see(), well(f.contentDocument)]);
+    }
+    m.remove(); f.style.colorScheme = "dark"; out.push(well(f.contentDocument)); f.style.colorScheme = "";
+    return out;
+  });
+
+  // the change event of media query lists
+  await T("change events", async () => {
+    const out = [], w = f.contentWindow, dark = w.matchMedia(DARK), light = w.matchMedia("(prefers-color-scheme: light)"), wide = w.matchMedia("(min-width: 400px)"), top = matchMedia(DARK);
+    const note = name => e => out.push([name, e.constructor.name, e.type, e.matches, e.media, e.bubbles, e.cancelable, e.isTrusted, e.target.matches === e.matches]);
+    const gone = note("removed");
+    dark.addEventListener("change", note("dark")); light.onchange = note("light"); wide.addListener(note("wide")); top.onchange = note("top");
+    w.matchMedia(DARK).addEventListener("change", note("kept only by its listener"));
+    dark.addEventListener("change", gone); dark.removeEventListener("change", gone);
+    dark.addEventListener("change", note("once"), { once: true });
+    await frames();
+    f.style.colorScheme = "dark"; out.push("set"); await frames();
+    f.style.colorScheme = "light"; out.push("set back"); await frames();
+    f.style.colorScheme = "dark"; see(); f.style.colorScheme = ""; see(); out.push("there and back"); await frames();
+    f.style.width = "500px"; out.push("wide"); await frames();
+    f.style.width = ""; f.style.colorScheme = "dark"; out.push("both"); await frames();
+    light.onchange = null; f.style.colorScheme = ""; out.push("without onchange"); await frames();
+    return out;
+  });
+  await T("the event's constructor", () => {
+    const e = new MediaQueryListEvent("change", { media: "x", matches: 1 }), d = new MediaQueryListEvent("y");
+    return [e.media, e.matches, d.media, d.matches, d.bubbles, String(e), e instanceof Event, MediaQueryListEvent.length, Object.keys(MediaQueryListEvent.prototype)];
+  });
+
+  // hidden, navigated, moved
+  await T("hidden", async () => {
+    const m = f.contentWindow.matchMedia(DARK), out = [];
+    f.style.cssText = "color-scheme: dark"; out.push(see()[3]);
+    f.style.cssText = "display: none"; void f.offsetWidth; out.push(m.matches);
+    f.style.cssText = ""; void f.offsetWidth; out.push(m.matches, see());
+    return out;
+  });
+  await T("navigated", async () => {
+    f.style.colorScheme = "dark"; void f.offsetWidth;
+    const done = loaded(f); f.src = "color-scheme-frame-child.html?2"; await done;
+    const r = see(); f.style.colorScheme = ""; return [r, see()];
+  });
+  await T("new and dark", async () => {
+    const g = document.createElement("iframe"); g.style.colorScheme = "dark"; g.srcdoc = "<body>new";
+    const done = loaded(g); document.body.append(g); await done; void g.offsetWidth;
+    const r = g.contentWindow.matchMedia(DARK).matches; g.remove(); return r;
+  });
+
+  // a frame in the frame
+  await T("nested", async () => {
+    const d = f.contentDocument, g = d.createElement("iframe"), out = []; g.src = "color-scheme-frame-child.html";
+    const done = loaded(g); d.body.append(g); await done;
+    out.push(see(g));
+    f.style.colorScheme = "dark"; out.push(see(g));
+    g.style.colorScheme = "light"; out.push([see(), see(g)]);
+    f.style.colorScheme = "light"; g.style.colorScheme = "dark"; out.push([see(), see(g)]);
+    g.style.colorScheme = "light dark"; out.push(see(g)); f.style.colorScheme = "dark"; out.push(see(g));
+    f.style.colorScheme = ""; g.remove(); return out;
+  });
+  log.push("done");
+})();
+</script></body></html>
