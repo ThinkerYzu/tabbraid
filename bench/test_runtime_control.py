@@ -3888,6 +3888,26 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.value(info, "() => { put('top', '_top'); document.getElementById('near').contentDocument.forms[0].submit(); }", "put-top")
         self.wait_info(info, lambda i: i["url"].endswith("/slow?n=top"))
 
+    def test_control_values_across_windows(self):
+        """A same-origin frame's members find the value, default value and selection of the page's controls,
+        and the page's those a frame's members set; a reset by either drops them (GAPS B538)."""
+        info = self.open("form.html")
+        self.assertEqual(self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', '<iframe id="near"></iframe><form id="own"><input value="x"><textarea>x</textarea><output>x</output></form>');
+            const near = document.getElementById('near').contentWindow, form = document.getElementById('own'), controls = [...form.children];
+            const member = (win, el, name) => Object.getOwnPropertyDescriptor(win[el.constructor.name].prototype, name);
+            const read = name => [window, near].map(win => controls.map(el => member(win, el, name).get.call(el)).join()).join(' ');
+            const out = [];
+            for (const [setter, resetter] of [[window, near], [near, window]]) {
+                for (const el of controls) member(setter, el, 'value').set.call(el, 'typed');
+                near.HTMLInputElement.prototype.setSelectionRange.call(controls[0], 1, 3);
+                out.push(read('value'), read('defaultValue'), controls[0].selectionStart + '-' + controls[0].selectionEnd);
+                resetter.HTMLFormElement.prototype.reset.call(form);
+                out.push(read('value'));
+            }
+            return out;
+        }""", "values")["value"], ["typed,typed,typed typed,typed,typed", "x,x,x x,x,x", "1-3", "x,x,x x,x,x"] * 2)
+
     def test_form_submitted_again(self):
         """A form's submission in a later task, while its last one loads in a frame, is dropped, as in
         Firefox (GAPS B481): a frame of this origin, and one of another site, whose document runs in a

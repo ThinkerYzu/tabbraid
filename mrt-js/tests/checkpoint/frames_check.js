@@ -34,6 +34,15 @@
   assert(fx.frameArray.frameLast() === 3 && typeof frames[1].Array.prototype.frameLast === "function" &&
     !("frameLast" in Array.prototype) && fx.frameArray.frameLast instanceof frames[1].Function, "frame's changed built-in");
   assert(frames[1].data === fx.data && fx.data.fromTop === 1 && fx.data instanceof Object, "page object on a frame window");
+  // (task b66ab270) the controls' values and selection, read by both windows' members
+  for (const box of fx.controls) for (const win of [window, frames[0]]) {
+    const [input, area, output, range] = box.children;
+    const get = (el, name, key) => Object.getOwnPropertyDescriptor(win[name].prototype, key).get.call(el);
+    const got = [get(input, "HTMLInputElement", "value"), get(input, "HTMLInputElement", "selectionStart"), get(input, "HTMLInputElement", "selectionEnd"),
+      get(area, "HTMLTextAreaElement", "value"), get(output, "HTMLOutputElement", "value"), get(output, "HTMLOutputElement", "defaultValue"),
+      get(range, "HTMLInputElement", "value")].join();
+    assert(got === "typed,1,3,typed,typed,x,40", "control values: " + got);
+  }
   // ports (task 5da5c): each of its window's realm; the channels keep them; nothing delivered yet
   assert(fx.channel.port1 instanceof MessagePort && frames[0].port instanceof frames[0].MessagePort &&
     !(frames[0].port instanceof MessagePort) && fx.waiting.port1 instanceof MessagePort, "port realms");

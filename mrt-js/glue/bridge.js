@@ -8101,6 +8101,8 @@
     setDirtyValue(el, value);
   };
   const controlCopies = { __proto__: null };
+  // (this table and the others of a control's state are one for all the windows: a window's members can
+  // be called on another's controls, and a control can move to another window's document; GAPS B538)
   const customValidity = share("customValidity", () => new WeakMap());
   const typeOf = el => (readAttribute(el, "type") || "").toLowerCase();
   // The files of each file input that has some, as an array (Gecko's mFilesOrDirectories): what its
@@ -8140,7 +8142,7 @@
   if (!isWorker) {
     // (native stand-ins over the piece "forms-textarea": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_TEXTAREA);
-    const textareaValues = new WeakMap();
+    const textareaValues = share("textareaValues", () => new WeakMap());
     global.__mrt.controlRead.area = el => listLengthOf(textareaValues, el);
     controlCopies.area = (el, value) => listLengthSet(textareaValues, el, value);
     const normalizeLines = v => v.replace(/\r\n?/g, "\n");
@@ -8156,7 +8158,7 @@
     // too until script sets the value; it is kept here from then until a reset (Gecko's
     // mValueModeFlag eModeValue and mDefaultValue), so its reflector is kept too: a collected one
     // would take the entry with it.
-    const outputDefaults = new WeakMap();
+    const outputDefaults = share("outputDefaults", () => new WeakMap());
     LZ(HTMLOutputElement.prototype, "defaultValue", "accessor");
     LZ(HTMLOutputElement.prototype, "value", "accessor");
     lazyPieces[LAZY_TEXTAREA] = () => {
@@ -8219,7 +8221,8 @@
   // queues a select event and, once until it fires, a selectionchange event at the control, both
   // bubbling. Setting a different value puts the caret at its end. The selection stays in the
   // runtime: the tab's copy does not show it and the owner's caret does not come back (GAPS B152).
-  const textSelections = new WeakMap(), selectionChangePending = new WeakSet();
+  const textSelections = share("textSelections", () => new WeakMap());
+  const selectionChangePending = share("selectionChangePending", () => new WeakSet());
   const INPUT_TYPES = new Set(["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time",
     "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"]);
   const knownType = t => (INPUT_TYPES.has(t) ? t : "text"), inputType = el => knownType(typeOf(el));
@@ -8245,8 +8248,12 @@
   const queueSelectionChange = el => {
     if (selectionChangePending.has(el)) return;
     selectionChangePending.add(el);
-    global.__mrt.queueTask(selectionChangeTask(el));
+    realmMember(el, "TextControl.queueSelectionEvent")(el, "selectionchange");
   };
+  // (in the window that made the control, whose Event the event is, as in Firefox)
+  if (!isWorker) realmMember(null, "TextControl.queueSelectionEvent", (el, type) => {
+    global.__mrt.queueTask(type === "select" ? eventTask(el, "select", { bubbles: true }, "Event") : selectionChangeTask(el));
+  });
   // (`old`: the selection the new one is compared with, when the text has changed since)
   const setTextSelection = (el, start, end, direction, old = textSelection(el)) => {
     const length = controlText(el).length;
@@ -8255,7 +8262,7 @@
     const backward = direction === "backward";
     if (old.start === start && old.end === end && old.backward === backward) return;
     textSelections.set(el, { start, end, backward });
-    global.__mrt.queueTask(eventTask(el, "select", { bubbles: true }, "Event"));
+    realmMember(el, "TextControl.queueSelectionEvent")(el, "select");
     queueSelectionChange(el);
   };
   // the value setter's (ValueSetterOption::MoveCursorToEndIfValueChanged): a caret that moves
@@ -8358,7 +8365,7 @@
   if (!isWorker) {
     // (native stand-ins over the piece "forms-input": native_html.h, task bd9f6)
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_INPUT);
-    const inputValues = new WeakMap();
+    const inputValues = share("inputValues", () => new WeakMap());
     global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
     controlCopies.input = (el, value) => listLengthSet(inputValues, el, value);
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
@@ -8366,7 +8373,7 @@
     const valueMode = el => modeOfType(typeOf(el));
     // A range's value while it is its own and not script's: made when min, max or step changes, since
     // each change starts from the value before it (absent: the value attribute, sanitized)
-    const rangeValues = new WeakMap();
+    const rangeValues = share("rangeValues", () => new WeakMap());
     // From here to sanitizeRange nothing is looked up that a page can replace (no regular expression, no
     // method of a string or an array, no iterator): page.read asks for a range's value.
     //
@@ -8443,12 +8450,15 @@
     // A file input's files and webkitEntries, by the input, made when first read. Only a drop fills
     // webkitEntries (MozSetDndFilesAndDirectories, UpdateEntries): not a picker, the page or a kept state. A
     // change of the files or of the type drops both (HTMLInputElement::AfterSetFilesOrDirectories).
-    const fileLists = new WeakMap(), fileEntries = new WeakMap();
+    const fileLists = share("fileLists", () => new WeakMap()), fileEntries = share("fileEntries", () => new WeakMap());
     const keepFor = (table, el, made) => {
       table.set(el, made);
       formControlNative(5, el);
       return made;
     };
+    // (an empty or new list is of the window that made the input)
+    realmMember(null, "HTMLInputElement.makeFiles", files => makeFileList(files));
+    realmMember(null, "HTMLInputElement.makeEntries", () => objectFreeze([]));
     const dropFiles = el => {
       fileLists.delete(el);
       fileEntries.delete(el);
@@ -8779,7 +8789,7 @@
           });
       def("HTMLInputElement", "files", function () {
             if (typeOf(this) !== "file") return null;
-            return fileLists.get(this) || keepFor(fileLists, this, makeFileList(inputFiles.get(this) || []));
+            return fileLists.get(this) || keepFor(fileLists, this, realmMember(this, "HTMLInputElement.makeFiles")(inputFiles.get(this) || []));
           }, function (v) {
             if (v === null || v === undefined) return;
             if (!implementsInterface(v, "FileList")) throw new TypeError("HTMLInputElement.files setter: Value being assigned does not implement interface FileList.");
@@ -8790,7 +8800,7 @@
             keepFor(fileLists, this, v);
           });
       def("HTMLInputElement", "webkitEntries", function () {
-            return fileEntries.get(this) || keepFor(fileEntries, this, objectFreeze([]));
+            return fileEntries.get(this) || keepFor(fileEntries, this, realmMember(this, "HTMLInputElement.makeEntries")());
           });
 
       // ---- a value as a number, and steps ----
@@ -13061,12 +13071,11 @@
     return ownDispatch.call(form, trustEvent(new Event("reset", { bubbles: true, cancelable: true })));
   }
   if (!isWorker) for (const f of [fireSubmit, entryList, fireReset]) realmMember(null, "HTMLFormElement." + f.name, f);
-  if (!isWorker) realmMember(null, "HTMLFormElement.resetControl", c => controlResets[reflectApply(elementLocalName, c, [])](c));
   // (also for a reset event the owner's input made in the tab that the page did not cancel)
   function resetFormControls(form) {
     for (const c of controlsOwnedBy(form, "input, output, select, textarea")) {
       if (isCustomControl(c)) formControlNative(3, c);
-      else if (isHTMLElement(c)) realmMember(c, "HTMLFormElement.resetControl")(c);
+      else if (isHTMLElement(c)) controlResets[reflectApply(elementLocalName, c, [])](c);
     }
   }
   const FORM_OWNER_IFACES = ["HTMLButtonElement", "HTMLFieldSetElement", "HTMLInputElement", "HTMLObjectElement", "HTMLOutputElement",

@@ -434,6 +434,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js storageTaskNew", "timers"),
     ("bridge.js storageTaskURL", "timers"),
     ("bridge.js selectionChangePending", "timers"),
+    ("bridge.js shared.selectionChangePending", "timers"),
     ("bridge.js webTaskState", "timers"),
     ("bridge.js webTaskResolve", "timers"),
     ("bridge.js webTaskReject", "timers"),
@@ -543,8 +544,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 750b8) a dialog's return value, by its element
     ("bridge.js dialogReturn", "nodes"),
     ("bridge.js inputValues", "nodes"),
+    ("bridge.js shared.inputValues", "nodes"),
     // (task 3149d) a range input's value that is not script's, and where an image button was clicked
     ("bridge.js rangeValues", "nodes"),
+    ("bridge.js shared.rangeValues", "nodes"),
     ("bridge.js imageClickPoints", "nodes"),
     ("bridge.js shared.imageClickPoints", "nodes"),
     // (task 7d843) by click event: the element its last dispatch activated (null for none), and the
@@ -564,6 +567,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js input", "rebuild"),
     // (task 780bf) a file input's FileList and webkitEntries, and the length of each such list
     ("bridge.js fileLists", "nodes"),
+    ("bridge.js shared.fileLists", "nodes"),
     // (task 0c418) the elements set as popoverTargetElement and commandForElement, and the open popovers
     ("bridge.js popoverTargets", "nodes"),
     ("bridge.js shared.popoverTargets", "nodes"),
@@ -572,6 +576,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js openPopovers", "nodes"),
     ("bridge.js shared.openPopovers", "nodes"),
     ("bridge.js fileEntries", "nodes"),
+    ("bridge.js shared.fileEntries", "nodes"),
     ("bridge.js listLengths", "objects"),
     ("bridge.js shared.listLengths", "objects"),
     // (task 7b792) a file input's files, and the state of DataTransfers, their lists and their items
@@ -586,9 +591,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 9d122) what the piece data-transfer gives makeClipboardData: made again with the piece
     ("bridge.js transferHooks", "rebuild"),
     ("bridge.js textareaValues", "nodes"),
+    ("bridge.js shared.textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
     ("bridge.js outputDefaults", "nodes"),
+    ("bridge.js shared.outputDefaults", "nodes"),
     ("bridge.js textSelections", "nodes"),
+    ("bridge.js shared.textSelections", "nodes"),
     ("bridge.js optionSelectedSet", "nodes"),
     ("bridge.js shared.optionSelectedSet", "nodes"),
     ("bridge.js selectNone", "nodes"),

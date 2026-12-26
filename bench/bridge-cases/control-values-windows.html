@@ -1,0 +1,160 @@
+<!doctype html>
+<!-- A control's value and selection through another window's members, against release Firefox:
+     bench/compare_bridge.py control-values-windows (GAPS B538). Each case has new controls, made by one
+     window (the page or a frame) and used through the members of the other. -->
+<html><head><meta charset="utf-8"><title>control-values-windows</title></head><body><p>control values</p>
+<div id="here"></div><iframe id="frame"></iframe>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const frame = document.getElementById("frame").contentWindow;
+  const tick = () => new Promise(r => setTimeout(r, 20));
+  // `win`'s own members, called on any window's elements
+  const membersOf = win => {
+    const find = (el, name) => {
+      const iface = { input: "HTMLInputElement", textarea: "HTMLTextAreaElement", output: "HTMLOutputElement", form: "HTMLFormElement" }[el.localName];
+      return Object.getOwnPropertyDescriptor(win[iface].prototype, name);
+    };
+    return {
+      get: (el, name) => find(el, name).get.call(el),
+      set: (el, name, v) => find(el, name).set.call(el, v),
+      call: (el, name, ...args) => find(el, name).value.apply(el, args),
+      dispatch: (el, e) => win.EventTarget.prototype.dispatchEvent.call(el, e),
+      clone: el => win.Node.prototype.cloneNode.call(el, true),
+      event: (type, init) => new win.Event(type, init),
+      win,
+    };
+  };
+  const CONTROLS = '<input name="n" value="x"><textarea name="t">x</textarea><output name="o">x</output><input name="r" type="range" value="30"><input name="m" type="number" value="1"><input name="k" type="checkbox"><input name="f" type="file">';
+
+  for (const [title, home, away] of [["page's", window, frame], ["frame's", frame, window]]) {
+    const own = membersOf(home), other = membersOf(away);
+    const add = async (name, run) => {
+      const box = home.document.createElement("div"), notes = [];
+      box.innerHTML = `<form>${CONTROLS}</form>`;
+      (home.document.getElementById("here") || home.document.body).appendChild(box);
+      const form = box.querySelector("form"), e = form.elements;
+      const c = { box, form, n: e.n, t: e.t, o: e.o, r: e.r, m: e.m, k: e.k, f: e.f, note: v => { notes.push(typeof v === "string" ? v : JSON.stringify(v)); } };
+      try { await run(c); } catch (x) { c.note("threw " + x.name); }
+      log.push(`${title} control, ${name}: ${notes.join(" | ")}`);
+      box.remove();
+    };
+    const both = (el, name) => [own.get(el, name), other.get(el, name)];
+    const values = c => [c.n, c.t, c.o].map(el => both(el, "value"));
+
+    await add("values not set", c => { c.note(values(c)); });
+    await add("set by its own window", c => { for (const el of [c.n, c.t, c.o]) own.set(el, "value", "typed"); c.note(values(c)); });
+    await add("set by the other", c => { for (const el of [c.n, c.t, c.o]) other.set(el, "value", "typed"); c.note(values(c)); });
+    await add("set by both", c => {
+      for (const el of [c.n, c.t, c.o]) { own.set(el, "value", "one"); other.set(el, "value", "two"); }
+      c.note(values(c));
+      for (const el of [c.n, c.t, c.o]) own.set(el, "value", "three");
+      c.note(values(c));
+    });
+    await add("set empty by the other", c => { c.n.required = c.t.required = true; for (const el of [c.n, c.t]) other.set(el, "value", ""); c.note(values(c)); c.note([c.n.validity.valueMissing, c.t.validity.valueMissing]); });
+    await add("textLength", c => { own.set(c.n, "value", "typed"); own.set(c.t, "value", "a\r\nb"); c.note([both(c.n, "textLength"), both(c.t, "textLength")]); });
+    await add("default values", c => {
+      for (const el of [c.n, c.t, c.o]) own.set(el, "value", "typed");
+      c.note([c.n, c.t, c.o].map(el => both(el, "defaultValue")));
+      for (const el of [c.n, c.t, c.o]) other.set(el, "defaultValue", "d");
+      c.note(values(c));
+      c.note([c.n, c.t, c.o].map(el => both(el, "defaultValue")));
+      own.call(c.form, "reset");
+      c.note(values(c));
+    });
+    await add("the value attribute after the other's value", c => { other.set(c.n, "value", "typed"); c.n.setAttribute("value", "y"); c.t.textContent = "y"; c.note(values(c)); });
+
+    for (const [setter, by] of [["its own", own], ["the other's", other]]) for (const [resetter, m] of [["its own", own], ["the other's", other]]) {
+      const type = c => { for (const el of [c.n, c.t, c.o]) by.set(el, "value", "typed"); by.set(c.r, "value", "70"); by.set(c.k, "checked", true); };
+      const shown = c => { c.note(values(c)); c.note([both(c.r, "value"), both(c.k, "checked")]); };
+      await add(`${setter} values, ${resetter} reset()`, c => { type(c); m.call(c.form, "reset"); shown(c); });
+      await add(`${setter} values, ${resetter} dispatchEvent`, c => { type(c); m.dispatch(c.form, m.event("reset", { bubbles: true, cancelable: true })); shown(c); });
+    }
+
+    await add("range", c => {
+      other.set(c.r, "value", "77.4"); c.note(both(c.r, "value"));
+      c.r.step = "10"; c.note(both(c.r, "value"));
+      c.r.max = "50"; c.note(both(c.r, "value"));
+    });
+    await add("range of its own", c => { c.r.min = "40"; c.r.min = "0"; c.note(both(c.r, "value")); c.r.setAttribute("value", "20"); c.note(both(c.r, "value")); });
+    await add("number and steps", c => {
+      own.set(c.m, "value", "5"); other.call(c.m, "stepUp", 2); c.note(both(c.m, "value"));
+      own.call(c.m, "stepDown"); c.note(both(c.m, "valueAsNumber"));
+      other.set(c.m, "valueAsNumber", 9); c.note(both(c.m, "value"));
+    });
+    await add("type changes", c => {
+      other.set(c.n, "value", " a "); c.n.type = "url"; c.note(both(c.n, "value"));
+      c.n.type = "hidden"; c.note([both(c.n, "value"), c.n.getAttribute("value")]);
+      c.n.type = "text"; other.set(c.n, "value", "z"); c.note(both(c.n, "value"));
+    });
+    await add("checkbox value", c => { other.set(c.k, "value", "v"); c.note([both(c.k, "value"), both(c.k, "checked")]); });
+    await add("clones", c => {
+      own.set(c.n, "value", "typed"); own.set(c.t, "value", "typed");
+      for (const m of [own, other]) for (const el of [c.n, c.t]) c.note(both(m.clone(el), "value"));
+      const copy = away.document.importNode(c.n); c.note(both(copy, "value"));
+    });
+    await add("FormData", c => { other.set(c.n, "value", "typed"); other.set(c.t, "value", "typed"); c.note([[...new home.FormData(c.form)], [...new away.FormData(c.form)]].map(d => d.filter(([k]) => k === "n" || k === "t"))); });
+    await add("validity", c => {
+      c.n.required = true; other.set(c.n, "value", ""); c.note([c.n.validity.valid, other.call(c.n, "checkValidity")]);
+      other.set(c.n, "value", "yy"); c.note([c.n.validity.valid, other.call(c.n, "checkValidity")]);
+    });
+
+    // files
+    await add("files", c => {
+      const d = new home.DataTransfer(); d.items.add(new home.File(["a"], "a.txt"));
+      own.set(c.f, "files", d.files);
+      c.note(both(c.f, "value"));
+      c.note([own.get(c.f, "files").length, other.get(c.f, "files").length, own.get(c.f, "files") === other.get(c.f, "files")]);
+      other.set(c.f, "value", "");
+      c.note([both(c.f, "value"), own.get(c.f, "files").length, other.get(c.f, "files").length]);
+    });
+    await add("files read first by the other", c => {
+      const list = other.get(c.f, "files");
+      c.note([list === own.get(c.f, "files"), list instanceof home.FileList, list instanceof away.FileList]);
+      const entries = other.get(c.f, "webkitEntries");
+      c.note([entries === own.get(c.f, "webkitEntries"), entries instanceof home.Array, entries instanceof away.Array]);
+    });
+
+    // the text selection, and its events
+    const selection = el => [own, other].map(m => [m.get(el, "selectionStart"), m.get(el, "selectionEnd"), m.get(el, "selectionDirection")].join());
+    for (const which of ["n", "t"]) {
+      await add(`selection of ${which}`, async c => {
+        const el = c[which], seen = [];
+        for (const type of ["select", "selectionchange"]) el.addEventListener(type, e => seen.push(`${type} ${e.isTrusted}`));
+        own.set(el, "value", "abcdef"); c.note(selection(el));
+        await tick(); seen.length = 0;  // (whether this first value queues a selectionchange is another gap)
+        other.call(el, "setSelectionRange", 1, 3, "backward"); c.note(selection(el));
+        await tick(); c.note(seen.splice(0).join());
+        own.set(el, "selectionEnd", 4); other.set(el, "selectionStart", 2); c.note(selection(el));
+        await tick(); c.note(seen.splice(0).join());
+        other.call(el, "setRangeText", "XY"); c.note([both(el, "value"), selection(el)]);
+        own.call(el, "select"); c.note(selection(el));
+        other.set(el, "value", "new"); c.note(selection(el));
+        await tick(); c.note(seen.splice(0).join());
+        other.call(c.form, "reset"); c.note(selection(el));
+      });
+    }
+
+    await add("event classes", async c => {
+      const seen = [];
+      for (const type of ["select", "selectionchange"]) c.n.addEventListener(type, e => seen.push(`${type} ${e instanceof home.Event} ${e instanceof away.Event}`));
+      own.set(c.n, "value", "abcdef"); await tick(); seen.length = 0;
+      own.call(c.n, "setSelectionRange", 0, 2); await tick(); c.note("own " + seen.splice(0).join());
+      other.call(c.n, "setSelectionRange", 1, 3); await tick(); c.note("other " + seen.splice(0).join());
+    });
+
+    // a control moved to the other window's document
+    await add("moved", c => {
+      for (const el of [c.n, c.t, c.o]) own.set(el, "value", "typed");
+      own.set(c.r, "value", "70");
+      away.document.body.appendChild(c.box);
+      c.note(values(c)); c.note([c.n.value, c.t.value, c.o.value]);
+      c.n.type = "email"; c.r.max = "60"; c.note([both(c.n, "value"), both(c.r, "value")]);
+      other.set(c.n, "value", "again"); c.note(both(c.n, "value"));
+      const copy = c.n.cloneNode(); c.note(both(copy, "value"));
+      c.form.reset(); c.note(values(c)); c.note(both(c.r, "value"));
+    });
+  }
+  log.push("done");
+})();
+</script></body></html>

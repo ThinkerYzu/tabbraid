@@ -1845,6 +1845,8 @@ bench/bridge-cases/style-elements.case.json
 bench/bridge-cases/style-out-of-flat-tree.case.json
 bench/bridge-cases/submit-event.case.json
 bench/bridge-cases/reset-event.case.json
+bench/bridge-cases/control-values-windows.case.json
+bench/bridge-cases/control-values-windows.html
 bench/bridge-cases/svelte-apis.case.json
 bench/bridge-cases/svg-geometry.case.json
 bench/bridge-cases/tag-names.case.json

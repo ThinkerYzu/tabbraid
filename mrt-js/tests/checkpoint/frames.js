@@ -48,6 +48,20 @@ globalThis.framesFixture = (() => {
     fixture.gone = gone.contentWindow;
     fixture.goneFn = gone.contentWindow.eval("(function seven() { return 7; })");
     gone.remove();
+    // (task b66ab270) controls of the page and of the frame, each changed by the other window's members
+    fixture.controls = [[window, win], [win, window]].map(([home, away]) => {
+      const box = home.document.body.appendChild(home.document.createElement("form"));
+      box.innerHTML = "<input value=x><textarea>x</textarea><output>x</output><input type=range value=30>";
+      const [input, area, output, range] = box.children;
+      const set = (el, name, value) => Object.getOwnPropertyDescriptor(away[name].prototype, "value").set.call(el, value);
+      set(input, "HTMLInputElement", "typed");
+      set(area, "HTMLTextAreaElement", "typed");
+      set(output, "HTMLOutputElement", "typed");
+      range.min = "40";
+      range.min = "0";
+      away.HTMLInputElement.prototype.setSelectionRange.call(input, 1, 3);
+      return box;
+    });
     // window messages (task 355af): the page's to itself, the frame's to the page
     addEventListener("message", e => {
       if (typeof e.data === "string" && e.data.startsWith("win")) log.push(e.data + ":" + (e.source === (e.data === "win-up" ? win : window)));
