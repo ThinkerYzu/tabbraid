@@ -16460,7 +16460,7 @@
     // transition captured, as JSON for the next document's pageArrival, or null without one.
     //
     // `mayTransition`: the next document is of this origin, came by no other, and is no reload. The
-    // event's `activation` is null: there is no Navigation API here (GAPS B613).
+    // event's `activation` is null: there is no Navigation API here (GAPS B632).
     global.__mrt.pageSwap = mayTransition => {
       // (Firefox draws a first frame while it waits for the next document, and we ran nothing meanwhile)
       if (!pageRevealed && !reflectApply(documentHiddenOf, global.document, [])) pageReveal();
