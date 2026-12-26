@@ -12906,16 +12906,21 @@
     for (const c of chunks) { bytes.set(c, at); at += c.length; }
     return { bytes, contentType: "multipart/form-data; boundary=" + boundary };
   }
-  // The form's controls that do not satisfy their constraints (HTMLFormElement::CheckValidFormSubmission:
-  // a custom error, a missing value or a flag setValidity gave; GAPS B27: the other checks are not made); `invalid` fires at
-  // each, and the first stops the submission
-  function invalidControls(form) {
-    const bad = [];
+  // Whether the form's controls satisfy their constraints (HTMLFormElement::CheckFormValidity: a custom
+  // error, a missing value or a flag setValidity gave; GAPS B27: the other checks are not made). Fires
+  // `invalid` at each that does not.
+  //
+  // The controls are those the form has at the start, but each is checked only when its turn comes, so an
+  // `invalid` listener can change the outcome for a later one (GAPS B539). One that failed still counts
+  // if a listener makes it valid.
+  function checkFormValidity(form) {
+    let valid = true;
     for (const c of controlsOwnedBy(form, "input, select, textarea, button")) {
-      if (willValidate(c) && !nativeValidity(c).valid) bad.push(c);
+      if (!willValidate(c) || nativeValidity(c).valid) continue;
+      valid = false;
+      c.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
     }
-    for (const c of bad) c.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
-    return bad;
+    return valid;
   }
   // The last submission of each form that a frame loads, until its answer comes (Gecko's mTargetContext
   // and mCurrentLoadId; GAPS B481): while it loads (from the task that starts the load), the form
@@ -12994,7 +12999,7 @@
   // The validity check and the submit event, in the window that made the form: whether to submit
   function fireSubmit(form, submitter) {
     const novalidate = hasAttribute(form, "novalidate") || (submitter && hasAttribute(submitter, "formnovalidate"));
-    if (!novalidate && invalidControls(form).length) return false;
+    if (!novalidate && !checkFormValidity(form)) return false;
     // (in a listener of a submit event the page dispatched, this one is not fired; nor in a document with no window)
     if (submitEvents.has(form) || !stepsOf(form)) return false;
     submitEvents.add(form);

@@ -138,6 +138,22 @@
   add("another form in invalid", REQUIRED, c => { const f = c.form.cloneNode(true); c.box.appendChild(f); f.target = f.target.slice(0, -1) + "b"; f.noValidate = true; invalid(c, () => f.requestSubmit()); c.form.requestSubmit(); });
   add("requestSubmit() in a field's invalid", REQUIRED, c => { invalid(c, () => c.form.requestSubmit()); c.note("" + c.first.checkValidity()); });
 
+  // each control is checked when its turn comes, over the controls the form had at the start (GAPS B539).
+  // `f(c, q)` runs at the first invalid event, q the form's second field
+  const TWO = '<input name="r" required><input name="q" required>' + BUTTON;
+  const turn = (title, controls, f) => add("in the first invalid: " + title, controls, c => { const q = c.form.elements.q; invalid(c, (_, n) => { if (n === 1) f(c, q); }); c.form.requestSubmit(); });
+  turn("nothing", TWO, () => {});
+  turn("the second filled", TWO, (c, q) => { q.value = "v"; });
+  turn("both filled", TWO, (c, q) => { c.first.value = q.value = "v"; });
+  turn("the second disabled", TWO, (c, q) => { q.disabled = true; });
+  turn("the second no longer required", TWO, (c, q) => { q.required = false; });
+  turn("the second made required", TWO.replace('"q" required', '"q"'), (c, q) => { q.required = true; });
+  turn("the second given a custom error", TWO.replace('"q" required', '"q"'), (c, q) => { q.setCustomValidity("x"); });
+  turn("the one before made required", '<input name="q"><input name="r" required>', (c, q) => { q.required = true; });
+  turn("the second removed", TWO, (c, q) => { q.addEventListener("invalid", () => c.note("q")); q.remove(); });
+  turn("the second moved before the first", TWO, (c, q) => { c.form.prepend(q); });
+  turn("a third added", TWO, c => { c.form.insertAdjacentHTML("beforeend", '<input name="t" required>'); });
+
   // a script's way: Event at a form whose own listener cancels it and submits later
   add("ajax", "", c => { on(c.form, "submit", e => { e.preventDefault(); setTimeout(() => c.submit("b", "later")); }); send(c); });
   add("javascript: action", "", c => { window.ran = 0; c.form.removeAttribute("target"); c.form.action = "javascript:void(top.ran++)"; send(c); setTimeout(() => c.note("ran " + window.ran), 500); });
