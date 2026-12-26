@@ -3416,8 +3416,8 @@ onmessage = e => {{
         # the page's site under another site's frame: the foreign-ancestor partition, no databases,
         # on every route (task d74f0)
         self.assertEqual(values["frames"]["ancestor"], [])
-        # (GAPS B178: Firefox also fires blocked at the page, for the frame's connection)
-        self.assertEqual(values["versionchange"], [[["page versionchange", 1, 2], ["upgradeneeded", 1, 2], ["success", 2]],
+        # blocked at the page for the frame's connection, still open after its event, as in Firefox
+        self.assertEqual(values["versionchange"], [[["page versionchange", 1, 2], ["blocked", 1, 2], ["upgradeneeded", 1, 2], ["success", 2]],
                                                    [["versionchange", 1, 2], ["closed"]]])
         # a removed frame's connection is closed with its window (task 9a797, on every route)
         self.assertEqual(values["removedFrame"], ["upgradeneeded 1", "success 2"])

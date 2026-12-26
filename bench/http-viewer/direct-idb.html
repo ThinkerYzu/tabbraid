@@ -191,9 +191,8 @@ if (query.has("same")) {
         }
         await frameMessages;
         out.frames = {same: frames.same.version, cross: [frames.cross.names, frames.cross.stores], ancestor: frames.ancestor.names};
-        // the page's upgrade to 2: versionchange at both connections; it waits for the frame's to close
-        // (no blocked event at the page: the runtime fires it only for a connection of the page's
-        // own still open, GAPS B178; Firefox fires it for the frame's)
+        // the page's upgrade to 2: versionchange at both connections; it waits for the frame's to close,
+        // which stays open for a moment after its event, so the page's request gets blocked
         const same = document.querySelector("#same").contentWindow;
         const events = [];
         db.onversionchange = e => { events.push(["page versionchange", e.oldVersion, e.newVersion]); db.close(); };
