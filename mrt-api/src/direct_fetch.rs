@@ -1048,15 +1048,20 @@ mod tests {
         let (_, raw) = direct("request", &format!(r#","tx":{tx},"store":"s","method":"get","args":[{{"v":1}}]"#));
         assert!(raw.contains(r#""result":{"z":1,"a":"\ud800x"}"#), "{raw}");
         direct("commit", &format!(r#","tx":{tx}"#));
-        // an upgrade asked on the forwarded route waits for the direct route's connection: blocked,
-        // and the versionchange event is the direct client's, taken at its next call
+        // an upgrade asked on the forwarded route waits for the direct route's connection. The
+        // versionchange event is the direct client's, taken at its next call, and the upgrade is
+        // blocked once both clients have run theirs
         let upgrade = forwarded("open", json!({"name": "db", "version": 2}));
-        assert_eq!(upgrade["value"]["state"]["kind"], "blocked");
+        assert_eq!(upgrade["value"]["state"]["kind"], "pending");
         let req = upgrade["value"]["req"].clone();
         let versionchange = |events: &Value| events.as_array().unwrap().iter().map(|e| (e["db"].to_string(), e["type"].clone())).collect::<Vec<_>>();
         assert_eq!(versionchange(&upgrade["events"]), [(db2.to_string(), json!("versionchange"))]);
         let (poll, _) = direct("poll", "");
         assert_eq!(versionchange(&poll["ok"]["events"]), [(db1.clone(), json!("versionchange"))]);
+        forwarded("versionchanged", json!({"db": db2, "req": req}));
+        assert_eq!(forwarded("openWait", json!({"req": req}))["value"]["state"]["kind"], "pending");
+        direct("versionchanged", &format!(r#","db":{db1},"req":{req}"#));
+        assert_eq!(forwarded("openWait", json!({"req": req}))["value"]["state"]["kind"], "blocked");
         forwarded("close", json!({"db": db2}));
         assert_eq!(forwarded("openWait", json!({"req": req}))["value"]["state"]["kind"], "pending");
         direct("close", &format!(r#","db":{db1}"#));

@@ -1,0 +1,5 @@
+{
+  "about": "an IndexedDB open of the page blocked by an idle worker's connection, and the other way round, in the native store (8df0a99d)",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}

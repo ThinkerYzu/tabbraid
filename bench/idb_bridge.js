@@ -10,7 +10,9 @@
 // as it does a page's transaction. When the runtime's transaction is not active, a request is made
 // directly, outside the chain, so that Firefox raises its own TransactionInactiveError.
 //
-// Every reply carries `events`: what Firefox fired at the databases meanwhile (versionchange, close),
+// Every reply carries `events`: what Firefox fired at the caller's databases meanwhile (versionchange, close),
+// `others`: the clients that have events to fetch and were not named before, which the runtime tells to
+// poll, as an idle window or worker makes no call on this route,
 // and `answers`: those that earlier calls of the same client left pending and Firefox has given since,
 // in Firefox's order.
 const [req] = arguments;
@@ -24,6 +26,8 @@ const S = globalThis.__mrtIdb || (globalThis.__mrtIdb = { next: Date.now() * 100
 // The answers Firefox has given and no reply has taken yet, in its order, by the runtime's client (a
 // window or worker): answer()
 if (!S.answers) S.answers = new Map();
+// The open and delete requests whose `blocked` waits for the runtime's windows: settleBlocked()
+if (!S.blocked) S.blocked = new Set();
 const put = o => { const id = S.next++; S.objs.set(id, o); return id; };
 const get = id => {
   const o = S.objs.get(id);
@@ -81,11 +85,64 @@ const storeInfo = s => ({ name: s.name, keyPath: keyPath(s.keyPath), autoIncreme
 const indexInfo = i => ({ name: i.name, keyPath: keyPath(i.keyPath), unique: i.unique, multiEntry: i.multiEntry });
 const dbInfo = (db, id) => ({ id, name: db.name, version: db.version, stores: list(db.objectStoreNames).filter(n => n !== TEMP_STORE) });
 
+// `told`: what became of a versionchange event Firefox fired at the connection: "waiting" until the runtime's
+// window has run it, then "open", or "closed" when the event closed the connection; else null
 function watchDatabase(db) {
-  const id = put({ db });
-  db.onversionchange = ev => S.events.push({ db: id, type: "versionchange", oldVersion: ev.oldVersion, newVersion: ev.newVersion });
-  db.onclose = () => S.events.push({ db: id, type: "close" });
+  const rec = { db, client: req.client, name: db.name, closed: false, told: null }, id = put(rec);
+  db.onversionchange = ev => {
+    rec.told = "waiting";
+    S.events.push({ client: rec.client, db: id, type: "versionchange", oldVersion: ev.oldVersion, newVersion: ev.newVersion });
+  };
+  db.onclose = () => { rec.closed = true; rec.told = null; S.events.push({ client: rec.client, db: id, type: "close" }); settleBlocked(); };
   return id;
+}
+// Firefox fires `blocked` when no connection closed inside its versionchange event, which none can here: the
+// runtime's window runs the event later. So the request gets its `blocked` state once every connection to its
+// database that was told has run the event, and only when the last of them (in the order they were made) left it
+// open: when a close is the last report, Gecko sends no `blocked` (idb.rs settle_blocked has the rule).
+function settleBlocked() {
+  for (const o of S.blocked) {
+    const told = [...S.objs.values()].filter(d => d.told && d.name === o.name);
+    if (told.some(d => d.told === "waiting")) continue;
+    const last = told.filter(d => d.told === "closed" || !d.closed).pop();
+    if (last && last.told === "open") o.push(o.blocked);
+    for (const d of told) d.told = null;
+    o.blocked = null;
+    S.blocked.delete(o);
+  }
+}
+function closeDatabase(rec) {
+  rec.closed = true;
+  rec.db.close();
+}
+// A window of the runtime went away, a removed frame's: its connections close and its transactions abort, as
+// Gecko's do with their window (nsGlobalWindowInner::FreeInnerObjects). The tab's own window stays.
+function release(client) {
+  for (const o of S.objs.values()) {
+    if (o.client !== client) continue;
+    if (o.tx) {
+      o.done = true;
+      if (!o.finished) { try { o.tx.abort(); } catch (e) {} }
+    } else if (o.states) o.released = true;
+  }
+  for (const o of S.objs.values()) {
+    if (o.client !== client || !("told" in o)) continue;
+    o.told = null;
+    closeDatabase(o);
+  }
+  settleBlocked();
+  S.events = S.events.filter(ev => ev.client !== client);
+  S.answers.delete(client);
+}
+function takeEvents() {
+  const own = S.events.filter(ev => ev.client === req.client);
+  S.events = S.events.filter(ev => ev.client !== req.client);
+  return own;
+}
+function takeOthers() {
+  const due = S.events.filter(ev => !ev.named);
+  for (const ev of due) ev.named = true;
+  return [...new Set(due.map(ev => ev.client))];
 }
 
 // A transaction kept open until the runtime commits or aborts it.
@@ -93,7 +150,7 @@ function keepOpen(tx, db, versionChange) {
   // the store and index objects the page holds are Firefox's own, kept per transaction: after the
   // transaction ends Firefox's objectStore() fails, but a store the page got earlier still answers
   // (TransactionInactiveError for a request)
-  const rec = { tx, db, q: [], done: false, finished: false, temp: false, stores: new Map(), indexes: new Map() };
+  const rec = { tx, db, client: req.client, q: [], done: false, finished: false, temp: false, stores: new Map(), indexes: new Map() };
   rec.result = new Promise(resolve => {
     tx.addEventListener("complete", () => { rec.finished = true; resolve({ complete: true }); });
     tx.addEventListener("abort", () => { rec.finished = true; resolve({ aborted: errOf(tx.error) }); });
@@ -217,21 +274,28 @@ function takeAnswers() {
 }
 
 // The states of an open or delete request, in the order Firefox fires them.
-function watchOpen(r, isDelete) {
-  const o = { r, states: [], wake: null };
+function watchOpen(r, name, isDelete) {
+  const o = { r, name, client: req.client, states: [], wake: null, blocked: null, released: false };
   const push = st => { o.states.push(st); if (o.wake) { const w = o.wake; o.wake = null; w(); } };
-  r.onblocked = ev => push({ kind: "blocked", oldVersion: ev.oldVersion, newVersion: ev.newVersion });
+  o.push = push;
+  r.onblocked = ev => {
+    o.blocked = { kind: "blocked", oldVersion: ev.oldVersion, newVersion: ev.newVersion };
+    S.blocked.add(o);
+    settleBlocked();
+  };
   r.onerror = ev => { ev.preventDefault(); push({ kind: "error", error: errOf(r.error) }); };
   if (isDelete) {
     r.onsuccess = ev => push({ kind: "success", oldVersion: ev.oldVersion, newVersion: ev.newVersion });
   } else {
     r.onupgradeneeded = ev => {
+      if (o.released) return r.transaction.abort();
       const db = r.result, id = watchDatabase(db);
       o.db = id;
       const rec = keepOpen(r.transaction, db, true);
       push({ kind: "upgradeneeded", oldVersion: ev.oldVersion, newVersion: ev.newVersion, db: dbInfo(db, id), tx: put(rec) });
     };
     r.onsuccess = () => {
+      if (o.released) return r.result.close();
       const db = r.result, id = o.db || watchDatabase(db);
       push({ kind: "success", db: dbInfo(db, id) });
     };
@@ -240,8 +304,10 @@ function watchOpen(r, isDelete) {
 }
 async function nextState(id, ms) {
   const o = get(id);
-  await within(ms, () => o.states.length > 0);
+  await within(ms, () => o.states.length > 0 || o.blocked);
   if (o.states.length) return o.states.shift();
+  // the windows run their versionchange events soon: asked again from 10 ms on
+  if (o.blocked && !o.waited) { o.waited = true; o.asks = 0; }
   return { kind: "pending", retryMs: retry(o) };
 }
 
@@ -275,7 +341,7 @@ async function run() {
   switch (req.call) {
     case "open": {
       const r = req.version === undefined ? window.indexedDB.open(req.name) : window.indexedDB.open(req.name, req.version);
-      const id = watchOpen(r, false);
+      const id = watchOpen(r, String(req.name), false);
       return { req: id, state: await nextState(id, QUICK) };
     }
     case "reopen": {
@@ -290,7 +356,7 @@ async function run() {
       });
     }
     case "deleteDatabase": {
-      const id = watchOpen(window.indexedDB.deleteDatabase(req.name), true);
+      const id = watchOpen(window.indexedDB.deleteDatabase(req.name), String(req.name), true);
       return { req: id, state: await nextState(id, QUICK) };
     }
     case "openWait":
@@ -310,7 +376,18 @@ async function run() {
     case "includes":
       return arg(req.range).includes(arg(req.key));
     case "close":
-      get(req.db).db.close();
+      closeDatabase(get(req.db));
+      return null;
+    case "versionchanged": {
+      // the runtime's window has run the connection's versionchange event, or had none to run as the
+      // connection was closed already (`skipped`)
+      const rec = get(req.db);
+      if (rec.told) rec.told = req.skipped ? null : rec.closed ? "closed" : "open";
+      settleBlocked();
+      return null;
+    }
+    case "release":
+      release(req.client);
       return null;
     case "transaction": {
       const { db } = get(req.db);
@@ -409,5 +486,5 @@ const took = ok => {
   delete ok.state.retryMs;
   return r;
 };
-run().then(ok => done({ ok: { value: ok === undefined ? null : ok, events: S.events.splice(0), answers: takeAnswers(), ms: took(ok) } }),
-           e => done({ ok: { throw: errOf(e), events: S.events.splice(0), answers: takeAnswers(), ms: Date.now() - t0 } }));
+run().then(ok => done({ ok: { value: ok === undefined ? null : ok, events: takeEvents(), others: takeOthers(), answers: takeAnswers(), ms: took(ok) } }),
+           e => done({ ok: { throw: errOf(e), events: takeEvents(), others: takeOthers(), answers: takeAnswers(), ms: Date.now() - t0 } }));

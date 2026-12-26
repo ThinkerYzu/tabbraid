@@ -1,0 +1,5 @@
+{
+  "about": "a same-origin frame's connection holds the database of an IndexedDB open or delete, and closes on versionchange or not: blocked only when one is still open, in the native store (8df0a99d)",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}

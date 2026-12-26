@@ -425,7 +425,8 @@
       calls[op]--;
       // a WebSocket poll asks the old tab for news, and a release (windowClosed) closes its
       // connections: its sockets are closed now, and asking the new tab would make it for nothing
-      if (op === "ws" && (args.call === "poll" || args.call === "release")) return {};
+      // (and IndexedDB's connections are closed with it)
+      if ((op === "ws" && (args.call === "poll" || args.call === "release")) || (op === "idb" && args.call === "release")) return {};
       return bridge(op, args);
     }
     if (reply && bridgeOwn(reply, "gen") && reply.gen !== undefined) bridgeGen = reply.gen;
@@ -16116,6 +16117,17 @@
   const idbFactory = { value: null };
   // what this window's IndexedDB does when the window goes (set by the piece; windowClosed)
   const idbRelease = { run: null };
+  // The Firefox bridge has events for the IndexedDB clients `ids` (idb_bridge.js `others`), which make no
+  // call while idle: each is told to fetch its own. `wake` is set by the piece. The page's thread passes
+  // the word on to every window and worker of the runtime; a worker's goes to it with the task's items.
+  const idbWake = { wake: null, tell: null };
+  if (!isWorker) {
+    global.__mrt.wakeIdb = ids => { if (idbWake.wake) idbWake.wake(ids); };
+    idbWake.tell = ids => {
+      for (const w of storageReceivers()) w.__mrt.wakeIdb(ids);
+      for (const id of shared.workers.keys()) __mrtWorker(1, id, jsonStringify({ idb: ids }), clockNow());
+    };
+  }
   define(global, "__mrtAfterMicrotasks", () => {});
   const ensureIndexedDB = lazyGlobals(["IDBVersionChangeEvent", "IDBFactory", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor", "IDBCursorWithValue", "IDBKeyRange", "IDBRequest", "IDBOpenDBRequest", "DOMStringList"], () => {
   // @PIECE indexeddb
@@ -16309,10 +16321,10 @@
   // (nsGlobalWindowInner::FreeInnerObjects: IDBDatabase::DisconnectFromOwner aborts the transactions
   // and closes) this window is gone, a removed frame's: the API process closes its connections,
   // aborts its live transactions and drops its opens not answered yet, which would otherwise block
-  // another window's upgrade or delete for ever (task 9a797). A navigated page's runtime ends with
-  // its API processes; Firefox's bridge tab closes them with its own window.
+  // another window's upgrade or delete for ever (task 9a797). The bridge tab does the same, as its
+  // own window stays. A navigated page's runtime ends with its API processes or its tab.
   idbRelease.run = () => {
-    if (!idbNative) return;
+    if (!idbNative && !idbDatabases.size && !idbLiveTx.size && !idbAwaited.size) return;
     try { bridge("idb", { call: "release" }); } catch (e) {}
   };
   // Native connections in another window/worker need versionchange delivery
@@ -16320,10 +16332,18 @@
   // window's transaction. The Firefox bridge is polled only while an answer is awaited (B561): after
   // 10 ms, then twice as long each time without an answer, up to 200 ms, as a poll holds this thread
   // for a round trip (about 12 ms on the phone).
+  // And once when another window's or worker's reply says that this one has events (`idbWake`).
   const idbPollNeeded = () => idbWaiters.size > 0 || (idbNative && idbDatabases.size > 0);
+  let idbEventsDue = false;
+  idbWake.wake = ids => {
+    if (!ids.includes(idbClient)) return;
+    idbEventsDue = true;
+    global.__mrt.queueAt(pollNativeIdb, clockNow());
+  };
   function pollNativeIdb() {
     idbPollQueued = false;
-    if (!idbPollNeeded()) return;
+    if (!idbEventsDue && !idbPollNeeded()) return;
+    idbEventsDue = false;
     try { idb("poll", {}); } catch (e) {}
     if (idbPollNeeded()) pollNativeIdbLater();
   }
@@ -16358,6 +16378,7 @@
     // `__mrt.idbTrace = true` (from MRT_EVAL_BEFORE) logs every call and Firefox's reply
     if (global.__mrt.idbTrace && idbNative) console.log("idb", call);
     else if (global.__mrt.idbTrace) console.log("idb", jsonStringify(objectAssign({ call }, args)).slice(0, 300), "->", jsonStringify(reply).slice(0, 300));
+    if (reply.others && reply.others.length) idbWake.tell(reply.others);
     if (reply.events && reply.events.length) firefoxEvents(reply.events);
     if (reply.answers && reply.answers.length) idbAnswered(reply.answers, idbLastMs);
     const t = reply.throw || (reply.value && reply.value.throw);
@@ -16365,17 +16386,23 @@
     return reply.value;
   }
   // versionchange and forced close (BackgroundDatabaseChild::RecvVersionChange, RecvCloseAfterInvalidationComplete)
-  // (`versionChangeSent`: the connections that got versionchange, until the `blocked` state of the request
-  // for their database is looked at, in openStep)
-  const versionChangeSent = new Set();
+  // (`versionchanged` tells the side that knows every window's connections that this one has run the event:
+  // it decides whether the request gets its `blocked` state when all have, as Gecko's parent does)
   function firefoxEvents(events) {
     for (const ev of events) {
       const db = idbDatabases.get(ev.db);
-      if (!db) continue;
-      if (ev.type === "versionchange") versionChangeSent.add(db);
+      const versionChanged = skipped => {
+        try { idb("versionchanged", { db: ev.db, req: ev.req, ...(skipped ? { skipped } : {}) }); } catch (e) {}
+      };
+      if (!db) {
+        if (ev.type === "versionchange") versionChanged(true);
+        continue;
+      }
       queueTask(() => {
         if (ev.type === "versionchange") {
-          if (!db._closed) db.dispatchEvent(trustEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: ev.oldVersion, newVersion: ev.newVersion })));
+          if (db._closed) return versionChanged(true);
+          db.dispatchEvent(trustEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: ev.oldVersion, newVersion: ev.newVersion })));
+          versionChanged(false);
         } else if (ev.type === "close") {
           db._closePending();
           for (const tx of db._transactions) tx._abort(new DOMException(IDB_MSG.AbortError, "AbortError"));
@@ -16948,30 +16975,20 @@
     }
   }
 
-  // An open or delete request's states, as Firefox fires them, each delivered as a task. `name` is the
-  // request's database.
-  function openStep(request, fid, name, state, isDelete) {
+  // An open or delete request's states, as Firefox fires them, each delivered as a task.
+  function openStep(request, fid, state, isDelete) {
     afterIdb(() => {
       switch (state.kind) {
         case "pending":
           // not done yet (blocked by another connection, or a slow disk): asked again until it is, as
           // Firefox leaves the request pending for as long as that takes
-          idbRetry(() => openWait(request, fid, name, isDelete));
+          idbRetry(() => openWait(request, fid, isDelete));
           return;
-        case "blocked": {
-          // Firefox's side cannot close a connection for the page, so it reports blocked; Gecko fires
-          // it only when a connection is still open once the versionchange events have run. Only this
-          // database's connections count: a request for another one can be blocked at the same time.
-          let open = false;
-          for (const db of versionChangeSent) {
-            if (!db._closed && db._name !== name) continue;
-            versionChangeSent.delete(db);
-            if (!db._closed) open = true;
-          }
-          if (open) request.dispatchEvent(trustEvent(new IDBVersionChangeEvent("blocked", { oldVersion: state.oldVersion, newVersion: state.newVersion })));
-          openWait(request, fid, name, isDelete);
+        case "blocked":
+          // the versionchange events of every window's connections have run
+          request.dispatchEvent(trustEvent(new IDBVersionChangeEvent("blocked", { oldVersion: state.oldVersion, newVersion: state.newVersion })));
+          openWait(request, fid, isDelete);
           return;
-        }
         case "error":
           request._setError(idbException(state.error));
           request.dispatchEvent(trustEvent(new Event("error", { bubbles: true, cancelable: true })));
@@ -17002,7 +17019,7 @@
           request._setResult(db);
           tx._onFinish = () => {
             request._transaction = null;
-            openWait(request, fid, name, false);
+            openWait(request, fid, false);
           };
           const event = new IDBVersionChangeEvent("upgradeneeded", { oldVersion: state.oldVersion, newVersion: state.newVersion });
           request.dispatchEvent(trustEvent(event));
@@ -17012,8 +17029,8 @@
       }
     });
   }
-  function openWait(request, fid, name, isDelete) {
-    openStep(request, fid, name, idb("openWait", { req: fid }).state, isDelete);
+  function openWait(request, fid, isDelete) {
+    openStep(request, fid, idb("openWait", { req: fid }).state, isDelete);
   }
 
   class IDBFactory {
@@ -17027,7 +17044,7 @@
       if (version !== undefined) args.version = version;
       const r = idb("open", args);
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
-      openStep(request, r.req, args.name, r.state, false);
+      openStep(request, r.req, r.state, false);
       return request;
     }
     deleteDatabase(name) {
@@ -17035,7 +17052,7 @@
       name = String(name);
       const r = idb("deleteDatabase", { name });
       const request = new IDBOpenDBRequest(INTERNAL, null, null);
-      openStep(request, r.req, name, r.state, true);
+      openStep(request, r.req, r.state, true);
       return request;
     }
     databases() {
@@ -21475,6 +21492,7 @@
     const fromWorker = (item, fromId) => {
       if ("port" in item) { routePort(item.port, item.m, true, item.at); return true; }
       if ("locks" in item) { lockHub.handle(item.locks, workerLockClient(fromId, item.locks.client), item.at); return true; }
+      if ("idb" in item) { global.__mrt.wakeIdb(item.idb); idbWake.tell(item.idb); return true; }
       if ("spawn" in item) { startNested(fromId, item.spawn, item.at); return true; }
       if ("toChild" in item) {
         const c = nested.get(item.toChild);
@@ -21792,6 +21810,7 @@
     const out = item => __mrtWorkerOut(jsonStringify(objectAssign(item, { at: clockNow() })));
     // Web Locks: this worker's requests go to the hub with the task's items
     lockLink.toHub = msg => out({ locks: objectAssign(msg, { client: lockClient() }) });
+    idbWake.tell = ids => out({ idb: ids });
     const scope = global.__mrtWorkerScope;
     // the worker ends after this task (close(), or a script that did not load); a shared worker's page
     // forgets it, so that a SharedWorker made after this starts another
@@ -22115,6 +22134,7 @@
         const data = jsonParse(json);
         if ("port" in data) { routePort(data.port, data.m, true, at); return; }
         if ("locks" in data) { global.__mrt.queueAt(() => locksFromHub(data.locks), at); return; }
+        if ("idb" in data) { if (idbWake.wake) idbWake.wake(data.idb); return; }
         if ("child" in data) { const w = nestedWorkers.get(data.child); if (w) global.__mrt.queueAt(() => nestedEvent(w, data.item), at); return; }
         if ("connect" in data) {
           const task = () => connect(data.connect);

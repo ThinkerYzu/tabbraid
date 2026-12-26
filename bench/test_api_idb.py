@@ -196,8 +196,13 @@ class IndexedDB(unittest.TestCase):
     def test_versionchange_blocking_and_upgrade_rollback(self):
         db=self.open();other=self.open()
         reply=self.reply('open',name='db',version=2)
-        state=reply['value'];self.assertEqual(state['state']['kind'],'blocked')
+        state=reply['value'];self.assertEqual(state['state']['kind'],'pending')
         self.assertEqual({e['db'] for e in reply['events']},{db,other})
+        self.ran(reply['events'][0])
+        self.assertEqual(self.call('openWait',req=state['req'])['state']['kind'],'pending')
+        self.ran(reply['events'][1])
+        self.assertEqual(self.call('openWait',req=state['req'])['state'],{'kind':'blocked','oldVersion':1,'newVersion':2})
+        self.assertEqual(self.call('openWait',req=state['req'])['state']['kind'],'pending')
         self.call('close',db=db);self.call('close',db=other)
         upgrade=self.call('openWait',req=state['req'])['state'];self.assertEqual(upgrade['kind'],'upgradeneeded')
         waiting=self.call('open',name='db',version=1);self.assertEqual(waiting['state']['kind'],'pending')
@@ -208,6 +213,31 @@ class IndexedDB(unittest.TestCase):
         self.assertEqual(success['db']['version'],1)
         self.assertEqual(success['db']['stores'],['a','b'])
 
+    def ran(self, event, **extra):
+        self.call('versionchanged',db=event['db'],req=event['req'],**extra)
+
+    def test_blocked_as_the_last_connection_reports(self):
+        # each connection in the order it was made: does its versionchange event close it ('closes'), was it
+        # closed before the event ('before'), did its window go ('gone')? The reports come in either order.
+        for number,(does,blocked) in enumerate(((('keeps','keeps'),True),(('closes','keeps'),True),(('keeps','closes'),False),
+                (('closes','closes'),False),(('keeps','before'),True),(('keeps','gone'),True),(('gone',),False))):
+            for backwards in (False,True):
+                with self.subTest(does=does,backwards=backwards):
+                    name=f'{number}-{backwards}'
+                    dbs=[self.open(name,client=str(i)) for i in range(len(does))]
+                    req=self.call('open',name=name,version=2,client='page')['req']
+                    turns=list(enumerate(does))
+                    for i,what in reversed(turns) if backwards else turns:
+                        self.assertEqual(self.call('openWait',req=req,client='page')['state']['kind'],'pending')
+                        if what=='gone':
+                            self.call('release',client=str(i))
+                            continue
+                        event,=self.reply('poll',client=str(i))['events']
+                        if what!='keeps': self.call('close',db=dbs[i],client=str(i))
+                        self.ran(event,client=str(i),**({'skipped':True} if what=='before' else {}))
+                    state=self.call('openWait',req=req,client='page')['state']['kind']
+                    self.assertEqual(state,'blocked' if blocked else 'pending' if 'keeps' in does else 'upgradeneeded')
+
     def test_numeric_key_precision_and_truthy_empty_range(self):
         for a,b in ((1.0,1.0000000000000002),(1e-300,1.0000000000000002e-300),(-1.0000000000000002,-1.0)):
             self.assertEqual(self.call('cmp',a={'v':a},b={'v':b}),-1)
@@ -217,10 +247,12 @@ class IndexedDB(unittest.TestCase):
     def test_idle_client_receives_versionchange(self):
         db=self.open(client='worker')
         blocked=self.reply('open',name='db',version=2,client='page')
-        self.assertEqual(blocked['value']['state']['kind'],'blocked')
+        self.assertEqual(blocked['value']['state']['kind'],'pending')
         self.assertEqual(blocked['events'],[])
         events=self.reply('poll',client='worker')['events']
         self.assertEqual([(e['db'],e['oldVersion'],e['newVersion']) for e in events],[(db,1,2)])
+        self.ran(events[0],client='worker')
+        self.assertEqual(self.call('openWait',req=blocked['value']['req'],client='page')['state']['kind'],'blocked')
         self.call('close',db=db,client='worker')
         upgrade=self.call('openWait',req=blocked['value']['req'],client='page')['state']
         self.assertEqual(upgrade['kind'],'upgradeneeded')

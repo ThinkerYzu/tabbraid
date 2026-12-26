@@ -105,6 +105,14 @@ struct Tx {
     aborted: bool,
     open: Option<u64>,
 }
+/// What a connection's window reported after its `versionchange` event.
+#[derive(Clone, Copy, PartialEq)]
+enum Told {
+    Waiting,
+    Open,
+    /// The event closed the connection.
+    Closed,
+}
 struct Opening {
     name: String,
     version: Option<u64>,
@@ -114,6 +122,12 @@ struct Opening {
     tx: Option<u64>,
     states: VecDeque<Value>,
     notified: bool,
+    /// The connections that were sent `versionchange` for this request.
+    told: BTreeMap<u64, Told>,
+    /// The `blocked` state, until it is known whether the request gets one.
+    blocked: Option<Value>,
+    /// How often the request was asked for while a window had its event to run.
+    asks: u32,
     finished: bool,
     client: String,
 }
@@ -308,6 +322,27 @@ impl State {
             json!({"complete":true})
         })
     }
+    /// Gives a request its `blocked` state once every connection sent `versionchange` for it has run
+    /// the event, when the last of them left it open. Gecko sends the events in the order the
+    /// connections were made and `blocked` at the last report that a connection stays open, but not
+    /// when a close is the last report (FactoryOp::NoteDatabaseBlocked, NoteDatabaseClosed). The
+    /// windows here report in the order they poll, so the connections' order stands in for theirs.
+    /// To call after each report and each release.
+    fn settle_blocked(&mut self) {
+        for o in self.opens.values_mut().filter(|o| o.blocked.is_some()) {
+            if o.told.values().any(|t| *t == Told::Waiting) {
+                continue;
+            }
+            // one that closed since is out of Gecko's list too
+            let dbs = &self.dbs;
+            o.told
+                .retain(|db, t| *t == Told::Closed || dbs.get(db).is_some_and(|d| !d.closed));
+            let state = o.blocked.take().unwrap();
+            if o.told.values().next_back() == Some(&Told::Open) {
+                o.states.push_back(state);
+            }
+        }
+    }
     fn open_step(&mut self, id: u64, store: &Store, origin: &str) -> Result<Value> {
         let o = self
             .opens
@@ -354,14 +389,27 @@ impl State {
                 .collect::<Vec<_>>();
             let active = self.txs.values().any(|t| !t.finished && t.name == name);
             if !conn.is_empty() || active {
+                let new = if delete { Value::Null } else { json!(version) };
                 if !notified {
-                    for db in conn {
-                        self.events.push(json!({"client":self.dbs[&db].client,"db":db,"type":"versionchange","oldVersion":old,"newVersion":if delete{Value::Null}else{json!(version)}}));
+                    for db in &conn {
+                        self.events.push(json!({"client":self.dbs[db].client,"db":db,"req":id,"type":"versionchange","oldVersion":old,"newVersion":new}));
                     }
-                    self.opens.get_mut(&id).unwrap().notified = true;
-                    return Ok(
-                        json!({"kind":"blocked","oldVersion":old,"newVersion":if delete{Value::Null}else{json!(version)}}),
-                    );
+                }
+                let o = self.opens.get_mut(&id).unwrap();
+                if !notified {
+                    o.notified = true;
+                    if !conn.is_empty() {
+                        o.told = conn.into_iter().map(|db| (db, Told::Waiting)).collect();
+                        o.blocked =
+                            Some(json!({"kind":"blocked","oldVersion":old,"newVersion":new}));
+                    }
+                }
+                // the windows run their events soon: asked again after 10 ms, then twice as long
+                // each time, up to the usual 200 ms
+                if o.blocked.is_some() {
+                    o.asks += 1;
+                    let ms = (5u64 << o.asks.min(6)).min(200);
+                    return Ok(json!({"kind":"pending","retryMs":ms}));
                 }
                 return Ok(json!({"kind":"pending"}));
             }
@@ -433,6 +481,10 @@ impl State {
         self.answers.retain(|a| a.client != client);
         self.opens.retain(|_, o| o.client != client);
         self.events.retain(|e| text(e, "client") != client);
+        for o in self.opens.values_mut() {
+            o.told.retain(|db, _| !dbs.contains(db));
+        }
+        self.settle_blocked();
         Ok(json!({"connections":dbs.len(),"aborted":aborted}))
     }
     fn enqueue(&mut self, req: Value) -> Value {
@@ -510,7 +562,8 @@ impl State {
         Ok(match result {
             Ok(value) => {
                 let pending = value.get("pending").is_some() || value["state"]["kind"] == "pending";
-                json!({"value":value,"events":events,"answers":answers,"ms":if pending{200}else{1},"native":true})
+                let ms = value["state"]["retryMs"].as_u64().unwrap_or(if pending { 200 } else { 1 });
+                json!({"value":value,"events":events,"answers":answers,"ms":ms,"native":true})
             }
             Err(e) => json!({"throw":e.value(),"events":events,"answers":answers,"ms":1,"native":true}),
         })
@@ -584,6 +637,9 @@ impl State {
                         tx: None,
                         states: VecDeque::new(),
                         notified: false,
+                        told: BTreeMap::new(),
+                        blocked: None,
+                        asks: 0,
                         finished: false,
                         client: text(r, "client").into(),
                     },
@@ -627,6 +683,21 @@ impl State {
                     .get_mut(&number(r, "db"))
                     .ok_or_else(|| Error::named("InvalidStateError"))?
                     .closed = true;
+                Ok(Value::Null)
+            }
+            // a window has run the `versionchange` event of connection `db` for request `req`, or
+            // had none to run as the connection was closed already (`skipped`)
+            "versionchanged" => {
+                let db = number(r, "db");
+                let closed = self.dbs.get(&db).is_none_or(|d| d.closed);
+                if let Some(o) = self.opens.get_mut(&number(r, "req")) {
+                    if r["skipped"] == true {
+                        o.told.remove(&db);
+                    } else if let Some(told) = o.told.get_mut(&db) {
+                        *told = if closed { Told::Closed } else { Told::Open };
+                    }
+                }
+                self.settle_blocked();
                 Ok(Value::Null)
             }
             "transaction" => {

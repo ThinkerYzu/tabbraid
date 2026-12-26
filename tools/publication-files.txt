@@ -2079,6 +2079,17 @@ bench/bridge-cases/handler-order.html
 bench/bridge-cases/html-or-foreign.html
 bench/bridge-cases/idb-blocked-bridge.case.json
 bench/bridge-cases/idb-blocked-bridge.html
+bench/bridge-cases/idb-blocked-frame-bridge.case.json
+bench/bridge-cases/idb-blocked-frame-bridge.html
+bench/bridge-cases/idb-blocked-frame.case.json
+bench/bridge-cases/idb-blocked-frame.html
+bench/bridge-cases/idb-blocked-frame.js
+bench/bridge-cases/idb-blocked-worker-bridge.case.json
+bench/bridge-cases/idb-blocked-worker-bridge.html
+bench/bridge-cases/idb-blocked-worker-page.js
+bench/bridge-cases/idb-blocked-worker.case.json
+bench/bridge-cases/idb-blocked-worker.html
+bench/bridge-cases/idb-blocked-worker.js
 bench/bridge-cases/idb-blocked.case.json
 bench/bridge-cases/idb-blocked.html
 bench/bridge-cases/idb-blocked.js
