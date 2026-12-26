@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- A frame's src that is empty, removed or does not parse, against release Firefox:
+     bench/compare_bridge.py frame-empty-src (GAPS B541). Firefox loads about:blank for each
+     (nsFrameLoader::LoadFrame), with one load event. -->
+<html><head><meta charset="utf-8"><title>frame-empty-src</title></head><body><p>frame empty src</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const page = "frame-root-close-child.html?idle";
+  const other = `http://127.0.0.1:${location.port}/${page}`;   // another site
+  const state = f => {
+    let d;
+    try { d = f.contentDocument; } catch (e) { return "throws " + e.name; }
+    if (!d) return "no document";
+    return `${d.URL.replace(location.origin, "")} ${d.readyState} body ${d.body ? d.body.childNodes.length : "none"} same origin ${f.contentWindow.origin === origin}`;
+  };
+  const counted = f => { f.loads = 0; f.addEventListener("load", () => f.loads++); return f; };
+
+  const CHANGES = {
+    "src = ''": f => { f.src = ""; },
+    "src = spaces": f => { f.src = " \t\n"; },
+    "src removed": f => { f.removeAttribute("src"); },
+    "src = '', then removed": f => { f.src = ""; f.removeAttribute("src"); },
+    "bad src": f => { f.src = "http://["; },
+    "bad port": f => { f.src = "http://a:99999999/"; },
+    "srcdoc removed": f => { f.removeAttribute("srcdoc"); },
+    "blank src": f => { f.src = "about:blank"; },
+  };
+  const FIRST = {
+    "same origin": f => { f.src = page; },
+    "another site": f => { f.src = other; },
+    "srcdoc": f => { f.srcdoc = "<p>srcdoc"; },
+    "no src": () => {},
+    "bad src": f => { f.src = "http://["; },
+  };
+
+  // at insertion: the load events during the insertion, and those after it
+  const INSERTED = { "no src": () => {}, "src = ''": CHANGES["src = ''"], "src = spaces": CHANGES["src = spaces"], "bad src": CHANGES["bad src"], "bad port": CHANGES["bad port"], "bad src, lazy": f => { f.loading = "lazy"; f.src = "http://["; } };
+  const inserted = [];
+  for (const name in INSERTED) {
+    const f = counted(document.createElement("iframe"));
+    INSERTED[name](f);
+    document.body.appendChild(f);
+    inserted.push([name, f, f.loads, f.contentWindow]);
+  }
+
+  // a change of a frame that has a document, and one before and after another navigation in the same task
+  const add = (list, first, ...rest) => {
+    const f = document.createElement("iframe");
+    first(f);
+    document.body.appendChild(f);
+    list.push([f, ...rest]);
+  };
+  const alone = [], pairs = [];
+  for (const first in FIRST) for (const name in CHANGES) add(alone, FIRST[first], first, name);
+  for (const name in CHANGES) for (const order of ["after a src", "before a src", "after location", "before location"])
+    add(pairs, FIRST["same origin"], name, order);
+  await sleep(4000);
+  for (const [f, , name] of alone) {
+    counted(f);
+    try { f.contentDocument.body.appendChild(document.createElement("hr")); } catch (e) {}
+    const before = state(f);
+    CHANGES[name](f);
+    f.now = `${state(f) === before ? "unchanged" : state(f)}, loads ${f.loads}`;
+  }
+  for (const [f, name, order] of pairs) {
+    counted(f);
+    const go = order.endsWith("src") ? () => { f.src = page + "&next"; } : () => { f.contentWindow.location.href = page + "&next"; };
+    if (order.startsWith("after")) { go(); CHANGES[name](f); } else { CHANGES[name](f); go(); }
+  }
+  await sleep(4000);
+  for (const [name, f, during, win] of inserted)
+    log.push(`inserted, ${name}: loads ${during} then ${f.loads - during}; ${state(f)}; same window ${f.contentWindow === win}`);
+  for (const [f, first, name] of alone) log.push(`${first}, ${name}: at once ${f.now}; then loads ${f.loads}; ${state(f)}`);
+  for (const [f, name, order] of pairs) log.push(`${name}, ${order}: loads ${f.loads}; ${state(f)}`);
+  log.push("done");
+})();
+</script></body></html>

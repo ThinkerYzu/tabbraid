@@ -1,0 +1,4 @@
+{
+  "about": "a frame's src that is empty, removed or does not parse (GAPS B541): about:blank and one load event, at insertion, in a frame that has a document, and after another navigation in the same task",
+  "probe_every": 10
+}

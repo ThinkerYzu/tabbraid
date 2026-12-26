@@ -3899,6 +3899,44 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
                     time.sleep(0.1)
                 self.assertEqual(shown, expected, step)
 
+    def test_frame_without_a_url_loads_blank(self):
+        """A frame's src that is empty, removed or does not parse loads about:blank with one load event, also
+        after another navigation in the same task; a src changed beside a srcdoc loads nothing (GAPS B541)"""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            const changes = {
+                empty: f => { f.src = ''; }, removed: f => { f.removeAttribute('src'); }, bad: f => { f.src = 'http://['; },
+                late: f => { f.src = 'form.html?late'; f.src = ''; }, srcdoc: f => { f.src = ''; },
+            };
+            window.frames_ = {};
+            for (const name in changes) {
+                const f = frames_[name] = document.createElement('iframe');
+                if (name === 'srcdoc') f.srcdoc = '<p>x'; else f.src = 'form.html?first';
+                document.body.appendChild(f);
+            }
+            window.ready = () => Object.values(frames_).every(f => f.contentDocument.URL !== 'about:blank' && f.contentDocument.readyState === 'complete');
+            window.change = () => { for (const name in changes) { const f = frames_[name]; f.loads = 0; f.onload = () => f.loads++; changes[name](f); } };
+            window.seen = () => Object.keys(changes).map(name => `${name} ${frames_[name].contentDocument.URL} ${frames_[name].loads}`);
+            const f = document.createElement('iframe');
+            f.src = 'http://['; f.loads = 0; f.onload = () => f.loads++;
+            document.body.appendChild(f);
+            window.inserted = f.loads;
+        }""", "frames")
+        self.assertEqual(self.value(info, "() => inserted", "inserted")["value"], 1)
+        for i in range(100):
+            if self.value(info, "() => ready()", f"ready-{i}")["value"]:
+                break
+            time.sleep(0.1)
+        self.value(info, "() => change()", "change")
+        expected = ["empty about:blank 1", "removed about:blank 1", "bad about:blank 1", "late about:blank 1", "srcdoc about:srcdoc 0"]
+        for i in range(50):
+            seen = self.value(info, "() => seen()", f"seen-{i}")["value"]
+            if seen == expected:
+                break
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertEqual(self.value(info, "() => seen()", "seen-last")["value"], expected)
+
     def test_form_moved_into_frame(self):
         """A form the page made and put in a frame's document submits there: a driver's click and the
         owner's load the frame, not the page (GAPS B508). The page's submit() with target=_top still loads the page."""

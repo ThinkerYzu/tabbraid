@@ -5269,8 +5269,8 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   typeChange.Finish(cx);
   if (old && ns.empty() && local == "src") ImageSrcChanged(self, false);
   if (old && ns.empty() && local == "popovertarget") PopoverTargetChanged(self);
-  // (a removed srcdoc loads the frame's src: HTMLIFrameElement::AfterMaybeChangeAttr's LoadSrc)
-  if (old && ns.empty() && (local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
+  // (a removed src loads about:blank, a removed srcdoc the frame's src: LoadSrc from AfterMaybeChangeAttr)
+  if (old && ns.empty() && (local == "src" || local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);
 }
 NATIVE(Element_removeAttribute) {
@@ -12206,6 +12206,7 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot) {
 
 // A frame element's src or srcdoc changed while it has a window: it navigates (Gecko's
 // nsGenericHTMLFrameElement::AfterSetAttr calls LoadSrc): the parent window's __mrt.frameSrcChanged.
+// A src changed while an iframe has a srcdoc does nothing.
 // Its name, set or removed: the frame's browsing-context name becomes it (AfterSetAttr's
 // BrowsingContext::SetName): the parent window's __mrt.frameNameChanged. Its loading attribute, set
 // or removed: a lazy navigation may be released (HTMLIFrameElement::AfterSetAttr's StopLazyLoading):
@@ -12213,6 +12214,7 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot) {
 static void FrameAttributeChanged(uint32_t aElement, const std::string& aName) {
   if (!IsFrameElement(aElement) || !OpenWindowOfFrame(aElement)) return;
   if ((aName == "srcdoc" || aName == "loading") && !IsIFrameElement(aElement)) return;
+  if (aName == "src" && IsIFrameElement(aElement) && OldAttr(aElement, "srcdoc")) return;
   JSContext* cx = tJs->cx;
   JS::RootedObject parent(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, aElement)));
   JS::RootedValue el(cx);

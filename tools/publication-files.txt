@@ -2064,6 +2064,8 @@ bench/bridge-cases/file-list-clone.case.json
 bench/bridge-cases/file-list-clone.html
 bench/bridge-cases/focus-method.html
 bench/bridge-cases/frame-blank.html
+bench/bridge-cases/frame-empty-src.case.json
+bench/bridge-cases/frame-empty-src.html
 bench/bridge-cases/frame-changes-child.html
 bench/bridge-cases/frame-changes.html
 bench/bridge-cases/frame-fallback-base-child.html

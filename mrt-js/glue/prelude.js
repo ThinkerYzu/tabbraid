@@ -3549,14 +3549,16 @@
   //   url         `url` (the attribute as written) fetched, or opened in another window or runtime
   //   javascript  `url`, a javascript: URL, run in the frame's window (runFrameJavascriptURL)
   //   blank       `url`, about:blank with or without a query or fragment
-  //   none        no src, or an empty one
+  //   none        no src, or an empty one: about:blank (startFrameNavigation gives a URL that does
+  //               not parse the same)
   // `label` names the parent's load blocker.
+  const NO_FRAME_SRC = { __proto__: null, kind: "none", url: "about:blank", label: "frame" };
   function resolveFrameNavigation(el) {
     // (srcdoc is an iframe's: a legacy frame has none, HTMLFrameElement)
     const srcdoc = el.localName === "iframe" ? readAttribute(el, "srcdoc") : null;
     if (srcdoc !== null) return { kind: "srcdoc", html: srcdoc, url: "about:srcdoc", label: "frame srcdoc" };
     const src = readAttribute(el, "src");
-    if (src === null || src.trim() === "") return { kind: "none" };
+    if (src === null || src.trim() === "") return NO_FRAME_SRC;
     if (!isInitialBlank(src)) return { kind: "url", url: src, label: "frame " + src };
     if (isJavascriptURL(src)) return { kind: "javascript", url: src };
     return { kind: "blank", url: src, label: "frame " + src };
@@ -3700,22 +3702,26 @@
 
   // A frame's navigation, started: srcdoc and URLs in a task (bridge.js fetches a URL), a URL resolved
   // against `base`, else the document's base URL now (nsFrameLoader::LoadFrame: the lazy-load
-  // state's base URI first, then the element's; one that does not parse is left to bridge.js, which
-  // drops it); a javascript: URL's script in a task of the frame's window. At insertion, a frame left
-  // at its initial about:blank fires that document's load at once, as Gecko does. On an attribute change,
+  // state's base URI first, then the element's); a javascript: URL's script in a task of the frame's
+  // window. At insertion, a frame left at its initial about:blank fires that document's load at once,
+  // as Gecko does. On an attribute change,
   // about:blank loads a new, empty about:blank document of this window's origin and fires load,
   // whatever the frame had (a cross-origin document in another runtime, which ends, a same-origin
   // one, or about:blank itself; GAPS B258), as Firefox navigates to it; nothing for an about:blank
-  // that only changes the fragment of the frame's about:blank (a fragment navigation; GAPS B52),
-  // nor for a removed or empty src.
+  // that only changes the fragment of the frame's about:blank (a fragment navigation; GAPS B52).
+  // A removed or empty src, and a URL that does not parse, are about:blank (LoadFrame; GAPS B541).
   // A frame that loads blocks its parent document's load event from now until its own load (the
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
   // The task loads the document a frame had when the page was left, if there is one (bridge.js's
   // loadAttributeFrame); a later navigation of the attributes or of the frame's window drops that one.
   function startFrameNavigation(el, nav, trigger, base) {
     const initial = trigger === "insert";
+    let url = nav.url;
+    if (nav.kind === "url") {
+      try { url = frameURL(url, base); } catch (e) { nav = NO_FRAME_SRC; url = nav.url; }
+    }
     // (bridge.js) a form's submission still loading in it ends now, not when this load starts
-    if (!initial && nav.kind !== "none") global.__mrt.frameSubmission(el);
+    if (!initial) global.__mrt.frameSubmission(el);
     // (the page was gone back to: the frame loads the document it had, whatever its attributes say)
     if (initial && nav.kind !== "srcdoc" && nav.kind !== "url" && global.__mrt.hasKeptFrame(el)) {
       global.__mrt.queueTask(frameLoadTask(el, "", "about:blank", global.__mrt.blockOnload("frame"), takeFrameTurn(el)));
@@ -3724,9 +3730,7 @@
     if (nav.kind === "srcdoc" || nav.kind === "url") {
       const unblock = global.__mrt.blockOnload(nav.label);
       const html = nav.kind === "srcdoc" ? nav.html : null;
-      let url = nav.url;
       if (nav.kind === "url") {
-        try { url = frameURL(url, base); } catch (e) {}
         // (what frameHiddenHold may hold: this navigation of the attributes, no other of the frame)
         const state = frameStates.get(el);
         if (state) state.attrURL = url;
@@ -3736,9 +3740,9 @@
       runFrameJavascriptURL(el, nav.url, initial);
     } else if (initial) {
       el.dispatchEvent(trustEvent(new Event("load")));
-    } else if (nav.kind === "blank" && !blankFragmentOnly(el, nav.url.trim())) {
+    } else if (!blankFragmentOnly(el, url.trim())) {
       const unblock = global.__mrt.blockOnload(nav.label);
-      global.__mrt.queueTask(frameLoadTask(el, "", nav.url.trim(), unblock, takeFrameTurn(el)));
+      global.__mrt.queueTask(frameLoadTask(el, "", url.trim(), unblock, takeFrameTurn(el)));
     }
   }
   // A frame's load, started in a task, unless another navigation took its turn meanwhile. (task 9f3f1:
