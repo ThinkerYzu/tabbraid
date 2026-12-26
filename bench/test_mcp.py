@@ -1025,6 +1025,123 @@ class Headless(Service):
         for name, count in {"top": 1, "b": 1, "shared": 1, "third": 1, "late": 0, "c": 3}.items():
             self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
 
+    def test_worker_that_waits_in_a_script_does_not_hold_the_page(self):
+        """B556: while importScripts or a synchronous XMLHttpRequest of a worker waits for its server, the page
+        and the other workers go on; the worker runs nothing else, and can be terminated or left"""
+        held, asked = threading.Event(), []
+        LARGE = 17 << 20  # (more than the 16 MiB of a job that does not block a script)
+        large = f"large {LARGE}"
+        scripts = {
+            "waits": """postMessage('posted before');
+                onmessage = e => postMessage('message ' + e.data);
+                setTimeout(() => postMessage('worker timer'), 0);
+                Promise.resolve().then(() => postMessage('microtask'));
+                importScripts('/held/a.js', '/held/b.js');
+                postMessage('ran ' + a + b);
+                try { importScripts('/held/missing.js'); } catch (e) { postMessage(e.name); }
+                try { importScripts('/held/syntax.js'); } catch (e) { postMessage(e.name); }
+                const x = new XMLHttpRequest();
+                x.open('POST', '/held/echo', false);
+                x.send('text');
+                postMessage('xhr ' + x.status + ' ' + x.responseText);
+                x.open('GET', '/held/large', false);
+                x.send();
+                postMessage('large ' + x.responseText.length);""",
+            "xhr": """onmessage = () => { const x = new XMLHttpRequest(); x.open('GET', '/held/a.js', false); x.send();
+                postMessage('second ' + x.responseText); };""",
+            "ended": """const go = () => { try { importScripts('/held/a.js'); } catch (e) {} finally { postMessage('never'); } };
+                Promise.resolve().then(() => postMessage('never'));
+                go(); postMessage('never'); go();""",
+            "quick": "onmessage = e => postMessage('quick ' + e.data);",
+            "shared": "importScripts('/held/a.js'); onconnect = e => e.ports[0].postMessage('shared ' + a);",
+            "a": "self.a = 'a';", "b": "self.b = a + 'b';", "syntax": "let let = 1;",
+        }
+        page = """<!doctype html><title>waiting workers</title><script>
+            const log = [];
+            const start = name => { const w = new Worker('/s/' + name + '.js'); w.onmessage = e => log.push(e.data);
+              w.onerror = e => log.push(name + ' error ' + e.message); return w; };
+            const waits = start('waits'), xhr = start('xhr'), ended = start('ended'), quick = start('quick');
+            waits.postMessage('early'); xhr.postMessage('');
+            new SharedWorker('/s/shared.js').port.onmessage = e => log.push(e.data);
+            </script>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                asked.append(self.path)
+                if self.path.startswith("/held/"):
+                    held.wait()
+                name = self.path.rpartition("/")[2].partition(".")[0]
+                text = {"page": page, "next": "<!doctype html><title>next</title>", "echo": f"{self.command} {body}", "large": "x" * LARGE}.get(name) or scripts.get(name)
+                try:
+                    self.send_response(404 if text is None else 200)
+                    self.send_header("Content-Type", "text/html" if name in ("page", "next") else "text/javascript")
+                    self.send_header("Content-Length", str(len(text or "")))
+                    self.end_headers()
+                    self.wfile.write((text or "").encode())
+                except OSError:
+                    pass
+
+            do_POST = do_GET
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.addCleanup(held.set)
+        base = f"http://a.localhost:{site.server_port}"
+        self.start(base + "/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+
+                async def until(script, want):
+                    end = time.monotonic() + 20
+                    while True:
+                        value = await self.value_of(client, rid, doc, script)
+                        if value == want or time.monotonic() > end:
+                            self.assertEqual(value, want)
+                            return
+                        await asyncio.sleep(0.1)
+
+                wait_for(lambda: asked.count("/held/a.js") == 4, what="the four workers' requests")
+                await self.value_of(client, rid, doc, """() => { window.gap = 0; let last = Date.now();
+                    window.beat = setInterval(() => { gap = Math.max(gap, Date.now() - last); last = Date.now(); }, 50);
+                    quick.postMessage('worker'); }""")
+                await until("() => log", ["posted before", "quick worker"])
+                took = await self.value_of(client, rid, doc, "() => { const t = Date.now(); ended.terminate(); return Date.now() - t; }")
+                self.assertLess(took, 1000)
+                # (longer than the 5 s after which the page's own waits give up)
+                await asyncio.sleep(6)
+                self.assertLess(await self.value_of(client, rid, doc, "() => { clearInterval(beat); return gap; }"), 1000)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log"), ["posted before", "quick worker"])
+                held.set()
+                await until("() => log.slice().sort()", sorted([
+                    "posted before", "quick worker", "ran aab", "NetworkError", "SyntaxError", "xhr 200 POST text", large, "microtask",
+                    "worker timer", "message early", "second self.a = 'a';", "shared a"]))
+                # the script first, then its microtask, then the worker's tasks
+                self.assertEqual(await self.value_of(client, rid, doc, "() => log.filter(e => !/^(quick|second|shared)/.test(e)).slice(0, 7)"),
+                                 ["posted before", "ran aab", "NetworkError", "SyntaxError", "xhr 200 POST text", large, "microtask"])
+
+                # a page left while a worker waits
+                held.clear()
+                before = asked.count("/held/a.js")
+                await self.value_of(client, rid, doc, "() => { xhr.postMessage(''); }")
+                wait_for(lambda: asked.count("/held/a.js") > before, what="the last request")
+                began = time.monotonic()
+                await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, action="goto", url=base + "/next",
+                              operation_id=self.op("go"))
+                self.assertLess(time.monotonic() - began, 4)
+                doc = (await self.frames(client, rid, count=1))["main"]["document_id"]
+                self.assertEqual(await self.value_of(client, rid, doc, "() => document.title"), "next")
+        self.run_async(flow())
+
     def test_frame_navigation_without_content(self):
         """A frame's navigation answered with 204 or 205 leaves its document and fires no load event, for
         documents of the page's origin, its site and another site (bridge-cases/frame-no-content.html,

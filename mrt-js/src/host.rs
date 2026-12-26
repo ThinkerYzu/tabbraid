@@ -136,6 +136,8 @@ pub struct Host {
     pub worker_pending: Vec<(usize, Vec<String>)>,
     /// In a worker's own Host: what it hands its parent at the end of the task (`__mrtWorkerOut`).
     pub worker_out: Vec<String>,
+    /// In a worker's own Host, once it is set up: its channels to its parent's thread (worker.rs).
+    pub(crate) worker_turns: Option<crate::worker::Turns>,
     /// (task 355af) the page was opted in to persistent checkpoints (`checkpoint::prepare`): each
     /// worker it starts records its own baseline before its script runs, so a save can take it too.
     pub checkpoint_workers: bool,
@@ -421,6 +423,7 @@ impl Host {
             workers: Default::default(),
             worker_pending: Vec::new(),
             worker_out: Vec::new(),
+            worker_turns: None,
             checkpoint_workers: false,
         }
     }

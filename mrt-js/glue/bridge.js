@@ -2366,7 +2366,7 @@
     const typed = type !== null && !headers.has("content-type") ? [["content-type", type]] : [];
     const request = objectAssign({ url, method, headers: [...headers, ...typed], credentials }, sent, options);
     if (options.async && env.fetchAsync) request.call = "start";
-    const answer = bridge("fetch", request);
+    const answer = options.async ? bridge("fetch", request) : fetchBlocking(request);
     return pieces && answer?.job ? { job: answer.job, pending: true, unsent: whole } : answer;
   }
   // Sends live job `id` its body `whole`, a Uint8Array or a string, a piece in each task, then calls
@@ -2442,6 +2442,34 @@
       else afterNetwork(response, () => done(response));
     };
     global.__mrt.queueNetworkPoll(poll, clockNow());
+  }
+  // The answer to `request`, for a script that must wait for it: importScripts and a synchronous
+  // XMLHttpRequest. Throws what the request's error is.
+  //
+  // A worker with live jobs starts one and polls it, and between two polls it gives its turn back
+  // to the page (giveTurn), whose thread waits while a task of a worker runs: the page goes on, as in
+  // Firefox (B556). Everything else waits in one request, which the server has about 5 s to answer.
+  const { giveTurn } = isWorker ? global.__mrtWorkerScope : {};
+  function fetchBlocking(request) {
+    if (!isWorker || !env.fetchAsync) return bridge("fetch", request);
+    let job;
+    // (`blocking`: no limit on the answer's size, as without a job)
+    try { job = bridge("fetch", { ...request, call: "start", blocking: true }); } catch (e) {
+      // (as many jobs as there can be are on their way)
+      if (!/capacity exceeded/.test(e.message)) throw e;
+      return bridge("fetch", request);
+    }
+    if (!job?.job) return job;
+    const id = job.job, started = clockNow();
+    for (let due = started;;) {
+      const response = bridge("fetch", { call: "poll", id });
+      if (!response?.job) return response;
+      due = nextPoll(started, due, 100);
+      if (giveTurn(mathMax(0, due - clockNow()))) continue;
+      // terminate(): the second call ends the script
+      try { bridge("fetch", { call: "cancel", id }); } catch (e) {}
+      giveTurn(0);
+    }
   }
   // What fetch rejects with for every network error, as Firefox does. The API process's error names the
   // reason (a missing CORS header, a refused connection), which the page must not learn: that stays in
@@ -25078,7 +25106,7 @@
       if (local !== undefined) return local;
       if (isMainScript && parseURL(url).origin !== config.owner) return null;
       let r = null;
-      try { r = bridge("fetch", workerScriptRequest(url, isMainScript)); } catch (e) {}
+      try { r = fetchBlocking(workerScriptRequest(url, isMainScript)); } catch (e) {}
       return loadedScript(r);
     };
     // (undefined: from the network)
@@ -25098,7 +25126,7 @@
     const loadedScript = r => (r && r.status >= 200 && r.status < 300 && r.body != null ? r : null);
     // The worker's main script, given to `then` in a task. With live jobs the worker polls for it: the
     // page's thread waits while a task of the worker runs (worker.rs), so a blocking fetch would hold
-    // the page until the server answered (B553). importScripts must block its caller, and still does.
+    // the page until the server answered (B553).
     const loadMainScript = then => {
       const { url, blobLive, owner } = config;
       if (env.fetchAsync && !/^data:/i.test(url) && !isBlobURL(url) && parseURL(url).origin === owner) {

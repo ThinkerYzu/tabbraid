@@ -11,6 +11,10 @@
 //! worker's thread and waits for the task to end. So no two threads run script at once, and the
 //! bridge's channel (stdout and stdin) is used by one thread at a time.
 //!
+//! A task that must wait for a server in the middle of a script (importScripts, a synchronous
+//! XMLHttpRequest) gives its turn back meanwhile (`mrt_worker_give_turn`, B556): the page goes on,
+//! and hands the worker its next turn when it is time to look for the answer.
+//!
 //! A persistent checkpoint of the page (task 355af) saves its dedicated workers too: each worker of a
 //! page opted in records its own baseline before its script loads, and the save asks each live one
 //! for its state at the page's task boundary (`Command::Checkpoint`), the pause they share. A restore
@@ -74,6 +78,17 @@ pub(crate) struct WorkerStart {
     pub shared: bool,
 }
 
+/// A worker's own end of the two channels, in its Host: its loop (`worker_main`) and a task that
+/// gives its turn back (`mrt_worker_give_turn`) both use it.
+pub(crate) struct Turns {
+    commands: Receiver<Command>,
+    replies: Sender<Reply>,
+    /// The messages that came while a script waited, for after its task.
+    held: Vec<(String, f64)>,
+    /// The worker was terminated while a script waited: it runs nothing more.
+    ended: bool,
+}
+
 /// One worker's thread and the two channels to it.
 struct WorkerThread {
     commands: Sender<Command>,
@@ -114,10 +129,18 @@ impl Workers {
         self.list.get_mut(id).and_then(|w| w.as_mut())
     }
 
-    fn end(&mut self, id: usize) {
-        if let Some(mut w) = self.list.get_mut(id).and_then(|w| w.take()) {
-            let _ = w.commands.send(Command::Terminate);
-            w.join();
+    /// Ends a worker and waits for its thread. With `terminate`, a script that waits for a request
+    /// cancels it first; without (the page goes away), the worker makes no more requests, which its
+    /// driver may no longer answer.
+    fn end(&mut self, id: usize, terminate: bool) {
+        if let Some(WorkerThread { commands, thread, .. }) = self.list.get_mut(id).and_then(|w| w.take()) {
+            if terminate {
+                let _ = commands.send(Command::Terminate);
+            }
+            drop(commands);
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -141,9 +164,10 @@ impl Workers {
         }
     }
 
-    /// Each live worker's runtime (`Command::Memory`), JSON objects.
+    /// Each live worker's runtime (`Command::Memory`), JSON objects. A worker whose script waits for
+    /// a request is left out.
     pub fn memory(&mut self) -> Vec<String> {
-        self.list.iter_mut().flatten().filter_map(|w| w.ask(Command::Memory)).map(|r| r.info).collect()
+        self.list.iter_mut().flatten().filter_map(|w| w.ask(Command::Memory)).map(|r| r.info).filter(|info| !info.is_empty()).collect()
     }
 
     /// (task 355af) The shared pause of a persistent checkpoint: each live worker saves its state
@@ -234,13 +258,14 @@ fn spawn(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad) -> WorkerThr
 impl Drop for Workers {
     fn drop(&mut self) {
         for id in 0..self.list.len() {
-            self.end(id);
+            self.end(id, false);
         }
     }
 }
 
 /// A worker's thread: its context and global, its JS half, then commands until it ends. The page's
-/// thread waits for each reply, so this thread runs script only while the page's does not.
+/// thread waits for each reply, so this thread runs script only while the page's does not. A task
+/// can reply before it ends (`mrt_worker_give_turn`).
 /// A worker can record its baseline before loading its script. When restoring from a checkpoint,
 /// the worker runs from the saved state and reports success or failure in the first reply.
 fn worker_main(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad, commands: Receiver<Command>, replies: Sender<Reply>) {
@@ -276,6 +301,7 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad, comman
             page.eval(&format!("__mrt.workerStart({}, {at}, {missing_log})", crate::js_string(&config)), "worker");
         }
     }
+    page.host_mut().worker_turns = Some(Turns { commands, replies, held: Vec::new(), ended: false });
     let reply = |page: &mut Page, info: String, graph: Option<Vec<u8>>| {
         // Workers have no wait exchange to carry their final fetch diagnostics.
         page.host_mut().flush_direct_fetch_reports();
@@ -289,13 +315,13 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad, comman
             Instant::now().checked_add(Duration::from_secs_f64(((next - now) / 1000.0).max(0.0)))
         };
         let console = std::mem::take(&mut page.host_mut().console);
-        let _ = replies.send(Reply { next, out, console, closed, info, graph });
+        let _ = turns(page).replies.send(Reply { next, out, console, closed, info, graph });
         closed
     };
     if reply(&mut page, std::mem::take(&mut info), None) {
         return;
     }
-    while let Ok(command) = commands.recv() {
+    while let Ok(command) = turns(&mut page).commands.recv() {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut graph = None;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -344,9 +370,60 @@ fn worker_main(start: WorkerStart, at: f64, echo: bool, load: WorkerLoad, comman
             }
             Command::Terminate => return,
         }
+        if turns(&mut page).ended {
+            return;
+        }
+        for (data, at) in std::mem::take(&mut turns(&mut page).held) {
+            page.eval(&format!("__mrt.workerReceive({}, {at})", crate::js_string(&data)), "worker");
+        }
         if reply(&mut page, std::mem::take(&mut info), graph) {
             return;
         }
+    }
+}
+
+fn turns(page: &mut Page) -> &mut Turns {
+    page.host_mut().worker_turns.as_mut().expect("a worker's channels")
+}
+
+/// In a worker, in the middle of a task: gives the turn back to the page for `ms` milliseconds (B556).
+///
+/// The page's command is answered as if the task had ended, with what the script has posted so far,
+/// and this thread waits for its next turn. No other task of the worker runs meanwhile, as in
+/// Firefox: messages wait for the end of the task, and what would run script or collect garbage
+/// beside the waiting script is skipped or refused.
+///
+/// Returns 0 when it is the worker's turn again; 1 when the worker was terminated, once, so that the
+/// script can cancel its request; 2 from then on, and when the page has gone: no script may run.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_worker_give_turn(h: *mut c_void, ms: f64) -> i32 {
+    let h = unsafe { host(h) };
+    let out = std::mem::take(&mut h.worker_out);
+    let console = std::mem::take(&mut h.console);
+    let Some(turns) = h.worker_turns.as_mut().filter(|t| !t.ended) else { return 2 };
+    let next = Instant::now().checked_add(Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 60.0)));
+    let answer = |info: String| Reply { next, out: Vec::new(), console: Vec::new(), closed: false, info, graph: None };
+    let _ = turns.replies.send(Reply { out, console, ..answer(String::new()) });
+    loop {
+        let info = match turns.commands.recv() {
+            Ok(Command::Run) => return 0,
+            Ok(Command::Terminate) => {
+                turns.ended = true;
+                return 1;
+            }
+            Err(_) => {
+                turns.ended = true;
+                return 2;
+            }
+            Ok(Command::Post(data, at)) => {
+                turns.held.push((data, at));
+                String::new()
+            }
+            Ok(Command::Gc(_) | Command::Shrink | Command::Memory) => String::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Ok(Command::Checkpoint(_)) => serde_json::json!({ "error": "in-flight network request" }).to_string(),
+        };
+        let _ = turns.replies.send(answer(info));
     }
 }
 
@@ -452,7 +529,7 @@ extern "C" fn mrt_worker_run(h: *mut c_void, id: f64, out: *mut *const c_char, o
             }
         } else {
             // its thread ended (a panic): nothing more from it
-            h.workers.end(id);
+            h.workers.end(id, false);
         }
     }
     let mut items = Vec::new();
@@ -472,7 +549,7 @@ extern "C" fn mrt_worker_run(h: *mut c_void, id: f64, out: *mut *const c_char, o
 extern "C" fn mrt_worker_terminate(h: *mut c_void, id: f64) {
     let h = unsafe { host(h) };
     let id = id as usize;
-    h.workers.end(id);
+    h.workers.end(id, true);
     h.worker_pending.retain(|(from, _)| *from != id);
 }
 

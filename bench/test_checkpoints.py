@@ -565,6 +565,12 @@ class Driver(unittest.TestCase):
                 shutil.rmtree(self.root / "saved", ignore_errors=True)
                 self.pending_module("", html, leaf="html { width: 42px }", refusal=refusal, name="leaf.css")
 
+    def test_pending_worker_import(self):
+        """B556: the same for a script that a worker's importScripts waits for"""
+        self.pending_module("""const code = `importScripts("${location.origin}/leaf.js"); postMessage(leaf);`;
+          const worker = new Worker(URL.createObjectURL(new Blob([code])));
+          worker.onmessage = e => { value = e.data; console.log("import " + value); };""", leaf="self.leaf = 42;")
+
     def pending_module(self, script, html="", leaf="export const base = 41;", refusal="in-flight network request", name="leaf.js"):
         held, asked = threading.Event(), threading.Event()
 

@@ -381,6 +381,7 @@ int32_t mrt_worker_next(void* host, double now, double* at);
 void mrt_worker_run(void* host, double id, const char** out, size_t* out_len);
 void mrt_worker_terminate(void* host, double id);
 void mrt_worker_out(void* host, const char* s, size_t len);
+int32_t mrt_worker_give_turn(void* host, double ms);
 
 #ifdef __cplusplus
 }

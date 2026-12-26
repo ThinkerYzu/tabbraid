@@ -706,6 +706,8 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
 /// loads beside the page's other work, as css::Loader's and ScriptLoader's loads do (bridge.js
 /// insertedLink, task 79471; insertedScript, B366), and a worker polls for its script, because the
 /// page's thread waits while a task of the worker runs (loadMainScript, B553). Others are refused.
+/// A request that a worker's script waits for (`blocking`, bridge.js fetchBlocking, B556) has no limit
+/// on its answer's size.
 pub fn live(req: &Value, net: &mut Net, stores: &mut impl CookieStores, timeout: Duration) -> Result<Value, String> {
     let dest = if req["script"] != true { "empty" } else if req["dest"] == "style" { "style" } else if req["dest"] == "script" { "script" } else if req["dest"] == "worker" { "worker" } else {
         return Err("mrt-api: script loads cannot use live fetch jobs".into());
@@ -887,7 +889,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         script,
         no_body: req.get("noBody").and_then(Value::as_bool).unwrap_or(false),
         want_bytes: req.get("bytes").is_some_and(|b| !b.is_null() && b != &json!(false)),
-        body_limit: if matches!(destination, "video" | "audio") || req["_viewerImage"] == true { MEDIA_LIMIT } else if req["_liveJob"] == true { 16 * 1024 * 1024 } else { u64::MAX },
+        body_limit: if matches!(destination, "video" | "audio") || req["_viewerImage"] == true { MEDIA_LIMIT } else if req["_liveJob"] == true && req["blocking"] != true { 16 * 1024 * 1024 } else { u64::MAX },
         timeout,
         destination: destination.to_string(),
         cache,

@@ -576,6 +576,8 @@ struct MrtJs {
   bool jobsPaused = false;
   // a worker whose script was stopped: it runs nothing more and ends with its task (CloseStoppedWorker)
   bool workerStopped = false;
+  // a worker that was terminated while a script of it waited (WorkerScope_giveTurn): no script runs any more
+  bool workerEnded = false;
   CustomElements ce;
   // Slots whose assigned nodes changed, waiting for their slotchange event (SlotChangeMicroTask).
   std::vector<uint32_t> signalSlots;
@@ -1952,6 +1954,10 @@ static void RunMicrotasks(JSContext* cx) {
 // for what the task still runs after it (the runtime's own part, other windows' callbacks).
 static bool SlowScriptInterrupt(JSContext* cx) {
   MrtJs* js = tJs;
+  if (js && js->cx == cx && js->workerEnded) {
+    JS_RequestInterruptCallback(cx);  // (for the next script)
+    return false;
+  }
   if (!js || js->cx != cx || !js->taskStart.load() || SlowScriptLimitMs() <= 0) return true;
   const int64_t ms = (SteadyNs() - js->taskStart.load()) / 1000000;
   if (ms < SlowScriptLimitMs()) return true;
@@ -12040,8 +12046,33 @@ static bool ThrowNotImplementing(JSContext* cx, const JS::CallArgs& args) {
   return ThrowTypeError(cx, "'%s' called on an object that does not implement interface %s.", member.get(), iface);
 }
 
+// __mrtWorkerScope.giveTurn(ms): in the middle of a script that waits for a request, lets the page
+// and the other workers run for `ms` (worker.rs mrt_worker_give_turn). True when it is this worker's
+// turn again; false once the worker was terminated, for the caller to cancel its request and call
+// this again, which ends the script uncatchably, and every later one.
+// (not timed: the wait is not the script's)
+static bool WorkerScope_giveTurn(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  double ms = args.get(0).isNumber() ? args.get(0).toNumber() : 0;
+  int32_t ended;
+  {
+    OutsideScript waiting;
+    ended = mrt_worker_give_turn(tJs->host, ms);
+  }
+  if (ended == 2) {
+    tJs->workerEnded = true;
+    tJs->workerStopped = true;
+    js::StopDrainingJobQueue(cx);
+    JS_RequestInterruptCallback(cx);
+    return false;
+  }
+  args.rval().setBoolean(ended == 0);
+  return true;
+}
+
 static const JSFunctionSpec kWorkerScopeFns[] = {
     JS_FN("runScript", WorkerScope_runScript, 3, 0),
+    JS_FN("giveTurn", WorkerScope_giveTurn, 1, 0),
     JS_FS_END};
 
 // The worker's global: its interfaces, the natives its JS half uses, `self`. `kind` is its own
@@ -13180,6 +13211,7 @@ static void ReportPending(MrtJs* js) {
   JSContext* cx = js->cx;
   JS::ExceptionStack stack(cx);
   if (!JS::StealPendingExceptionStack(cx, &stack)) {
+    if (js->workerEnded) return;
     fprintf(stderr, "mrt-js: uncatchable exception\n");
     return;
   }
@@ -13251,7 +13283,7 @@ static void MicrotaskCheckpoint(MrtJs* js) {
 // Ends the worker whose script was stopped in the task that ran, as if it had called close(): its
 // thread ends with this task (worker.rs), and the page goes on without it.
 static void CloseStoppedWorker(MrtJs* js) {
-  if (!js->workerStopped) return;
+  if (!js->workerStopped || js->workerEnded) return;
   JS::RootedObject global(js->cx, *js->global);
   CallWindowHook(js->cx, global, "closeWorker", JS::HandleValueArray::empty());
 }
