@@ -1852,8 +1852,8 @@ class Runtime(unittest.TestCase):
         self.media_release = threading.Event()
         # (task a5bfb) media-long.mp4: 6.5 MiB, read by the viewer in 1 MiB chunks
         self.media_long = bytes(range(256)) * (26 * 1024)
-        # (task f2ecb) what page-transition.html logged, for the tests that open it
-        self.transitions = page_transition.Log()
+        # (task f2ecb) what page-transition.html logged, or navigation-api.html, for the tests that open them
+        self.transitions = page_transition.Log("navigation-api" if "navigation_api" in self._testMethodName else "page-transition")
         # the navigation test's document requests, as its server saw them
         self.nav_requests = []
         self.slow_requested = threading.Event()
@@ -2042,7 +2042,7 @@ class Runtime(unittest.TestCase):
                 return True
 
             def page_transition(self, body=b""):
-                """Whether the request was for page-transition.html, which this then answered"""
+                """Whether the request was for the page of self.transitions, which this then answered"""
                 if (answer := runtime.transitions.answer(self.path, body)) is None:
                     return False
                 status, headers, data = answer
@@ -2527,7 +2527,7 @@ class Runtime(unittest.TestCase):
         if self._testMethodName == "test_navigation_post_redirect_chain":
             page = "nav-post-start"
         if self._testMethodName in self.TRANSITION_CASES:
-            page = "page-transition?cases=" + ",".join(self.TRANSITION_CASES[self._testMethodName])
+            page = self.transitions.path[1:] + "?cases=" + ",".join(self.TRANSITION_CASES[self._testMethodName])
         if self._testMethodName in ("test_windows", "test_browser_windows"):
             page = "nav-win-start"
         if self._testMethodName == "test_encoded_urls":
@@ -9600,18 +9600,22 @@ onmessage = e => {{
         finally:
             firefox_exit.close(browser)
 
-    # (task f2ecb) view transitions between documents: the cases of page-transition.html by test
+    # (task f2ecb) view transitions between documents: the cases of page-transition.html by test. (task ca4e1) The
+    # Navigation API: those of navigation-api.html
     TRANSITION_CASES = {
         "test_page_transition_navigations": ["push", "replace", "link", "form", "reload", "back", "cross-origin", "redirect", "redirect-cross"],
         "test_page_transition_rules": ["types", "old-out", "new-out", "last-rule", "media", "script-rule", "rule-in-swap", "rule-in-reveal"],
         "test_page_transition_skips": ["skip-in-swap", "skip-in-reveal", "duplicate-old", "duplicate-new", "name-in-swap", "active-old", "active-new"],
         "test_page_transition_frames": ["frame", "frame-src", "frame-reload", "frame-site", "frame-blank"],
+        "test_navigation_api_navigations": ["push", "replace", "link", "form", "navigate", "navigate-replace", "reload"],
+        "test_navigation_api_traversals": ["back", "forward", "traverse-to", "cut", "cross-back"],
+        "test_navigation_api_leaving": ["prevented", "beforeunload", "unload", "swap-state", "cross-origin", "redirect", "redirect-cross"],
     }
 
     def page_transitions(self):
-        """The pages' logs are Firefox's (page-transition.firefox.txt), case by case."""
+        """The pages' logs are Firefox's (page-transition.firefox.txt or navigation-api.firefox.txt), case by case."""
         self.assertTrue(self.transitions.done.wait(60), self.transitions.text(self.TRANSITION_CASES[self._testMethodName]))
-        expected = "".join("== " + part for part in (HERE / "http-viewer" / "page-transition.firefox.txt").read_text().split("== ")
+        expected = "".join("== " + part for part in self.transitions.page.with_suffix(".firefox.txt").read_text().split("== ")
                            if part.split("\n")[0] in self.TRANSITION_CASES[self._testMethodName])
         cases = [name for name in self.transitions.cases() if name in self.TRANSITION_CASES[self._testMethodName]]
         self.maxDiff = None
@@ -9619,6 +9623,7 @@ onmessage = e => {{
 
     test_page_transition_navigations = test_page_transition_rules = page_transitions
     test_page_transition_skips = test_page_transition_frames = page_transitions
+    test_navigation_api_navigations = test_navigation_api_traversals = test_navigation_api_leaving = page_transitions
 
     def test_navigation(self):
         port = self.server.server_port

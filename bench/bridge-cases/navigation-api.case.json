@@ -1,0 +1,3 @@
+{
+  "about": "The Navigation API (GAPS B632), what one document shows of it: the interfaces and event constructors, the entries, navigate() and the traversals with their promises, the navigate event of each kind of navigation within the document, intercept() with its handlers, focus and scroll, the errors, and a frame's. Navigations between documents are in http-viewer/navigation-api.html"
+}

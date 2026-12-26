@@ -180,7 +180,7 @@ HEAP_SCAN=1         at the report, the runtime's resident anonymous memory split
 Every request the runtime makes through the bridge is listed in realsites-mini/<site>-requests.jsonl
 (method, URL, status or error), to diff against the proxy's log of a Firefox run.
 """
-import atexit, contextlib, errno, functools, json, os, queue, re, resource, select, shlex, shutil, subprocess, sys, tempfile, threading, time
+import atexit, contextlib, errno, functools, json, os, queue, re, resource, select, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
 
 VIEWER_MCP_STDIO = bool(os.environ.get("VIEWER_HTTP")) and os.environ.get("VIEWER_MCP_STDIO") == "1"
 if VIEWER_MCP_STDIO:
@@ -1409,7 +1409,10 @@ def same_origin(a, b):
 
 def left_entries(kept, history, page_url, document, referrer):
     """What the driver keeps of the tab's history entries as a page is left (GAPS B579): index ->
-    {url, document, referrer, state, scroll}.
+    {url, document, referrer, state, scroll, nav}.
+
+    `nav` is [key, id, navigation state] for the Navigation API: an entry the page named none for gets
+    a key and an id here, so that they are the same in every document that sees it.
 
     `history` is the page's own account (bridge.js startNavigation), `document` and `referrer` its
     Runtime's: all entries of a document have the referrer it was loaded with, as in Firefox. The page
@@ -1420,10 +1423,47 @@ def left_entries(kept, history, page_url, document, referrer):
     for i, url in enumerate(history.get("entries") or []):
         if of("own", i) == [True]:
             if same_origin(url, page_url):
-                out[i] = {"url": url, "document": document, "referrer": referrer, "state": (of("states", i) or [None])[0], "scroll": (of("scrolls", i) or [None])[0]}
+                out[i] = {"url": url, "document": document, "referrer": referrer, "state": (of("states", i) or [None])[0], "scroll": (of("scrolls", i) or [None])[0],
+                          "nav": entry_nav((of("nav", i) or [None])[0])}
         elif i in kept and kept[i]["url"] == url:
             out[i] = kept[i]
     return out
+
+
+def entry_nav(given):
+    """[key, id, navigation state] of a history entry as the page gave it, with a new key or id where it
+    gave none."""
+    key, ident, state = given if isinstance(given, list) and len(given) == 3 else (None, None, None)
+    return [key if isinstance(key, str) else str(uuid.uuid4()), ident if isinstance(ident, str) else str(uuid.uuid4()),
+            state if isinstance(state, str) else None]
+
+
+def navigation_entries(kept, entries, index, dest, how, coming, left, crossed):
+    """What the Navigation API of the new document `dest`, at the history entry `index`, gets: (`nav` of
+    its env's `history`, `activation`).
+
+    `nav`: for each entry [key, id, navigation state], or None for one it may not see: the page sees
+    those of its own origin next to its own (nsSHistory::WalkContiguousEntries). `how`: "push", "replace",
+    "reload" or "traverse"; `coming`: what the page that was left gave of a new entry; `left`: the index
+    of the entry that was left. `crossed`: the document came through another origin, so it hears nothing
+    of the page before it (`activation`'s `from`)."""
+    seen = lambda i: kept[i] if i in kept and same_origin(kept[i]["url"], dest) else None
+    before = None if crossed else seen(left)
+    nav = [None] * len(entries)
+    if how in ("reload", "traverse"):
+        nav[index] = seen(index) and seen(index)["nav"]
+    else:
+        given = entry_nav(coming if before else None)
+        if how == "replace" and before:
+            given[0] = before["nav"][0]
+        nav[index] = given
+    for step in (-1, 1):
+        i = index + step
+        # (a push cuts off the entries after the new one)
+        while 0 <= i < len(entries) and seen(i) and not (how == "push" and i >= index):
+            nav[i] = seen(i)["nav"]
+            i += step
+    return nav, json.dumps({"type": how, "from": [before["url"], *before["nav"]] if before else None})
 
 
 def returned_entries(kept, entries, index, dest):
@@ -3437,7 +3477,7 @@ class Frames:
         rt.unloading = True
         inherits = inherit or bool(blank) or data
         origin = rt.origin if inherit else "null" if inherits or rt.sandboxed else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
-        if not self.unload_page(rt, origin == rt.origin != "null" and not ok.get("crossOriginRedirect")):
+        if not self.unload_page(rt, origin == rt.origin != "null" and not ok.get("crossOriginRedirect"), str(ok.get("url") or url)):
             return {"err": "the frame was stopped"}
         rt.unloading = False
         # what the old document leaves, as it is after its pagehide and unload listeners
@@ -4252,16 +4292,16 @@ class Frames:
             self.loading = None
             timer.cancel()
 
-    def unload_page(self, rt, same_origin):
+    def unload_page(self, rt, same_origin, url):
         """Answer the page's `navigate` now and serve the page until its pagehide and unload listeners
         have run. Its `navigateDone` stays unanswered: the caller's answer is that one's. Returns
         whether the navigation goes on: not if the stop watch killed the page meanwhile. A page that
         ended by itself is left all the same (rt.ended_unloading).
 
         `same_origin`: the next document is of the page's origin and came by no other, so there can be a
-        view transition between the two; what the page captured for it is then in rt.left_transition."""
+        view transition between the two, and the page is told its `url`; what the page captured for it is then in rt.left_transition."""
         try:
-            rt.reply({"ok": {"committed": True, "sameOrigin": same_origin}})
+            rt.reply({"ok": {"committed": True, "sameOrigin": same_origin, **({"url": url} if same_origin else {})}})
             while line := rt.proc.stdout.readline():
                 req = self.read_request(rt, line)
                 reply = self.handle(rt, req)
@@ -5979,7 +6019,7 @@ def run(name, url, app=None):
             # The old document unloads before the new one's scripts run, which get what its pagehide and
             # unload listeners left in storage (B529) and controls (B497), as in Firefox. Only now: what
             # can refuse the response is behind.
-            if not frames.unload_page(rt, origin == rt.origin != "null" and not got.get("crossOriginRedirect")):
+            if not frames.unload_page(rt, origin == rt.origin != "null" and not got.get("crossOriginRedirect"), dest):
                 return None, "the page was stopped"
             kept_url, controls, kept_frames = entry_controls.get(index, (None, None, {}))
             if kind == 0 or kept_url != entries[index]:
@@ -6004,7 +6044,11 @@ def run(name, url, app=None):
             new.posted = posted_answer(got, dest)
             new.document = n if document is None else document
             new.referrer = got.get("referrer") or ""
-            new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, **returned}, "type": navigation_type(req),
+            how = "traverse" if kind == 2 else "reload" if kind == 1 else "replace" if req.get("replace") else "push"
+            nav, activation = navigation_entries(entry_states, entries, index, dest, how, req.get("coming"), int((req.get("history") or {}).get("index") or 0),
+                                                 bool(got.get("crossOriginRedirect")))
+            new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, "nav": nav, **returned}, "type": navigation_type(req),
+                              "activation": activation,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
             new.facts = document_facts(got, navigation_type(req), not inherit and req.get("loaded") and origin == rt.origin != "null", inherit)
             # (what the old document captured for the new one's view transition, task f2ecb: bridge.js pageSwap)

@@ -2,7 +2,8 @@
 // gave it an earlier document's entry (env.navigation). It moves the document's URL with pushState,
 // a fragment navigation and replaceState, sets scrollRestoration, holds the window's Location and
 // History and the current state object, which it changes (the entry keeps the state as it was given:
-// task 3902e96d), and records the popstate and hashchange events it gets.
+// task 3902e96d), and records the popstate and hashchange events it gets. It holds the Navigation API's
+// objects too, and records that API's events (task ca4e1c66).
 var historyFixture = (() => {
   const log = [];
   const tail = url => url.slice(url.lastIndexOf("/") + 1);
@@ -15,5 +16,11 @@ var historyFixture = (() => {
   history.state.n = 5;
   history.state.added = () => "kept"; // (cannot be cloned)
   history.scrollRestoration = "manual";
-  return { log, loc: location, hist: history, held: history.state, href: location.href };
+  navigation.updateCurrentEntry({ state: { nav: 1 } });
+  const nav = { log: [], navigation, entries: navigation.entries(), activation: navigation.activation, event: null };
+  nav.keys = nav.entries.map(e => [e.key, e.id, e.url]);
+  navigation.onnavigate = e => { nav.event = e; nav.log.push(`${e.navigationType} to ${nav.entries.indexOf(navigation.entries()[e.destination.index])}`); };
+  navigation.addEventListener("currententrychange", e => nav.log.push(`from ${nav.entries.indexOf(e.from)}`));
+  navigation.addEventListener("navigatesuccess", () => nav.log.push("success"));
+  return { log, loc: location, hist: history, held: history.state, href: location.href, nav };
 })();

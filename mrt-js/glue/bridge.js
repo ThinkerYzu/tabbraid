@@ -8263,9 +8263,10 @@
   for (const name of ["UIEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "CompositionEvent", "MessageEvent", "CloseEvent",
     "ErrorEvent", "PopStateEvent", "StorageEvent", "ProgressEvent", "PageTransitionEvent", "HashChangeEvent", "AnimationEvent", "TransitionEvent",
     "WheelEvent", "DragEvent", "TouchEvent", "InputEvent", "SubmitEvent", "FormDataEvent", "PromiseRejectionEvent", "TrackEvent", "AnimationPlaybackEvent",
-    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent"]) {
+    "ToggleEvent", "SecurityPolicyViolationEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent",
+    "NavigateEvent", "NavigationCurrentEntryChangeEvent"]) {
     if (name === "TouchEvent" && !touchEnabled) continue;
-    if (["DragEvent", "FormDataEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent"].includes(name) && isWorker) continue;
+    if (["DragEvent", "FormDataEvent", "CommandEvent", "ClipboardEvent", "PageRevealEvent", "PageSwapEvent", "MediaQueryListEvent", "NavigateEvent", "NavigationCurrentEntryChangeEvent"].includes(name) && isWorker) continue;
     const C = eventInterfaces[name] = global.__mrt.nativeInterface(name);
     if (name === "TransitionEvent" || name === "AnimationEvent") global.__mrt.setAnimationEventPrototype(name, C.prototype);
   }
@@ -10306,12 +10307,9 @@
     const at = documentAnswer.indexOf(" ");
     return documentAnswer.slice(at + 1) === withoutFragment(pageURL.href) ? documentAnswer.slice(0, at) : undefined;
   };
-  // the current history entry as an earlier document of this frame's window left it, until this one
-  // changes it (GAPS B400); else null
-  let staleEntry = null;
-  // Whether this document's pushState or replaceState made or changed the history entry (setEntry). After
+  // Whether this document's pushState or replaceState made or changed the history entry (applyEntry). After
   // a Back only its state tells.
-  const rewrittenEntry = entry => entry !== staleEntry && (entry.state !== null || !!entry.rewritten);
+  const rewrittenEntry = entry => entry.state !== null || !!entry.rewritten;
   // Whether a reload of this frame would send a form again. Firefox then asks the user first
   // (nsDocShell::ConfirmRepost). Not for an answer after a redirect or an entry that script made or
   // changed, which it asks for with GET. The driver decides the same for the page (reload_sends_form).
@@ -10367,8 +10365,7 @@
   // An about:blank document's is not kept (Firefox gives none back).
   const encodeState = entry =>
     (entry.state === null || /^about:blank([?#]|$)/i.test(entry.url) ? undefined : jsonParse(entry.state));
-  // This document's history.state, encoded; undefined also when the current entry is one that an earlier
-  // document of this window left (GAPS B400).
+  // This document's history.state, encoded
   const encodedState = () => {
     const entry = historyState.entries && historyState.entries[historyState.index];
     return entry && entry.url === pageURL.href ? encodeState(entry) : undefined;
@@ -10376,7 +10373,6 @@
   // Give this document's current history entry the state encodedState gave, before its scripts run.
   const restoreState = encoded => {
     const entry = historyEntries()[historyState.index];
-    staleEntry = null;
     entry.url = pageURL.href;
     entry.state = bridgeEncode(encoded);
     historyState.made = null;
@@ -12431,13 +12427,15 @@
       historyState.frames = [{}];
       return (historyState.entries = [{ url: pageURL.href, state: null }]);
     }
-    const { index, own = [], states = [], scrolls = [] } = given;
+    const { index, own = [], states = [], scrolls = [], nav = [] } = given;
     historyState.index = index;
     historyState.frames = given.entries.map(() => ({}));
     // (`was`: its place when this document started, by which the driver finds what it keeps of it)
     historyState.entries = given.entries.map((url, i) => {
-      if (i !== index && !own[i]) return { url, state: null, other: true, was: i };
       const entry = { url: i === index ? pageURL.href : url, state: null, was: i };
+      // (what the Navigation API shows of an entry of this origin next to this one: navigation_entries)
+      if (nav[i]) [entry.key, entry.id, entry.nav] = nav[i];
+      if (i !== index && !own[i]) return objectAssign(entry, { other: true });
       if (scrolls[i]) entry.scroll = scrolls[i];
       if (states[i] !== null && states[i] !== undefined) entry.state = bridgeEncode(states[i]);
       return entry;
@@ -12535,11 +12533,10 @@
     return (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "file:") &&
       url.origin === pageURL.origin && url.username === pageURL.username && url.password === pageURL.password;
   };
-  // Give `entry` the state and URL of a pushState or replaceState call, and the document that URL
-  // (nsDocShell::AddState). The URL resolves against the document's base URL, so a <base href>
+  // The encoded state and the URL of a pushState or replaceState call (nsDocShell::AddState). The URL resolves against the document's base URL, so a <base href>
   // counts (GAPS B512); an empty or missing one keeps the current URL, its fragment too. Throws,
   // with nothing changed, for a state that cannot be cloned and then for a URL that is refused.
-  const setEntry = (entry, state, u) => {
+  const checkedState = (state, u) => {
     const spec = u == null ? "" : `${u}`;
     const clone = cloneState(state);
     let url = pageURL;
@@ -12547,9 +12544,15 @@
       try { url = parseURL(resolveInDocument(spec)); } catch (e) { url = null; }
       if (!url || !canRewriteURL(url)) throw new DOMException(`Cannot use '${url ? url.href : spec}' as a URL from '${pageURL.href}'.`, "SecurityError");
     }
+    return { clone, url };
+  };
+  // Give `entry` the encoded state `clone` and `url`, and the document that URL. It is a new entry to the
+  // Navigation API, with the key it had.
+  const applyEntry = (entry, clone, url) => {
     entry.state = clone;
     entry.rewritten = true;
-    if (staleEntry === entry) staleEntry = null;
+    entry.id = undefined;
+    entry.nav = null;
     historyState.made = null;
     setPageURL(url);
     entry.url = url.href;
@@ -12560,7 +12563,7 @@
     scrollRestoration() { return historyState.scrollRestoration; },
     setScrollRestoration(v) { v = String(v); if (v === "auto" || v === "manual") historyState.scrollRestoration = v; },
     state: currentState,
-    go(delta = 0) {
+    go(delta = 0, browser = false) {
       delta = mathTrunc(Number(delta)) || 0;
       // (first the entries, which set the index when they are made: this may be the page's first use of them)
       const known = historyEntries(), to = historyState.index + delta;
@@ -12570,13 +12573,28 @@
         return;
       }
       if (delta === 0) return;
-      const leave = at => navigateTo(historyEntries()[at].url, { traverse: at, delta });
-      if (known[to] && known[to].other) { leave(to); return; }
+      const at = known[to];
+      if (at && at.other) { navigateTo(at.url, { traverse: to, delta, browser }); return; }
       // (counted from the entry there is then: two calls of back() go back twice, as in Firefox)
+      global.__mrt.queueTask(() => { this.traverse(delta, browser); });
+    },
+    // Goes to the entry with the Navigation API's key `key`, in a task; `missing` is called if there is none
+    goToKey(key, missing) {
       global.__mrt.queueTask(() => {
-        const entries = historyEntries(), to = historyState.index + delta;
-        if (to < 0 || to >= entries.length) return;
-        if (entries[to].other) { leave(to); return; }
+        const at = historyEntries().findIndex(entry => entry.key === key);
+        if (at < 0) missing(); else if (at !== historyState.index) this.traverse(at - historyState.index, false);
+      });
+    },
+    // The task of a traversal by `delta`: of one within the document, all of it. `browser`: the user's
+    // Back or Forward
+    traverse(delta, browser) {
+      const entries = historyEntries(), at = historyState.index + delta;
+      if (at < 0 || at >= entries.length) return;
+      const entry = entries[at];
+      if (entry.other) { navigateTo(entry.url, { traverse: at, delta, browser }); return; }
+      const move = () => {
+        const entries = historyEntries(), to = entries[historyState.index + delta] === entry ? historyState.index + delta : entries.indexOf(entry);
+        if (to < 0) return;
         const from = entries[historyState.index];
         saveHistoryScroll();
         // (each frame of another site that has another document there loads it again)
@@ -12589,8 +12607,10 @@
         historyState.made = null;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
         setPageURL(parseURL(entries[to].url));
+        const ownScroll = usesNavigation() && navigationBox.ownScroll();
+        if (usesNavigation()) navigationBox.updated("traverse");
         firePopState(currentState());
-        if (historyState.scrollRestoration === "auto") {
+        if (historyState.scrollRestoration === "auto" && !ownScroll) {
           if (entries[to].scroll) pageScrollTo(...entries[to].scroll);
           else scrollToFragment(pageURL);
         }
@@ -12598,16 +12618,26 @@
         if (page(from.url) === page(entries[to].url) && from.url !== entries[to].url) {
           global.dispatchEvent(trustEvent(new HashChangeEvent("hashchange", { oldURL: from.url, newURL: entries[to].url })));
         }
-      });
+      };
+      if (entry === entries[historyState.index] || navigateAsks({ type: "traverse", url: entry.url, same: true, user: browser, browser, entry, resume: move })) move();
     },
     pushState(state, u) {
       historyEntries();
+      const { clone, url } = checkedState(state, u);
+      if (!navigateAsks({ type: "push", url: url.href, same: true, classic: clone })) return;
       const entry = { url: pageURL.href, state: null };
-      setEntry(entry, state, u);
+      applyEntry(entry, clone, url);
       saveHistoryScroll();
       addEntry(entry);
+      if (usesNavigation()) navigationBox.updated("push");
     },
-    replaceState(state, u) { setEntry(historyEntries()[historyState.index], state, u); },
+    replaceState(state, u) {
+      historyEntries();
+      const { clone, url } = checkedState(state, u);
+      if (!navigateAsks({ type: "replace", url: url.href, same: true, classic: clone })) return;
+      applyEntry(historyEntries()[historyState.index], clone, url);
+      if (usesNavigation()) navigationBox.updated("replace");
+    },
   };
   // The interface's members act on the History they are called on, which may be another window's:
   // YouTube's history manager calls an about:blank frame's pushState on the page's `history` (GAPS
@@ -12634,44 +12664,717 @@
   define(global, "History", History);
   const pageHistory = objectCreate(History.prototype);
   histories.set(pageHistory, historyImpl);
-  const traverseHistory = History.prototype.go;
   define(global, "history", pageHistory);
   // This window's session history for a persistent checkpoint (src/checkpoint, task 0f663). The
   // writer reads the document's URL and the entries through historyState. The loader calls
   // restoreHistory before any page code runs, with the saved entries ([url, state, scroll, other,
-  // rewritten, stale]: `rewritten` as setEntry set it, `stale` for the staleEntry, at most one)
+  // rewritten, key, id, nav]: `rewritten` as applyEntry set it)
   // and `made`, the current state's object, already made, as historyState has it. A restored page's
   // entries come from its image, so the driver's env.navigation history for the restored document is
   // not used. Throws on entries this document could not have made: the current entry must be one of
   // this document's, at `url`, and each of its entries must be of its origin.
   // (what frames of other sites added is not saved: the entries are as when the page is left)
+  // This frame's document is left for another of its origin at `url`: what its pageswap event's activation tells
+  global.__mrt.frameActivation = (type, url) => (type === "reload" ? { type, entry: historyEntries()[historyState.index] }
+    : { type, url, key: type === "replace" ? entryKey(historyEntries()[historyState.index]) : undefined });
+  // The entry of the document that this frame's next one follows, [url, key, id, nav], and the navigation
+  // state that navigate() or reload() gave the one at `url`, or null
+  global.__mrt.frameLeft = url => {
+    const entry = global.__mrt.holdsDocument() ? historyEntries()[historyState.index] : null, { coming } = navigationBox;
+    return { itself: coming !== null && coming[0] === url, from: entry === null ? null : [pageURL.href, entryKey(entry), entryId(entry), entry.nav ?? null],
+      state: coming !== null && coming[0] === url ? coming[1] : null };
+  };
+  // The current entry and navigation.activation of a frame's new document: `type` is its load's
+  // (performance.navigation.type), `left` what frameLeft gave of a document of its origin, else null. The
+  // first document of a frame has no activation, unless the empty one there navigated itself.
+  const frameEntered = (type, left) => {
+    const how = type === 1 ? "reload" : type === 255 || left === null || left.from === null ? "replace" : "push";
+    inboundActivation = left !== null && left.from === null && !left.itself ? null : jsonStringify({ type: how, from: left && left.from });
+    // (the window's entry was the earlier document's, with its state)
+    const [, key, id, nav] = (left !== null && left.from) || [], entry = { url: pageURL.href, state: null };
+    if (how !== "push" && key !== undefined) entry.key = key;
+    if (how === "reload" && id !== undefined) entry.id = id;
+    entry.nav = left !== null && left.state !== null ? left.state : how === "reload" ? nav ?? null : null;
+    historyEntries()[historyState.index] = entry;
+    historyState.made = null;
+  };
   global.__mrt.historyState = () => [pageURL.href, historyState.entries === null ? historyState :
-    objectAssign({}, historyState, leftHistory(false)), staleEntry];
+    objectAssign({}, historyState, leftHistory(false))];
   global.__mrt.restoreHistory = (url, index, scrollRestoration, entries, made) => {
     const current = parseURL(url);
     if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
         (scrollRestoration !== "auto" && scrollRestoration !== "manual")) {
       throw new TypeError("restoreHistory: bad entries");
     }
-    let stale = null;
-    const restored = entries.map(([u, state, scroll, other, rewritten, isStale]) => {
+    const restored = entries.map(([u, state, scroll, other, rewritten, key, id, nav]) => {
       if (!other && parseURL(u).origin !== pageURL.origin) throw new TypeError("restoreHistory: entry of another origin");
       const entry = { url: u, state };
       if (scroll) entry.scroll = [scroll[0], scroll[1]];
       if (other) entry.other = true;
       if (rewritten) entry.rewritten = true;
-      if (isStale) stale = entry;
+      if (key !== null) entry.key = key;
+      if (id !== null) entry.id = id;
+      if (nav !== null) entry.nav = nav;
       return entry;
     });
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
     setPageURL(current);
     historyState.entries = restored;
     historyState.frames = restored.map(() => ({}));
-    staleEntry = stale;
     historyState.made = made;
     historyState.index = index;
     historyState.scrollRestoration = scrollRestoration;
   };
+
+  // ---- the Navigation API (Gecko's dom/navigation and NavigateEvent.cpp; GAPS B632) ----
+  //
+  // window.navigation is a view of this window's session entries (historyState), made when the page
+  // first reads it: until then nothing here runs, and no navigation asks it anything. Its list has
+  // the entries of this origin next to the current one, on both sides: this document's, and those of
+  // other documents that the driver gave a key (mini_realsites.py navigation_entries). An entry gets
+  // its `key`, `id` and navigation state (`nav`, encoded as `state` is, null for none) when they are
+  // first needed; a new document at the same place keeps the key.
+  //
+  // Each start of a navigation asks navigationBox.fire, which fires `navigate` and says whether the
+  // navigation goes on (Navigation::InnerFireNavigateEvent). One that a listener intercepted does not: it
+  // is then committed as a change within the document (commit), once its precommit handlers are done.
+  // After each change within the document navigationBox.updated brings the list up to date, settles
+  // what navigate() and the others returned, and runs the listener's handlers.
+  //
+  // A document's Navigation is in `navigations`, its state in navigationStates:
+  //   list, index: its NavigationHistoryEntry objects and the current one's place (-1: none)
+  //   event: the ongoing NavigateEvent; transition, activation: those objects, or null
+  //   tracker, upcoming: what the ongoing navigation and the traversals asked for will settle
+  //   focusSeq: the focus's number when the event was fired, by which a change of focus is seen
+  //   ownScroll: the ongoing traversal was intercepted, so the scroll offset is not restored for it
+  const navigations = new WeakMap();
+  const navigationStates = new WeakMap();
+  // by NavigationHistoryEntry: {key, id, url, nav, index, same (of its document), doc}
+  const navigationEntryStates = new WeakMap();
+  // by NavigationActivation, NavigationTransition, NavigationDestination and NavigationPrecommitController: their members
+  const navigationParts = new WeakMap();
+  // by NavigateEvent of the browser's: {phase, handlers, precommit, focusReset, scroll, controller, state, scrollSeq, doc}
+  const navigateEventStates = new WeakMap();
+  // How this document came, for navigation.activation: JSON {type, from: [url, key, id, nav] or null}, or null
+  let inboundActivation = isWorker || isFrameWindow ? null : '{"type":"push","from":null}';
+  // (what the piece reads of bindings that change: it has a copy of the others)
+  const currentURL = () => pageURL, howItCame = () => inboundActivation;
+  // (each null until the piece is made; a caller asks usesNavigation() first. `unloading`: how many of the
+  // document's beforeunload, pageswap, pagehide and unload events are being fired; `coming`: in a frame, the URL
+  // of the document its window navigates to, and the navigation state that navigate() or reload() gave)
+  const navigationBox = { __proto__: null, make: null, fire: null, traverse: null, updated: null, abort: null, refused: null, detached: null,
+    destination: null, intercept: null, scroll: null, ownScroll: null, unloading: 0, coming: null };
+  const newEntryId = () => crypto.randomUUID();
+  const entryKey = entry => (entry.key ??= newEntryId());
+  const entryId = entry => (entry.id ??= newEntryId());
+  // Whether the page has made this document's Navigation
+  const usesNavigation = () => !isWorker && navigations.has(global.document);
+  const navigationOf = () => {
+    const doc = global.document;
+    let navigation = navigations.get(doc);
+    if (navigation === undefined) {
+      makeNavigationClasses();
+      navigations.set(doc, navigation = navigationBox.make(doc));
+      // (the document's reflector is kept with it: a collected one would take the entry with it)
+      formControlNative(5, doc);
+    }
+    return navigation;
+  };
+  // Fires `navigate` for a navigation of this window, if the page uses the API; false stops the navigation
+  const navigateAsks = details => !usesNavigation() || navigationBox.fire(details);
+  const NAVIGATION_INTERFACES = ["Navigation", "NavigationActivation", "NavigationDestination", "NavigationHistoryEntry", "NavigationPrecommitController",
+    "NavigationTransition"];
+  // (made with the bridge, as taskSignalHandlers: a checkpoint's baseline then counts them)
+  const navigationHandlers = {}, navigationEntryHandlers = {};
+  if (!isWorker) {
+    global.__mrt.defineEventHandlers(navigationHandlers, ["onnavigate", "onnavigatesuccess", "onnavigateerror", "oncurrententrychange"]);
+    global.__mrt.defineEventHandlers(navigationEntryHandlers, ["ondispose"]);
+    global.__mrt.interceptNavigation = (event, options) => { navigationBox.intercept(event, options); };
+    global.__mrt.scrollNavigation = event => { navigationBox.scroll(event); };
+  }
+  const promiseThenOf = Promise.prototype.then, abortWith = isWorker ? null : global.AbortController.prototype.abort;
+  // Whether the page listens for its pageswap event
+  const swapsHeard = () => global.__mrt.events.hasListener(global, "pageswap");
+  const makeNavigationClasses = isWorker ? () => {} : lazyGlobals(NAVIGATION_INTERFACES, () => {
+    // @PIECE navigation
+    const stateOf = navigation => navigationStates.get(navigation), partOf = o => navigationParts.get(o);
+    const isActive = doc => doc === global.document && !__mrtWindows(5, global);
+    // Navigation::HasEntriesAndEventsDisabled
+    const isDisabled = st => !isActive(st.doc) || global.origin === "null" || (isFrameWindow && !global.__mrt.holdsDocument()) ||
+      isObjectFrame();
+    const isObjectFrame = () => {
+      if (!isFrameWindow) return false;
+      let el = null;
+      try { el = __mrtWindows(3); } catch (e) {}
+      return !!el && (el.localName === "object" || el.localName === "embed");
+    };
+    // `v` encoded as a navigation state; `message`: a DataCloneError's
+    const encodeNav = (v, message = "The object could not be cloned.") => {
+      try { return bridgeEncode(encodeMessage(v, [], "local").d); }
+      catch (e) { throw Error.isError(e) && e.name === "DataCloneError" ? new DOMException(message, "DataCloneError") : e; }
+    };
+    const decodeNav = nav => (nav === null || nav === undefined ? undefined : CODEC.decode(jsonParse(nav), global, cloneMakers));
+    const makeObject = (C, table, state) => {
+      const o = brand(objectCreate(C.prototype));
+      table.set(o, state);
+      return o;
+    };
+    const markHandled = promise => { reflectApply(promiseThenOf, promise, [undefined, () => {}]); };
+    const abortError = message => new DOMException(message, "AbortError");
+    const invalidState = message => new DOMException(message, "InvalidStateError");
+    // the dictionary argument `v`, or null when there is none
+    const dictionaryOf = (v, what) => {
+      if (v === undefined || v === null) return null;
+      if (typeof v !== "object" && typeof v !== "function") throw new TypeError(`${what} can't be converted to a dictionary.`);
+      return v;
+    };
+    const enumValue = (v, values, what, name) => {
+      if (v === undefined) return undefined;
+      const text = `${v}`;
+      if (!values.includes(text)) throw new TypeError(`${what[0]}: '${text}' (value of '${what[1]}' member of ${what[2]}) is not a valid value for enumeration ${name}.`);
+      return text;
+    };
+    const callbackOf = (v, what) => {
+      if (v === undefined) return undefined;
+      if (typeof v !== "function") throw new TypeError(`${what} is not ${v !== null && typeof v === "object" ? "callable" : "an object"}.`);
+      return v;
+    };
+
+    // ---- the entries ----
+    const entryObject = (entry, index, same = !entry.other) => makeObject(NavigationHistoryEntry, navigationEntryStates,
+      { key: entryKey(entry), id: entryId(entry), url: entry.url, nav: entry.nav ?? null, index, same, doc: global.document });
+    // The session entries the page may see (nsSHistory::WalkContiguousEntries), and the current one's place.
+    // (a place that only a frame of another site added has the same entry again)
+    const visibleEntries = () => {
+      const all = historyEntries(), at = historyState.index, current = all[at];
+      const visible = entry => entry !== undefined && (!entry.other || entry.key !== undefined);
+      let first = at, last = at;
+      while (visible(all[first - 1])) first--;
+      while (visible(all[last + 1])) last++;
+      const entries = all.slice(first, last + 1).filter((entry, i, list) => i === 0 || entry !== list[i - 1]);
+      return { entries, index: entries.indexOf(current) };
+    };
+    const currentOf = st => (isDisabled(st) || st.index < 0 ? null : st.list[st.index]);
+    const placeOf = (st, entry) => st.list.findIndex(o => navigationEntryStates.get(o).id === entry.id);
+    navigationBox.make = doc => {
+      const navigation = makeObject(Navigation, navigationStates, { doc, list: [], index: -1, event: null, transition: null, activation: null,
+        tracker: null, upcoming: [], focusSeq: 0, ownScroll: false });
+      const st = stateOf(navigation);
+      if (isDisabled(st)) return navigation;
+      const { entries, index } = visibleEntries();
+      st.list = entries.map((e, i) => entryObject(e, i));
+      st.index = index;
+      // Navigation::CreateNavigationActivationFrom
+      if (howItCame() !== null) {
+        const { type, from } = jsonParse(howItCame());
+        let old = null;
+        if (from !== null) {
+          const [url, key, id, nav] = from;
+          old = st.list[placeOf(st, { id })] ?? (type === "replace" ? entryObject({ url, key, id, nav }, -1, false) : null);
+        }
+        st.activation = makeObject(NavigationActivation, navigationParts, { entry: st.list[st.index], from: old, type });
+      }
+      return navigation;
+    };
+    const isHere = o => isActive(navigationEntryStates.get(o).doc);
+
+    // ---- what navigate(), reload() and the traversals return ----
+    //
+    // A tracker (NavigationAPIMethodTracker): its two promises with their functions, the `info` and
+    // state it was given, and the entry it was committed to.
+    const makeTracker = (key, info, nav, pending) => {
+      const tracker = { key, info, nav, pending, entry: null, committed: null, finished: null, resolveCommitted: null, rejectCommitted: null,
+        resolveFinished: null, rejectFinished: null };
+      tracker.committed = new Promise((resolve, reject) => { tracker.resolveCommitted = resolve; tracker.rejectCommitted = reject; });
+      tracker.finished = new Promise((resolve, reject) => { tracker.resolveFinished = resolve; tracker.rejectFinished = reject; });
+      markHandled(tracker.finished);
+      return tracker;
+    };
+    const resultOf = (committed, finished) => ({ committed, finished });
+    const earlyError = error => resultOf(promiseReject(error), promiseReject(error));
+    const trackerResult = tracker => (tracker.pending ? earlyError(abortError("Navigation aborted")) : resultOf(tracker.committed, tracker.finished));
+    const dropTracker = (st, tracker) => {
+      if (st.tracker === tracker) st.tracker = null;
+      else st.upcoming = st.upcoming.filter(t => t !== tracker);
+    };
+    const rejectTracker = (st, tracker, reason) => {
+      tracker.rejectCommitted(reason);
+      tracker.rejectFinished(reason);
+      dropTracker(st, tracker);
+    };
+
+    // ---- the navigate event ----
+    const fireAt = (target, iface, type, init) => target.dispatchEvent(trustEvent(events.create(iface, type, { __proto__: null, ...init })));
+    // What of `reason` an ErrorEvent tells (nsContentUtils::ExtractErrorValues).
+    const errorInit = reason => {
+      if (!Error.isError(reason)) {
+        let message = "";
+        try { message = `${reason}`; } catch (e) {}
+        return { message, filename: currentURL().href, lineno: 0, colno: 0, error: reason };
+      }
+      const parts = reportedParts(reason, "");
+      // ("driver": a task of the runtime's, with no page script)
+      const nowhere = parts.filename === "" || parts.filename === "driver";
+      return { ...parts, ...(nowhere ? { filename: currentURL().href, lineno: 0, colno: 0 } : {}), error: reason };
+    };
+    // Navigation::AbortNavigateEvent
+    const abortEvent = (navigation, st, event, reason) => {
+      st.event = null;
+      reflectApply(abortWith, navigateEventStates.get(event).controller, [reason]);
+      if (st.tracker !== null) rejectTracker(st, st.tracker, reason);
+      fireAt(navigation, "ErrorEvent", "navigateerror", errorInit(reason));
+      if (st.transition === null) return;
+      const { rejectCommitted, rejectFinished } = partOf(st.transition);
+      rejectCommitted(reason);
+      rejectFinished(reason);
+      st.transition = null;
+    };
+    // Navigation::InnerInformAboutAbortingNavigation: every ongoing navigation of the window ends
+    const abortOngoing = (navigation, st) => {
+      while (st.event !== null) {
+        const event = st.event, record = global.__mrt.events.recordOf(event);
+        // (an event that cannot be canceled is canceled too: NavigateEvent::Cancel)
+        if (record._dispatching) record.defaultPrevented = true;
+        st.ownScroll = false;
+        abortEvent(navigation, st, event, abortError("The operation was aborted. "));
+      }
+    };
+    // Calls `then` once all of `promises` are fulfilled, or `fail` with the first rejection (Promise::WaitForAll)
+    const waitForAll = (promises, then, fail) => {
+      let left = promises.length, failed = false;
+      const settle = (f, v) => {
+        global.__mrt.enterCallback();
+        try { f(v); } finally { global.__mrt.leaveCallback(); }
+      };
+      for (let i = 0; i < promises.length; i++) {
+        reflectApply(promiseThenOf, promises[i], [() => { if (--left === 0 && !failed) settle(then); },
+          reason => { if (!failed) { failed = true; settle(fail, reason); } }]);
+      }
+    };
+    // A handler's result as the promise its callback type returns
+    const callHandler = (handler, args) => {
+      try { return promiseResolve(global.__mrt.callPage(handler, undefined, args)); } catch (e) { return promiseReject(e); }
+    };
+    const isAborted = es => es.controller.signal.aborted;
+    // NavigateEvent::Finish
+    const finishEvent = (st, es, fulfilled) => {
+      if (es.phase === "intercepted" || es.phase === "none") {
+        if (es.phase === "intercepted") es.phase = "finished";
+        return;
+      }
+      resetFocus(st, es);
+      if (fulfilled && es.phase !== "scrolled" && es.scroll !== "manual") processScroll(st, es);
+      es.phase = "finished";
+    };
+    // NavigateEvent::PotentiallyResetFocus
+    const resetFocus = (st, es) => {
+      const moved = focus.seq !== st.focusSeq && focusedElement() !== null;
+      st.focusSeq = focus.seq;
+      if (moved || es.focusReset === "manual") return;
+      const { document } = global;
+      const wanted = arrayFrom(document.querySelectorAll("[autofocus]")).find(isFocusable) ?? document.body ?? document.documentElement;
+      const target = wanted && focusableArea(wanted);
+      if (target) { if (target !== focusedElement()) moveFocus(target); }
+      else if (focusedElement() !== null) moveFocus(null);
+    };
+    // NavigateEvent::ProcessScrollBehavior
+    const processScroll = (st, es) => {
+      es.phase = "scrolled";
+      if (es.type === "traverse" || es.type === "reload") {
+        const { scroll } = historyEntries()[historyState.index];
+        if (scroll && rootScroll.seq === es.scrollSeq) pageScrollTo(...scroll);
+      } else if (!scrollToFragment(currentURL())) pageScrollTo(0, 0);
+    };
+    // The listener's handlers run, and what they return decides how the navigation ended
+    // (Navigation::RunNavigateEventHandlerSteps)
+    const runHandlers = (navigation, st, event, tracker) => {
+      const es = navigateEventStates.get(event), promises = [];
+      for (const handler of es.handlers.slice()) appendOwn(promises, callHandler(handler, []));
+      if (promises.length === 0) appendOwn(promises, promiseResolve(undefined));
+      waitForAll(promises, () => {
+        if (!isActive(st.doc) || isAborted(es)) return;
+        st.event = null;
+        finishEvent(st, es, true);
+        es.handlers = [];
+        es.precommit = [];
+        if (tracker !== null) {
+          tracker.resolveFinished(tracker.entry);
+          dropTracker(st, tracker);
+        }
+        fireAt(navigation, "Event", "navigatesuccess", {});
+        if (st.transition !== null) partOf(st.transition).resolveFinished(undefined);
+        st.transition = null;
+      }, reason => { failNavigation(navigation, st, event, reason); });
+    };
+    const failNavigation = (navigation, st, event, reason) => {
+      const es = navigateEventStates.get(event);
+      if (!isActive(st.doc) || isAborted(es)) return;
+      finishEvent(st, es, false);
+      abortEvent(navigation, st, event, reason);
+    };
+    // The navigation of `event` goes on (NavigationWaitForAllScope::CommitNavigateEvent). `resume` makes a
+    // traversal's change of the document.
+    const commit = (navigation, st, event, { same, resume, classic }) => {
+      const es = navigateEventStates.get(event);
+      if (!isActive(st.doc) || isAborted(es)) return;
+      const intercepted = es.phase !== "none";
+      let traverses = false;
+      global.__mrt.enterCallback();
+      try {
+        if (intercepted) {
+          saveHistoryScroll();
+          es.phase = "committed";
+          if (es.type === "reload") navigationBox.updated("reload");
+          else if (es.type === "traverse") traverses = st.ownScroll = true;
+          else {
+            const entry = es.type === "replace" ? historyEntries()[historyState.index] : { url: currentURL().href, state: null };
+            applyEntry(entry, classic ?? null, parseURL(partOf(event.destination).url));
+            if (es.type === "push") addEntry(entry);
+            navigationBox.updated(es.type);
+          }
+        }
+        if (st.transition !== null) partOf(st.transition).resolveCommitted(undefined);
+        if (!intercepted && !same) {
+          // (another document comes: nothing here hears how it goes)
+          if (st.tracker !== null) dropTracker(st, st.tracker);
+          if (st.event === event) st.event = null;
+        }
+      } finally { global.__mrt.leaveCallback(); }
+      if (traverses) resume();
+    };
+    // Fires `navigate` at this window's Navigation, and says whether the navigation goes on.
+    //
+    // `type`; `url`: where to; `same`: within the document; `user`: by the user; `source`: the link or the
+    // submitter; `formData`: a POST's entries; `nav`: the navigation state of the entry to come; `classic`: a
+    // pushState's or replaceState's state; `tracker`: navigate()'s or reload()'s; `download`: a download
+    // link's file name; `entry`: a traversal's session entry, and `resume`, which makes its change once the
+    // page intercepted it; `browser`: the browser's own Back or Forward.
+    navigationBox.fire = details => {
+      const { type, url, same = false, user = false, source = null, formData = null, nav = null, classic, download = null, entry, browser = false } = details;
+      const navigation = navigations.get(global.document), st = stateOf(navigation);
+      let tracker = details.tracker ?? null;
+      abortOngoing(navigation, st);
+      if (isDisabled(st)) {
+        if (tracker !== null) tracker.pending = false;
+        return true;
+      }
+      const object = entry === undefined ? null : st.list[placeOf(st, entry)] ?? null;
+      if (object !== null) {
+        const { key } = navigationEntryStates.get(object);
+        tracker = st.upcoming.find(t => t.key === key) ?? null;
+        if (tracker !== null) dropTracker(st, tracker);
+      }
+      if (tracker !== null) tracker.pending = false;
+      st.tracker = tracker;
+      const to = parseURL(url), noFragment = h => h.replace(/#.*$/s, "");
+      const destination = makeObject(NavigationDestination, navigationParts, { url: to.href, entry: object,
+        nav: object === null ? nav : navigationEntryStates.get(object).nav, same });
+      const controller = new global.AbortController();
+      const event = events.create("NavigateEvent", "navigate", {
+        __proto__: null, bubbles: false, cancelable: type !== "traverse" || (same && !isFrameWindow && (!browser || userActive())), navigationType: type, destination,
+        canIntercept: canRewriteURL(to) && (same || type !== "traverse"), userInitiated: user,
+        hashChange: classic === undefined && same && noFragment(to.href) === noFragment(currentURL().href) && (to.hash !== currentURL().hash || to.href.includes("#") !== currentURL().href.includes("#")),
+        signal: controller.signal, formData, downloadRequest: download, info: tracker !== null ? tracker.info : undefined, hasUAVisualTransition: false, sourceElement: source,
+      });
+      const es = { phase: "none", type, handlers: [], precommit: [], focusReset: undefined, scroll: undefined, controller, scrollSeq: rootScroll.seq, doc: st.doc };
+      navigateEventStates.set(event, es);
+      st.event = event;
+      st.focusSeq = focus.seq;
+      st.ownScroll = false;
+      if (!navigation.dispatchEvent(trustEvent(event))) {
+        if (!isAborted(es)) abortOngoing(navigation, st);
+        return false;
+      }
+      if (es.phase !== "none") {
+        const part = { type, from: currentOf(st), to: destination, committed: null, finished: null, resolveCommitted: null, rejectCommitted: null, resolveFinished: null, rejectFinished: null };
+        part.committed = new Promise((resolve, reject) => { part.resolveCommitted = resolve; part.rejectCommitted = reject; });
+        part.finished = new Promise((resolve, reject) => { part.resolveFinished = resolve; part.rejectFinished = reject; });
+        markHandled(part.committed);
+        markHandled(part.finished);
+        st.transition = makeObject(NavigationTransition, navigationParts, part);
+      }
+      const how = { same, resume: details.resume, classic };
+      if (es.precommit.length === 0) commit(navigation, st, event, how);
+      else {
+        const controllerObject = makeObject(NavigationPrecommitController, navigationParts, { event, navigation }), promises = [];
+        for (const handler of es.precommit.slice()) appendOwn(promises, callHandler(handler, [controllerObject]));
+        waitForAll(promises, () => { commit(navigation, st, event, how); }, reason => { failNavigation(navigation, st, event, reason); });
+      }
+      return es.phase === "none";
+    };
+    // The session entries changed within the document (Navigation::UpdateEntriesForSameDocumentNavigation)
+    navigationBox.updated = type => {
+      const navigation = navigations.get(global.document), st = stateOf(navigation);
+      if (isDisabled(st)) return;
+      const old = currentOf(st), entry = historyEntries()[historyState.index];
+      let disposed = [];
+      if (type === "push") {
+        st.index++;
+        disposed = st.list.splice(st.index, st.list.length, entryObject(entry, st.index));
+      } else if (type === "replace") {
+        disposed = [old];
+        st.list[st.index] = entryObject(entry, st.index);
+      } else if (type === "traverse") st.index = placeOf(st, entry);
+      const { event, tracker } = st;
+      if (tracker !== null) {
+        tracker.entry = currentOf(st);
+        if (tracker.nav !== null) setNav(st, tracker.nav);
+        tracker.resolveCommitted(tracker.entry);
+      }
+      for (const o of disposed) navigationEntryStates.get(o).index = -1;
+      global.__mrt.enterCallback();
+      try {
+        fireAt(navigation, "NavigationCurrentEntryChangeEvent", "currententrychange", { from: old, navigationType: type });
+        for (const o of disposed) fireAt(o, "Event", "dispose", {});
+        if (event !== null) runHandlers(navigation, st, event, tracker);
+      } finally { global.__mrt.leaveCallback(); }
+    };
+    // Gives the current entry the navigation state `nav`
+    const setNav = (st, nav) => {
+      navigationEntryStates.get(st.list[st.index]).nav = nav;
+      historyEntries()[historyState.index].nav = nav;
+    };
+    navigationBox.ownScroll = () => stateOf(navigations.get(global.document)).ownScroll;
+    navigationBox.abort = () => {
+      const navigation = navigations.get(global.document);
+      abortOngoing(navigation, stateOf(navigation));
+    };
+    // A traversal to `entry` was refused (a canceled beforeunload)
+    navigationBox.refused = entry => {
+      const st = stateOf(navigations.get(global.document)), tracker = st.upcoming.find(t => t.key === entry.key);
+      if (tracker !== undefined) rejectTracker(st, tracker, abortError("Navigation was canceled"));
+    };
+    // The frame left its document (nsDocShell::InformNavigationAPIAboutChildNavigableDestruction)
+    navigationBox.detached = () => {
+      const navigation = navigations.get(global.document), st = stateOf(navigation);
+      abortOngoing(navigation, st);
+      for (const tracker of st.upcoming.slice()) rejectTracker(st, tracker, abortError("Navigable removed"));
+    };
+    // The NavigationActivation of a pageswap event, or null when the page sees no entries: `type`, the
+    // next document's `url` with its entry's `key`, `id` and `nav`, and for a traversal the session entry `entry`
+    navigationBox.destination = ({ type, url, key, id, nav, entry }) => {
+      const st = stateOf(navigationOf()), from = currentOf(st);
+      if (from === null) return null;
+      const next = type === "reload" ? from : entry !== undefined ? st.list[placeOf(st, entry)] ?? entryObject(entry, -1) : entryObject({ url, key, id, nav }, -1, false);
+      return makeObject(NavigationActivation, navigationParts, { entry: next, from, type });
+    };
+
+    // ---- NavigateEvent's methods ----
+    // NavigateEvent::PerformSharedChecks
+    // `what`: the member called, which leads the message of what it throws
+    const checkEvent = (event, what) => {
+      const es = navigateEventStates.get(event);
+      if (!isActive(es === undefined ? global.document : es.doc)) throw invalidState(`${what}: Document isn't fully active`);
+      if (es === undefined || !event.isTrusted) throw new DOMException(`${what}: Event is untrusted`, "SecurityError");
+      if (event.defaultPrevented) throw invalidState(`${what}: Event was canceled`);
+      return es;
+    };
+    navigationBox.intercept = (event, given) => {
+      const what = "NavigateEvent.intercept:", options = dictionaryOf(given, `${what} Argument 1`);
+      const member = name => `${what} '${name}' member of NavigationInterceptOptions`;
+      let focusReset, handler, precommit, scroll;
+      if (options !== null) {
+        focusReset = enumValue(options.focusReset, ["after-transition", "manual"], ["NavigateEvent.intercept", "focusReset", "NavigationInterceptOptions"], "NavigationFocusReset");
+        handler = callbackOf(options.handler, member("handler"));
+        precommit = callbackOf(options.precommitHandler, member("precommitHandler"));
+        scroll = enumValue(options.scroll, ["after-transition", "manual"], ["NavigateEvent.intercept", "scroll", "NavigationInterceptOptions"], "NavigationScrollBehavior");
+      }
+      const es = checkEvent(event, "NavigateEvent.intercept");
+      if (!event.canIntercept) throw new DOMException(`${what} Event's canIntercept was initialized to false`, "SecurityError");
+      if (!global.__mrt.events.recordOf(event)._dispatching) throw invalidState(`${what} Event has never been dispatched`);
+      if (precommit !== undefined) {
+        if (!event.cancelable) throw invalidState(`${what} Event is not cancelable`);
+        appendOwn(es.precommit, precommit);
+      }
+      es.phase = "intercepted";
+      if (handler !== undefined) appendOwn(es.handlers, handler);
+      const warn = (option, before, now) => {
+        if (before !== undefined && before !== now) report("console", "warn", [`The ${option} option '${now}' passed to intercept() overrides the previously passed '${before}'.`]);
+      };
+      if (focusReset !== undefined) { warn("focusReset", es.focusReset, focusReset); es.focusReset = focusReset; }
+      if (scroll !== undefined) { warn("scroll", es.scroll, scroll); es.scroll = scroll; }
+    };
+    navigationBox.scroll = event => {
+      const es = checkEvent(event, "NavigateEvent.scroll");
+      if (es.phase !== "committed") throw invalidState("NavigateEvent.scroll: NavigateEvent was not committed");
+      processScroll(stateOf(navigations.get(global.document)), es);
+    };
+
+    // ---- the interfaces ----
+    const illegal = name => ({ [name]: function () { throw new TypeError("Illegal constructor."); } })[name];
+    const [Navigation, NavigationActivation, NavigationDestination, NavigationHistoryEntry, NavigationPrecommitController, NavigationTransition] =
+      NAVIGATION_INTERFACES.map(illegal);
+    for (const C of [Navigation, NavigationHistoryEntry]) {
+      objectSetPrototypeOf(C, EventTarget);
+      objectSetPrototypeOf(C.prototype, EventTarget.prototype);
+    }
+    const needArgument = (args, member) => {
+      if (args.length < 1) throw new TypeError(`${member}: At least 1 argument required, but only 0 passed`);
+    };
+    // NavigationNavigateOptions and its parents, read in Web IDL's order; `own`: the members after `info`
+    const readOptions = (v, what, own, argument = "Value") => {
+      const options = dictionaryOf(v, `${what}: ${argument}`), read = { info: undefined, history: "auto", state: undefined };
+      if (options === null) return read;
+      read.info = options.info;
+      if (own.includes("history")) {
+        read.history = enumValue(options.history, ["auto", "push", "replace"], [what, "history", "NavigationNavigateOptions"], "NavigationHistoryBehavior") ?? "auto";
+      }
+      if (own.includes("state")) read.state = options.state;
+      return read;
+    };
+    const inactive = st => (isActive(st.doc) ? null : earlyError(invalidState("Document is not fully active")));
+    const unloads = () => (navigationBox.unloading > 0 ? earlyError(invalidState("Document is unloading")) : null);
+    // Navigation::PerformNavigationTraversal
+    const traverseTo = (navigation, st, key, info) => {
+      const failed = inactive(st) ?? unloads();
+      if (failed !== null) return failed;
+      const current = currentOf(st);
+      if (current === null) return earlyError(invalidState("No current navigation history entry"));
+      if (navigationEntryStates.get(current).key === key) return resultOf(promiseResolve(current), promiseResolve(current));
+      const known = st.upcoming.find(t => t.key === key);
+      if (known !== undefined) return trackerResult(known);
+      const tracker = makeTracker(key, info, null, false);
+      appendOwn(st.upcoming, tracker);
+      historyImpl.goToKey(key, () => {
+        if (st.upcoming.includes(tracker)) rejectTracker(st, tracker, invalidState("No such entry with key found"));
+      });
+      return trackerResult(tracker);
+    };
+    const traverseBy = (navigation, step, options, message) => {
+      const st = stateOf(navigation), { info } = readOptions(options, `Navigation.${step < 0 ? "back" : "forward"}`, [], "Argument 1");
+      const to = st.index < 0 ? undefined : st.list[st.index + step];
+      if (to === undefined) return earlyError(invalidState(message));
+      return traverseTo(navigation, st, navigationEntryStates.get(to).key, info);
+    };
+    defineInterface(Navigation, "Navigation", [{
+      entries() {
+        const st = stateOf(this);
+        return isDisabled(st) ? [] : st.list.slice();
+      },
+      updateCurrentEntry(options) {
+        needArgument(arguments, "Navigation.updateCurrentEntry");
+        const given = dictionaryOf(options, "Navigation.updateCurrentEntry: Argument 1"), state = given === null ? undefined : given.state;
+        if (state === undefined) throw new TypeError("Navigation.updateCurrentEntry: Missing required 'state' member of NavigationUpdateCurrentEntryOptions.");
+        const st = stateOf(this);
+        if (currentOf(st) === null) throw invalidState("Navigation.updateCurrentEntry: Can't call updateCurrentEntry without a valid entry.");
+        const nav = encodeNav(state, "Navigation.updateCurrentEntry: Failed to serialize value for updateCurrentEntry."), current = currentOf(st);
+        if (current === null) return;
+        setNav(st, nav);
+        fireAt(this, "NavigationCurrentEntryChangeEvent", "currententrychange", { from: current, navigationType: null });
+      },
+      navigate(url) {
+        const options = arguments[1];
+        needArgument(arguments, "Navigation.navigate");
+        const text = toUSVString(url), { info, history, state } = readOptions(options, "Navigation.navigate", ["history", "state"]);
+        const st = stateOf(this);
+        let to;
+        try { to = parseURL(resolve(text, documentBase())); }
+        catch (e) { return earlyError(new DOMException("URL given to navigate() is invalid", "SyntaxError")); }
+        if (to.protocol === "javascript:") return earlyError(new DOMException("The javascript: protocol is not supported", "NotSupportedError"));
+        if (history === "push" && isFrameWindow && isActive(st.doc) && !global.__mrt.holdsDocument() && currentURL().href === "about:blank") {
+          return earlyError(new DOMException("Navigation must be a replace navigation", "NotSupportedError"));
+        }
+        let nav;
+        try { nav = encodeNav(state); } catch (e) { return earlyError(e); }
+        const failed = inactive(st) ?? unloads();
+        if (failed !== null) return failed;
+        const tracker = makeTracker(null, info, nav, !isDisabled(st));
+        navigateTo(to.href, { api: { tracker, nav, history }, replace: history === "replace" });
+        return trackerResult(tracker);
+      },
+      reload() {
+        const { info, state } = readOptions(arguments[0], "Navigation.reload", ["state"]), st = stateOf(this);
+        let nav = null;
+        if (state !== undefined) { try { nav = encodeNav(state); } catch (e) { return earlyError(e); } }
+        else if (currentOf(st) !== null) nav = navigationEntryStates.get(currentOf(st)).nav;
+        const failed = inactive(st) ?? unloads();
+        if (failed !== null) return failed;
+        const tracker = makeTracker(null, info, nav, !isDisabled(st));
+        navigateTo(currentURL().href, { replace: true, reload: true, api: { tracker, nav, history: "auto" } });
+        return trackerResult(tracker);
+      },
+      traverseTo(key) {
+        const options = arguments[1];
+        needArgument(arguments, "Navigation.traverseTo");
+        const text = `${key}`, { info } = readOptions(options, "Navigation.traverseTo", [], "Argument 2"), st = stateOf(this);
+        if (st.index < 0) return earlyError(invalidState("Current entry index is unexpectedly -1"));
+        if (!st.list.some(o => navigationEntryStates.get(o).key === text)) return earlyError(invalidState("Session history entry key does not exist"));
+        return traverseTo(this, st, text, info);
+      },
+      back() { return traverseBy(this, -1, arguments[0], "Current entry index is unexpectedly -1 or 0"); },
+      forward() { return traverseBy(this, 1, arguments[0], "Current entry index is unexpectedly -1 or entry list's size - 1"); },
+      get currentEntry() { return currentOf(stateOf(this)); },
+      get transition() { return stateOf(this).transition; },
+      get activation() { return stateOf(this).activation; },
+      get canGoBack() { const st = stateOf(this); return !isDisabled(st) && st.index > 0; },
+      get canGoForward() { const st = stateOf(this); return !isDisabled(st) && st.index >= 0 && st.index < st.list.length - 1; },
+    }, navigationHandlers]);
+    defineInterface(NavigationHistoryEntry, "NavigationHistoryEntry", [{
+      getState() { return isHere(this) ? decodeNav(navigationEntryStates.get(this).nav) : undefined; },
+      get url() { return isHere(this) ? navigationEntryStates.get(this).url : ""; },
+      get key() { return isHere(this) ? navigationEntryStates.get(this).key : ""; },
+      get id() { return isHere(this) ? navigationEntryStates.get(this).id : ""; },
+      get index() { return isHere(this) ? navigationEntryStates.get(this).index : -1; },
+      get sameDocument() { return isHere(this) && navigationEntryStates.get(this).same; },
+    }, navigationEntryHandlers]);
+    defineInterface(NavigationActivation, "NavigationActivation", [{
+      get from() { return partOf(this).from; },
+      get entry() { return partOf(this).entry; },
+      get navigationType() { return partOf(this).type; },
+    }]);
+    defineInterface(NavigationTransition, "NavigationTransition", [{
+      get navigationType() { return partOf(this).type; },
+      get from() { return partOf(this).from; },
+      get to() { return partOf(this).to; },
+      get committed() { return partOf(this).committed; },
+      get finished() { return partOf(this).finished; },
+    }]);
+    const entryPart = (destination, name, none) => {
+      const { entry } = partOf(destination);
+      return entry === null || !isHere(entry) ? none : navigationEntryStates.get(entry)[name];
+    };
+    defineInterface(NavigationDestination, "NavigationDestination", [{
+      getState() { return decodeNav(partOf(this).nav); },
+      get url() { return partOf(this).url; },
+      get key() { return entryPart(this, "key", ""); },
+      get id() { return entryPart(this, "id", ""); },
+      get index() { return entryPart(this, "index", -1); },
+      get sameDocument() { return partOf(this).same; },
+    }]);
+    // the event of a precommit handler's controller, while its navigation is not committed
+    const uncommitted = (controller, member, message) => {
+      const what = `NavigationPrecommitController.${member}`, { event } = partOf(controller), es = checkEvent(event, what);
+      if (es.phase !== "intercepted") throw invalidState(`${what}: ${message}`);
+      return { event, es };
+    };
+    defineInterface(NavigationPrecommitController, "NavigationPrecommitController", [{
+      redirect(url) {
+        const options = arguments[1];
+        needArgument(arguments, "NavigationPrecommitController.redirect");
+        const text = toUSVString(url), { info, history, state } = readOptions(options, "NavigationPrecommitController.redirect", ["history", "state"]);
+        const { event, es } = uncommitted(this, "redirect", "Expected interception state to be 'intercepted'");
+        if (es.type !== "push" && es.type !== "replace") throw invalidState("NavigationPrecommitController.redirect: Expected navigation type to be 'push' or 'replace'");
+        let to;
+        try { to = parseURL(resolve(text, documentBase())); } catch (e) { throw new DOMException("NavigationPrecommitController.redirect: URL given to navigate() is invalid", "SyntaxError"); }
+        if (!canRewriteURL(to)) throw new DOMException("NavigationPrecommitController.redirect: Cannot rewrite URL to the given destination URL", "SecurityError");
+        const record = global.__mrt.events.recordOf(event), destination = partOf(event.destination), { tracker } = stateOf(partOf(this).navigation);
+        if (history !== "auto") es.type = record.navigationType = history;
+        if (state !== undefined) {
+          destination.nav = encodeNav(state, "NavigationPrecommitController.redirect: Failed to serialize value for redirect().");
+          if (tracker !== null) tracker.nav = destination.nav;
+        }
+        destination.url = to.href;
+        if (info !== undefined) record.info = info;
+      },
+      addHandler(handler) {
+        needArgument(arguments, "NavigationPrecommitController.addHandler");
+        if (typeof handler !== "function") callbackOf(handler ?? null, "NavigationPrecommitController.addHandler: Argument 1");
+        appendOwn(uncommitted(this, "addHandler", "Cannot add handler after navigation has committed").es.handlers, handler);
+      },
+    }]);
+    // @END navigation
+  }, NAVIGATION_INTERFACES);
+  if (!isWorker) getter(global, "navigation", navigationOf);
 
   // ---- navigation of the top-level document (DESIGN "Top-level navigation in the HTTP viewer", GAPS B151) ----
   //
@@ -12983,11 +13686,23 @@
     }
     // so is one to the URL that the document has, but for a POST (nsDocShell's MaybeConvertToReplaceLoad
     // and OnNewURI)
-    if (!inDocument && !opts.replace && !opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href === pageURL.href)
+    if (!inDocument && !opts.replace && !opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href === pageURL.href && (!opts.api || opts.api.history !== "push"))
       opts = objectAssign({}, opts, { replace: true });
+    const { api } = opts, replaces = !!opts.replace || url.href === pageURL.href;
     if (inDocument) {
       // (another navigation goes on: InternalLoad stops no load for one within the document)
-      return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
+      const nav = api ? api.nav : historyEntries()[historyState.index].nav ?? null;
+      // (navigate()'s "push" to the URL that the document has says so, but replaces the entry too)
+      if (!navigateAsks({ type: replaces && !(api && api.history === "push") ? "replace" : "push", url: url.href, same: true, nav, tracker: api && api.tracker, ...navigationCause(opts) })) return;
+      return navigateFragment(url, replaces, nav);
+    }
+    // the navigate event of one to another document; a form's comes in the task that starts it, and so does a
+    // link's in the page's window
+    let asks = null;
+    if (usesNavigation() && opts.traverse === undefined && opts.resend === undefined && !opts.browser && (opts.reload || firesNavigate(url, opts))) {
+      const details = { type: opts.reload ? "reload" : opts.replace ? "replace" : "push", url: url.href, tracker: api && api.tracker, ...navigationCause(opts),
+        nav: api ? api.nav : opts.reload ? historyEntries()[historyState.index].nav ?? null : null };
+      if (opts.form || (opts.link && !isFrameWindow)) asks = details; else if (!navigateAsks(details)) return;
     }
     // another document in a frame's window: its frame element loads it, as a change of its src
     // would (B427: a form submitted in the frame, the frame's location set), in a task. A link's or
@@ -13001,12 +13716,14 @@
       // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
       const submission = opts.submission && opts.submission();
+      navigationBox.coming = [url.href, api ? api.nav : null];
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form, base,
         // (performance.navigation.type: a link's or form's is 0 also when it replaces the entry)
         type: opts.reload ? 1 : opts.replace && !opts.link && !opts.form ? 255 : 0,
         // (a sandboxed window's says so too for its own location: another window's, `opts.referrer`, goes as
         // the element's own src does, as if the parent had set it)
         request: opts.initiator || opts.link || opts.form || (sandboxedOrigin && !opts.reload && opts.referrer === undefined) ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
+      if (asks !== null) startEvents.set(navigation.pending, asks);
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
       return;
@@ -13014,15 +13731,42 @@
     // another document: only the HTTP viewer's driver loads one; elsewhere (the bridge tab, a
     // measurement) the document stays, with no beforeunload, as before (GAPS B151)
     if (!env.httpViewer) {
-      report("console", "warn", ["navigation is not supported:", url.href]);
-      input.unhandled.push("navigation " + url.href);
+      const stay = () => {
+        report("console", "warn", ["navigation is not supported:", url.href]);
+        input.unhandled.push("navigation " + url.href);
+      };
+      if (asks === null) stay(); else global.__mrt.queueTask(() => { if (navigateAsks(asks)) stay(); });
       return;
     }
     const nav = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, delta: opts.delta, link: !!opts.link, form: !!opts.form,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
-      ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
+      ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}), ...(api ? { state: api.nav } : {}), ...(opts.browser ? { browser: true } : {}) };
+    if (asks !== null) startEvents.set(nav, asks);
     if (nav.link) queueNavigationStep(nav); else startPageNavigation(nav);
+  }
+  // The navigate event's details of a clicked link's step or a form's navigation, until its task fires the event
+  const startEvents = new WeakMap();
+  // Fires that event, once; false stops the navigation
+  const startAsks = nav => {
+    const asks = startEvents.get(nav);
+    startEvents.delete(nav);
+    return asks === undefined || navigateAsks(asks);
+  };
+  // Whether a navigation of this window to another document fires `navigate` (nsDocShell::InternalLoad): not
+  // from or to a URL without a document of its own, nor one that another origin's window asked for
+  const firesNavigate = (url, opts) => pageURL.protocol !== "about:" && /^(https?|data|blob|file|about):/.test(url.protocol) && !opts.elsewhere &&
+    (!opts.initiator || opts.initiator.origin === global.origin);
+  // What the navigate event tells of the cause: the user, the element and a POST's entries
+  function navigationCause(opts) {
+    if (!usesNavigation() || (!opts.link && !opts.form && !opts.sourceElement)) return {};
+    const source = opts.sourceElement ?? opts.sourceNode ?? null;
+    let formData = null;
+    if (opts.formEntries) {
+      formData = new FormData();
+      for (const [name, value] of opts.formEntries) appendOwn(formData._list, [name, value]);
+    }
+    return { user: !!opts.user, source, formData };
   }
   // ---- several navigations of the page's own window in one task (GAPS B542) ----
   //
@@ -13069,7 +13813,9 @@
     if (!navigationStepData.dropped) navigation[waiting] = [...navigation[waiting], navigationStepData];
     return function navigationStep() {
       navigation[waiting] = navigation[waiting].filter(step => step !== navigationStepData);
-      if (navigationStepData.javascript === undefined) startPageNavigation(navigationStepData);
+      if (navigationStepData.javascript === undefined) {
+        if (startAsks(navigationStepData)) startPageNavigation(navigationStepData);
+      }
       else if (navigationStepData.link) queueNavigationStep({ javascript: navigationStepData.javascript, link: false });
       else if (!navigationStepData.dropped) runPageScript(navigationStepData.javascript);
       if (frameLoadHeld) tellFrameLoaded();
@@ -13164,7 +13910,8 @@
     if (el && !el.isConnected) { unblock(); return; }
     if (el) mrt.frameWindowNavigates(el);
     if (window) {
-      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: opts.user, form: !!opts.form, started: !!opts.link,
+      window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: opts.user, form: !!opts.form, started: !!opts.link, link: false,
+        sourceElement: opts.sourceElement ?? opts.sourceNode, formEntries: opts.formEntries,
         blankBase: opts.blankBase, submission: opts.submission, initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
       if (unblock) global.__mrt.queueTask(unblock);
     } else {
@@ -13195,6 +13942,7 @@
   // Ends the navigation of this frame that has no document yet, for stop() and document.open: the
   // frame keeps the document it has, and the embedder's load no longer waits for the other one.
   function endFrameNavigation() {
+    if (usesNavigation()) navigationBox.abort();
     const owner = isFrameWindow ? frameOwner() : null;
     if (!owner) return;
     owner.mrt.frameSubmission(owner.el);
@@ -13205,6 +13953,7 @@
   // (`opened`), and the javascript: URLs that have not run (GAPS B600). A clicked link and a history
   // traversal start in a later task, so they still load. A form and a reload do too, but stop() ends them.
   function endPageNavigation(opened) {
+    if (usesNavigation()) navigationBox.abort();
     dropScripts();
     const nav = navigation.pending;
     if (!nav || nav.traverse !== undefined || (opened && (nav.form || nav.reload))) return;
@@ -13237,7 +13986,7 @@
     global.__mrt.navigateFromElsewhere = (url, referrer, replace, activated) => {
       url = String(url);
       if (/^\s*javascript:/i.test(url)) return;
-      navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated });
+      navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated, elsewhere: true });
     };
     global.__mrt.navigationSource = () => ({ base: documentBase(), spec: documentSpec, referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || userActive() });
@@ -13293,14 +14042,17 @@
   // fires when the fragment is the current one. hashchange fires in a task, only when the fragment's
   // text changed ("" and "#" are the same), and is queued first: a popstate listener may navigate
   // again, and its hashchange comes second (nsDocShell::HandleSameDocumentNavigation; GAPS B582).
-  function navigateFragment(url, replace) {
+  // `nav`: the new entry's navigation state (the Navigation API's)
+  function navigateFragment(url, replace, nav) {
     const entries = historyEntries(), old = pageURL;
-    const entry = { url: url.href, state: null, rewritten: rewrittenEntry(entries[historyState.index]) };
+    const entry = { url: url.href, state: null, rewritten: rewrittenEntry(entries[historyState.index]), nav };
+    if (replace) entry.key = entries[historyState.index].key;
     saveHistoryScroll();
     if (replace) entries[historyState.index] = entry;
     else addEntry(entry);
     historyState.made = null;
     setPageURL(url);
+    if (usesNavigation()) navigationBox.updated(replace ? "replace" : "push");
     scrollToFragment(url);
     if (old.hash !== url.hash) {
       global.__mrt.queueTask(eventTask(global, "hashchange", { oldURL: old.href, newURL: url.href }, "HashChangeEvent"));
@@ -13356,15 +14108,21 @@
         nav.url = historyEntries()[nav.traverse].url;
       }
     }
+    if (!startAsks(nav)) return;
     // (no "Leave page?" prompt: a canceled beforeunload stops the navigation, and the viewer says so)
     // (a reload whose user agreed to send the form again had its beforeunload before the question)
     if (nav.resend === undefined) {
       const before = trustEvent(events.create("BeforeUnloadEvent", "beforeunload", { cancelable: true }));
-      global.dispatchEvent(before);
+      const target = nav.traverse === undefined ? null : historyEntries()[nav.traverse];
+      navigationBox.unloading++;
+      try { global.dispatchEvent(before); } finally { navigationBox.unloading--; }
       if (before.defaultPrevented || (typeof before.returnValue === "string" && before.returnValue !== "")) {
+        if (target !== null && usesNavigation()) navigationBox.refused(target);
         return refuseNavigation(nav.url ?? nav.frame, "beforeunload canceled");
       }
       if (nav.reload && nav.frame !== undefined && reloadSendsForm()) return askToSendForm(nav.frame);
+      if (target !== null && target.key !== undefined &&
+          !navigateAsks({ type: "traverse", url: target.url, user: !!nav.browser, browser: !!nav.browser, entry: target })) return;
     }
     // a frame's window: the frame element in its parent's window loads the URL, which blocks the
     // parent's load event until the frame's (nsFrameLoader's load of the frame's docshell). A parent
@@ -13400,13 +14158,24 @@
     if (nav.traverse !== undefined) nav.traverse = left.places.indexOf(nav.traverse);
     const items = sessionItems();
     let reply;
+    // the entry to come, as the Navigation API shows it: a reload's and a traversal's is there already
+    const type = nav.traverse !== undefined ? "traverse" : nav.reload ? "reload" : nav.replace ? "replace" : "push";
+    const coming = nav.traverse !== undefined ? entries[nav.traverse] : nav.reload ? current : {};
+    // (a reload keeps the entry's state: Firefox does not give it the one of reload({ state }))
+    if (swapsHeard()) {
+      if (type === "replace") coming.key = entryKey(current);
+      if (coming !== current && coming.key === undefined && !coming.other) entryKey(coming);
+      if (coming !== current && coming.key !== undefined) entryId(coming);
+      if (type === "push" || type === "replace") coming.nav = nav.state ?? null;
+    }
     const controls = controlStates(), state = encodedState(), url = pageURL.href;
     const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
       // (`loaded`: Firefox tells the next document no unload times of one that had not loaded)
       reply = bridge("navigate", { ...nav, loaded: loadFired, rewritten: rewrittenEntry(current), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: left.index, own: entries.map(e => !e.other), was: entries.map(e => e.was ?? null),
-          states: own(encodeState), scrolls: own(e => e.scroll) },
+          states: own(encodeState), scrolls: own(e => e.scroll), nav: own(e => [e.key ?? null, e.id ?? null, e.nav ?? null]) },
+        ...(type === "push" || type === "replace" ? { coming: [coming.key ?? null, coming.id ?? null, nav.state ?? null] } : {}),
         sessionStorage: { origin: pageURL.origin, items }, controls,
         // (a frame's window keeps its name)
         ...(isFrameRuntime ? { name: contextNames.byWindow.get(global) ?? "" } : {}) });
@@ -13415,7 +14184,9 @@
       return;
     }
     if (!reply || !reply.committed) return;
-    const captured = global.__mrt.pageSwap(!!reply.sameOrigin && !nav.reload);
+    navigationBox.unloading++;
+    const captured = global.__mrt.pageSwap(!!reply.sameOrigin && !nav.reload, !reply.sameOrigin ? null : type === "push" || type === "replace"
+      ? { type, url: reply.url ?? nav.url, key: coming.key, id: coming.id, nav: coming.nav } : { type, entry: coming });
     // the old document's unloading (nsDocumentViewer::PageHide, then Unload); a listener's
     // exception is reported by dispatchEvent
     global.dispatchEvent(trustEvent(new PageTransitionEvent("pagehide", { persisted: false })));
@@ -13435,6 +14206,7 @@
       bridge("navigateDone", changed);
     } catch (e) {
       global.__mrt.pageStays();
+      navigationBox.unloading--;
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigateDone: /, "")]);
     }
   }
@@ -13501,7 +14273,14 @@
     const steps = stepsOf(link);
     if (steps !== formSteps) { if (steps) steps.followHyperlink(link, user, newWindow, page); return; }
     const href = readAttribute(link, "href");
-    if (hasAttribute(link, "download")) return refuseNavigation(href, "download not supported");
+    if (hasAttribute(link, "download")) {
+      const refuse = () => refuseNavigation(href, "download not supported");
+      let url = null;
+      try { url = parseURL(resolveInDocument(href)).href; } catch (e) {}
+      if (url === null || !usesNavigation()) return refuse();
+      if (navigateAsks({ type: "push", url, user: !!user, source: link, download: readAttribute(link, "download") })) refuse();
+      return;
+    }
     let target = readAttribute(link, "target");
     if (target === null) {
       const base = global.document.querySelector("base[target]");
@@ -14278,7 +15057,7 @@
     const navigate = (href, opts) => { const steps = stepsOf(form); if (steps) steps.navigateTo(href, opts); };
     const rel = (readAttribute(form, "rel") || "").toLowerCase().split(/[\t\n\f\r ]+/);
     // (with no target, Gecko does not know the browsing context at the end of SubmitSubmission, so nothing is dropped)
-    const common = { target, sourceNode: form, user, form: true, submission: target === "" ? undefined : () => beginSubmission(form),
+    const common = { target, sourceNode: form, sourceElement: submitter ?? form, user, form: true, submission: target === "" ? undefined : () => beginSubmission(form),
       noReferrer: rel.includes("noreferrer"), noopener: noOpener(target, rel), page };
     // (a javascript: action runs its script, with no entries: HTML's "navigate to the action URL")
     if (url.protocol === "javascript:") return submit(() => navigate(url.href, common));
@@ -14302,7 +15081,7 @@
       // (encoded as one string: FSTextPlain::GetEncodedSubmission)
       sent = { bodyBase64: toBase64(binaryBytes(encode(entries.map(([k, v]) => `${k}=${text(v)}\r\n`).join("")))), contentType: enctype };
     } else sent = { body: urlencoded(), contentType: enctype };
-    submit(() => navigate(url.href, objectAssign(common, { method: "POST" }, sent)));
+    submit(() => navigate(url.href, objectAssign(common, { method: "POST", formEntries: entries }, sent)));
   }
   // Resetting a form (HTML #concept-form-reset; Gecko's HTMLFormElement::Reset and DoReset): a
   // trusted, bubbling, cancelable reset event at the form, then, unless it was canceled, each
@@ -17829,9 +18608,9 @@
       return types === "none" ? null : types.split("\0").slice(0, -1);
     };
     // The event's members are set after it is made: a page may have replaced the window's interfaces
-    const sendPageEvent = (iface, type, viewTransition) => {
+    const sendPageEvent = (iface, type, viewTransition, activation) => {
       const event = events.create(iface, type, null);
-      events.setFields(event, { viewTransition });
+      events.setFields(event, activation === undefined ? { viewTransition } : { viewTransition, activation });
       global.dispatchEvent(trustEvent(event));
     };
     // The document's first animation frame (Document::Reveal), from the reveal tick (prelude.js)
@@ -17857,9 +18636,10 @@
     // The document is left for another one, which has come: its pageswap event. Returns what its view
     // transition captured, as JSON for the next document's pageArrival, or null without one.
     //
-    // `mayTransition`: the next document is of this origin, came by no other, and is no reload. The
-    // event's `activation` is null: there is no Navigation API here (GAPS B632).
-    global.__mrt.pageSwap = mayTransition => {
+    // `mayTransition`: the next document is of this origin, came by no other, and is no reload.
+    // `activation`: what the event's activation tells of the next document (navigationBox.destination), or null
+    // for one of another origin or that came through one.
+    global.__mrt.pageSwap = (mayTransition, activation = null) => {
       // (Firefox draws a first frame while it waits for the next document, and we ran nothing meanwhile)
       if (!pageRevealed && !reflectApply(documentHiddenOf, global.document, [])) pageReveal();
       const types = mayTransition ? navigationTransitionTypes() : null;
@@ -17868,7 +18648,12 @@
         makeViewTransitions();
         transition = viewTransitionBox.leave(types);
       }
-      sendPageEvent("PageSwapEvent", "pageswap", transition);
+      let told = null;
+      if (activation !== null && swapsHeard()) {
+        navigationOf();
+        told = navigationBox.destination(activation);
+      }
+      sendPageEvent("PageSwapEvent", "pageswap", transition, told);
       if (transition === null) return null;
       // (what its promises tell the page of a refused capture comes before pagehide)
       global.__mrt.enterCallback();
@@ -17951,7 +18736,7 @@
   // (task 3ccb9: and the streams, JS objects of data here, platform objects that never clone in Gecko)
   const isPlatform = v => (!isWorker && v instanceof Node) || v instanceof EventTarget || isPort(v) || keyStates.has(v) ||
     global.__mrt.isStreamObject(v) || TRANSFER_INTERFACES.some(name => implementsInterface(v, name)) || ENTRY_INTERFACES.some(name => implementsInterface(v, name)) ||
-    highlightStates.has(v) || highlightRegistryStates.has(v) || viewTransitionStates.has(v) || viewTransitionTypeSets.has(v);
+    highlightStates.has(v) || highlightRegistryStates.has(v) || viewTransitionStates.has(v) || viewTransitionTypeSets.has(v) || navigationParts.has(v);
   // a Blob's bytes for the codec; an object that only claims to be a Blob is cloned as an object
   const readBlob = (v, set) => {
     const impl = blobImplOf(v);
@@ -20912,8 +21697,8 @@
       navigation.input++;
       // (0 is the toolbar's Reload; History's go(0) here does nothing)
       try {
-        if (ev.delta === 0) navigateTo(pageURL.href, { replace: true, reload: true });
-        else reflectApply(traverseHistory, pageHistory, [ev.delta]);
+        if (ev.delta === 0) navigateTo(pageURL.href, { replace: true, reload: true, browser: true });
+        else historyImpl.go(ev.delta, true);
       }
       finally { navigation.input--; }
       // go() queues an in-document traversal; acknowledge after that task. For
@@ -21712,6 +22497,10 @@
         global.__mrt.pageArrival(env.navigation.viewTransition);
         delete env.navigation.viewTransition;
       }
+      if (!isFrameWindow && env.navigation && typeof env.navigation.activation === "string") {
+        inboundActivation = env.navigation.activation;
+        delete env.navigation.activation;
+      }
       // (a page that was reloaded or gone back to: its states are made before its scripts run, and a
       // checkpoint, which leaves out entries never made, has them)
       if (!isFrameWindow && env.navigation && env.navigation.history && env.navigation.history.own) historyEntries();
@@ -21742,7 +22531,7 @@
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
       startNavigationTiming(pageURL.href, facts);
-      staleEntry = historyState.entries ? historyState.entries[historyState.index] : null;
+      frameEntered(facts.type ?? 0, facts.left ?? null);
       answerRedirected = !!answer && answer.endsWith(" redirected");
       documentAnswer = answer ? answer.replace(" redirected", "") + " " + withoutFragment(pageURL.href) : null;
       readyState = "loading";
@@ -22319,13 +23108,17 @@
   // The document that frame element `el` has here is left for one of `origin`, which has come: its
   // pageswap event. Returns what goes to the new window's pageArrival. `again`: the frame reloads, or
   // the document came through another origin, so there is no view transition.
-  const leaveFrameDocument = (el, origin, again) => {
+  // `url`: the document's.
+  const leaveFrameDocument = (el, origin, again, url = "") => {
     const win = frameWindowOf(el);
     if (!win || crossOriginWindowsHeld.has(win) || !win.__mrt) return null;
     // (an empty document's origin is its parent's, which it cannot read once that set document.domain)
     let sameOrigin = false;
     try { sameOrigin = origin !== "null" && win.origin === origin; } catch (e) {}
-    return win.__mrt.pageSwap(!again && sameOrigin);
+    const load = frameLoads.get(el) || {}, { type = 0, facts } = load, left = sameOrigin && !(facts && facts.crossed);
+    if (left) load.left = win.__mrt.frameLeft(url);
+    const how = type === 1 ? "reload" : type === 255 ? "replace" : "push";
+    return win.__mrt.pageSwap(!again && sameOrigin, left ? win.__mrt.frameActivation(how, url) : null);
   };
   // What a response `r` of the API process says for the navigation entry of its document, `length` bytes long
   const responseFacts = (r, length) => ({ status: r.status, contentType: headerOf(r.headers, "content-type").split(";")[0].trim().toLowerCase(),
@@ -22337,11 +23130,11 @@
   const frameFacts = global.__mrt.frameFacts = (el, url) => {
     const load = frameLoads.get(el) || {}, facts = load.facts || {}, origin = /^https?:/i.test(url) ? parseURL(url).origin : null;
     frameLoads.set(el, { origin });
-    return objectAssign({}, facts, { type: load.type || 0, unloads: origin !== null && load.origin === origin && !facts.crossed });
+    return objectAssign({}, facts, { type: load.type || 0, left: load.left ?? null, unloads: origin !== null && load.origin === origin && !facts.crossed });
   };
   const loadFrameHere = global.__mrt.loadFrame;
   const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
-    const captured = html === null ? null : leaveFrameDocument(el, global.origin, again);
+    const captured = html === null ? null : leaveFrameDocument(el, global.origin, again, url);
     loadFrameHere(el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base);
     const win = captured === null ? null : frameWindowOf(el);
     if (win && win.__mrt) win.__mrt.pageArrival(captured);
@@ -22552,7 +23345,7 @@
   function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "", base = null, again = false) {
     const sandboxed = sandboxesOrigin(el);
     if (sandboxed) origin = "null";
-    const captured = leaveFrameDocument(el, origin, again), before = frameWindowOf(el);
+    const captured = leaveFrameDocument(el, origin, again, url), before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
@@ -22899,7 +23692,7 @@
     if (!r || r.loaded === false) { unblock(); return; }
     answered();
     const sandboxed = sandboxesOrigin(el), origin = sandboxed ? "null" : r.origin;
-    const captured = leaveFrameDocument(el, origin, !!r.crossOriginRedirect), before = frameWindowOf(el);
+    const captured = leaveFrameDocument(el, origin, !!r.crossOriginRedirect, r.url), before = frameWindowOf(el);
     // (the response's bytes when the driver sent them, decoded here as their type says, B282)
     const body = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
     const win = __mrtWindows(10, el, body, origin, r.secure, r.isolated, r.type || "", r.url, r.language || "");
@@ -23357,6 +24150,7 @@
     // (`removed`: the frame was removed. Its document's last events come when the DOM operation is over,
     // framesRemoved, as Firefox's come when scripts may run again)
     windowClosed(removed) {
+      if (removed && usesNavigation()) share("removedFrames", () => []).push(() => { navigationBox.detached(); });
       const then = onLoaded, events = removed ? endRemovedLoad() : null;
       if (events) share("removedFrames", () => []).push(events);
       if (removed) {
@@ -24536,7 +25330,7 @@
   const WINDOW_REPLACEABLE = new Set(["self", "locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar",
     "event", "frames", "length", "parent", "origin", "screen", "visualViewport", "innerWidth", "innerHeight", "scrollX", "pageXOffset",
     "scrollY", "pageYOffset", "screenX", "screenLeft", "screenY", "screenTop", "outerWidth", "outerHeight", "devicePixelRatio",
-    "performance", "external", "opener"]);
+    "performance", "external", "opener", "navigation"]);
   const WINDOW_READONLY = new Set(["customElements", "isSecureContext", "crossOriginIsolated", "navigator", "clientInformation",
     "localStorage", "sessionStorage", "history", "crypto", "indexedDB", "closed", "frameElement", "trustedTypes", "scheduler", "caches",
     "speechSynthesis", "cookieStore"]);

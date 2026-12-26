@@ -36,7 +36,7 @@ def load(names, **settings):
     nodes = [n for n in tree.body
              if (isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names)
              or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
-    namespace = {"os": os, "re": re, "sys": sys, "threading": threading, "time": time, "json": __import__("json"), "errno": __import__("errno"),
+    namespace = {"os": os, "re": re, "sys": sys, "threading": threading, "time": time, "json": __import__("json"), "uuid": __import__("uuid"), "errno": __import__("errno"),
                  "NO_FIREFOX": False, "API_ROUTED": set(), "API_SLOW_MS": 0, "BACKGROUND": False, "CHECKPOINT_PROFILE": "test",
                  "OUT_DIR": tempfile.gettempdir(), **settings}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "mini_realsites.py", "exec"), namespace)
@@ -44,7 +44,7 @@ def load(names, **settings):
 
 
 NS = load(("Frames", "FrameSessions", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
-           "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer",
+           "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer", "entry_nav", "navigation_entries",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
@@ -488,7 +488,9 @@ class Authorization(unittest.TestCase):
         # what a page says of the tab's history as it is left, and what a page loaded again gets (B579):
         # only the entries of its own document, and only while that is of the same origin
         left, returned = NS["left_entries"], NS["returned_entries"]
-        entry = lambda url, document, state, scroll=None: {"url": url, "document": document, "referrer": f"from {document}", "state": state, "scroll": scroll}
+        entry = lambda url, document, state, scroll=None: {"url": url, "document": document, "referrer": f"from {document}", "state": state, "scroll": scroll, "nav": ["k", "i", None]}
+        given = left
+        left = lambda kept, history, *rest: given(kept, dict(history, nav=[["k", "i", None]] * 4), *rest)
         a, a2, b = "http://a.test/", "http://a.test/2", "http://b.test/"
         first = left({}, {"entries": [a, a2], "own": [True, True], "states": ["s0", None], "scrolls": [None, [0, 9]]}, a2, 0, "from 0")
         self.assertEqual(first, {0: entry(a, 0, "s0"), 1: entry(a2, 0, None, [0, 9])})
@@ -509,6 +511,32 @@ class Authorization(unittest.TestCase):
         referrer = NS["returned_referrer"]
         self.assertEqual([referrer(second, entries, i) for i in range(3)], ["from 0", "from 0", "from 1"])
         self.assertEqual((referrer(second, [a, b, b], 1), referrer({}, entries, 1)), ("", ""))
+
+    def test_navigation_api_entries(self):
+        # (ca4e1) what a new document's Navigation API gets of the tab's entries: those of its own origin next
+        # to its own, and nothing of the page before it when it is of another origin or came through one
+        left, given = NS["left_entries"], NS["navigation_entries"]
+        a, a2, b = "http://a.test/", "http://a.test/2", "http://b.test/"
+        # an entry without a key gets one, which then stays; what is no string is not taken over
+        kept = left({}, {"entries": [a], "own": [True], "nav": [[None, 7, {"x": 1}]]}, a, 0, "")
+        key, ident, state = kept[0]["nav"]
+        self.assertEqual((type(key), type(ident), state), (str, str, None))
+        kept = {i: {"url": url, "nav": [f"k{i}", f"i{i}", f"s{i}"]} for i, url in enumerate([a, b, a, a2, a])}
+        def get(entries, index, dest, how, at, coming=None, crossed=False):
+            nav, activation = given(kept, entries, index, dest, how, coming, at, crossed)
+            return [n and n[0] for n in nav], __import__("json").loads(activation)
+        five = [a, b, a, a2, a]
+        self.assertEqual(get(five, 3, a2, "traverse", 2), ([None, None, "k2", "k3", "k4"], {"type": "traverse", "from": [a, "k2", "i2", "s2"]}))
+        self.assertEqual(get(five, 1, b, "traverse", 2), ([None, "k1", None, None, None], {"type": "traverse", "from": None}))
+        self.assertEqual(get([a, b, a, a2], 3, a2, "push", 2, ["new", "id", "s"]), ([None, None, "k2", "new"], {"type": "push", "from": [a, "k2", "i2", "s2"]}))
+        # a replaced entry's key stays, but not over another origin, whose document names a new one
+        self.assertEqual(get(five, 2, a2, "replace", 2, [None, None, None])[0], [None, None, "k2", "k3", "k4"])
+        nav, activation = get([a, b, b], 2, b, "replace", 2, ["given", None, None])
+        self.assertEqual((nav[:2], activation["from"]), ([None, "k1"], None))
+        self.assertNotIn(nav[2], ("k2", "given"))
+        nav, activation = get([a, b, a, a2], 3, a2, "push", 2, ["given", None, None], crossed=True)
+        self.assertEqual((nav[:3], activation["from"]), ([None, None, "k2"], None))
+        self.assertNotEqual(nav[3], "given")
 
     def test_form_sent_again(self):
         # (3c586) only a user's agreement, given to that runtime, lets a reload send a form again, once

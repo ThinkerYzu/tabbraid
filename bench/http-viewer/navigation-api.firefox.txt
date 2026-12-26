@@ -1,0 +1,267 @@
+== push
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== replace
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate replace true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap replace from [a 0 k0 i1 true undefined] entry [b -1 k0 i2 false undefined] same true false
+  a1 pagehide
+  b1 parsed [b 0 k0 i2 true undefined] current [b 0 k0 i2 true undefined] forward false
+  b1 activation replace from [a -1 k0 i1 false undefined] entry [b 0 k0 i2 true undefined]
+  b1 over [b 0 k0 i2 true undefined] current [b 0 k0 i2 true undefined] forward false
+  b1 pageswap replace from [b 0 k0 i2 true undefined] entry [start -1 k0 i3 false undefined] same true false
+  b1 pagehide
+== link
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source link data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== form
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source form data q,1
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== navigate
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false {"a":1} info info source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false {"a":1}] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true {"a":1}] current [b 1 k2 i3 true {"a":1}] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true {"a":1}]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true {"a":1}] current [b 1 k2 i3 true {"a":1}] forward false
+  b1 pageswap replace from [b 1 k2 i3 true {"a":1}] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== navigate-replace
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 currententrychange null undefined
+  a1 navigate replace true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap replace from [a 0 k0 i1 true "old"] entry [b -1 k0 i2 false undefined] same true false
+  a1 pagehide
+  b1 parsed [b 0 k0 i2 true undefined] current [b 0 k0 i2 true undefined] forward false
+  b1 activation replace from [a -1 k0 i1 false "old"] entry [b 0 k0 i2 true undefined]
+  b1 over [b 0 k0 i2 true undefined] current [b 0 k0 i2 true undefined] forward false
+  b1 pageswap replace from [b 0 k0 i2 true undefined] entry [start -1 k0 i3 false undefined] same true false
+  b1 pagehide
+== reload
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 currententrychange null undefined
+  a1 navigate reload true,true,false,false to a  false "kept" info undefined source null data null
+  a1 pageswap reload from [a 0 k0 i1 true "kept"] entry [a 0 k0 i1 true "kept"] same true true
+  a1 pagehide
+  a2 parsed [a 0 k0 i1 true "kept"] current [a 0 k0 i1 true "kept"] forward false
+  a2 activation reload from [a 0 k0 i1 true "kept"] entry [a 0 k0 i1 true "kept"]
+  a2 navigate reload true,true,false,false to a  false "given" info undefined source null data null
+  a2 pageswap reload from [a 0 k0 i1 true "kept"] entry [a 0 k0 i1 true "kept"] same true true
+  a2 pagehide
+  a3 parsed [a 0 k0 i1 true "kept"] current [a 0 k0 i1 true "kept"] forward false
+  a3 activation reload from [a 0 k0 i1 true "kept"] entry [a 0 k0 i1 true "kept"]
+  a3 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a3 pageswap push from [a 0 k0 i1 true "kept"] entry [b -1 k2 i3 false undefined] same true false
+  a3 pagehide
+  b1 parsed [a 0 k0 i1 false "kept"] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false "kept"] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false "kept"] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== back
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 currententrychange null undefined
+  a1 navigate push true,true,false,false to a#pushed  true undefined info undefined source null data null
+  a1 currententrychange push undefined
+  a1 navigateerror undefined AbortError: The operation was aborted. 
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a#pushed 1 k2 i3 true undefined] entry [b -1 k4 i5 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false "first"] [a#pushed 1 k2 i3 false undefined] [b 2 k4 i5 true undefined] current [b 2 k4 i5 true undefined] forward false
+  b1 activation push from [a#pushed 1 k2 i3 false undefined] entry [b 2 k4 i5 true undefined]
+  b1 navigate traverse false,false,false,false to a#pushed k2 false undefined info back source null data null
+  b1 pageswap traverse from [b 2 k4 i5 true undefined] entry [a#pushed 1 k2 i3 false undefined] same true false
+  b1 pagehide
+  a2 parsed [a 0 k0 i1 true "first"] [a#pushed 1 k2 i3 true undefined] [b 2 k4 i5 false undefined] current [a#pushed 1 k2 i3 true undefined] forward true
+  a2 activation traverse from [b 2 k4 i5 false undefined] entry [a#pushed 1 k2 i3 true undefined]
+  a2 over [a 0 k0 i1 true "first"] [a#pushed 1 k2 i3 true undefined] [b 2 k4 i5 false undefined] current [a#pushed 1 k2 i3 true undefined] forward true
+  a2 pageswap replace from [a#pushed 1 k2 i3 true undefined] entry [start -1 k2 i6 false undefined] same true false
+  a2 pagehide
+== forward
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 navigate traverse false,false,false,false to a k0 false undefined info undefined source null data null
+  b1 pageswap traverse from [b 1 k2 i3 true undefined] entry [a 0 k0 i1 false undefined] same true false
+  b1 pagehide
+  a2 parsed [a 0 k0 i1 true undefined] [b 1 k2 i3 false undefined] current [a 0 k0 i1 true undefined] forward true
+  a2 activation traverse from [b 1 k2 i3 false undefined] entry [a 0 k0 i1 true undefined]
+  a2 navigate traverse false,false,false,false to b k2 false undefined info undefined source null data null
+  a2 pageswap traverse from [a 0 k0 i1 true undefined] entry [b 1 k2 i3 false undefined] same true false
+  a2 pagehide
+  b2 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b2 activation traverse from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b2 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b2 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b2 pagehide
+== traverse-to
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 navigate push true,true,false,false to b#1  true undefined info undefined source null data null
+  b1 currententrychange push undefined
+  b1 navigateerror undefined AbortError: The operation was aborted. 
+  b1 navigate push true,true,false,false to b#2  true undefined info undefined source null data null
+  b1 currententrychange push undefined
+  b1 navigatesuccess undefined undefined
+  b1 navigate traverse false,false,false,false to a k0 false undefined info undefined source null data null
+  b1 pageswap traverse from [b#2 3 k4 i5 true undefined] entry [a 0 k0 i1 false undefined] same true false
+  b1 pagehide
+  a2 parsed [a 0 k0 i1 true undefined] [b 1 k2 i3 false undefined] [b#1 2 k6 i7 false undefined] [b#2 3 k4 i5 false undefined] current [a 0 k0 i1 true undefined] forward true
+  a2 activation traverse from [b#2 3 k4 i5 false undefined] entry [a 0 k0 i1 true undefined]
+  a2 over [a 0 k0 i1 true undefined] [b 1 k2 i3 false undefined] [b#1 2 k6 i7 false undefined] [b#2 3 k4 i5 false undefined] current [a 0 k0 i1 true undefined] forward true
+  a2 pageswap replace from [a 0 k0 i1 true undefined] entry [start -1 k0 i8 false undefined] same true false
+  a2 pagehide
+== cut
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 navigate traverse false,false,false,false to a k0 false undefined info undefined source null data null
+  b1 pageswap traverse from [b 1 k2 i3 true undefined] entry [a 0 k0 i1 false undefined] same true false
+  b1 pagehide
+  a2 parsed [a 0 k0 i1 true undefined] [b 1 k2 i3 false undefined] current [a 0 k0 i1 true undefined] forward true
+  a2 activation traverse from [b 1 k2 i3 false undefined] entry [a 0 k0 i1 true undefined]
+  a2 navigate push true,true,false,false to c  false undefined info undefined source null data null
+  a2 pageswap push from [a 0 k0 i1 true undefined] entry [c -1 k4 i5 false undefined] same true false
+  a2 pagehide
+  c1 parsed [a 0 k0 i1 false undefined] [c 1 k4 i5 true undefined] current [c 1 k4 i5 true undefined] forward false
+  c1 activation push from [a 0 k0 i1 false undefined] entry [c 1 k4 i5 true undefined]
+  c1 over [a 0 k0 i1 false undefined] [c 1 k4 i5 true undefined] current [c 1 k4 i5 true undefined] forward false
+  c1 pageswap replace from [c 1 k4 i5 true undefined] entry [start -1 k4 i6 false undefined] same true false
+  c1 pagehide
+== prevented
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 navigateerror undefined AbortError: The operation was aborted. 
+  a1 navigate committed rejected AbortError: The operation was aborted. 
+  a1 navigate finished rejected AbortError: The operation was aborted. 
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== beforeunload
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 beforeunload
+  a1 inside committed rejected InvalidStateError: Document is unloading
+  a1 inside finished rejected InvalidStateError: Document is unloading
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== unload
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== swap-state
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to b  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 currententrychange null undefined
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== cross-origin
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,false,false,false to b@  false undefined info undefined source null data null
+  a1 pageswap null
+  a1 pagehide
+  b1 parsed [b@ 0 k0 i1 true undefined] current [b@ 0 k0 i1 true undefined] forward false
+  b1 activation push from null entry [b@ 0 k0 i1 true undefined]
+  b1 over [b@ 0 k0 i1 true undefined] current [b@ 0 k0 i1 true undefined] forward false
+== cross-back
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,false,false,false to b@  false undefined info undefined source null data null
+  a1 pageswap null
+  a1 pagehide
+  a2 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a2 activation traverse from null entry [a 0 k0 i1 true undefined]
+  a2 over [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a2 pageswap replace from [a 0 k0 i1 true undefined] entry [start -1 k0 i2 false undefined] same true false
+  a2 pagehide
+== redirect
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,true,false,false to redirect  false undefined info undefined source null data null
+  a1 pageswap push from [a 0 k0 i1 true undefined] entry [b -1 k2 i3 false undefined] same true false
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from [a 0 k0 i1 false undefined] entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide
+== redirect-cross
+  a1 parsed [a 0 k0 i1 true undefined] current [a 0 k0 i1 true undefined] forward false
+  a1 activation push from start entry [a 0 k0 i1 true undefined]
+  a1 navigate push true,false,false,false to redirect  false undefined info undefined source null data null
+  a1 pageswap null
+  a1 pagehide
+  b1 parsed [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 activation push from null entry [b 1 k2 i3 true undefined]
+  b1 over [a 0 k0 i1 false undefined] [b 1 k2 i3 true undefined] current [b 1 k2 i3 true undefined] forward false
+  b1 pageswap replace from [b 1 k2 i3 true undefined] entry [start -1 k2 i4 false undefined] same true false
+  b1 pagehide

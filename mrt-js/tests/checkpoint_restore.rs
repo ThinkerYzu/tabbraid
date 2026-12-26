@@ -1427,6 +1427,10 @@ mod linux {
              pop {\"n\":4} true pushed?x=1#fourth|hash pushed?x=1 > pushed?x=1#fourth|\
              pop null true pushed?x=1#frag|hash pushed?x=1#fourth > pushed?x=1#frag|http://localhost:8000/pushed?x=1#frag|5"
         );
+        // (task ca4e1c66) the same traversals, as the Navigation API told them
+        assert_eq!(page.eval_string("historyFixture.nav.log.join('|')", "checkpoint-history-verify"),
+            "traverse to 2|from 3|success|traverse to 1|from 2|success|traverse to 3|from 1|success|traverse to 2|from 3|success");
+        assert!(page.eval("if (historyFixture.nav.event.destination.key !== navigation.currentEntry.key) throw Error('destination');", "checkpoint-history-verify"));
         step(page, "history.go(-3);");
         assert_eq!(page.eval_string("location.href", "checkpoint-history-verify"), "http://localhost:8000/pushed?x=1#frag");
     }
@@ -4950,12 +4954,11 @@ mod linux {
             rejects("/graph/history/url", json!("http://localhost:8000/elsewhere"), false);
             rejects("/graph/history/scrollRestoration", json!("smooth"), false);
             rejects("/graph/history/entries/4/3", json!(true), false);
-            // (task d9459) a mark that is no boolean, and two entries marked as the stale one
+            // (task d9459) a mark that is no boolean
             rejects("/graph/history/entries/4/4", json!(1), false);
-            let mut entries = history["entries"].clone();
-            entries[3][5] = json!(true);
-            entries[4][5] = json!(true);
-            rejects("/graph/history/entries", entries, false);
+            // (task ca4e1c66) a key that is no string, and a navigation state that is no JSON
+            rejects("/graph/history/entries/4/5", json!(1), false);
+            rejects("/graph/history/entries/4/7", json!("{"), false);
             rejects("/graph/history/entries/1/2", json!([0]), false);
             rejects("/graph/history/entries/2/1", json!(1), false);
             rejects("/graph/history/entries/2/1", json!("{"), false);

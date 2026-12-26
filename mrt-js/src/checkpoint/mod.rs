@@ -64,9 +64,9 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 41;
+pub const FORMAT_VERSION: u64 = 42;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 50;
+pub const REGISTRY_VERSION: u64 = 51;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -661,6 +661,19 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js viewTransition.callbacks", "busy:active view transition"),
     ("bridge.js viewTransition.canceled", "busy:active view transition"),
     ("bridge.js viewTransitionBox", "rebuild"),
+    // (task ca4e1c66) the Navigation API: a document's Navigation, by document, and its state (its entries'
+    // objects, by the session history's order, and what a navigation that goes on will settle); each
+    // NavigationHistoryEntry's; the members of its other objects; a navigate event's. How the document came.
+    // (a page with a navigation that goes on has promises with the runtime's own reactions, and is refused)
+    ("bridge.js navigations", "nodes"),
+    ("bridge.js navigationStates", "objects"),
+    ("bridge.js navigationEntryStates", "objects"),
+    ("bridge.js navigationParts", "objects"),
+    ("bridge.js navigateEventStates", "objects"),
+    ("bridge.js inboundActivation", "save"),
+    ("bridge.js navigationBox", "rebuild"),
+    // (a clicked link's or form's navigate event whose task has not come: without it the document loads)
+    ("bridge.js startEvents", "rebuild"),
     // (task f2ecb) whether an animation frame has shown the document, and what the document before it
     // captured, for its pagereveal event; the windows that wait for one, made with each window
     ("bridge.js pageRevealed", "save"),
@@ -951,8 +964,6 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     // (task d9459) whether that answer came after a redirect; the document's referrer
     ("bridge.js answerRedirected", "save"),
     ("bridge.js documentReferrer", "save"),
-    // (task d9459) the history entry an earlier document of the window left, marked in its entries
-    ("bridge.js staleEntry", "history"),
 ];
 
 /// The slots of a frame window that a save writes even when they equal the window's baseline (task
@@ -1066,6 +1077,13 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("HighlightRegistry", "save"),
     ("ViewTransition", "save"),
     ("ViewTransitionTypeSet", "save"),
+    // (task ca4e1c66) their state is in bridge.js's navigationStates, navigationEntryStates and navigationParts
+    ("Navigation", "save"),
+    ("NavigationHistoryEntry", "save"),
+    ("NavigationActivation", "save"),
+    ("NavigationDestination", "save"),
+    ("NavigationTransition", "save"),
+    ("NavigationPrecommitController", "save"),
     ("TextEncoder", "save"),
     ("TextDecoder", "save"),
     ("CountQueuingStrategy", "save"),
@@ -4964,7 +4982,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
         }
         // The session history (task 0f663): null, or the document's URL, the current index, the scroll
         // restoration mode, the entries [url, the state's encoding as JSON or null, scroll offsets or
-        // null, another document's, rewritten by script, the stale one], the current one this
+        // null, another document's, rewritten by script, its key, id and navigation state for the Navigation API, or nulls], the current one this
         // document's at its URL, and null or the
         // object made of the current state, which has an encoding unless that is null. (bridge.js's restoreHistory checks the origins.)
         match &state["history"] {
@@ -4981,11 +4999,15 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     return Err(invalid());
                 };
                 for entry in entries {
-                    let entry = entry.as_array().filter(|e| e.len() == 6).ok_or_else(invalid)?;
-                    if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3..].iter().all(Value::is_boolean) {
+                    let entry = entry.as_array().filter(|e| e.len() == 8).ok_or_else(invalid)?;
+                    if !entry[0].as_str().is_some_and(|u| !u.is_empty() && u.len() <= MAX_STRING_BYTES) || !entry[3..5].iter().all(Value::is_boolean) {
                         return Err(invalid());
                     }
                     if !entry[1].is_null() && !entry[1].as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES && serde_json::from_str::<Value>(s).is_ok()) {
+                        return Err(invalid());
+                    }
+                    if !entry[5..].iter().all(|v| v.is_null() || v.as_str().is_some_and(|s| s.len() <= MAX_STRING_BYTES)) ||
+                        entry[7].as_str().is_some_and(|s| serde_json::from_str::<Value>(s).is_err()) {
                         return Err(invalid());
                     }
                     match &entry[2] {
@@ -4993,9 +5015,6 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                         Value::Array(offsets) if offsets.len() == 2 && offsets.iter().all(Value::is_number) => {}
                         _ => return Err(invalid()),
                     }
-                }
-                if entries.iter().filter(|e| e[5] == true).count() > 1 {
-                    return Err(invalid());
                 }
                 let current = entries.get(index).and_then(Value::as_array).ok_or_else(invalid)?;
                 if current[0].as_str() != Some(url) || current[3] != json!(false) {

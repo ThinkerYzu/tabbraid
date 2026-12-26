@@ -27,6 +27,7 @@ bench/bridge-cases/ancestor-frame.html
 bench/bridge-cases/animate-style.html
 bench/bridge-cases/attr-nodes.html
 bench/bridge-cases/attribute-namespaces.html
+bench/bridge-cases/blank-frame.html
 bench/bridge-cases/blob-workers.html
 bench/bridge-cases/blob.html
 bench/bridge-cases/botguard-reads.html
@@ -174,6 +175,8 @@ bench/bridge-cases/message-ports-worker.js
 bench/bridge-cases/message-ports.html
 bench/bridge-cases/module-credentials.case.json
 bench/bridge-cases/module-credentials.html.in
+bench/bridge-cases/navigation-api.case.json
+bench/bridge-cases/navigation-api.html
 bench/bridge-cases/node-tree.html
 bench/bridge-cases/noscript.html
 bench/bridge-cases/notification-worker.js
@@ -335,6 +338,8 @@ bench/http-viewer/nav-echo.html
 bench/http-viewer/nav-start.html
 bench/http-viewer/nav-win-child.html
 bench/http-viewer/nav-win-start.html
+bench/http-viewer/navigation-api.firefox.txt
+bench/http-viewer/navigation-api.html
 bench/http-viewer/proxy-resources.html
 bench/http-viewer/scroll-restore.css
 bench/http-viewer/scroll-restore.html

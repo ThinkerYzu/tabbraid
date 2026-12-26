@@ -1,0 +1,207 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>navigation-api</title>
+<!-- B632 (task ca4e1): the Navigation API within a document. Logged lines are compared with Firefox. -->
+<body><p id=top>top</p><a id=link href="#link">link</a> <a id=away href="other.html?x">away</a> <a id=load href="file.bin" download="name.bin">load</a>
+<form id=form method=post action="?posted"><input name=q value=1><button id=send>send</button></form><input id=field>
+<div style="height: 3000px"></div><p id=far>far</p><div style="height: 3000px"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const show = v => v instanceof Error || v instanceof DOMException ? `${v.name}: ${v.message}` : typeof v === "object" && v !== null ? Object.prototype.toString.call(v) : String(v);
+const attempt = (label, f) => { let r; try { r = show(f()); } catch (e) { r = "threw " + show(e); } log(`${label}: ${r}`); };
+const tail = u => (u === null ? null : u.replace(/^.*\/bridge-cases\/|^https?:\/\/[^/]*\//, ""));
+// an entry by the names its keys and ids got in the order they were met
+const names = new Map(), nameOf = (kind, v) => { if (v === "") return '""'; if (!names.has(v)) names.set(v, `${kind}${names.size}`); return names.get(v); };
+const entry = e => e && `[${e.index} ${tail(e.url)} ${nameOf("k", e.key)} ${nameOf("i", e.id)} ${e.sameDocument} ${JSON.stringify(e.getState())}]`;
+const list = () => navigation.entries().map(entry).join(" ") + ` at ${navigation.currentEntry && navigation.currentEntry.index} ${navigation.canGoBack} ${navigation.canGoForward} length ${history.length - start}`;
+let start = 0;
+const told = (label, r) => { for (const p of ["committed", "finished"]) r[p].then(e => log(`${label} ${p} ${entry(e)}`), e => log(`${label} ${p} rejected ${show(e)}`)); return r; };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+const describe = (C, own = C.prototype) => {
+  for (const key of Reflect.ownKeys(own).sort((a, b) => String(a) < String(b) ? -1 : 1)) {
+    const d = Object.getOwnPropertyDescriptor(own, key), f = d.value || d.get;
+    log(`  ${String(key)} ${d.enumerable} ${d.configurable} ${d.writable} ${typeof f === "function" ? f.name + " " + f.length : f} ${typeof d.set}`);
+  }
+};
+for (const name of ["Navigation", "NavigationHistoryEntry", "NavigationActivation", "NavigationDestination", "NavigationTransition", "NavigationPrecommitController",
+  "NavigateEvent", "NavigationCurrentEntryChangeEvent"]) {
+  const C = window[name];
+  log(`${name} ${typeof C} length ${C.length} extends ${Object.getPrototypeOf(C).name}`);
+  describe(C);
+  attempt(`new ${name}`, () => new C());
+}
+{
+  const d = Object.getOwnPropertyDescriptor(window, "navigation");
+  log(`window.navigation ${d.enumerable} ${d.configurable} ${d.get.name} ${typeof d.set} ${show(navigation)} ${navigation === window.navigation}`);
+}
+attempt("getter on another object", () => Object.getOwnPropertyDescriptor(Navigation.prototype, "currentEntry").get.call({}));
+for (const init of [undefined, {}, { from: null }, { from: 1 }, { from: null, navigationType: "x" }, { from: null, navigationType: "reload" }, { from: navigation.currentEntry }]) {
+  attempt(`NavigationCurrentEntryChangeEvent ${JSON.stringify(init)}`, () => { const e = new NavigationCurrentEntryChangeEvent("x", init); return [e.type, e.from && "entry", e.navigationType]; });
+}
+let someDestination = null;
+{
+  navigation.addEventListener("navigate", e => { someDestination = e.destination; e.preventDefault(); }, { once: true });
+  history.replaceState(null, "", "#d");
+  const signal = new AbortController().signal, d = someDestination;
+  for (const init of [undefined, {}, { destination: d }, { destination: {}, signal }, { destination: d, signal: {} }, { destination: d, signal }, { destination: d, signal, navigationType: "y" },
+    { destination: d, signal, navigationType: "traverse", canIntercept: 1, userInitiated: 1, hashChange: 1, info: 5, downloadRequest: "f", hasUAVisualTransition: 1, sourceElement: link, formData: new FormData() },
+    { destination: d, signal, formData: 1 }, { destination: d, signal, sourceElement: 1 }]) {
+    attempt("NavigateEvent", () => { const e = new NavigateEvent("x", init); return [e.navigationType, e.destination === d, e.canIntercept, e.userInitiated, e.hashChange, e.signal === signal, e.formData && "data", e.downloadRequest, e.info, e.hasUAVisualTransition, e.sourceElement && e.sourceElement.id, e.cancelable].map(String); });
+  }
+  attempt("reads", () => { const got = []; new NavigateEvent("x", new Proxy({ destination: d, signal }, { get(t, k) { got.push(k); return t[k]; } })); return got.join(); });
+  attempt("intercept a synthetic event", () => new NavigateEvent("x", { destination: d, signal, canIntercept: true }).intercept());
+  attempt("scroll a synthetic event", () => new NavigateEvent("x", { destination: d, signal }).scroll());
+  attempt("createEvent", () => document.createEvent("NavigateEvent"));
+}
+
+const watch = e => {
+  const d = e.destination;
+  log(`navigate ${e.navigationType} ${[e.isTrusted, e.cancelable, e.bubbles, e.canIntercept, e.userInitiated, e.hashChange, e.hasUAVisualTransition]} to ${tail(d.url)} ${[d.index, d.key && nameOf("k", d.key), d.id && nameOf("i", d.id), d.sameDocument, JSON.stringify(d.getState())]}` +
+    ` info ${e.info} source ${e.sourceElement && e.sourceElement.id} data ${e.formData && [...e.formData]} download ${e.downloadRequest} aborted ${e.signal.aborted} transition ${show(navigation.transition)}`);
+};
+const others = {
+  currententrychange: e => log(`currententrychange ${e.navigationType} from ${e.from && nameOf("i", e.from.id)} ${e.from && e.from.index} now ${tail(location.href)} state ${JSON.stringify(history.state)}`),
+  navigatesuccess: e => log(`navigatesuccess ${e.constructor.name} ${e.cancelable} transition ${show(navigation.transition)}`),
+  navigateerror: e => log(`navigateerror ${e.constructor.name} ${show(e.error)} | ${e.message} | ${tail(e.filename)} ${e.lineno > 0} ${e.colno > 0}`),
+};
+addEventListener("popstate", e => log(`popstate ${JSON.stringify(e.state)}`));
+addEventListener("hashchange", () => log("hashchange"));
+
+(async () => {
+  await new Promise(r => addEventListener("load", r));
+  await wait(50);
+  start = history.length;
+  log("first " + list());
+  const a = navigation.activation;
+  log(`activation ${a && [a.navigationType, a.from && entry(a.from), a.entry === navigation.currentEntry]}`);
+  navigation.addEventListener("navigate", watch);
+  for (const type in others) navigation.addEventListener(type, others[type]);
+
+  log("-- pushState"); history.pushState({ s: 1 }, "", "?pushed"); await wait(20); log(list());
+  log("-- replaceState"); history.replaceState(2, "", "?replaced"); await wait(20); log(list());
+  log("-- hash"); location.hash = "far"; await wait(20); log(list());
+  log("-- same hash"); location.href = "#far"; await wait(20); log(list());
+  log("-- link"); link.click(); await wait(20); log(list());
+  log("-- navigate"); told("n", navigation.navigate("#n", { state: { a: [1] }, info: "info" })); await wait(30); log(list());
+  log("-- navigate replace"); told("n", navigation.navigate("#r", { history: "replace" })); await wait(30); log(list());
+  log("-- navigate push to the same"); told("n", navigation.navigate("#r", { history: "push", state: undefined })); await wait(30); log(list());
+  log("-- a fragment keeps the state"); told("n", navigation.navigate("#s", { state: 7 })); await wait(20); location.hash = "kept"; await wait(30); log(list());
+  log("-- updateCurrentEntry"); navigation.updateCurrentEntry({ state: "u" }); log(list());
+  log("-- back"); told("b", navigation.back({ info: 3 })); await wait(50); log(list());
+  log("-- forward"); told("f", navigation.forward()); await wait(50); log(list());
+  log("-- history.back"); history.back(); await wait(50); log(list());
+  log("-- traverseTo"); { const { key } = navigation.entries()[1]; const x = told("t", navigation.traverseTo(key)), y = navigation.traverseTo(key); log(`same promises ${x.committed === y.committed} ${x.finished === y.finished}`); } await wait(50); log(list());
+  log("-- traverseTo the current"); told("t", navigation.traverseTo(navigation.currentEntry.key)); await wait(20);
+  log("-- dispose"); for (const e of navigation.entries()) e.ondispose = v => log(`dispose ${v.constructor.name} ${nameOf("i", e.id)} ${e.index}`); history.pushState(null, "", "?cut"); await wait(20); log(list());
+  log("-- replace disposes"); { const e = navigation.currentEntry; e.ondispose = () => log(`dispose ${e.index} ${tail(e.url)} current ${navigation.currentEntry === e}`); history.replaceState(null, ""); } await wait(20); log(list());
+
+  log("-- errors");
+  for (const [label, f] of Object.entries({
+    "bad URL": () => navigation.navigate("https://a b/"), "javascript:": () => navigation.navigate("javascript:1"), "state": () => navigation.navigate("#x", { state: () => {} }),
+    "no key": () => navigation.traverseTo("x"), "forward": () => navigation.forward(), "reload state": () => navigation.reload({ state: document }),
+  })) { attempt(label, () => { told(label, f()); return "returned"; }); await wait(10); }
+  attempt("navigate()", () => navigation.navigate());
+  attempt("history value", () => navigation.navigate("#x", { history: "z" }));
+  for (const f of [() => navigation.navigate("#x", 1), () => navigation.back(1), () => navigation.forward(1), () => navigation.reload(1), () => navigation.traverseTo("x", 1)]) attempt("options", f);
+  attempt("traverseTo()", () => navigation.traverseTo());
+  attempt("updateCurrentEntry()", () => navigation.updateCurrentEntry());
+  attempt("updateCurrentEntry({})", () => navigation.updateCurrentEntry({}));
+  attempt("updateCurrentEntry(symbol)", () => navigation.updateCurrentEntry({ state: Symbol() }));
+  log(list());
+
+  log("-- preventDefault");
+  const once = f => navigation.addEventListener("navigate", f, { once: true });
+  once(e => { e.signal.onabort = () => log(`abort ${show(e.signal.reason)}`); e.preventDefault(); attempt("intercept after", () => e.intercept()); });
+  told("p", navigation.navigate("#p")); await wait(20);
+  once(e => e.preventDefault()); history.pushState(null, "", "?no"); await wait(20);
+  once(e => e.preventDefault()); told("back", navigation.back()); await wait(50); log(list());
+  log("-- a second navigation in the event");
+  once(e => { e.signal.onabort = () => log("abort"); location.hash = "second"; }); told("p", navigation.navigate("#first")); await wait(30); log(list());
+
+  log("-- intercept");
+  const intercepted = async (label, url, options, more = () => {}) => {
+    log(`- ${label}`);
+    once(e => { attempt("intercept", () => e.intercept(options)); more(e); });
+    const r = told(label, typeof url === "string" ? navigation.navigate(url, { state: label }) : url());
+    const t = navigation.transition;
+    log(`transition ${show(t)} ${t && [t.navigationType, entry(t.from), show(t.to), tail(t.to.url), show(t.committed), show(t.finished)]}`);
+    if (t) for (const p of ["committed", "finished"]) t[p].then(v => log(`transition ${p} ${v}`), e => log(`transition ${p} rejected ${show(e)}`));
+    await wait(80);
+    log(list());
+  };
+  let resolved;
+  await intercepted("cross-document", "elsewhere.html?i", { handler: async () => { log("handler"); await wait(10); log("handler ends"); } });
+  await intercepted("no handler", "elsewhere.html?j", undefined);
+  await intercepted("rejects", "elsewhere.html?k", { handler: () => Promise.reject(new TypeError("no")) });
+  await intercepted("throws", "elsewhere.html?l", { handler() { throw 5; } });
+  await intercepted("two handlers", "elsewhere.html?m", { handler: async () => log("one") }, e => e.intercept({ handler: async () => log("two") }));
+  await intercepted("reload", () => navigation.reload({ state: "again" }), { handler: async () => log("handler") });
+  await intercepted("back", () => navigation.back(), { handler: async () => log("handler") });
+  await intercepted("precommit", "elsewhere.html?o", { precommitHandler: async c => { log(`precommit ${show(c)} ${tail(location.href)}`); await wait(5); }, handler: async () => log("handler") });
+  await intercepted("precommit rejects", "elsewhere.html?q", { precommitHandler: () => Promise.reject(new RangeError("before")) });
+  await intercepted("redirect", "elsewhere.html?r", { precommitHandler: async c => { c.redirect("elsewhere.html?to", { state: "redirected", history: "replace" }); c.addHandler(async () => log("added")); attempt("redirect away", () => c.redirect("https://example.com/")); } });
+  await intercepted("scroll in the handler", "elsewhere.html?s#far", { handler: async () => { scrollTo(0, 5); resolved(); } }, e => { resolved = () => { attempt("scroll", () => e.scroll()); log(`at the target ${scrollY > 1000}`); attempt("scroll twice", () => e.scroll()); }; });
+  for (const options of [1, { handler: 1 }, { handler: null }, { focusReset: "x" }, { scroll: "x" }, { precommitHandler: {} }]) {
+    once(e => { attempt(`intercept ${JSON.stringify(options)}`, () => e.intercept(options)); e.preventDefault(); });
+    history.pushState(null, "");
+  }
+  attempt("reads", () => { let got = []; once(e => { e.intercept(new Proxy({}, { get(t, k) { got.push(k); } })); }); history.pushState(null, "", "?reads"); return got.join(); });
+  await wait(20);
+
+  log("-- focus");
+  for (const [label, options, f] of [["reset", {}, () => {}], ["manual", { focusReset: "manual" }, () => {}], ["moved", {}, () => { field.blur(); send.focus(); }], ["autofocus", {}, () => { link.setAttribute("autofocus", ""); }]]) {
+    field.focus();
+    once(e => e.intercept({ ...options, handler: async () => { await wait(5); f(); } }));
+    await navigation.navigate(`?focus-${label}`).finished;
+    log(`${label}: ${document.activeElement.id || document.activeElement.localName}`);
+    link.removeAttribute("autofocus");
+  }
+  log("-- scroll");
+  for (const [label, url, options] of [["to the top", "?b", {}], ["manual", "?c#far", { scroll: "manual" }]]) {
+    scrollTo(0, 100);
+    once(e => e.intercept(options));
+    await navigation.navigate(url).finished;
+    log(`${label}: ${scrollY === 100 ? "stays" : scrollY > 1000 ? "far" : scrollY}`);
+  }
+  log("-- window.stop");
+  once(e => e.intercept({ handler: () => new Promise(() => {}) }));
+  told("stopped", navigation.navigate("?stop")); await wait(10); stop(); await wait(10); log(list());
+
+  log("-- other documents, prevented");
+  navigation.addEventListener("navigate", e => e.preventDefault());
+  for (const f of [() => away.click(), () => { load.click(); }, () => { form.requestSubmit(send); }, () => { form.submit(); }, () => { location.href = "other.html"; }, () => { location.replace("other.html?r"); }, () => location.reload(),
+    () => told("reload", navigation.reload({ info: 1 })), () => told("away", navigation.navigate("https://example.com/", { state: 1 })), () => { location.search = "?s"; }]) {
+    log("- " + String(f).replace(/^\(\) => /, ""));
+    f();
+    await wait(40);
+  }
+  log(list());
+
+  log("-- frames");
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  const w = frame.contentWindow;
+  log(`empty: ${w.navigation.entries().length} ${w.navigation.currentEntry} ${w.navigation.activation} ${w.navigation.canGoBack}`);
+  frame.srcdoc = "<p>x";
+  await new Promise(r => { frame.onload = r; });
+  log(`srcdoc: ${frame.contentWindow.navigation.entries().length} ${show(frame.contentWindow.navigation.currentEntry)}`);
+  const other = document.createElement("iframe");
+  other.src = "blank-frame.html";
+  document.body.append(other);
+  await new Promise(r => { other.onload = r; });
+  await wait(20);
+  const n = other.contentWindow.navigation;
+  log(`frame: ${n.entries().map(entry)} ${n.activation && [n.activation.navigationType, n.activation.from, n.activation.entry === n.currentEntry]}`);
+  await n.navigate("#1").finished;
+  log(`frame: ${n.entries().map(entry)}`);
+  n.onnavigate = e => log(`frame navigate ${e.navigationType} ${e.cancelable}`);
+  await n.back().finished;
+  log(`frame at ${n.currentEntry.index}`);
+  const e = n.currentEntry;
+  other.remove();
+  log(`removed: ${[e.url, e.key, e.id, e.index, e.sameDocument, e.getState(), n.entries().length, n.currentEntry, n.canGoForward].map(v => v === "" ? '""' : v)}`);
+  window.__done = true;
+})();
+</script>

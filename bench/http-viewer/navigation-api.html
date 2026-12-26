@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>navigation-api</title>
+<!-- The Navigation API over navigations between documents (tab-hibernation task ca4e1, B632). Each case of the list
+     `cases` starts with a page, `side=a`, that goes to another, `side=b`; both log what navigation shows and its
+     events to /report, and then the next case starts. test_http_viewer.py compares the log with
+     navigation-api.firefox.txt, which tab-hibernation's tools/page-transitions-f2ecb.py records. -->
+<body><a id=link>link</a><form id=form method=post><input name=q value=1></form>
+<script>
+const query = new URLSearchParams(location.search), side = query.get("side") || "start";
+const cases = (query.get("cases") || "").split(","), name = cases[0], home = query.get("home") || location.origin;
+const at = (which, list = cases, origin = location.origin) => `${origin}${location.pathname}?side=${which}&cases=${list.join()}&home=${encodeURIComponent(home)}`;
+const NEXT = at("b"), $ = id => document.getElementById(id), other = origin => origin.replace("localhost", "127.0.0.1");
+// how often this page of the case was loaded, this time included
+const visit = (() => { const key = `visits ${name} ${side}`; return (sessionStorage[key] = +(sessionStorage[key] || 0) + 1); })();
+const told = (label, r) => { for (const p of ["committed", "finished"]) r[p].then(e => log(`${label} ${p} ${entry(e)}`), e => log(`${label} ${p} rejected ${e.name}: ${e.message}`)); };
+const back = () => told("back", navigation.back({ info: "back" }));
+// A case: what a and b do once they are loaded, by the visit
+const CASES = {
+  "push": { a: [() => { location.href = NEXT; }] },
+  "replace": { a: [() => location.replace(NEXT)] },
+  "link": { a: [() => { $("link").href = NEXT; $("link").click(); }] },
+  "form": { a: [() => { $("form").action = NEXT; $("form").submit(); }] },
+  "navigate": { a: [() => told("navigate", navigation.navigate(NEXT, { state: { a: 1 }, info: "info" }))] },
+  "navigate-replace": { a: [() => { navigation.updateCurrentEntry({ state: "old" }); told("navigate", navigation.navigate(NEXT, { history: "replace" })); }] },
+  "reload": { a: [() => { navigation.updateCurrentEntry({ state: "kept" }); location.reload(); }, () => told("reload", navigation.reload({ state: "given" })), () => { location.href = NEXT; }] },
+  "back": { a: [() => { navigation.updateCurrentEntry({ state: "first" }); history.pushState(null, "", "#pushed"); location.href = NEXT; }, () => told("back", navigation.back()), () => {}], b: [back], last: "a", after: 2 },
+  "forward": { a: [() => { location.href = NEXT; }, () => told("forward", navigation.forward())], b: [() => history.back(), () => {}], last: "b", after: 2 },
+  "traverse-to": { a: [() => { sessionStorage.first = navigation.currentEntry.key; location.href = NEXT; }, () => {}], b: [() => { history.pushState(null, "", "#1"); history.pushState(null, "", "#2"); told("to", navigation.traverseTo(sessionStorage.first)); }], last: "a", after: 2 },
+  "cut": { a: [() => { location.href = NEXT; }, () => { location.href = at("c"); }], b: [() => history.back()], last: "c" },
+  "prevented": { a: [() => { navigation.addEventListener("navigate", e => e.preventDefault(), { once: true }); told("navigate", navigation.navigate(NEXT)); setTimeout(() => { location.href = NEXT; }, 50); }] },
+  "beforeunload": { a: [() => { onbeforeunload = () => { log("beforeunload"); told("inside", navigation.navigate("#x")); }; location.href = NEXT; }] },
+  "unload": { a: [() => { onpagehide = () => told("inside", navigation.navigate("#x")); location.href = NEXT; }] },
+  "swap-state": { a: [() => { onpageswap = () => navigation.updateCurrentEntry({ state: "late" }); location.href = NEXT; }] },
+  "cross-origin": { a: [() => { location.href = at("b", cases, other(location.origin)); }] },
+  "cross-back": { a: [() => { location.href = at("b", cases, other(location.origin)); }, () => {}], b: [() => history.back()], last: "a", after: 2 },
+  "redirect": { a: [() => { location.href = `${location.pathname}/redirect?to=${encodeURIComponent(NEXT)}`; }] },
+  "redirect-cross": { a: [() => { location.href = `${other(location.origin)}${location.pathname}/redirect?to=${encodeURIComponent(NEXT)}`; }] },
+};
+const lines = [];
+const log = s => { lines.push(`${side}${visit} ${s}`); };
+const send = () => { if (lines.length) navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify([name, performance.timeOrigin, lines.splice(0)])); };
+// an entry's side and fragment, its place after the case's first one, the names of its key and id (by the order
+// this origin's pages met them), whether it is this document's, and its state
+const nameOf = v => { if (v === "") return '""'; const met = JSON.parse(sessionStorage[`names ${name}`] || "[]"); if (!met.includes(v)) { met.push(v); sessionStorage[`names ${name}`] = JSON.stringify(met); } return met.indexOf(v); };
+const place = u => { if (u === null) return "null"; const url = new URL(u), q = new URLSearchParams(url.search); return url.pathname.endsWith("redirect") ? "redirect" : `${q.get("side")}${url.hash}${url.origin === home ? "" : "@"}`; };
+const ofCase = e => { const q = new URLSearchParams(new URL(e.url).search); return q.get("cases") === cases.join() && ["a", "b", "c"].includes(q.get("side")); };
+const entry = e => e && `[${place(e.url)} ${e.index < 0 ? e.index : e.index - navigation.entries().findIndex(ofCase)} k${nameOf(e.key)} i${nameOf(e.id)} ${e.sameDocument} ${JSON.stringify(e.getState())}]`;
+const list = () => `${navigation.entries().filter(ofCase).map(entry).join(" ")} current ${entry(navigation.currentEntry)} forward ${navigation.canGoForward}`;
+const activation = a => a && `${a.navigationType} from ${a.from && (ofCase(a.from) ? entry(a.from) : "start")} entry ${entry(a.entry)}`;
+const test = CASES[name];
+if (side === "start") {
+  if (test) addEventListener("load", () => setTimeout(() => { location.href = at("a"); }, 50));
+  else navigator.sendBeacon(`${home}${location.pathname}/report`, JSON.stringify(["", 0, []]));
+} else {
+  log(`parsed ${list()}`);
+  log(`activation ${activation(navigation.activation)}`);
+  navigation.addEventListener("navigate", e => { const d = e.destination;
+    if (d.url.includes("side=start")) return;
+    log(`navigate ${e.navigationType} ${[e.cancelable, e.canIntercept, e.userInitiated, e.hashChange]} to ${place(d.url)} ${d.key && `k${nameOf(d.key)}`} ${d.sameDocument} ${JSON.stringify(d.getState())} info ${e.info} source ${e.sourceElement && e.sourceElement.id} data ${e.formData && [...e.formData]}`); });
+  for (const type of ["navigatesuccess", "navigateerror", "currententrychange"]) navigation.addEventListener(type, e => log(`${type} ${e.navigationType} ${e.message}`));
+  addEventListener("pageswap", e => log(`pageswap ${activation(e.activation)}${e.activation ? ` same ${e.activation.from === navigation.currentEntry} ${e.activation.entry === navigation.currentEntry}` : ""}`));
+  // (the unload listener keeps the page out of Firefox's back/forward cache; TabBraid has none)
+  addEventListener("unload", () => {});
+  // (Firefox sends no beacon to another site as a page is left, so what a page there logs then is not sent)
+  addEventListener("pagehide", () => { if (location.origin !== home) return; log("pagehide"); setTimeout(send); queueMicrotask(() => queueMicrotask(send)); });
+  addEventListener("popstate", () => log(`popstate ${place(location.href)}`));
+  const steps = test[side] || [], over = side === (test.last || "b") && visit >= (test.after || 1);
+  addEventListener("load", () => setTimeout(() => {
+    if (over) {
+      log(`over ${list()}`);
+      send();
+      setTimeout(() => location.replace(at("start", cases.slice(1), home)), 20);
+    } else if (steps[visit - 1]) steps[visit - 1]();
+  }, 50));
+}
+</script>

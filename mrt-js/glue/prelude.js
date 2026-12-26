@@ -505,6 +505,7 @@
     SubtleCrypto: "decrypt deriveBits deriveKey digest encrypt exportKey generateKey importKey sign unwrapKey verify wrapKey",
     WritableStream: "abort close", WritableStreamDefaultWriter: "abort close closed ready write",
     Animation: "ready finished", FontFaceSet: "ready", FontFace: "loaded load",
+    NavigationTransition: "committed finished",
     ViewTransition: "finished ready updateCallbackDone",
   };
   // [LegacyLenientThis] attributes, as Firefox 160 has them (Gecko's GlobalEventHandlers.webidl and

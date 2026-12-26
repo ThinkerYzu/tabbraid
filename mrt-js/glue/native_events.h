@@ -503,6 +503,21 @@ static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS:
   return JS_DefineProperty(cx, record, "_fractions", v, JSPROP_ENUMERATE);
 }
 
+// NavigateEvent's intercept(options) and scroll(), which are bridge.js's (its navigation section): the
+// hook `name` of the member's window gets the event and the options.
+static bool CallNavigateEventHook(JSContext* cx, const char* name, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedValueArray<2> to(cx);
+  to[0].set(args.thisv());
+  to[1].set(args.get(0));
+  JS::RootedValue none(cx);
+  if (!CallMrtHook(cx, name, to, &none)) return false;
+  args.rval().setUndefined();
+  return true;
+}
+static bool NavigateEvent_intercept(JSContext* cx, unsigned argc, JS::Value* vp) { return CallNavigateEventHook(cx, "interceptNavigation", argc, vp); }
+static bool NavigateEvent_scroll(JSContext* cx, unsigned argc, JS::Value* vp) { return CallNavigateEventHook(cx, "scrollNavigation", argc, vp); }
+
 // initDragEvent's dataTransfer: a DataTransfer or null. `what` names it.
 static bool CheckDataTransfer(JSContext* cx, JS::HandleValue v, const char* what) {
   if (v.isNullOrUndefined()) return true;
@@ -541,6 +556,7 @@ enum InitType : uint8_t {
   IT_NULLABLE_STRING, IT_NULLABLE_DOUBLE,
   IT_NUMBERISH,         // CSSNumberish? (the runtime has no CSSNumericValue)
   IT_DISPOSITION,       // SecurityPolicyViolationEventDisposition
+  IT_NAVIGATION_TYPE,   // NavigationType, or without a default (`detail`) NavigationType?
   IT_OBJECT,
   IT_INTERFACE,         // `detail`? or, with INIT_REQUIRED, `detail`
   IT_SEQUENCE,          // sequence<`detail`>, kept as a frozen array
@@ -551,7 +567,8 @@ enum : uint8_t {
   INIT_REQUIRED = 1,
   INIT_UNDEFINED = 2,   // (IT_ANY) no default: undefined
   INIT_UNUSED = 4,      // converted, as in Gecko, but not kept: the runtime has no attribute for it
-  INIT_INTERNAL = 8     // kept for a method, not an attribute
+  INIT_INTERNAL = 8,    // kept for a method, not an attribute
+  INIT_NULLABLE = 16    // (IT_INTERFACE with INIT_REQUIRED) null is allowed
 };
 struct InitDictMember {
   const char* name;
@@ -648,6 +665,14 @@ static const InitDictMember kClipboardEventInit[] = {{nullptr, IT_END}};
 static const InitDictMember kPageRevealEventInit[] = {{"viewTransition", IT_INTERFACE, "ViewTransition"}, {nullptr, IT_END}};
 static const InitDictMember kPageSwapEventInit[] = {
     {"activation", IT_INTERFACE, "NavigationActivation"}, {"viewTransition", IT_INTERFACE, "ViewTransition"}, {nullptr, IT_END}};
+static const InitDictMember kNavigateEventInit[] = {
+    {"canIntercept", IT_BOOLEAN}, {"destination", IT_INTERFACE, "NavigationDestination", 0, INIT_REQUIRED},
+    {"downloadRequest", IT_NULLABLE_STRING}, {"formData", IT_INTERFACE, "FormData"}, {"hasUAVisualTransition", IT_BOOLEAN},
+    {"hashChange", IT_BOOLEAN}, {"info", IT_ANY, nullptr, 0, INIT_UNDEFINED}, {"navigationType", IT_NAVIGATION_TYPE, "push"},
+    {"signal", IT_INTERFACE, "AbortSignal", 0, INIT_REQUIRED}, {"sourceElement", IT_INTERFACE, "Element"},
+    {"userInitiated", IT_BOOLEAN}, {nullptr, IT_END}};
+static const InitDictMember kNavigationCurrentEntryChangeEventInit[] = {
+    {"from", IT_INTERFACE, "NavigationHistoryEntry", 0, INIT_REQUIRED | INIT_NULLABLE}, {"navigationType", IT_NAVIGATION_TYPE}, {nullptr, IT_END}};
 static const InitDictMember kMediaQueryListEventInit[] = {{"matches", IT_BOOLEAN}, {"media", IT_USV_STRING}, {nullptr, IT_END}};
 
 static const InitDictMember* InitMembersOf(int i) {
@@ -773,9 +798,22 @@ static bool ConvertInitMember(JSContext* cx, const char* caller, const char* dic
       }
       return NewString(cx, text.data(), text.size(), v);
     }
+    case IT_NAVIGATION_TYPE: {
+      if (none && !m.detail) {
+        v.setNull();
+        return true;
+      }
+      std::string text = m.detail ? m.detail : "";
+      if (!missing && !ArgUTF8(cx, v, text)) return false;
+      if (text != "push" && text != "replace" && text != "reload" && text != "traverse") {
+        return ThrowTypeError(cx, "%s: '%s' (value of %s) is not a valid value for enumeration NavigationType.", caller,
+                              text.c_str(), what().c_str());
+      }
+      return NewString(cx, text.data(), text.size(), v);
+    }
     case IT_OBJECT: return v.isObject() || refuse("is not an object.");
     case IT_INTERFACE:
-      if (none && !(m.flags & INIT_REQUIRED)) {
+      if (none && (!(m.flags & INIT_REQUIRED) || (m.flags & INIT_NULLABLE))) {
         v.setNull();
         return true;
       }
@@ -865,7 +903,9 @@ static bool EventPrototypeFor(JSContext* cx, int i, JS::HandleObject newTarget, 
 
 // How many arguments the constructor of interface `i` needs, its length: the type, and the dictionary
 // where it is not optional.
-static constexpr unsigned EventConstructorLength(int i) { return i == IFACE_PromiseRejectionEvent ? 2 : 1; }
+static constexpr unsigned EventConstructorLength(int i) {
+  return i == IFACE_PromiseRejectionEvent || i == IFACE_NavigateEvent || i == IFACE_NavigationCurrentEntryChangeEvent ? 2 : 1;
+}
 
 // new <Interface>(type, eventInitDict)
 template <int I>
@@ -1728,6 +1768,12 @@ static const EventMember kCommandEventMembers[] = {EV_FIELD("command"), EV_FIELD
 static const EventMember kClipboardEventMembers[] = {EV_FIELD("clipboardData"), EV_END};
 static const EventMember kPageRevealEventMembers[] = {EV_FIELD("viewTransition"), EV_END};
 static const EventMember kPageSwapEventMembers[] = {EV_FIELD("activation"), EV_FIELD("viewTransition"), EV_END};
+static const EventMember kNavigateEventMembers[] = {
+    EV_FIELD("navigationType"), EV_FIELD("destination"), EV_FIELD("canIntercept"), EV_FIELD("userInitiated"),
+    EV_FIELD("hashChange"), EV_FIELD("signal"), EV_FIELD("formData"), EV_FIELD("downloadRequest"), EV_FIELD("info"),
+    EV_FIELD("hasUAVisualTransition"), EV_FIELD("sourceElement"),
+    EV_FN("intercept", NavigateEvent_intercept, 0, 0), EV_FN("scroll", NavigateEvent_scroll, 0, 0), EV_END};
+static const EventMember kNavigationCurrentEntryChangeEventMembers[] = {EV_FIELD("navigationType"), EV_FIELD("from"), EV_END};
 static const EventMember kMediaQueryListEventMembers[] = {EV_FIELD("media"), EV_FIELD("matches"), EV_END};
 
 static const EventMember* const kEventMemberTables[] = {
