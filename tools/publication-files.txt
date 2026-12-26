@@ -59,6 +59,8 @@ bench/bridge-cases/fetch-coep.html
 bench/bridge-cases/fetch-coep.html.headers
 bench/bridge-cases/fetch-integrity-worker.js
 bench/bridge-cases/fetch-integrity.html.in
+bench/bridge-cases/fetch-keepalive-worker.js
+bench/bridge-cases/fetch-keepalive.html.in
 bench/bridge-cases/fetch-policy.html.in
 bench/bridge-cases/fetch-policy.html.headers.in
 bench/bridge-cases/fetch-xframe-child.html
@@ -1743,6 +1745,7 @@ bench/bridge-cases/fetch-bytes.case.json
 bench/bridge-cases/fetch-coep-cl.case.json
 bench/bridge-cases/fetch-coep.case.json
 bench/bridge-cases/fetch-integrity.case.json
+bench/bridge-cases/fetch-keepalive.case.json
 bench/bridge-cases/fetch-policy.case.json
 bench/bridge-cases/fetch-xframe.case.json
 bench/bridge-cases/fetch.case.json

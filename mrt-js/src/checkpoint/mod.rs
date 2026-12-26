@@ -328,6 +328,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // bridge.js's count of its requests by op, for the run's report (task 1db3e: a module script's
     // fetch counts one): it counts again from zero
     ("bridge.js calls", "rebuild"),
+    // the bytes of the keepalive requests under way (task 3ff8461e): none in a page that can be saved
+    ("bridge.js keepaliveBytes", "rebuild"),
     // (task b7da4) the document's number in the driver's bridge tab, given on its first live fetch
     // job, WebGL batch, cookie, crypto, socket, storage, IndexedDB or permissions call, and the
     // counter of the windows sharing the runtime: a restored page talks to a new driver connection,

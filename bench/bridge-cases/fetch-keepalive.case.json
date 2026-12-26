@@ -1,0 +1,7 @@
+{
+  "about": "fetch with keepalive: the 64 KiB limit for each kind of body, a Request as input, data: and blob: URLs, several requests at once, the room given back at a request's end, in the page, a worker and a frame, and sendBeacon beside it",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 12
+}

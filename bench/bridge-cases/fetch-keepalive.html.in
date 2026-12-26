@@ -1,0 +1,33 @@
+<!doctype html>
+<!-- The 64 KiB that the bodies of keepalive fetches may have, against release Firefox: bench/compare_bridge.py
+     fetch-keepalive. The cases are in fetch-keepalive-worker.js, which runs them in the page and in a worker;
+     those with a frame, a worker beside the page or sendBeacon are here. ws_echo.py's /h gives the responses. -->
+<html><head><meta charset="utf-8"><title>fetch-keepalive</title></head><body><p>fetch keepalive</p>
+<script src="fetch-keepalive-worker.js"></script>
+<script>
+(async function () {
+  const log = [], server = "http://localhost:@WS_PORT@", LIMIT = 65536;
+  const settle = () => new Promise(r => setTimeout(r, 150));
+  const send = (win, n) => win.fetch(`${server}/h?acao=echo&body=ok&delay=300`, { method: "POST", keepalive: true, body: new Uint8Array(n) })
+    .then(r => `${r.status}`, e => `rejects ${e.name}: ${e.message}`);
+  try {
+    // the page's and the worker's at the same time: neither counts the other's
+    const worker = new Worker("fetch-keepalive-worker.js");
+    const inWorker = new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(server); });
+    await fetchKeepaliveCases(log, server);
+    log.push(...(await inWorker).map(l => "worker " + l));
+
+    // a frame has a limit of its own
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<p>frame</p>";
+    await new Promise(r => { frame.onload = r; document.body.append(frame); });
+    log.push(`page and frame: ${(await Promise.all([send(window, LIMIT), send(frame.contentWindow, LIMIT), send(window, 1), send(frame.contentWindow, 1)])).join(" | ")}`);
+    await settle();
+
+    // a beacon has no limit and takes none of the room (one the server refuses returns false here: B492)
+    const sent = navigator.sendBeacon(`${server}/h?acao=echo&acac=true&delay=300`, new Uint8Array(LIMIT + 1));
+    log.push(`beacon: ${sent} | ${await send(window, LIMIT)}`);
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

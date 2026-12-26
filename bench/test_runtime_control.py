@@ -1345,6 +1345,24 @@ class Evaluate(Service):
         self.assertTrue(self.posted[-2][2] == want)
         self.assertEqual([path.partition("?")[2] for path, _, _ in self.posted[-2:]], ["worker", "after"])
 
+    def test_keepalive_limit(self):
+        """The bodies of the keepalive requests under way have 64 KiB together, which come back when an
+        answer arrives (task 3ff8461e): with live jobs, which the bridge case fetch-keepalive has not."""
+        info = self.open()
+        out = self.value(info, """async () => {
+            const send = n => fetch('/second.html?' + n, { method: 'POST', keepalive: true, body: new Uint8Array(n) }).then(r => r.status, e => e.name);
+            return [await Promise.all([send(65536), send(1)]), await send(65537), await Promise.all([send(32768), send(32767), send(2)]), await send(65535)];
+        }""", "keepalive")["value"]
+        self.assertEqual(out, [[200, "TypeError"], "TypeError", [200, 200, "TypeError"], 200])
+        self.assertEqual(sorted(len(body) for _, _, body in self.posted), [32767, 32768, 65535, 65536])
+        # a request that ends gives back its own bytes only, while a slower one goes on
+        out = self.value(info, """async () => {
+            const send = (n, path = '/second.html?') => fetch(path + n, { method: 'POST', keepalive: true, body: new Uint8Array(n) }).then(r => r.status, e => e.name);
+            const slow = send(65535, '/slow?');
+            return [await send(1), await send(2), await send(1), await slow, await send(65536)];
+        }""", "rolling")["value"]
+        self.assertEqual(out, [200, "TypeError", 200, 200, 200])
+
     def test_filling_a_select(self):
         """2400 options added to a select on the page, each way well inside one turn (1 s): the time
         grew with the cube of their number (task 3f2d6). Then empty it and set its value."""

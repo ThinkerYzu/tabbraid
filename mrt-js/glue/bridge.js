@@ -2057,6 +2057,8 @@
       integrity: from("integrity", ""),
       // (InternalRequest::GetRequestConstructorCopy leaves a given Request's keepalive out)
       keepalive: given.keepalive ?? false,
+      // (InternalRequest's copy for clone() forgets the body's length, and copies of the clone do not know it)
+      lengthUnknown: !!taken?.lengthUnknown,
     };
     // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
     if (isBlobURL(url)) request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, url);
@@ -2107,7 +2109,7 @@
     clone() {
       const request = this.#request;
       if (requestBodyUnusable(request)) throw bodyConsumed("Request.clone");
-      const copy = new Request("about:blank"), state = { ...request, headers: new Headers(request.headers), stream: null };
+      const copy = new Request("about:blank"), state = { ...request, headers: new Headers(request.headers), stream: null, lengthUnknown: true };
       // a page's stream is split in two; bytes are shared, and each side makes its own stream of them
       if (request.fromStream) [request.stream, state.stream] = global.__mrt.teeStream(request.stream);
       copy.#request = state;
@@ -2301,8 +2303,32 @@
       });
     }));
   }
-  // Sends the internal request `req`: the promise of its Response
+  // The most bytes that the bodies of keepalive requests may have (FETCH_KEEPALIVE_MAX_SIZE), and those
+  // of this window's requests under way.
+  const KEEPALIVE_LIMIT = 65536;
+  let keepaliveBytes = 0;
+  // The length in bytes of the body of the internal request `req`, as far as KEEPALIVE_LIMIT needs it:
+  // a longer text counts its code units. A body whose length Gecko does not know, a stream's or a
+  // clone's, counts 0.
+  const keepaliveLength = ({ body, streaming, lengthUnknown }) => {
+    if (streaming || lengthUnknown || body === null) return 0;
+    if (typeof body !== "string") return blobImplOf(body)?.size ?? body.length;
+    return body.length > KEEPALIVE_LIMIT ? body.length : new TextEncoder().encode(body).length;
+  };
+  // Sends the internal request `req`: the promise of its Response, or of a TypeError for a keepalive
+  // request with too long a body (FetchRequest).
+  //
+  // A window's keepalive requests under way share the limit; in a worker each has it alone.
   function startFetch(req) {
+    const length = req.keepalive ? keepaliveLength(req) : 0;
+    if ((isWorker ? 0 : keepaliveBytes) + length > KEEPALIVE_LIMIT) return promiseReject(new TypeError("NetworkError when attempting to fetch resource."));
+    if (isWorker || length === 0) return sendFetch(req);
+    keepaliveBytes += length;
+    const giveBack = () => { keepaliveBytes -= length; };
+    // (the promise made here is the page's, so a rejection nobody handles is still reported)
+    return sendFetch(req).then(response => { giveBack(); return response; }, error => { giveBack(); throw error; });
+  }
+  function sendFetch(req) {
     try {
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
