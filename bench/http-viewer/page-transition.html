@@ -11,8 +11,8 @@
 // gets the window of the one before, with its names and listeners, GAPS B379)
 {
 const AUTO = "@view-transition { navigation: auto }";
-const NAMES = { a: "#x { view-transition-name: x; view-transition-class: one } #y { view-transition-name: y }",
-  b: "#y { view-transition-name: y } #z { view-transition-name: z }" };
+const NAMES = { a: "#x { view-transition-name: x; view-transition-class: one } #y { view-transition-name: y } div { width: 90px; height: 30px }",
+  b: "#y { view-transition-name: y } div { width: 200px; height: 40px } #z { view-transition-name: z }" };
 const query = new URLSearchParams(location.search), side = query.get("side") || "start";
 const cases = (query.get("cases") || "").split(","), name = cases[0], home = query.get("home") || location.origin;
 const at = (which, list = cases, origin = location.origin) => `${origin}${location.pathname}?side=${which}&cases=${list.join()}&home=${encodeURIComponent(home)}`;
@@ -67,12 +67,18 @@ const send = () => { if (lines.length) navigator.sendBeacon(`${home}${location.p
 const following = () => { send(); over = location.origin !== home;
   // (a frame of another site may not navigate the top without the user: the start page does)
   if (test.site) top.postMessage("over", "*"); else top.location.href = at("start", cases.slice(1), home); };
+// the size of the group of what only the old page has, and where the animation of a common one starts
+const groups = () => {
+  const { width, height } = getComputedStyle(document.documentElement, "::view-transition-group(x)");
+  const from = document.getAnimations().find(a => a.effect.pseudoElement === "::view-transition-group(y)")?.effect.getKeyframes()[0];
+  return `x ${width} ${height}, y from ${from && [from.width, from.height, from.transform]}`;
+};
 function watch(e) {
   const t = e.viewTransition;
   log(`${e.type} ${[e.isTrusted, e.bubbles, e.cancelable, e.target === window, document.visibilityState]} transition ${t && `[${[...t.types]}]`} ` +
     `active ${document.activeViewTransition === t} ${document.documentElement.matches(":active-view-transition")}`);
   if (t) for (const p of ["updateCallbackDone", "ready", "finished"]) {
-    t[p].then(() => log(p + (p === "ready" ? ": " + document.getAnimations().map(a => `${a.effect.pseudoElement} ${a.animationName}`).join(", ") : "")),
+    t[p].then(() => log(p + (p === "ready" ? ": " + document.getAnimations().map(a => `${a.effect.pseudoElement} ${a.animationName}`).join(", ") + "; " + groups() : "")),
       r => log(`${p} rejected ${r.name}: ${r.message}`));
   }
 }

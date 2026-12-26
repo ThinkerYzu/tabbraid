@@ -6,7 +6,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -20,7 +20,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -34,7 +34,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -48,7 +48,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -62,7 +62,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [u,v] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [u,v] active true true
@@ -106,7 +106,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -120,7 +120,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -144,7 +144,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -152,7 +152,7 @@
   b pagehide
   a pagereveal true,false,false,true,visible transition [] active true true
   a updateCallbackDone
-  a ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(z) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(x) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter
+  a ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(z) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(x) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter; x 90px 30px, y from 200px,40px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 48, 0, 1)
   a frame
   a finished
   a pageswap true,false,false,true,visible transition [] active true true
@@ -222,7 +222,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(late) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(late) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -236,7 +236,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(z) -ua-view-transition-fade-in; x auto auto, y from undefined
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -250,7 +250,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter; x 90px 30px, y from undefined
   b frame
   b finished
   b pageswap true,false,false,true,visible transition null active true false
@@ -264,7 +264,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -298,7 +298,7 @@
   a pagehide
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
   b pageswap true,false,false,true,visible transition [] active true true
@@ -321,7 +321,7 @@
   a updateCallbackDone
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
 == frame-src
@@ -331,7 +331,7 @@
   a updateCallbackDone
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
 == frame-reload
@@ -347,7 +347,7 @@
   a updateCallbackDone
   b pagereveal true,false,false,true,visible transition [] active true true
   b updateCallbackDone
-  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in
+  b ready: ::view-transition-group(root) -ua-view-transition-group-anim-root, ::view-transition-group(y) -ua-view-transition-group-anim-y, ::view-transition-old(root) -ua-view-transition-fade-out, ::view-transition-old(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-old(x) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-view-transition-fade-out, ::view-transition-old(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(root) -ua-view-transition-fade-in, ::view-transition-new(root) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(y) -ua-view-transition-fade-in, ::view-transition-new(y) -ua-mix-blend-mode-plus-lighter, ::view-transition-new(z) -ua-view-transition-fade-in; x 90px 30px, y from 90px,30px,matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 8, 38, 0, 1)
   b frame
   b finished
 == frame-blank

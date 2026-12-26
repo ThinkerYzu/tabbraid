@@ -16364,14 +16364,14 @@
         skip(transition, st, () => new DOMException("Duplicate view-transition-name value while capturing old state", "InvalidStateError"));
         return null;
       }
-      return { viewport: st.viewport, names: st.captured.map(({ name, classes }) => [name, ...classes]) };
+      return { viewport: st.viewport, names: st.captured.map(({ name, oldStyle, classes }) => [name, oldStyle, ...classes]) };
     };
     // The new document's transition from what the old one captured (ViewTransition::CreateCrossDocument),
     // for its pagereveal event; it is activated after the event.
     viewTransitionBox.arrive = ({ viewport, names }, types) => {
       const transition = make("update-callback-called", null, types), st = stateOf(transition);
       st.viewport = viewport;
-      st.captured = names.map(([name, ...classes]) => ({ name, classes, old: true, element: null }));
+      st.captured = names.map(([name, oldStyle, ...classes]) => ({ name, classes, old: true, element: null, oldStyle, newStyle: "" }));
       settle(st, "updateCallbackDone", "resolve");
       return setActive(transition);
     };
