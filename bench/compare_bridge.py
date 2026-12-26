@@ -21,7 +21,7 @@ optional, and so is the file), so that a new case changes no file that another o
                        stores (idb-profile: IndexedDB databases) is then in each side's copy
   interactive_seconds  how long a case with input (NAME.actions.json) runs in the runtime, when 8 s is not enough
   probe_every          when Firefox's tab is read (firefox_probe.py's EVERY, twice), for a case that runs longer
-                       than 12 s
+                       than 12 s; the runtime's side may then run as long after load, when that is more than 15 s
 
 Each case has its own servers, ports, profile copies and logs, so --jobs cases run at once, and so can two
 runs of this script. A case file NAME.in is served as NAME with the ports filled in: @PAGE_PORT@,
@@ -52,7 +52,16 @@ def lines(text, tag):
     return None
 
 
+# How often Firefox's tab is read, and the seconds before each time without a case's `probe_every`
+PROBE_STEPS, PROBE_EVERY = 2, 6
 SETTINGS = {"about", "host", "doc", "url_suffix", "env", "profile", "seed", "interactive_seconds", "probe_every"}
+
+
+def timer_limit(of):
+    """How long after load the runtime runs a case's tasks at most, in ms (realsite's --timer-limit), from the
+    case's settings `of`: until Firefox's tab is read the last time, and never less than realsite's own 15 s.
+    A run ends sooner when no task is left. An interactive run has no such limit (interactive_seconds)."""
+    return max(15_000, round(PROBE_STEPS * of.get("probe_every", PROBE_EVERY) * 1000))
 
 
 def settings(case):
@@ -167,7 +176,7 @@ def run(case, tmp, ports):
     probe_log = os.path.join(tmp, "firefox.log")
     with open(probe_log, "w") as log:
         subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "firefox_probe.py"), case, url, probe], cwd=tmp,
-                       env=dict(env, STEPS="2", EVERY=str(of.get("probe_every", 6)), **with_input, **profile), stdout=log, stderr=log)
+                       env=dict(env, STEPS=str(PROBE_STEPS), EVERY=str(of.get("probe_every", PROBE_EVERY)), **with_input, **profile), stdout=log, stderr=log)
     # firefox_probe.py prints "<seconds> <JSON of what the probe returned>"; the last log wins
     firefox = None
     for line in open(probe_log, errors="replace"):
@@ -182,7 +191,7 @@ def run(case, tmp, ports):
     with open(os.path.join(tmp, "mini.log"), "w") as log:
         subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "mini_realsites.py")], cwd=tmp, stdout=log, stderr=log,
                        env=dict(env, **mini_profile, EXTRA_SITES=json.dumps({case: url}), ONLY=case, MINI_OUT=os.path.join(tmp, "mini.json"),
-                                MINI_DIR=logs, MRT_CONSOLE_DIR=os.path.join(tmp, "console"), MRT_EVAL_AFTER=after, REALSITE_ARGS="--console", WALL_LIMIT="300", **of.get("env", {}),
+                                MINI_DIR=logs, MRT_CONSOLE_DIR=os.path.join(tmp, "console"), MRT_EVAL_AFTER=after, REALSITE_ARGS=f"--console --timer-limit {timer_limit(of)}", WALL_LIMIT="300", **of.get("env", {}),
                                 **(dict(with_input, INTERACTIVE="1", INTERACTIVE_S=str(of.get("interactive_seconds", 8))) if with_input else {})))
     try:
         mini = lines(open(os.path.join(logs, case + ".log"), errors="replace").read(), "CASELOG ")
