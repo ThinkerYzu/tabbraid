@@ -4399,6 +4399,45 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
     def clear(self, info, **params):
         return self.control("page.clear_history", {"runtime_id": info["runtime_id"], "document_id": info["frames"][0]["document_id"], **params})
 
+    def next_frame(self, info, change, op_id):
+        """The id of the page's one frame of another site after `change` gave it another document."""
+        before = {f["frame_id"] for f in self.info(info)["frames"]}
+        self.value(info, change, op_id)
+        def ready():
+            return [f["frame_id"] for f in self.info(info)["frames"] if f["frame_id"] not in before and f["ready"]]
+        end = time.monotonic() + 20
+        while not (frames := ready()):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.1)
+        return frames[0]
+
+    def test_frame_keeps_its_session_storage(self):
+        """A frame of another site finds its sessionStorage again after a new src, its removal and a
+        reload of the page (GAPS B617)"""
+        info = self.open("framed.html")
+        info, frame = self.wait_frame(info["runtime_id"])
+        items = "() => Object.entries(sessionStorage)"
+        self.value(info, """() => {
+            sessionStorage.a = '1'; sessionStorage.b = '\u00e9\ud83d\ude00'; sessionStorage.setItem('c', '3'); sessionStorage.d = '4';
+            sessionStorage.removeItem('a'); sessionStorage.z = '0'; sessionStorage.setItem('a', '5'); delete sessionStorage.c; sessionStorage.d = '6';
+        }""", "store", frame=frame["frame_id"])
+        kept = [["b", "\u00e9\U0001f600"], ["d", "6"], ["z", "0"], ["a", "5"]]
+        frame = self.next_frame(info, "() => { document.getElementById('other').src += '?2'; }", "src")
+        self.assertEqual(self.value(info, items, "after-src", frame=frame)["value"], kept)
+        # (a change in a later task)
+        self.value(info, "() => new Promise(done => setTimeout(() => { sessionStorage.removeItem('d'); done(); }))", "later", frame=frame)
+        frame = self.next_frame(info, "() => { const f = document.getElementById('other'); f.remove(); document.body.append(f); }", "again")
+        kept.pop(1)
+        self.assertEqual(self.value(info, items, "after-removal", frame=frame)["value"], kept)
+        info = self.navigate(info, "reload")
+        info, frame = self.wait_frame(info["runtime_id"])
+        self.assertEqual(self.value(info, items, "after-reload", frame=frame["frame_id"])["value"], kept)
+        self.value(info, "() => { sessionStorage.clear(); sessionStorage.e = '7'; }", "clear", frame=frame["frame_id"])
+        frame = self.next_frame(info, "() => { document.getElementById('other').src += '?3'; }", "src-2")
+        self.assertEqual(self.value(info, items, "after-clear", frame=frame)["value"], [["e", "7"]])
+        # the page has none of it
+        self.assertEqual(self.value(info, "() => sessionStorage.length", "page")["value"], 0)
+
     def test_clear_history(self):
         other = self.base.replace("localhost", "127.0.0.1")
         # (a permission the profile has granted; asking for one needs a person at the viewer)
@@ -4442,6 +4481,9 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.assertEqual([f["document_id"] for f in now["frames"]], [f["document_id"] for f in info["frames"]])
         self.assertEqual(self.value(info, left, "after")["value"], [1, 0, "", None, ""])
         self.assertEqual(self.value(info, "() => sessionStorage.length", "after-frame", frame=frame)["value"], 0)
+        # (nor does the driver give it to the frame's next document)
+        frame = self.next_frame(info, "() => { document.getElementById('other').src += '?again'; }", "again")
+        self.assertEqual(self.value(info, "() => sessionStorage.length", "again-frame", frame=frame)["value"], 0)
         self.assertEqual(self.fails(info, "page.navigate", "back", action="back")["code"], "no_history_entry")
         self.assertEqual(self.value(info, self.STORED, "stored-2")["value"], stored)
         # the driver has no copy for a later document either, and history starts again from here

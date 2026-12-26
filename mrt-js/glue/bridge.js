@@ -353,7 +353,16 @@
     };
     return walk("", value);
   }
+  // What each window of a frame runtime has to tell the driver of its sessionStorage before any other
+  // request (sendSessionChanges)
+  const sessionSends = share("sessionSends", () => []);
   function bridge(op, args) {
+    if (sessionSends.length) {
+      const sends = [];
+      for (let i = 0; i < sessionSends.length; i++) appendOwn(sends, sessionSends[i]);
+      sessionSends.length = 0;
+      for (let i = 0; i < sends.length; i++) sends[i]();
+    }
     calls[op] = (calls[op] || 0) + 1;
     let req = { op, t: bridgeClock(), ...(bridgeContext !== null ? { ctx: bridgeContext } : {}), ...(bridgeGen !== null ? { gen: bridgeGen } : {}),
       ...(foreignAncestor ? { ancestor: true } : {}), ...args };
@@ -3307,6 +3316,40 @@
     change();
     if (key === null ? before > 0 : before !== newValue) notifyStorage(receivers, key, key === null ? null : before, newValue);
   };
+  // The driver keeps the sessionStorage of a frame of another site for the frame's next document.
+  //
+  // The page can end this runtime at any time (a new src, the frame removed), so the changes go to the
+  // driver when the script that made them ends, and before any other request: a page that a message
+  // tells of a change finds it kept. Two frames of one origin may have runtimes of their own, so only
+  // what changed is sent.
+  const sessionKept = !isWorker && env.httpViewer && env.remoteFrame;
+  let sessionCleared = false, sessionChanges = null;    // key -> whether it was added meanwhile, so that it is a last one
+  function sessionChanged(key, added) {
+    if (global.origin === "null") return;
+    if (sessionChanges === null) {
+      sessionChanges = new Map();
+      appendOwn(sessionSends, sendSessionChanges);
+      promiseResolve().then(sendSessionChanges);
+    }
+    if (key === null) {
+      sessionCleared = true;
+      sessionChanges.clear();
+    } else if (added || !sessionChanges.has(key)) {
+      sessionChanges.delete(key);
+      sessionChanges.set(key, added);
+    }
+  }
+  function sendSessionChanges() {
+    if (sessionChanges === null) return;
+    const items = [], cleared = sessionCleared;
+    sessionChanges.forEach((added, k) => {
+      const value = __mrtSessionStorage(pageURL.origin, "getItem", k);
+      appendOwn(items, added && value !== null ? [k, value, true] : [k, value]);
+    });
+    sessionChanges = null;
+    sessionCleared = false;
+    try { bridge("frameSession", { origin: global.origin, cleared, items }); } catch (e) {}
+  }
   const backends = {
     localStorage: {
       length: () => ls("length", []),
@@ -3321,9 +3364,20 @@
       length: () => __mrtSessionStorage(pageURL.origin, "length"),
       key: i => __mrtSessionStorage(pageURL.origin, "key", i),
       getItem: k => __mrtSessionStorage(pageURL.origin, "getItem", k),
-      setItem: (k, v) => { if (!__mrtSessionStorage(pageURL.origin, "setItem", k, v)) throw quotaExceeded(); },
-      removeItem: k => { __mrtSessionStorage(pageURL.origin, "removeItem", k); },
-      clear: () => { __mrtSessionStorage(pageURL.origin, "clear"); },
+      setItem: (k, v) => {
+        const before = sessionKept ? __mrtSessionStorage(pageURL.origin, "getItem", k) : null;
+        if (!__mrtSessionStorage(pageURL.origin, "setItem", k, v)) throw quotaExceeded();
+        if (sessionKept && before !== v) sessionChanged(k, before === null);
+      },
+      removeItem: k => {
+        const held = sessionKept && __mrtSessionStorage(pageURL.origin, "getItem", k) !== null;
+        __mrtSessionStorage(pageURL.origin, "removeItem", k);
+        if (held) sessionChanged(k, false);
+      },
+      clear: () => {
+        __mrtSessionStorage(pageURL.origin, "clear");
+        if (sessionKept) sessionChanged(null, false);
+      },
       names: () => __mrtSessionStorage(pageURL.origin, "names"),
     },
   };
@@ -3387,8 +3441,11 @@
   // a navigated document's origin gets the items its last document of that origin left in the tab's
   // sessionStorage (the driver keeps them: one runtime a document)
   if (!isWorker && !isFrameWindow && env.navigation && env.navigation.sessionStorage) {
-    const { origin, items } = env.navigation.sessionStorage;
-    for (const [k, v] of items) __mrtSessionStorage(origin, "setItem", k, v);
+    // (a frame of another site gets every origin of its site)
+    const kept = env.navigation.sessionStorage;
+    for (const { origin, items } of arrayIsArray(kept) ? kept : [kept]) {
+      for (const [k, v] of items) __mrtSessionStorage(origin, "setItem", k, v);
+    }
   }
 
   // ---- script loading ----
@@ -21785,6 +21842,10 @@
         documentReferrer = "";
       }
       __mrtSessionStorage("", "clearAll");
+      // (the driver forgets its copy after this)
+      sessionSends.length = 0;
+      sessionCleared = false;
+      sessionChanges = null;
       return true;
     },
     mirrorNodeId(node) {

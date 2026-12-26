@@ -33,8 +33,8 @@
     addEventListener("message", e => { if (e.data.inner) parent.postMessage({ hasInner: true }, "*"); else DO[e.data](); });
     // (another document before this one has loaded)
     if (child === "at once") { location.replace(at("in its place")); return; }
-    // (not measured here: what a new src keeps of the name and the storage that the frame's own scripts set)
-    const own = ["second", "in its place", "third"].includes(child) ? {} : { name: window.name, kept: sessionStorage.getItem("kept") };
+    // (not measured here: what a new src keeps of the name that the frame's own scripts set, GAPS B391)
+    const own = { ...(["second", "in its place", "third"].includes(child) ? {} : { name: window.name }), kept: sessionStorage.getItem("kept") };
     const hello = () => parent.postMessage({ hello: child, referrer: document.referrer.replace(/^.*\?/, "?"), ...own, hash: location.hash, state: history.state, field: document.getElementById("field").value,
       type: performance.navigation.type }, "*");
     addEventListener("load", () => setTimeout(hello));

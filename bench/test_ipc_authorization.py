@@ -43,7 +43,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
+NS = load(("Frames", "FrameSessions", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
            "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
@@ -196,6 +196,56 @@ class Authorization(unittest.TestCase):
         self.assertEqual(read("DATA:Text/HTML;charset=utf-8;base64,PHA%2B YQ"), b"<p>a")
         for url in ("data:text/html", "data:,x", "data:image/png;base64,AA==", "data:text/html;base64,A"):
             self.assertIsNone(read(url), url)
+
+    # -- the sessionStorage kept for a frame's next document (GAPS B617) -----------------------
+
+    def stored(self, rt):
+        return {kept["origin"]: kept["items"] for kept in self.frames.sessions.of(rt)}
+
+    def store(self, rt, *items, **fields):
+        return self.frames.handle(rt, {"op": "frameSession", "origin": rt.origin, "items": [list(i) for i in items], **fields})
+
+    def test_next_document_gets_what_the_last_one_stored(self):
+        self.store(self.b, ("a", "1"), ("b", "2"), ("c", "3"))
+        self.store(self.b, ("a", "4", True), ("b", None))
+        again = runtime(7, "http://b.test", self.page)
+        self.assertEqual(self.stored(again), {"http://b.test": [["c", "3"], ["a", "4"]]})
+        # (a second frame of the origin adds to it)
+        self.store(again, ("d", "5"))
+        self.assertEqual(self.stored(self.b), {"http://b.test": [["c", "3"], ["a", "4"], ["d", "5"]]})
+        self.store(self.b, ("e", "6"), cleared=True)
+        self.assertEqual(self.stored(again), {"http://b.test": [["e", "6"]]})
+        self.frames.sessions.clear()
+        self.assertEqual(self.stored(again), {})
+
+    def test_stored_items_are_their_partitions(self):
+        self.store(self.b, ("a", "1"))
+        self.assertEqual(self.stored(self.c), {})
+        other_page = runtime(None, "http://other.test")
+        self.assertEqual(self.stored(runtime(7, "http://b.test", other_page)), {})
+        below = runtime(8, "http://b.test", self.page)
+        below.ancestor = True
+        self.assertEqual(self.stored(below), {})
+        opaque = runtime(10, "http://b.test", self.page)
+        opaque.origin = "null"
+        self.assertEqual(self.stored(opaque), {})
+        # (a frame inside another frame, under the same page)
+        self.assertEqual(self.stored(runtime(9, "http://b.test", self.c)), {"http://b.test": [["a", "1"]]})
+
+    def test_stored_items_of_another_origin_are_refused(self):
+        self.refused(self.b, {"op": "frameSession", "origin": "http://c.test", "items": [["a", "1"]]})
+        self.refused(self.b, {"op": "frameSession", "origin": "null", "items": [["a", "1"]]})
+        self.refused(self.b, {"op": "frameSession", "ctx": "mrt-frame-2", "items": [["a", "1"]]})
+        self.refused(self.page, {"op": "frameSession", "origin": "http://a.test", "items": [["a", "1"]]})
+        for items in (None, "ab", [["a", 1]], [[["a"], "1"]], [["a"]], ["ab"]):
+            self.frames.handle(self.b, {"op": "frameSession", "items": items})
+        self.assertEqual(self.frames.sessions.state(), [])
+
+    def test_stored_items_keep_to_the_quota(self):
+        half = "x" * (3 * 1024 * 1024)
+        self.store(self.b, ("a", half))
+        self.store(self.b, ("b", half))
+        self.assertEqual([k for k, _ in self.stored(self.b)["http://b.test"]], ["a"])
 
     # -- refused ------------------------------------------------------------------------------
 
@@ -513,6 +563,7 @@ class Authorization(unittest.TestCase):
         self.frames.context_owner[1] = (self.b, "http://w.b.test")
         self.frames.contexts.append("http://w.b.test/")
         self.page.referrer = "http://a.test/before"
+        self.store(self.b, ("a", "1"))
         manifest = self.frames.checkpoint_manifest(live, lambda rt: None)
         self.assertEqual(manifest["page"]["referrer"], "http://a.test/before")
         self.assertEqual(manifest["contextOwners"], [[0, None, "http://x.a.test"], [1, 1, "http://w.b.test"]])
@@ -523,6 +574,7 @@ class Authorization(unittest.TestCase):
         restored.restore_frames(dict(manifest, frames=[], frameTable=[], framePorts=[]) | {"contextOwners": manifest["contextOwners"]})
         self.assertEqual(restored.window_origin(page, "mrt-ctx-0"), "http://x.a.test")
         self.assertIsNone(restored.window_origin(page, "mrt-ctx-1"))
+        self.assertEqual(restored.sessions.of(runtime(7, "http://b.test", page)), [{"origin": "http://b.test", "items": [["a", "1"]]}])
 
 
 class KeptFiles(unittest.TestCase):

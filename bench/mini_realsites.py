@@ -2439,7 +2439,7 @@ def frame_submission(req, headers=()):
             **{k: req[k] for k in ("postedAnswer", "postedForm") if req.get(k)}}
 
 
-FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory")
+FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession")
 
 
 def is_javascript_url(url):
@@ -2543,10 +2543,9 @@ class Runtime:
         # launcher puts on its forwarded requests and in its direct-channel grants (task d74f0)
         self.ancestor = False
         # a standalone frame runtime: whether a frame of another site can be above it, whatever its own
-        # site is (`ancestor` for the document it navigates to); what the frame's documents left in
-        # sessionStorage, by origin; and the runtime its own navigation replaced it with (navigate_frame)
+        # site is (`ancestor` for the document it navigates to); and the runtime its own navigation
+        # replaced it with (navigate_frame)
         self.under_other_site = False
-        self.sessions = {}
         self.successor = None
         # The tab's history and the frames of other sites (GAPS B616). Of a page's runtime: the documents
         # that each such frame of the page had, by the frame's number (Frames.frame_documents), and the
@@ -2590,6 +2589,68 @@ class Runtime:
                     stream.close()
                 except OSError:
                     pass
+
+
+class FrameSessions:
+    """The sessionStorage of the tab's frames of other sites, which outlives their documents: a frame
+    runtime sends each change (`frameSession`), and the next one of its site starts with what is kept.
+
+    By partition, as Firefox's: the frame's site, the page's, and whether a frame of another site is
+    between them (Runtime.ancestor); then by origin. A runtime gets the origins of its own site only."""
+
+    QUOTA = 5 * 1024 * 1024     # an origin's keys and values, in characters (SessionStorageCache's)
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.partitions = {}    # partition -> {origin: {key: value}}, the keys in insertion order
+
+    @staticmethod
+    def partition(rt):
+        # (the page above the frame, which is not yet the tab's page while it loads)
+        page = rt
+        while page.parent is not None:
+            page = page.parent
+        return rt.site or rt.origin, getattr(page, "top", None) or page.site or page.origin, bool(rt.ancestor)
+
+    def change(self, rt, origin, req):
+        """`rt`'s window of `origin` changed its storage: all of it cleared (`cleared`), then `items`,
+        each [key, value]. A null value removes the key; a third element, true, puts the key last."""
+        items = req.get("items")
+        if not isinstance(items, list) or not all(isinstance(i, list) and len(i) in (2, 3) and isinstance(i[0], str)
+                                                  and (i[1] is None or isinstance(i[1], str)) for i in items):
+            return
+        with self.lock:
+            origins = self.partitions.setdefault(self.partition(rt), {})
+            kept = {} if req.get("cleared") else dict(origins.get(origin, {}))
+            for key, value, *last in items:
+                if value is None or last:
+                    kept.pop(key, None)
+                if value is not None:
+                    kept[key] = value
+            # (each runtime keeps to the quota; two that write at once may not, together)
+            if sum(len(k) + len(v) for k, v in kept.items()) <= self.QUOTA:
+                origins[origin] = kept
+
+    def of(self, rt):
+        """What runtime `rt` starts with: [{origin, items}], as its navigation state has them."""
+        with self.lock:
+            origins = self.partitions.get(self.partition(rt), {})
+            # (a document of an opaque origin has no storage)
+            return [{"origin": origin, "items": [list(i) for i in kept.items()]} for origin, kept in origins.items() if kept and rt.origin != "null"]
+
+    def clear(self):
+        with self.lock:
+            self.partitions = {}
+
+    def state(self):
+        """For a checkpoint's manifest: [[partition, [[origin, [[key, value]...]]...]]...]"""
+        with self.lock:
+            return [[list(partition), [[origin, [list(i) for i in kept.items()]] for origin, kept in origins.items()]]
+                    for partition, origins in self.partitions.items()]
+
+    def restore(self, state):
+        with self.lock:
+            self.partitions = {tuple(partition): {origin: dict(items) for origin, items in origins} for partition, origins in state}
 
 
 class Frames:
@@ -2653,6 +2714,7 @@ class Frames:
         self.firefox_quit = False
         self.setup_tab = None
         self.frame_url = {}         # frame id -> URL of its <iframe>, for a new tab
+        self.sessions = FrameSessions()     # the sessionStorage of the tab's frames of other sites
         self.frame_sizes = {}       # frame id -> the size, and whether it prefers dark, that a frameResize gave it while its document loaded (start_standalone)
         self.closing = False        # close() began: a frame whose document is still loading starts no runtime
         # each frame's opening and closing, wall time (the background driver's frame inventory, b720e)
@@ -3097,6 +3159,8 @@ class Frames:
             rt.fetches.close()
             return None
         env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{self.name}-mini-frame{fid}.json"))
+        # (before the grant, which carries it)
+        rt.navigation["sessionStorage"] = self.sessions.of(rt)
         # The env grant (task 32cdd), made before `serving` is taken.
         #
         # It is a round trip to the frame's API process, which may wait for that process's lock;
@@ -3324,10 +3388,8 @@ class Frames:
             return {"err": "the frame was stopped"}
         rt.unloading = False
         # what the old document leaves, as it is after its pagehide and unload listeners
-        left = {**{k: req.get(k) for k in ("sessionStorage", "controls")}, **(rt.left or {})}
-        stored = left["sessionStorage"] if isinstance(left["sessionStorage"], dict) else {}
-        if rt.origin != "null" and stored.get("origin") == rt.origin:
-            rt.sessions[rt.origin] = stored.get("items") or []
+        # (its sessionStorage is in `sessions` by now)
+        left = {"controls": req.get("controls"), **(rt.left or {})}
         history = req.get("history") if isinstance(req.get("history"), dict) else {}
         now = int(history.get("index") or 0)
         entry, state = (((history.get(k) or [])[now:now + 1] or [None])[0] for k in ("entries", "states"))
@@ -3355,12 +3417,11 @@ class Frames:
         else:
             new.tab_document = documents["next"]
             documents["next"] += 1
-        new.under_other_site, new.sessions = rt.under_other_site, rt.sessions
+        new.under_other_site = rt.under_other_site
         new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
                           "referrer": ok.get("referrer") or "",
                           # (performance.navigation.type: Firefox gives 255, TYPE_RESERVED, for a replace)
                           "type": 2 if kept else 1 if reload else 255 if req.get("replace") else 0,
-                          "sessionStorage": {"origin": new.origin, "items": new.sessions.get(new.origin, [])},
                           **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
         if rt.left_transition is not None:
             new.navigation["viewTransition"] = rt.left_transition
@@ -3776,7 +3837,8 @@ class Frames:
                                 else self.frame_parent[fid].id, "origin": self.frame_origin.get(fid), "openerOrigin": self.frame_opener_origin.get(fid),
                                 "url": self.frame_url.get(fid), "loaded": fid in self.frame_loaded}
                                for fid, host in sorted(self.frame_host.items()) if not host.done],
-                "closedContexts": sorted(self.closed_contexts), "refused": self.refused}
+                "closedContexts": sorted(self.closed_contexts), "refused": self.refused,
+                "frameSessions": self.sessions.state()}
 
     def restore_frames(self, manifest):
         """Start the frame runtimes of a checkpoint's manifest from their images, each under its id and
@@ -3803,6 +3865,7 @@ class Frames:
         table = manifest.get("frameTable") or []
         self.closed_contexts = set(manifest.get("closedContexts") or [])
         self.refused = list(manifest.get("refused") or [])
+        self.sessions.restore(manifest.get("frameSessions") or [])
         if not NO_FIREFOX:
             for f in table:
                 if f["url"] is not None and f"mrt-frame-{f['id']}" not in self.closed_contexts:
@@ -4285,6 +4348,8 @@ class Frames:
             message or location change for "parent" goes to the embedder the
             driver recorded, if any;
           - frameContext opens a window of the requesting window's own site only;
+          - frameSession changes the sessionStorage of the requesting window's origin only, and an
+            opaque origin has none;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
             request is rewritten to carry that window's origin.
         frameClose and framePort check their frame and port ownership themselves."""
@@ -4295,7 +4360,7 @@ class Frames:
         claimed = req.get("origin")
         if claimed is not None and claimed != origin and claimed != "null":
             return f"origin {claimed!r} is not its window's"
-        if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
+        if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
         if op_ in ("frameMessage", "frameNavigate", "frameResize"):
@@ -4318,6 +4383,8 @@ class Frames:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
         if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
+        if op_ == "frameSession" and (claimed == "null" or rt.id is None):
+            return "this window's sessionStorage is not a frame's of another site"
         if op_ == "frameContext" and req.get("call") in ("poll", "cancel"):
             job = self.context_jobs.get(req.get("id")) if isinstance(req.get("id"), str) else None
             if job is None or job["rt"] is not rt:
@@ -4373,7 +4440,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "tabHistory", "keptFiles", "navigate", "navigateDone",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
@@ -4394,6 +4461,9 @@ class Frames:
             if self.window_op is None or (rt is not self.page and rt is not self.loading):
                 return {"err": "new windows need the HTTP viewer's page (VIEWER_HTTP; GAPS B188)"}
             return self.window_op(rt, req)
+        if req["op"] == "frameSession":
+            self.sessions.change(rt, req["origin"], req)
+            return {"ok": None}
         if req["op"] == "frameControls":
             return self.frame_controls(rt, req)
         if req["op"] == "tabHistory":
@@ -4547,7 +4617,7 @@ class Frames:
             return self.navigate(rt, req)
         if req["op"] == "navigateDone" and rt.id is not None:
             # (a frame's document: navigate_frame waits for it. It is not the page's)
-            rt.left = {k: req[k] for k in ("sessionStorage", "controls", "state") if k in req}
+            rt.left = {k: req[k] for k in ("controls", "state") if k in req}
             return {"ok": None}
         if req["op"] == "navigateDone":
             # the old page has unloaded: drive() switches to the new one once that is ready
@@ -6112,6 +6182,7 @@ def run(name, url, app=None):
             """page.clear_history: what this driver keeps of the tab's earlier documents. The page's
             runtime forgets its own first, so a navigation it starts later brings none of it back."""
             tab_session.clear()
+            frames.sessions.clear()
             page.referrer = ""
             entry_controls.clear()
             entry_states.clear()
