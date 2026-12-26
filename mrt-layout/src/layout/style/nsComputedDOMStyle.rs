@@ -37,6 +37,23 @@ struct nsComputedDOMStyle {
     // pseudo-element).
     mOuterFrame: Option<nsIFrame>,
     mInnerFrame: Option<nsIFrame>,
+    // ADAPTER: the size that the frame of a view transition's `::view-transition-group()` would have,
+    // which nothing here lays out (B612); None for all else.
+    mGroupSize: Option<nsSize>,
+}
+
+// The size of the frame of a `::view-transition-group()` of style `aStyle`, when it has one: an
+// absolutely positioned box, so its `width` and `height` in app units. None for other ones than lengths.
+fn GroupSize(aStyle: &ComputedValues) -> Option<nsSize> {
+    use mrt_style::style::values::computed::Size;
+    let coord = |aSize: Size| match aSize {
+        Size::LengthPercentage(lp) => Some(NSToCoordRound__float(lp.0.to_length()?.px() * AppUnitsPerCSSPixel() as f32)),
+        _ => None,
+    };
+    if aStyle.get_box().clone_display().is_none() {
+        return None;
+    }
+    Some(nsSize::new(coord(aStyle.clone_width())?, coord(aStyle.clone_height())?))
 }
 
 // Gecko: xpcom/string/nsTSubstring.cpp nsTSubstring::AppendFloat(float), which
@@ -121,6 +138,7 @@ impl nsComputedDOMStyle {
         match longhand {
             LonghandId::Width => self.DoGetWidth(),
             LonghandId::Height => self.DoGetHeight(),
+            LonghandId::Transform if self.mGroupSize.is_some() => self.DoGetTransform(self.mGroupSize.unwrap()),
             LonghandId::MinWidth => self.DoGetMinWidth(),
             LonghandId::MinHeight => self.DoGetMinHeight(),
             LonghandId::Top => self.GetOffsetWidthFor(eSideTop),
@@ -158,6 +176,9 @@ impl nsComputedDOMStyle {
             let adjustedValues = self.GetAdjustedValuesForBoxSizing(inner);
             return AppUnitsToCSSValue(inner.GetContentRect().height + adjustedValues.TopBottom());
         }
+        if let Some(size) = self.mGroupSize {
+            return AppUnitsToCSSValue(size.height);
+        }
         computed::longhand_value(&self.mComputedStyle, LonghandId::Height)
     }
 
@@ -167,7 +188,27 @@ impl nsComputedDOMStyle {
             let adjustedValues = self.GetAdjustedValuesForBoxSizing(inner);
             return AppUnitsToCSSValue(inner.GetContentRect().width + adjustedValues.LeftRight());
         }
+        if let Some(size) = self.mGroupSize {
+            return AppUnitsToCSSValue(size.width);
+        }
         computed::longhand_value(&self.mComputedStyle, LonghandId::Width)
+    }
+
+    // Gecko: layout/style/nsComputedDOMStyle.cpp nsComputedDOMStyle::GetTransformValue and
+    // MatrixToCSSValue, for a reference box of size `aRefSize`
+    // ADAPTER: for a view transition's group only; other elements have Stylo's computed value (GAPS B51)
+    fn DoGetTransform(&self, aRefSize: nsSize) -> String {
+        let transform = self.mComputedStyle.clone_transform();
+        if transform.0.is_empty() {
+            return "none".to_string();
+        }
+        let m = nsStyleTransformMatrix::ReadTransforms__StyleTransform(&transform.0, aRefSize);
+        let (name, numbers) = if m.Is2D() {
+            ("matrix", vec![m._11, m._12, m._21, m._22, m._41, m._42])
+        } else {
+            ("matrix3d", vec![m._11, m._12, m._13, m._14, m._21, m._22, m._23, m._24, m._31, m._32, m._33, m._34, m._41, m._42, m._43, m._44])
+        };
+        format!("{name}({})", numbers.into_iter().map(AppendCSSNumber).collect::<Vec<_>>().join(", "))
     }
 
     // Gecko: layout/style/nsComputedDOMStyle.cpp nsComputedDOMStyle::ShouldHonorMinSizeAutoInAxis
@@ -421,8 +462,10 @@ impl nsComputedDOMStyle {
         }
         if let Some(pseudo) = aPseudo {
             // ADAPTER: a pseudo-element's style without its frame (see the file's head)
+            let isGroup = matches!(pseudo, mrt_style::style::selector_parser::PseudoElement::ViewTransitionGroup(_)) && aStyleDom.is_view_transition_pseudo(aElement, &pseudo);
             let style = aStyleDom.pseudo_style_for_query(aElement, pseudo)?;
-            return Some(nsComputedDOMStyle { mComputedStyle: style, mOuterFrame: None, mInnerFrame: None });
+            let mGroupSize = if isGroup { GroupSize(&style) } else { None };
+            return Some(nsComputedDOMStyle { mComputedStyle: style, mOuterFrame: None, mInnerFrame: None, mGroupSize });
         }
         let outer = nsIContent::FromNodeId(aElement).GetPrimaryFrame();
         let inner = outer.map(nsLayoutUtils::GetStyleFrame);
@@ -430,7 +473,7 @@ impl nsComputedDOMStyle {
             Some(frame) => frame.Style(),
             None => aStyleDom.style_for_query(aElement)?,
         };
-        Some(nsComputedDOMStyle { mComputedStyle: style, mOuterFrame: outer, mInnerFrame: inner })
+        Some(nsComputedDOMStyle { mComputedStyle: style, mOuterFrame: outer, mInnerFrame: inner, mGroupSize: None })
     }
 }
 

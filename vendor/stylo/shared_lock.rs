@@ -140,6 +140,13 @@ impl<T> Locked<T> {
         ptr::eq(self.shared_lock.ptr(), ptr)
     }
 
+    /// Whether `guard` is for the lock of this data, so that `read_with` takes it (mini runtime,
+    /// tab-hibernation task 676e7: @keyframes of the page's sheets and of the browser's).
+    #[cfg(feature = "servo")]
+    pub fn is_read_with(&self, guard: &SharedRwLockReadGuard) -> bool {
+        self.is_read_only_lock() || self.same_lock_as(guard.ptr())
+    }
+
     /// Access the data for reading.
     pub fn read_with<'a>(&'a self, guard: &'a SharedRwLockReadGuard) -> &'a T {
         assert!(

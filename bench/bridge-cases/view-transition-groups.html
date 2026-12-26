@@ -1,0 +1,145 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>view-transition-groups</title>
+<!-- B612 (task 676e794f): the size, place and other styles of a view transition's ::view-transition-group()s, the
+     values of the animations on its pseudo-elements, and getKeyframes() of CSS animations. Logged lines are
+     compared with Firefox, except writing-mode (GAPS C8: no vertical text). The animations are paused at a time that a negative delay sets, so that no line
+     depends on the clock. -->
+<style id="sheet">
+body { margin: 8px; height: 2000px; font: 16px/20px monospace }
+#box { width: 100px; height: 50px; view-transition-name: box }
+.moved #box { margin-left: 100px; width: 300.5px; height: 80.25px }
+#styled { width: 40px; height: 40px; view-transition-name: styled; direction: rtl; text-orientation: upright; mix-blend-mode: multiply; backdrop-filter: blur(4px) invert(50%); color-scheme: dark light }
+.moved #styled { direction: ltr; mix-blend-mode: screen; backdrop-filter: blur(8px) invert(100%) }
+#turned { width: 60px; height: 30px; view-transition-name: turned; transform: translate(10px, 5px) rotate(30deg) scale(2); transform-origin: 0 0 }
+.moved #turned { transform: none }
+#outer { transform: scale(1.5) translateX(20px); width: 200px; height: 60px }
+#inner { position: relative; left: 7.3px; width: 33.3333px; height: 20px; view-transition-name: inner; border: 3px solid; padding: 2px }
+#gone { width: 70px; height: 20px; view-transition-name: gone; mix-blend-mode: darken }
+.moved #gone { display: none }
+#added { width: 90px; height: 25px; view-transition-name: added; direction: rtl; display: none }
+.moved #added { display: block }
+#inline { view-transition-name: inline }
+#wrapped { view-transition-name: wrapped }
+#empty { width: 0; height: 0; view-transition-name: empty; margin-left: 40px }
+#fixed { position: fixed; right: 10px; bottom: 20px; width: 30px; height: 40px; view-transition-name: fixed }
+#scroller { overflow: hidden; width: 200px; height: 50px }
+#scrolled { width: 80px; height: 200px; view-transition-name: scrolled }
+#table { view-transition-name: table; border-spacing: 0; width: 120px }
+td { padding: 0; height: 20px }
+.half::view-transition-group(*), .half::view-transition-old(*), .half::view-transition-new(*) { animation-duration: 10s; animation-delay: -5s; animation-play-state: paused }
+.quarter::view-transition-group(*) { animation-duration: 10s; animation-delay: -2.5s; animation-play-state: paused }
+.linear::view-transition-group(*) { animation-timing-function: linear }
+.steps::view-transition-group(*) { animation-timing-function: steps(4, start) }
+.page::view-transition-group(box) { width: 11px; height: 22px !important; transform: translate(1em, 10%); direction: rtl }
+.mine::view-transition-group(box) { animation: grow 10s -5s paused both linear; font-size: 10px }
+.mine::view-transition-new(box) { animation: grow 10s -2.5s paused both linear, fade 10s -5s paused both linear }
+.mine::view-transition-image-pair(box) { animation: tall 10s -5s paused both linear }
+.none::view-transition-group(*), .none::view-transition-old(*), .none::view-transition-new(*) { animation: none }
+.none::before { content: "x"; position: absolute }
+@keyframes grow { from { margin-left: 100px; letter-spacing: 1em } 50% { margin-left: 300px; animation-timing-function: ease-in } to { margin-left: 500px; color: rgb(200, 100, 0) } }
+@keyframes tall { from { height: 10px; min-height: 2px } to { height: 20px; min-height: 4px } }
+@keyframes fade { to { opacity: 0; margin-top: 2em } }
+@keyframes plain { from { left: 0; margin: 1px 2px } to { left: 10px; margin: 3px } }
+@keyframes gaps { 20%, 80% { color: red } 50% { width: calc(10% + 1px); color: var(--c) } }
+@keyframes eased { from { left: 0; animation-timing-function: steps(2, start) } 40% { left: 5px; animation-composition: add } 40% { top: 1px; animation-composition: accumulate; animation-timing-function: ease-in } to { left: 10px !important; top: 2px; display: none } }
+@keyframes logical { from { margin-inline-start: 1px; margin-left: 2px } to { margin-left: 3px; margin-inline-start: 4px } }
+@keyframes custom { from { --x: 1px; float: left } to { --x: 2px; background: url(a.png) red } }
+@keyframes mixed { from { transform: rotate(90deg) translateX(10px) } to { transform: translate(100%, 40px) scale(3) } }
+@keyframes nothing { }
+@keyframes explicit { from { left: 1px; animation-composition: replace } to { top: 1px; animation-composition: add } }
+@keyframes both { from { left: 1px; animation-composition: replace } 0% { right: 1px } to { top: 1px } 100% { bottom: 1px; animation-composition: replace } }
+@keyframes easy { from { left: 1px; animation-timing-function: linear } 0% { right: 1px; animation-timing-function: ease } to { top: 1px } }
+@keyframes twice { from { left: 1px } from { left: 2px; top: 3px } to { left: 4px } }
+@keyframes over { from { left: 1px } }
+@keyframes over { to { left: 9px } }
+#k { --c: rgb(1, 2, 3); position: absolute; left: 77px; top: 7px; width: 50px; color: rgb(9, 9, 9) }
+#k::before { content: "b"; animation: plain 10s paused }
+</style>
+<div id="box"></div><div id="styled"></div><div id="turned"></div>
+<div id="outer"><div id="inner"></div></div><div id="gone"></div><div id="added"></div>
+<div>text <span id="inline">inline</span></div><div>ab<span id="wrapped">one<br>three</span></div><div id="empty"></div><div id="fixed"></div>
+<div id="scroller"><div id="scrolled"></div></div><table id="table"><tr><td></td></tr></table>
+<div id="k"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const root = document.documentElement, $ = id => document.getElementById(id);
+const task = (ms = 0) => new Promise(r => setTimeout(r, ms));
+const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+const NAMES = ["root", "box", "styled", "turned", "inner", "gone", "added", "inline", "wrapped", "empty", "fixed", "scrolled", "table"];
+const GROUP = ["width", "height", "transform", "direction", "textOrientation", "mixBlendMode", "backdropFilter", "colorScheme"];
+const read = (pseudo, names) => { const c = getComputedStyle(root, pseudo); return names.map(n => c[n]).join(" | "); };
+const groups = label => { for (const n of NAMES) log(`${label} ${n}: ${read(`::view-transition-group(${n})`, GROUP)}`); };
+const animation = (pseudo, name) => document.getAnimations().find(a => a.effect.pseudoElement === pseudo && (!name || a.animationName === name));
+const frames = a => a ? JSON.stringify(a.effect.getKeyframes()) : "no animation";
+const scenario = async (name, classes, f) => {
+  root.className = classes;
+  try {
+    const t = document.startViewTransition(() => { root.classList.add("moved"); });
+    await t.ready;
+    await f(name, t);
+    t.skipTransition();
+  } catch (e) { log(`${name}: failed ${e}`); }
+  root.className = "";
+  await task(20);
+};
+addEventListener("load", async () => {
+  await task(50);
+  $("scroller").scrollTop = 30;
+  log(`before: ${read("::view-transition-group(box)", GROUP)}`);
+  await scenario("none", "none", async name => {
+    groups(name);
+    for (const part of ["", "-image-pair(styled)", "-old(styled)", "-new(styled)", "-old(gone)", "-new(added)"]) log(`${name} in it ${part}: ${read(`::view-transition${part}`, ["direction", "textOrientation", "mixBlendMode", "backdropFilter", "colorScheme"])}`);
+    $("box").style.width = "123px"; $("box").style.position = "relative"; $("box").style.top = "9px"; $("box").style.mixBlendMode = "hue";
+  });
+  $("box").removeAttribute("style");
+  await scenario("half", "half", groups);
+  await scenario("linear", "half linear", async name => { groups(name); for (const n of NAMES) log(`${name} frames ${n}: ${frames(animation(`::view-transition-group(${n})`))}`); });
+  await scenario("quarter", "quarter", async name => { log(`${name} ${read("::view-transition-group(box)", GROUP)}`); root.classList.add("linear"); log(`${name} linear ${read("::view-transition-group(box)", GROUP)}`); root.classList.remove("linear"); root.classList.add("steps"); log(`${name} steps ${read("::view-transition-group(box)", GROUP)} ${frames(animation("::view-transition-group(box)"))}`); });
+  await scenario("page", "half linear page", async name => { log(`${name} ${read("::view-transition-group(box)", GROUP)} ${read("::view-transition-new(box)", ["direction"])}`); log(`${name} frames ${frames(animation("::view-transition-group(box)"))}`); });
+  await scenario("follows", "half linear", async name => {
+    $("box").style.cssText = "width: 200px; margin-left: 0; position: relative; top: 9px; mix-blend-mode: hue";
+    log(`${name} same frame ${read("::view-transition-group(box)", GROUP)}`);
+    await frame(); await frame();
+    log(`${name} later ${read("::view-transition-group(box)", GROUP)} ${frames(animation("::view-transition-group(box)"))}`);
+    $("box").removeAttribute("style");
+  });
+  await scenario("default images", "half", async name => { for (const n of ["box", "gone", "added"]) for (const part of ["old", "new"]) log(`${name} ${part} ${n}: ${read(`::view-transition-${part}(${n})`, ["opacity", "mixBlendMode"])} ${frames(animation(`::view-transition-${part}(${n})`))}`); });
+  await scenario("the page's", "mine", async name => {
+    for (const part of ["group(box)", "image-pair(box)", "new(box)"]) log(`${name} ${part}: ${read(`::view-transition-${part}`, ["minHeight", "marginLeft", "marginTop", "letterSpacing", "color", "opacity", "fontSize"])}`);
+    log(`${name} ${frames(animation("::view-transition-group(box)"))}`);
+    log(`${name} ${frames(animation("::view-transition-new(box)", "fade"))}`);
+    log(`${name} height ${read("::view-transition-image-pair(box)", ["height"])}`);
+  });
+  await scenario("script", "none", async name => {
+    const options = pseudoElement => ({ duration: 10000, delay: -5000, fill: "both", pseudoElement });
+    const all = [root.animate({ opacity: [0.2, 0.6] }, options("::view-transition-group(box)")), root.animate([{ width: "10px", easing: "steps(2, start)" }, { width: "50px" }], options("::view-transition-group(box)")), root.animate({ translate: ["200px", "400px"], fontSize: "3em" }, options("::view-transition-old(box)"))];
+    for (const a of all) a.pause();
+    log(`${name} ${read("::view-transition-group(box)", ["opacity", "width", "height"])}`);
+    log(`${name} ${read("::view-transition-old(box)", ["translate", "opacity"])}`);
+    const other = root.animate({ opacity: [0.2, 0.6] }, options("::before")); other.pause(); log(`${name} ::before ${read("::before", ["opacity"])}`); other.cancel();
+    for (const a of all) a.cancel();
+    log(`${name} canceled ${read("::view-transition-group(box)", ["opacity", "width"])}`);
+  });
+  log(`after: ${read("::view-transition-group(box)", GROUP)}`);
+  const k = $("k");
+  for (const [label, value] of [["plain", "plain 10s"], ["gaps", "gaps 10s linear"], ["eased", "eased 10s cubic-bezier(0, 1, 0.5, 1)"], ["logical", "logical 10s"], ["custom", "custom 10s"], ["nothing", "nothing 10s"], ["explicit", "explicit 10s"], ["easy", "easy 10s"], ["both", "both 10s"], ["missing", "missing 10s"], ["twice", "twice 10s"], ["over", "over 10s"]]) {
+    k.style.animation = value;
+    log(`${label}: ${frames(k.getAnimations()[0])}`);
+  }
+  k.style.direction = "rtl"; k.style.animation = "logical 10s"; log(`logical rtl: ${frames(k.getAnimations()[0])}`); k.style.direction = "";
+  k.style.animation = "plain 10s, over 10s"; log(`two: ${k.getAnimations().map(frames).join(" ")}`);
+  log(`::before: ${frames(document.getAnimations().find(a => a.effect.pseudoElement === "::before"))}`);
+  k.style.animation = "over 10s"; const a = k.getAnimations()[0];
+  const rules = sheet.sheet.cssRules, at = [...rules].findLastIndex(r => r.name === "over");
+  sheet.sheet.deleteRule(at); sheet.sheet.insertRule("@keyframes over { from { left: 5px } to { left: 9px } }", at); log(`rule changed: ${frames(a)}`);
+  k.style.left = "33px"; k.style.animation = "fade 10s, over 10s"; const f = k.getAnimations().find(a => a.animationName === "fade"); k.style.opacity = "0.25"; log(`base changed: ${frames(f)}`);
+  k.style.setProperty("--c", "rgb(3, 2, 1)"); k.style.animation = "gaps 10s"; log(`variable: ${frames(k.getAnimations()[0])}`);
+  const b = k.getAnimations()[0]; b.effect.setKeyframes([{ top: "1px" }, { top: "2px" }]); log(`set: ${b.effect.getKeyframes().map(f => f.top)}`);
+  k.style.animation = "none"; log(`dropped: ${k.getAnimations().length} ${frames(a)}`);
+  // (an ordinary element between two different lists of functions: layout has the matrix between them)
+  k.style.cssText = "height: 20px; animation: mixed 10s -5s paused linear"; const box = k.getBoundingClientRect(); log(`mixed: ${[box.x, box.y, box.width, box.height].map(n => n.toFixed(2))}`);
+  log("end");
+});
+</script>

@@ -2170,6 +2170,32 @@ fn css_animation_checks() -> usize {
     usize::from(!ok)
 }
 
+/// getKeyframes() of a CSS animation (B612, 676e794f): what the style sheet says now, with the element's
+/// own values where the rule has no first or last keyframe; the last ones once the rule is gone; and
+/// those that the page sets.
+fn css_keyframe_checks() -> usize {
+    let html = r#"<!doctype html><style id=s>
+    @keyframes k { 50% { left: var(--l); animation-timing-function: linear } to { left: 5px } }
+    #k { --l: 2px; left: 1px; animation: k 1s -500ms paused }
+    </style><div id=k></div>
+    <script>
+    const k = document.getElementById("k"), a = k.getAnimations()[0], frames = () => a.effect.getKeyframes().map(f => [f.offset, f.easing, f.composite, f.left].join(" ")).join(", ");
+    console.log(frames());
+    document.getElementById("s").textContent = ' #k { animation: k 1s paused }';
+    console.log(frames());
+    a.effect.setKeyframes([{ left: "7px" }]);
+    console.log(a.effect.getKeyframes().map(f => f.left).join());
+    </script>"#;
+    let mut page = Page::new(Dom::parse(html));
+    page.run_scripts("css keyframes");
+    let rows = "0 ease replace 1px, 0.5 linear auto 2px, 1 ease auto 5px";
+    let want = [rows, rows, "7px"];
+    let ok = page.errors() == 0 && page.console() == want;
+    println!("{} the keyframes of a CSS animation", if ok { "ok  " } else { "FAIL" });
+    if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }
+    usize::from(!ok)
+}
+
 /// Refresh ticks leave animations of compositor-animatable properties unstyled (task 10302,
 /// Gecko's throttled animations): over 800 ms of ticks such a page is flushed only at its events'
 /// ticks and its own reads, not at each of the 50 ticks, while its reads and events still see the
@@ -2212,7 +2238,7 @@ fn main() {
     let failures = std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(|| {
-            let mut failures = global_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + throttled_animation_checks();
+            let mut failures = global_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + throttled_animation_checks();
             for (name, body, want) in CASES {
                 let (got, errors) = run_case(body);
                 let ok = errors == 0 && got.iter().map(String::as_str).eq(want.iter().copied());

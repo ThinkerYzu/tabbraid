@@ -9,7 +9,7 @@
 // The binary `layoutcount` (src/bin/layoutcount.rs) and the tests use this function.
 use crate::*;
 use mrt_style::mrt_dom::{Kind, NodeId, DOCUMENT, NONE};
-use mrt_style::StyleDom;
+use mrt_style::{CapturedBox, StyleDom};
 use std::collections::BTreeMap;
 
 /// What laying out a document made.
@@ -1321,15 +1321,47 @@ fn SubtreesInRange(aDom: &mrt_style::mrt_dom::Dom, aRange: RangeBoundaries) -> V
     subtrees
 }
 
-/// How many fragments an element's box is in, for a view transition: 1 when no column break splits
-/// it. An inline on several lines is one, as Firefox 162 captures it. None without a frame; what SVG
-/// draws inside an <svg> has no frame here, and is in one.
-pub fn GetFragmentCount(aStyleDom: &StyleDom, aElement: NodeId) -> Option<usize> {
-    match nsIContent::FromNodeId(aElement).GetPrimaryFrame() {
-        Some(frame) if frame.IsInlineFrame() => Some(1),
-        Some(frame) => Some(1 + std::iter::successors(frame.GetNextContinuation(), |f| f.GetNextContinuation()).count()),
-        None => matches!(FrameInsideSVG(aStyleDom, aElement), SVGFrameKind::Display).then_some(1),
+/// An element's box for a view transition. A column break makes fragments of it; an inline on several
+/// lines is one, as Firefox 162 captures it. None without a frame; what SVG draws inside an <svg> has no
+/// frame here, so it is one of no size.
+// Gecko: dom/view-transitions/ViewTransition.cpp CapturedRect (its border box) and EffectiveTransform
+pub fn GetCapturedBox(aStyleDom: &StyleDom, aElement: NodeId) -> Option<CapturedBox> {
+    let mut transform = Matrix4x4::default();
+    let mut captured = CapturedBox { fragments: 1, size: (0.0, 0.0), transform: MatrixNumbers(&transform) };
+    let Some(frame) = nsIContent::FromNodeId(aElement).GetPrimaryFrame() else {
+        return matches!(FrameInsideSVG(aStyleDom, aElement), SVGFrameKind::Display).then_some(captured);
+    };
+    if !frame.IsInlineFrame() {
+        captured.fragments += std::iter::successors(frame.GetNextContinuation(), |f| f.GetNextContinuation()).count();
     }
+    let viewport = GetContainingBlockForClientRect(frame);
+    // The root element is captured as the snapshot containing block, the whole viewport, untransformed
+    let is_root = DocumentElement(aStyleDom) == Some(aElement);
+    if is_root {
+        captured.size = aStyleDom.viewport();
+        return Some(captured);
+    }
+    let factor = AppUnitsPerCSSPixel() as f32;
+    let pixels = |v: nscoord| NSAppUnitsToFloatPixels(v, factor);
+    // (Firefox 162: the box around all lines of an inline, where Firefox 154 took its first frame's)
+    let rect = if frame.IsInlineFrame() { GetAllInFlowRectsUnion(frame, viewport, false) } else { nsRect::new(0, 0, frame.GetSize().width, frame.GetSize().height) };
+    captured.size = (pixels(rect.width), pixels(rect.height));
+    if rect.width > 0 && rect.height > 0 {
+        transform = nsLayoutUtils::GetTransformToAncestor(frame, viewport).0;
+        if frame.IsInlineFrame() {
+            let first = frame.GetOffsetTo(viewport);
+            transform.PreTranslate(pixels(rect.x - first.x), pixels(rect.y - first.y), 0.0);
+        }
+        // Compensate for the default transform-origin of 50% 50%
+        transform.ChangeBasis(-captured.size.0 / 2.0, -captured.size.1 / 2.0, 0.0);
+        captured.transform = MatrixNumbers(&transform);
+    }
+    Some(captured)
+}
+
+/// The numbers of a matrix as `matrix3d()` takes them.
+fn MatrixNumbers(m: &Matrix4x4) -> [f32; 16] {
+    [m._11, m._12, m._13, m._14, m._21, m._22, m._23, m._24, m._31, m._32, m._33, m._34, m._41, m._42, m._43, m._44]
 }
 
 /// Where a mouse event is from its target's padding box (`GetOffsetCoords`).

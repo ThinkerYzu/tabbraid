@@ -9,6 +9,7 @@ pub mod cssom;
 pub mod computed;
 pub mod restyle;
 pub mod animations;
+pub mod keyframes;
 pub mod background;
 mod color_attribute;
 
@@ -1336,30 +1337,56 @@ impl StyleDom {
         if let Some(style) = self.pseudo_style(id, pseudo.clone()) {
             return Some(style);
         }
-        let mut primary = self.style_for_query(id)?;
+        let (style, parent, pseudo) = self.lazy_pseudo_style(id, &pseudo, true)?;
+        Some(self.animated_pseudo_style(id, &pseudo, &parent, style))
+    }
+
+    /// A pseudo-element's style without the values of its animations, for their keyframes.
+    fn pseudo_style_without_animations(&self, id: NodeId, pseudo: &style::selector_parser::PseudoElement) -> Option<ServoArc<ComputedValues>> {
+        if let Some(style) = self.pseudo_style(id, pseudo.clone()) {
+            return self.without_animations(id, Some(pseudo), style);
+        }
+        self.lazy_pseudo_style(id, pseudo, false).map(|(style, ..)| style)
+    }
+
+    /// The style of a pseudo-element that none is kept for, without the values of its own animations; the
+    /// style it inherits from; and the pseudo-element with its `view-transition-class`es. What it
+    /// inherits has the values of the animations of the pseudo-elements around it if `animated`.
+    fn lazy_pseudo_style(&self, id: NodeId, pseudo: &style::selector_parser::PseudoElement, animated: bool) -> Option<(ServoArc<ComputedValues>, ServoArc<ComputedValues>, style::selector_parser::PseudoElement)> {
         let tree = &self.tree;
-        let (pseudo, view_transition) = match view_transition_pseudo(&tree.dom, id, &pseudo) {
+        let (pseudo, primary, view_transition) = match view_transition_pseudo(&tree.dom, id, pseudo) {
             Some(found) => {
-                primary = self.pseudo_style_for_query(id, found.parent)?;
-                (found.pseudo, Some(found.rules))
+                let parent = if animated { self.pseudo_style_for_query(id, found.parent) } else { self.pseudo_style_without_animations(id, &found.parent) };
+                (found.pseudo, parent?, Some(found.rules))
             }
-            None => (pseudo, None),
+            None => (pseudo.clone(), self.style_for_query(id)?, None),
         };
         let _rules = ViewTransitionRulesScope::enter(view_transition);
         let _scope = TreeScope::enter(tree);
         let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
         // (rules for the other arguments of `::highlight()` and the like are in the same map)
         let matches = |selector: &style::selector_parser::PseudoElement| pseudo.matches(selector);
-        self.stylist.lazily_compute_pseudo_element_style(&guards, tree.handle(id), &pseudo, style::stylist::RuleInclusion::All, &primary, false, Some(&matches))
+        let style = self.stylist.lazily_compute_pseudo_element_style(&guards, tree.handle(id), &pseudo, style::stylist::RuleInclusion::All, &primary, false, Some(&matches))?;
+        Some((style, primary, pseudo))
+    }
+
+    /// Whether the active view transition of the document whose root element is `id` made `pseudo`.
+    pub fn is_view_transition_pseudo(&self, id: NodeId, pseudo: &style::selector_parser::PseudoElement) -> bool {
+        view_transition_pseudo(&self.tree.dom, id, pseudo).is_some()
+    }
+
+    /// The size in CSS px of the viewport that the document is laid out for.
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport
     }
 
     /// The elements of the document that a view transition captures now: rendered in one piece, with
     /// a `view-transition-name` that a sheet of the document gave. Each with its name (its own one for
-    /// `match-element`, which no page can write) and its classes. `fragments` is how many boxes layout
-    /// made for an element, None for none.
+    /// `match-element`, which no page can write), its classes and the style it gives its group.
+    /// `captured_box` is the box that layout made for an element, None for none.
     // Gecko: ViewTransition::CaptureNewState, DocumentScopedTransitionNameFor, DocumentScopedClassListFor
     // (CaptureOldState keeps the order they are painted in, which nothing here shows)
-    pub fn view_transition_names(&self, fragments: impl Fn(NodeId) -> Option<usize>) -> Vec<(NodeId, String, Vec<String>)> {
+    pub fn view_transition_names(&self, captured_box: impl Fn(NodeId) -> Option<CapturedBox>) -> Vec<NamedElement> {
         use style::computed_values::content_visibility::T as ContentVisibility;
         use style::rule_tree::CascadeLevel;
         let dom = &self.tree.dom;
@@ -1381,16 +1408,14 @@ impl StyleDom {
             if dom.node(id).kind != Kind::Element || !self.tree.slot(id).is_some_and(|slot| slot.has_data()) || !dom.is_connected_to(id, self.tree.doc) {
                 continue;
             }
-            let Some(style) = self.computed(id) else { continue };
-            let style = style.get_ui();
+            let Some(computed) = self.computed(id) else { continue };
+            let style = computed.get_ui();
             let name = style.clone_view_transition_name();
             let ident = name.value.as_atom();
             if *ident == *"none" || !document_scoped(id, name.scope) {
                 continue;
             }
-            if fragments(id) != Some(1) {
-                continue;
-            }
+            let Some(captured) = captured_box(id).filter(|captured| captured.fragments == 1) else { continue };
             let mut ancestor = dom.flattened_parent(id);
             let mut skipped = false;
             while ancestor != mrt_dom::NONE && !skipped {
@@ -1403,7 +1428,7 @@ impl StyleDom {
             let name = if *ident == *"match-element" { format!("-ua-view-transition-name-{id}") } else { ident.to_string() };
             let classes = style.clone_view_transition_class();
             let classes = if document_scoped(id, classes.scope) { classes.value.iter().map(|c| c.0.to_string()).collect() } else { Vec::new() };
-            found.push((id, name, classes));
+            found.push(NamedElement { id, name, classes, group_style: captured.group_style(&computed) });
         }
         found
     }
@@ -1441,7 +1466,7 @@ impl StyleDom {
             for (i, name) in ui.animation_name_iter().enumerate() {
                 let Some(name) = name.as_atom() else { continue };
                 // (the group's keyframes are the transition's own, in no sheet)
-                let own = matches!(pseudo, Pseudo::ViewTransitionGroup(_)) && name.starts_with("-ua-view-transition-group-anim-");
+                let own = matches!(pseudo, Pseudo::ViewTransitionGroup(_)) && name.starts_with(keyframes::GROUP_ANIMATION_PREFIX);
                 if !own && self.stylist.lookup_keyframes(name, self.tree.handle(root)).is_none() {
                     continue;
                 }
@@ -1506,6 +1531,46 @@ impl StyleDom {
             return Some(style);
         }
         self.tree.slot(id)?;
+        let styles = self.with_style_context(|context| style::traversal::resolve_style(context, self.tree.handle(id), style::stylist::RuleInclusion::All, None, None));
+        Some(styles.primary().clone())
+    }
+
+    /// The style of an element without the values of its CSS animations and transitions.
+    fn style_without_animations(&self, id: NodeId) -> Option<ServoArc<ComputedValues>> {
+        self.without_animations(id, None, self.style_for_query(id)?)
+    }
+
+    /// `style`, that of an element or of its `::before` or `::after`, cascaded again without the rules of
+    /// its CSS animations and transitions, if it has any.
+    // Gecko: ServoStyleSet::GetBaseContextForElement
+    fn without_animations(&self, id: NodeId, pseudo: Option<&style::selector_parser::PseudoElement>, style: ServoArc<ComputedValues>) -> Option<ServoArc<ComputedValues>> {
+        use style::style_resolver::{PseudoElementResolution, StyleResolverForElement};
+        if !style.rules().has_animation_or_transition_rules() {
+            return Some(style);
+        }
+        let inputs = style::context::CascadeInputs {
+            rules: Some(self.stylist.rule_tree().remove_animation_rules(style.rules())),
+            visited_rules: None,
+            flags: style.flags.for_cascade_inputs(),
+            included_cascade_flags: style::rule_tree::RuleCascadeFlags::empty(),
+        };
+        if let Some(pseudo) = pseudo {
+            let parent = self.style_for_query(id)?;
+            let _scope = TreeScope::enter(&self.tree);
+            let guards = StylesheetGuards { author: &self.tree.guard.read(), ua_or_user: &UA_LOCK.read() };
+            return Some(self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&parent), Some(self.tree.handle(id))));
+        }
+        Some(self.with_style_context(|context| {
+            let element = self.tree.handle(id);
+            context.thread_local.current_dom_depth = element.as_node().depth();
+            StyleResolverForElement::new(element, context, style::stylist::RuleInclusion::All, PseudoElementResolution::IfApplicable)
+                .cascade_style_and_visited_with_default_parents(inputs)
+                .0
+        }))
+    }
+
+    /// Runs `f` with what resolving one element's style outside a traversal needs.
+    fn with_style_context<'a, R>(&'a self, f: impl FnOnce(&mut style::context::StyleContext<'_, H<'a>>) -> R) -> R {
         let tree = &self.tree;
         let _scope = TreeScope::enter(tree);
         let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
@@ -1523,9 +1588,9 @@ impl StyleDom {
         let mut thread_local = style::context::ThreadLocalStyleContext::new();
         let mut context = style::context::StyleContext { shared: &shared, thread_local: &mut thread_local };
         thread_state::enter(ThreadState::LAYOUT);
-        let styles = style::traversal::resolve_style(&mut context, tree.handle(id), style::stylist::RuleInclusion::All, None, None);
+        let result = f(&mut context);
         thread_state::exit(ThreadState::LAYOUT);
-        Some(styles.primary().clone())
+        result
     }
 }
 
@@ -1688,6 +1753,43 @@ pub struct ViewTransitionAnimation {
     pub paused: bool,
 }
 
+/// The box of an element that a view transition captures.
+#[derive(Clone, Copy, Debug)]
+pub struct CapturedBox {
+    /// How many boxes a column break makes of it.
+    pub fragments: usize,
+    /// Its border box's size in CSS px.
+    pub size: (f32, f32),
+    /// What moves a box of that size from the viewport's corner to where the element is, about its own
+    /// center: a 4x4 matrix by row.
+    pub transform: [f32; 16],
+}
+
+impl CapturedBox {
+    /// The declarations that put a `::view-transition-group()` where the element of style `style` is.
+    // Gecko: ViewTransition::UpdatePseudoElementStyles
+    // NOT PORTED: writing-mode (no vertical text here, GAPS C8)
+    fn group_style(&self, style: &ComputedValues) -> String {
+        use style::properties::LonghandId;
+        let ((width, height), matrix) = (self.size, self.transform.map(|n| n.to_string()).join(", "));
+        let mut css = format!("width: {width}px; height: {height}px; transform: matrix3d({matrix})");
+        for property in [LonghandId::Direction, LonghandId::TextOrientation, LonghandId::MixBlendMode, LonghandId::BackdropFilter, LonghandId::ColorScheme] {
+            css.push_str(&format!("; {}: {}", property.name(), computed::longhand_value(style, property)));
+        }
+        css
+    }
+}
+
+/// An element that a view transition captures.
+#[derive(Debug)]
+pub struct NamedElement {
+    pub id: NodeId,
+    pub name: String,
+    pub classes: Vec<String>,
+    /// The declarations that it gives its `::view-transition-group()`.
+    pub group_style: String,
+}
+
 /// A `::view-transition-*` pseudo-element of an active view transition, for its style.
 struct ViewTransitionPseudo {
     /// The pseudo-element, with its `view-transition-class`es.
@@ -1709,8 +1811,8 @@ pub(crate) struct ViewTransitionRules {
 /// The pseudo-element `pseudo` of `element`, if a view transition has made it: `element` is the root of
 /// a document with an active transition that captured the name. A `::view-transition-group()` is in
 /// `::view-transition`, and has a `::view-transition-image-pair()` with the old and the new image in it.
-// Gecko: ViewTransition::SetupTransitionPseudoElements (its tree and its dynamic rules, less the size
-// and position of the group: nothing here lays it out), ViewTransition::FindPseudo
+// Gecko: ViewTransition::SetupTransitionPseudoElements (its tree and its dynamic rules),
+// ViewTransition::UpdatePseudoElementStyles, ViewTransition::FindPseudo
 fn view_transition_pseudo(dom: &Dom, element: NodeId, pseudo: &style::selector_parser::PseudoElement) -> Option<ViewTransitionPseudo> {
     use style::selector_parser::{PseudoElement as Pseudo, PtNameAndClassSelector};
     use style::values::AtomIdent;
@@ -1722,10 +1824,10 @@ fn view_transition_pseudo(dom: &Dom, element: NodeId, pseudo: &style::selector_p
     let captured = transition.captured.iter().find(|c| *c.name == *name)?;
     let argument = PtNameAndClassSelector::new(name, captured.classes.iter().map(|c| AtomIdent::from(&**c)));
     let both = captured.old && captured.new;
-    let mut group = String::new();
+    let mut group = if captured.new { captured.new_style.to_string() } else { captured.old_style.to_string() };
     if both {
-        group.push_str("animation-name: ");
-        cssparser::serialize_string(&format!("-ua-view-transition-group-anim-{name}"), &mut group).unwrap();
+        group.push_str("; animation-name: ");
+        cssparser::serialize_string(&format!("{}{name}", keyframes::GROUP_ANIMATION_PREFIX), &mut group).unwrap();
     }
     let fade = |name: &str| format!("animation-name: {name}{}", if both { ", -ua-mix-blend-mode-plus-lighter" } else { "" });
     let (pseudo, parent, only_child, dynamic) = match pseudo {

@@ -15812,14 +15812,14 @@
   // goes from its old state to its new one. The elements with a view-transition-name are found as in
   // Gecko (mrt-style's view_transition_names), and the style engine is told of them: from then on the
   // root has the ::view-transition pseudo-elements for getComputedStyle, and their CSS animations run
-  // here, the browser's own (250 ms) and the page's, with no keyframes. A transition's phase goes from "pending-capture"
-  // (until the refresh tick runs its operations) to "captured", "update-callback-called", "animating"
-  // (`ready` resolves) and "pending-done" (at the next tick, once no animation runs on one of its
-  // pseudo-elements), then "done" (`finished` resolves); one that is skipped goes to "done" at once,
-  // and its update callback still runs. Animation frames wait from the capture until the update
+  // here, the browser's own (250 ms) and the page's; the style engine has their keyframes and computes
+  // their values. A transition's phase goes from "pending-capture" (until the refresh tick runs its
+  // operations) to "captured", "update-callback-called", "animating" (`ready` resolves) and "pending-done"
+  // (at the next tick, once no animation runs on one of its pseudo-elements), then "done" (`finished`
+  // resolves); one that is skipped goes to "done" at once, and its update callback still runs. Animation frames wait from the capture until the update
   // callback's promise settles, as Gecko then suppresses rendering.
-  // Not here: the size and place of the ::view-transition-group()s in their style, and transitions
-  // between documents.
+  // The groups' size and place are those of the elements at the last tick, from layout.
+  // Not here: transitions between documents.
   const viewTransitionStates = new WeakMap();
   const viewTransitionTypeSets = new WeakMap();
   // This window's document's: its active transition (or undefined), those whose update callback is to be called, and the
@@ -15929,8 +15929,8 @@
       if (st.root === null) return;
       const fields = [];
       if (withCaptured) {
-        for (const { name, classes, old, element } of st.captured) {
-          fields.push(name, !old ? "2" : element === null ? "1" : "3", `${classes.length}`, ...classes);
+        for (const { name, classes, old, element, oldStyle, newStyle } of st.captured) {
+          fields.push(name, !old ? "2" : element === null ? "1" : "3", oldStyle, newStyle, `${classes.length}`, ...classes);
         }
       }
       const types = [...st.types].filter(type => !type.includes("\0"));
@@ -15939,12 +15939,12 @@
     // ViewTransition::CaptureOldState and CaptureNewState: whether no two elements have one name
     const capture = (st, isNew) => {
       const used = new Set();
-      for (const [element, name, ...classes] of st.root === null ? [] : __mrtComputed(16, st.root, "", "")) {
+      for (const [element, name, style, ...classes] of st.root === null ? [] : __mrtComputed(16, st.root, "", "")) {
         if (used.has(name)) return false;
         used.add(name);
         let captured = isNew ? st.captured.find(c => c.name === name) : undefined;
-        if (captured === undefined) st.captured.push(captured = { name, classes, old: !isNew, element: null });
-        if (isNew) { captured.element = element; captured.classes = classes; }
+        if (captured === undefined) st.captured.push(captured = { name, classes, old: !isNew, element: null, oldStyle: isNew ? "" : style, newStyle: "" });
+        if (isNew) { captured.element = element; captured.classes = classes; captured.newStyle = style; }
       }
       return true;
     };
@@ -16038,10 +16038,15 @@
         if (active) {
           if (st.viewport !== viewportNow()) { skipForResize(transition, st); return; }
           // (ViewTransition::UpdatePseudoElementStyles)
-          const rendered = new Set(__mrtComputed(16, st.root, "", "").map(([element]) => element));
-          if (st.captured.some(({ element }) => element !== null && !rendered.has(element))) {
+          const styles = new Map(__mrtComputed(16, st.root, "", "").map(([element, , style]) => [element, style]));
+          const shown = st.captured.filter(({ element }) => element !== null);
+          if (shown.some(({ element }) => !styles.has(element))) {
             skip(transition, st, () => new DOMException("Skipped view transition due to hidden new element", "InvalidStateError"));
+            return;
           }
+          const moved = shown.filter(({ element, newStyle }) => styles.get(element) !== newStyle);
+          for (const captured of moved) captured.newStyle = styles.get(captured.element);
+          if (moved.length > 0) tellStyle(st, true);
           return;
         }
         st.phase = "pending-done";
@@ -16067,6 +16072,16 @@
       followStyle() {
         const st = viewTransition.active === undefined ? undefined : stateOf(viewTransition.active);
         if (st !== undefined && st.phase === "animating") updateAnimations(st);
+      },
+      // Before the style of a pseudo-element of `element` is read: whether it has those of the active
+      // transition, whose animations the style engine is then told of
+      tellAnimations(element) {
+        const st = viewTransition.active === undefined ? undefined : stateOf(viewTransition.active);
+        if (st === undefined || st.root !== element || st.captured.length === 0) return false;
+        if (st.phase === "animating") updateAnimations(st);
+        const css = st.animations.map(({ animation }) => animation);
+        __mrtComputed(19, st.root, "", shared.animationProgress([...css, ...pseudoAnimations().filter(a => !css.includes(a))]));
+        return true;
       },
       // the document was hidden (Document::UpdateVisibilityState): its transition is skipped in a task
       hidden() {

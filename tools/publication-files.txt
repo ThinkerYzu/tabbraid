@@ -651,6 +651,7 @@ mrt-style/src/background.rs
 mrt-style/src/bin/stylecount.rs
 mrt-style/src/computed.rs
 mrt-style/src/cssom.rs
+mrt-style/src/keyframes.rs
 mrt-style/src/lib.rs
 mrt-style/src/restyle.rs
 mrt-style/src/traits.rs
@@ -1906,6 +1907,8 @@ bench/bridge-cases/highlight-api.case.json
 bench/bridge-cases/view-transition-api.html
 bench/bridge-cases/view-transition-api.case.json
 bench/bridge-cases/view-transition-styles.html
+bench/bridge-cases/view-transition-groups.case.json
+bench/bridge-cases/view-transition-groups.html
 bench/bridge-cases/view-transition-styles.case.json
 bench/background-fixtures/fixedwidth.html
 bench/background-fixtures/grow.html

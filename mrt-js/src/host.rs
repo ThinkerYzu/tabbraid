@@ -1292,19 +1292,37 @@ impl Host {
         rows
     }
 
+    /// The keyframes of the CSS animation called `name` on `node` or its pseudo-element
+    /// (`css_animation_keyframes` below), style flushed first; "" for none.
+    fn css_animation_keyframes(&mut self, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> String {
+        let Some(doc) = self.layout_document(node) else { return String::new() };
+        if !self.flush_document(doc) {
+            return String::new();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return String::new() };
+        let (dom, rows) = thread.css_animation_keyframes(std::mem::take(&mut self.dom), node, pseudo, name);
+        self.dom = dom;
+        rows
+    }
+
     /// Makes `transition` the active view transition of the document whose root element is `root`, or
-    /// ends it (None); what `:active-view-transition` and its types match restyles.
+    /// ends it (None); what `:active-view-transition` and its types match restyles. What it captured
+    /// changes only the pseudo-elements' styles, which are computed when they are read.
     // Gecko: Document::StartViewTransition and ViewTransition::ClearActiveTransition (the root's
     // ACTIVE_VIEW_TRANSITION state)
-    fn set_view_transition(&mut self, root: NodeId, transition: Option<mrt_style::mrt_dom::ActiveViewTransition>) {
-        if self.dom.view_transitions.get(&root) == transition.as_ref() {
+    fn set_view_transition(&mut self, root: NodeId, mut transition: Option<mrt_style::mrt_dom::ActiveViewTransition>) {
+        let was = self.dom.view_transitions.get(&root);
+        if let (Some(was), Some(transition)) = (was, &mut transition) {
+            transition.animations = was.animations.clone();
+        }
+        if was == transition.as_ref() {
             return;
         }
-        let was = self.dom.view_transitions.contains_key(&root);
-        if was != transition.is_some() {
+        let same_types = was.map(|t| &t.types) == transition.as_ref().map(|t| &t.types);
+        if was.is_some() != transition.is_some() {
             let bits = element_state_bits(&self.dom, root);
             self.restyle(root, |r, _| r.state_will_change(root, bits));
-        } else {
+        } else if !same_types {
             // (the root's state stays, so only this tells of a rule for a type)
             self.restyle(root, |r, _| r.view_transition_types_changed(root));
         }
@@ -1312,7 +1330,27 @@ impl Host {
             Some(transition) => drop(self.dom.view_transitions.insert(root, transition)),
             None => drop(self.dom.view_transitions.remove(&root)),
         }
-        self.changed();
+        self.forget_pseudo_styles(root);
+        if !same_types {
+            self.changed();
+        }
+    }
+
+    /// Where the animations on the pseudo-elements of the active view transition are now.
+    fn set_view_transition_animations(&mut self, root: NodeId, animations: Vec<mrt_style::mrt_dom::PseudoAnimation>) {
+        let Some(transition) = self.dom.view_transitions.get_mut(&root) else { return };
+        if transition.animations != animations {
+            transition.animations = animations;
+            self.forget_pseudo_styles(root);
+        }
+    }
+
+    /// The computed values read from the pseudo-elements of `root` are no longer those they have.
+    fn forget_pseudo_styles(&mut self, root: NodeId) {
+        let Some(shell) = self.layout_document(root).and_then(|doc| self.shells.get_mut(&doc)) else { return };
+        for reads in [&mut shell.reads.computed, &mut shell.reads.computed_unstyled] {
+            reads.retain(|(node, pseudo, _), _| *node != root || pseudo.is_none());
+        }
     }
 
     /// A mouse event's offset from its target (`offset_coords` below), style and layout flushed first;
@@ -1695,6 +1733,8 @@ enum LayoutMessage {
     /// What a view transition captures (`view_transition_names`), or with a root element the animations
     /// of its document's (`view_transition_animations`), with the DOM as for ComputedValue.
     ViewTransition { dom: Dom, animated: Option<NodeId> },
+    /// A CSS animation's keyframes (`css_animation_keyframes`), with the DOM as for ComputedValue.
+    Keyframes { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
     /// A mouse event's offset from its target right after a flush (`offset_coords`), with the DOM as
     /// for ComputedValue.
     OffsetCoords { dom: Dom, node: NodeId, client: (f64, f64) },
@@ -1793,6 +1833,10 @@ impl LayoutThread {
                                 None => view_transition_names(&mut state, dom),
                                 Some(root) => view_transition_animations(&mut state, dom, root),
                             };
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::Keyframes { dom, node, pseudo, name } => {
+                            let (dom, computed) = css_animation_keyframes(&mut state, dom, node, pseudo, &name);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetCoords { dom, node, client } => {
@@ -1897,6 +1941,11 @@ impl LayoutThread {
 
     fn view_transition(&self, dom: Dom, animated: Option<NodeId>) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::ViewTransition { dom, animated });
+        (reply.dom, reply.computed)
+    }
+
+    fn css_animation_keyframes(&self, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::Keyframes { dom, node, pseudo, name: name.to_string() });
         (reply.dom, reply.computed)
     }
 
@@ -2455,17 +2504,17 @@ fn client_rects(state: &mut LayoutState, dom: Dom, node: NodeId) -> (Dom, String
 }
 
 /// The elements a view transition captures now, on the layout thread
-/// (`StyleDom::view_transition_names`): rows `[node, name, class...]`; none after a panic.
+/// (`StyleDom::view_transition_names`): rows `[node, name, group style, class...]`; none after a panic.
 fn view_transition_names(state: &mut LayoutState, dom: Dom) -> (Dom, String) {
     let Some(sd) = state.style.as_mut() else {
         return (dom, "[]".to_string());
     };
     sd.attach_dom_unchanged(dom);
     let sd = &**sd;
-    let names = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sd.view_transition_names(|node| mrt_layout::driver::GetFragmentCount(sd, node)))).unwrap_or_default();
-    let rows = names.iter().map(|(node, name, classes)| {
-        let texts = std::iter::once(name).chain(classes).map(|s| crate::js_string(s)).collect::<Vec<_>>().join(",");
-        format!("[{node},{texts}]")
+    let names = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sd.view_transition_names(|node| mrt_layout::driver::GetCapturedBox(sd, node)))).unwrap_or_default();
+    let rows = names.iter().map(|named| {
+        let texts = [&named.name, &named.group_style].into_iter().chain(&named.classes).map(|s| crate::js_string(s)).collect::<Vec<_>>().join(",");
+        format!("[{},{texts}]", named.id)
     });
     let rows = format!("[{}]", rows.collect::<Vec<_>>().join(","));
     (state.style.as_mut().unwrap().detach_dom(), rows)
@@ -2487,6 +2536,25 @@ fn view_transition_animations(state: &mut LayoutState, dom: Dom, root: NodeId) -
     });
     let rows = format!("[{}]", rows.collect::<Vec<_>>().join(","));
     (state.style.as_mut().unwrap().detach_dom(), rows)
+}
+
+/// The keyframes of a CSS animation, on the layout thread (`StyleDom::css_animation_keyframes`): rows
+/// `[offset, easing, composite, [property, value]...]`; "" for none and after a panic.
+fn css_animation_keyframes(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, String::new());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let keyframes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sd.css_animation_keyframes(node, pseudo, name))).unwrap_or_default();
+    let rows = keyframes.map(|keyframes| {
+        let rows = keyframes.iter().map(|k| {
+            let values: String = k.values.iter().map(|(property, value)| format!(",[{},{}]", crate::js_string(property), crate::js_string(value))).collect();
+            format!("[{},{},\"{}\"{values}]", k.offset, crate::js_string(&k.easing), k.composite)
+        });
+        format!("[{}]", rows.collect::<Vec<_>>().join(","))
+    });
+    (state.style.as_mut().unwrap().detach_dom(), rows.unwrap_or_default())
 }
 
 /// A mouse event's offset from its target on the layout thread (mrt_layout::GetOffsetCoords): "x y",
@@ -4598,15 +4666,16 @@ extern "C" fn mrt_dom_computed_style(
             None => String::new(),
         },
         // the active view transition of the document whose root element is `id`: `pseudo` has its types,
-        // `name` what it captured, a name, "1" (old), "2" (new) or "3" (both), a number of classes and
-        // the classes for each, all with a NUL after them (no CSS name has one); op 15 ends it
+        // `name` what it captured, a name, "1" (old), "2" (new) or "3" (both), the group's style from the
+        // old and from the new one, a number of classes and the classes for each, all with a NUL after
+        // them (no CSS name has one); op 15 ends it
         14 | 15 if valid(h, id) && h.dom.node(id).kind == Kind::Element => {
             let transition = (op == 14).then(|| {
-                let mut transition = mrt_style::mrt_dom::ActiveViewTransition { types: pseudo.split_terminator('\0').map(|s| s.into()).collect(), captured: Vec::new() };
+                let mut transition = mrt_style::mrt_dom::ActiveViewTransition { types: pseudo.split_terminator('\0').map(|s| s.into()).collect(), ..Default::default() };
                 let mut fields = name.split_terminator('\0');
-                while let (Some(name), Some(sides), Some(count)) = (fields.next(), fields.next(), fields.next()) {
+                while let (Some(name), Some(sides), Some(old_style), Some(new_style), Some(count)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) {
                     let classes = fields.by_ref().take(count.parse().unwrap_or(0)).map(|s| s.into()).collect();
-                    transition.captured.push(mrt_style::mrt_dom::CapturedElement { name: name.into(), classes, old: sides != "2", new: sides != "1" });
+                    transition.captured.push(mrt_style::mrt_dom::CapturedElement { name: name.into(), classes, old: sides != "2", new: sides != "1", old_style: old_style.into(), new_style: new_style.into() });
                 }
                 transition
             });
@@ -4617,6 +4686,29 @@ extern "C" fn mrt_dom_computed_style(
         16 => if valid(h, id) { h.view_transition(id, false) } else { "[]".to_string() },
         // the animations of the active view transition of the document whose root element is `id`
         17 => if valid(h, id) { h.view_transition(id, true) } else { "[]".to_string() },
+        // the keyframes of the CSS animation `name` on element `id` or its pseudo-element, "" for none
+        18 => match computed_style_pseudo(pseudo) {
+            Ok(pseudo) if valid(h, id) => h.css_animation_keyframes(id, pseudo, name),
+            _ => String::new(),
+        },
+        // the animations on the active view transition's pseudo-elements that have a value now, in
+        // `name`: a pseudo-element, a CSS animation's name or "" for a script's, the progress, the
+        // composite, a number of keyframes and an offset, an easing, a composite and declarations for
+        // each, all with a NUL after them
+        19 => {
+            let mut fields = name.split_terminator('\0');
+            let mut animations = Vec::new();
+            while let (Some(pseudo), Some(name), Some(progress), Some(composite), Some(count)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) {
+                let mut keyframes = Vec::new();
+                for _ in 0..count.parse().unwrap_or(0) {
+                    let (Some(offset), Some(easing), Some(composite), Some(css)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { break };
+                    keyframes.push(mrt_style::mrt_dom::ScriptKeyframe { offset: offset.parse().unwrap_or(0.0), easing: easing.into(), composite: composite.into(), css: css.into() });
+                }
+                animations.push(mrt_style::mrt_dom::PseudoAnimation { pseudo: pseudo.into(), name: (!name.is_empty()).then(|| name.into()), progress: progress.parse().unwrap_or(0.0), composite: composite.into(), keyframes });
+            }
+            if valid(h, id) { h.set_view_transition_animations(id, animations); }
+            String::new()
+        }
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

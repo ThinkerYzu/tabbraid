@@ -2662,7 +2662,7 @@
       constructor(target, keyframes, options) {
         brand(this, KeyframeEffect);
         effectStates.set(this, { target, keyframes, timing: timingOf(options),
-          composite: (options && options.composite) || "replace", pseudoElement: (options && options.pseudoElement) || null });
+          composite: (options && options.composite) || "replace", pseudoElement: (options && options.pseudoElement) || null, css: null });
       }
       get target() { return effectOf(this).target; }
       set target(t) { effectOf(this).target = t; }
@@ -2677,9 +2677,29 @@
         return objectAssign({}, t, { activeDuration, endTime: mathMax(0, t.delay + activeDuration + t.endDelay) });
       }
       updateTiming(timing) { const s = effectOf(this); objectAssign(s.timing, timingOf(objectAssign({}, s.timing, timing))); }
-      getKeyframes() { const k = effectOf(this).keyframes; return arrayIsArray(k) ? k.map(f => objectAssign({}, f)) : []; }
-      setKeyframes(k) { effectOf(this).keyframes = k; }
+      getKeyframes() {
+        const s = effectOf(this), k = s.keyframes;
+        if (s.css !== null) return cssKeyframes(s);
+        return arrayIsArray(k) ? k.map(f => objectAssign({}, f)) : [];
+      }
+      setKeyframes(k) { const s = effectOf(this); s.keyframes = k; s.css = null; }
     }
+    // The keyframes of a CSS animation, whose effect state has {name, rows} as `css` until a page sets
+    // others: the rows the style engine gives now, or the last ones once the element's style has the
+    // animation no more
+    const cssKeyframes = ({ target, pseudoElement, css }) => {
+      const text = target ? nativeComputed(18, target, pseudoElement ?? "", css.name) : "";
+      if (text !== "") css.rows = jsonParse(text);
+      return css.rows.map(([offset, easing, composite, ...values]) => {
+        const frame = { composite, easing, offset, computedOffset: offset };
+        for (const [name, value] of values) {
+          // (Gecko's nsCSSProps::PropertyIDLName: WebKit's names start with a small letter)
+          const key = name === "float" ? "cssFloat" : name.startsWith("--") ? name : camelOf(name.replace(/^-webkit-/, "webkit-"));
+          defineOwn(frame, key, { value, writable: true, enumerable: true, configurable: true });
+        }
+        return frame;
+      });
+    };
     // the end time of animation state `s`'s effect
     const endOf = s => (s.effect ? s.effect.getComputedTiming().endTime : 0);
     const currentTimeOf = s => {
@@ -2880,6 +2900,7 @@
     cssAnimationClasses.startOnPseudo = (target, pseudoElement, name, timing, paused) => {
       const a = reflectConstruct(Animation, [new KeyframeEffect(target, [], { ...timing, pseudoElement })], CSSAnimation);
       animationOf(a).cssName = name;
+      effectOf(animationOf(a).effect).css = { name, rows: [] };
       a.play();
       if (paused) reflectApply(Animation.prototype.pause, a, []);
       return a;
@@ -2932,6 +2953,7 @@
           // (an object of the class without running its constructor, which pages cannot call)
           a = reflectConstruct(nativeAnimationClasses.Animation, [new nativeAnimationClasses.KeyframeEffect(node, [], {})], C);
           effectStates.get(a.effect).pseudoElement = pseudo || null;
+          if (isAnimation) effectStates.get(a.effect).css = { name, rows: [] };
           objects.set(key, a);
           cssAnimationRows.set(a, { row, canceled: false });
         }
@@ -3153,7 +3175,29 @@
     const a = parseColor(from), b = parseColor(to);
     return a && b ? showColor(mixColor(a, b, p)) : null;
   };
+  // The animations in effect among `list`, for the style engine to give their values: each its
+  // pseudo-element, a CSS animation's name or "", its progress, its composite and, for a script's, the
+  // keyframes (`__mrtComputed` op 19)
+  shared.animationProgress = list => {
+    const fields = [];
+    for (const animation of list) {
+      const { effect } = animationStates.get(animation), time = animation.currentTime;
+      const progress = effect && time !== null ? progressOf(effect, time) : null;
+      if (progress === null) continue;
+      const { pseudoElement, composite, css, keyframes } = effectStates.get(effect);
+      const frames = css === null ? keyframeList(keyframes) : [];
+      fields.push(pseudoElement, css === null ? "" : css.name, `${progress}`, composite, `${frames.length}`);
+      for (const { offset, easing, values } of frames) {
+        const declarations = objectEntries(values).filter(([key]) => !["offset", "easing", "composite", "computedOffset"].includes(key));
+        const nameOf = key => key === "cssFloat" ? "float" : key.startsWith("--") ? key : key.replace(/^webkit(?=[A-Z])/, "-webkit").replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
+        fields.push(`${offset}`, `${easing ?? "linear"}`, `${values.composite ?? "auto"}`, declarations.map(([key, value]) => `${nameOf(key)}: ${value}`).join("; "));
+      }
+    }
+    return fields.map(s => s + "\0").join("");
+  };
   function animatedStyle(elt, pseudo, name) {
+    // (the style engine has the values of a view transition's pseudo-elements)
+    if (pseudo !== "" && /^::view-transition/i.test(pseudo) && viewTransitions.docs.some(d => d.tellAnimations(elt))) return null;
     if (!ANIMATED.has(name) || !animations.size) return null;
     let value = null;
     // the last animation of the element that changes it wins (composite: replace)

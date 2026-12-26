@@ -326,6 +326,32 @@ pub struct ActiveViewTransition {
     pub types: Vec<Box<str>>,
     /// The named elements, once the transition is animating; empty before.
     pub captured: Vec<CapturedElement>,
+    /// The animations on its pseudo-elements that have a value now, each above those before it.
+    pub animations: Vec<PseudoAnimation>,
+}
+
+/// An animation that bridge.js runs on a pseudo-element of a view transition, at one time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PseudoAnimation {
+    /// The pseudo-element as `getComputedStyle` takes it.
+    pub pseudo: Box<str>,
+    /// A CSS animation's name; None for a script's animation, which has its own keyframes.
+    pub name: Option<Box<str>>,
+    /// How far its current iteration is, from 0 to 1.
+    pub progress: f64,
+    /// A script's animation: its effect's `composite`, and its keyframes by offset.
+    pub composite: Box<str>,
+    pub keyframes: Vec<ScriptKeyframe>,
+}
+
+/// A keyframe of a script's animation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptKeyframe {
+    pub offset: f64,
+    pub easing: Box<str>,
+    pub composite: Box<str>,
+    /// Its values, as declarations.
+    pub css: Box<str>,
 }
 
 /// An element, or two, that a view transition captured under one `view-transition-name`.
@@ -338,6 +364,10 @@ pub struct CapturedElement {
     /// (`::view-transition-new()`).
     pub old: bool,
     pub new: bool,
+    /// The declarations that the old and the new element give the `::view-transition-group()`: its size,
+    /// its place and some styles.
+    pub old_style: Box<str>,
+    pub new_style: Box<str>,
 }
 
 /// `Clone` is for a layout flush while script runs (mrt-js), which lays out a copy.
