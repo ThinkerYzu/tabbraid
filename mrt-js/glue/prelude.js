@@ -416,8 +416,8 @@
   // frames wait for a transition's update callback (Document::RenderingSuppressedForViewTransitions).
   const viewTransitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
   // The windows with a document that no animation frame has shown yet (bridge.js: each entry's
-  // wanted(), false in a restored page that was shown before, and run(), Gecko's Document::Reveal), and
-  // when the tick that reveals them runs (-1: none queued)
+  // wanted(), false in a restored page that was shown before and in a closed window, and run(), Gecko's
+  // Document::Reveal), and when the tick that reveals them runs (-1: none queued)
   const reveals = share("reveals", () => ({ docs: [], at: -1 }));
   // a frame window's own `resize` listener or handler: its size changes are looked for at each tick
   const watchResize = (target, type) => {
@@ -1322,7 +1322,7 @@
   function revealTick() {
     reveals.at = -1;
     if (visibility.background) return;
-    for (const d of reveals.docs.splice(0)) if (!windowClosed(d.win)) d.run();
+    for (const d of reveals.docs.splice(0)) if (d.wanted()) d.run();
   }
   function nextDueTimer() {
     if (reveals.at < 0 && !visibility.background && reveals.docs.some(d => d.wanted())) {

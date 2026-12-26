@@ -16453,7 +16453,7 @@
       sendPageEvent("PageRevealEvent", "pagereveal", transition);
       if (transition !== null) viewTransitionBox.activate(transition);
     };
-    const waitForReveal = () => { reveals.docs.push({ win: global, wanted: () => !pageRevealed, run: pageReveal }); };
+    const waitForReveal = () => { reveals.docs.push({ wanted: () => !pageRevealed && !__mrtWindows(5, global), run: pageReveal }); };
     const reveals = share("reveals", () => ({ docs: [], at: -1 }));
     waitForReveal();
     // The document is left for another one, which has come: its pageswap event. Returns what its view
@@ -20723,7 +20723,10 @@
   const leaveFrameDocument = (el, origin, again) => {
     const win = frameWindowOf(el);
     if (!win || crossOriginWindowsHeld.has(win) || !win.__mrt) return null;
-    return win.__mrt.pageSwap(!again && origin !== "null" && win.origin === origin);
+    // (an empty document's origin is its parent's, which it cannot read once that set document.domain)
+    let sameOrigin = false;
+    try { sameOrigin = origin !== "null" && win.origin === origin; } catch (e) {}
+    return win.__mrt.pageSwap(!again && sameOrigin);
   };
   const loadFrameHere = global.__mrt.loadFrame;
   const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
