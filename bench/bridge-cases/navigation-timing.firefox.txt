@@ -1,0 +1,118 @@
+== types
+first: navigation.type 0 0, entry PAGE?types navigate 0, unload false false, redirect false, history 1, frame 0 navigate
+link: navigation.type 0 0, entry PAGE?types&at=link#part navigate 0, unload true true, redirect false, history 2, frame 0 navigate
+location: navigation.type 0 0, entry PAGE?types&at=location navigate 0, unload true true, redirect false, history 3, frame 0 navigate
+the same URL: navigation.type 255 0, entry PAGE?types&at=location navigate 0, unload true true, redirect false, history 3, frame 0 navigate
+link to the same URL: navigation.type 0 0, entry PAGE?types&at=location navigate 0, unload true true, redirect false, history 3, frame 0 navigate
+replace: navigation.type 255 0, entry PAGE?types&at=replace navigate 0, unload true true, redirect false, history 3, frame 0 navigate
+reload: navigation.type 1 0, entry PAGE?types&at=replace reload 0, unload true true, redirect false, history 3, frame 0 navigate
+pushState and reload: navigation.type 1 0, entry PAGE?types&at=pushed reload 0, unload true true, redirect false, history 4, frame 0 navigate
+back: navigation.type 2 0, entry PAGE?types&at=link#part back_forward 0, unload true true, redirect false, history 4, frame 0 navigate
+forward: navigation.type 2 0, entry PAGE?types&at=replace back_forward 0, unload true true, redirect false, history 4, frame 0 navigate
+form: navigation.type 0 0, entry PAGE?types=&at=form navigate 0, unload true true, redirect false, history 4, frame 0 navigate
+form to the same URL: navigation.type 0 0, entry PAGE?types=&at=form navigate 0, unload true true, redirect false, history 4, frame 0 navigate
+redirect: navigation.type 0 1, entry PAGE?types&at=redirected navigate 1, unload true true, redirect true, history 5, frame 0 navigate
+replace through a redirect: navigation.type 255 1, entry PAGE?types&at=replaced navigate 1, unload true true, redirect true, history 5, frame 0 navigate
+reload after a redirect: navigation.type 1 0, entry PAGE?types&at=replaced reload 0, unload true true, redirect false, history 5, frame 0 navigate
+javascript string: navigation.type 255 0, entry document navigate 0, unload false false, redirect false, history 5, frame 0 navigate
+before load: navigation.type 255 0, entry PAGE?types&at=late navigate 0, unload false false, redirect false, history 6, frame 0 navigate
+done
+== entry
+parsing: duration false, load none, legacy none
+readyState interactive: duration false, load domInteractive, legacy domInteractive
+DOMContentLoaded: duration false, load domInteractive domContentLoadedEventStart, legacy domInteractive domContentLoadedEventStart
+readyState complete: duration false, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete, legacy domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete
+load: duration false, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart, legacy domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart
+loaded: duration true, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd, legacy domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+PerformanceResourceTiming: PerformanceEntry PerformanceEntry TypeError: Illegal constructor.
+  toJSON: function enumerable
+  initiatorType: get enumerable
+  deliveryType: get enumerable
+  nextHopProtocol: get enumerable
+  workerStart: get enumerable
+  redirectStart: get enumerable
+  redirectEnd: get enumerable
+  fetchStart: get enumerable
+  domainLookupStart: get enumerable
+  domainLookupEnd: get enumerable
+  connectStart: get enumerable
+  connectEnd: get enumerable
+  secureConnectionStart: get enumerable
+  requestStart: get enumerable
+  finalResponseHeadersStart: get enumerable
+  firstInterimResponseStart: get enumerable
+  responseStart: get enumerable
+  responseEnd: get enumerable
+  transferSize: get enumerable
+  encodedBodySize: get enumerable
+  decodedBodySize: get enumerable
+  responseStatus: get enumerable
+  contentType: get enumerable
+  serverTiming: get enumerable
+  renderBlockingStatus: get enumerable
+  constructor: function
+  not one: TypeError: 'toJSON' called on an object that does not implement interface PerformanceResourceTiming.
+PerformanceNavigationTiming: PerformanceResourceTiming PerformanceResourceTiming TypeError: Illegal constructor.
+  toJSON: function enumerable
+  unloadEventStart: get enumerable
+  unloadEventEnd: get enumerable
+  domInteractive: get enumerable
+  domContentLoadedEventStart: get enumerable
+  domContentLoadedEventEnd: get enumerable
+  domComplete: get enumerable
+  loadEventStart: get enumerable
+  loadEventEnd: get enumerable
+  type: get enumerable
+  redirectCount: get enumerable
+  constructor: function
+  not one: TypeError: 'toJSON' called on an object that does not implement interface PerformanceNavigationTiming.
+entry: [object PerformanceNavigationTiming] true 0 same true
+start: 0, duration is loadEventEnd true, is responseEnd false
+fetch: domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, ordered true
+other: finalResponseHeadersStart
+all ordered: true, past true
+toJSON: name entryType startTime duration initiatorType deliveryType nextHopProtocol workerStart redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart finalResponseHeadersStart firstInterimResponseStart responseStart responseEnd transferSize encodedBodySize decodedBodySize responseStatus contentType serverTiming renderBlockingStatus unloadEventStart unloadEventEnd domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd type redirectCount
+  name: "http://localhost/doc/navigation-timing.html?entry" json "http://localhost/doc/navigation-timing.html?entry"
+  entryType: "navigation" json "navigation"
+  initiatorType: "navigation" json "navigation"
+  deliveryType: "" json ""
+  nextHopProtocol: "http/1.1" json "http/1.1"
+  contentType: "text/html" json "text/html"
+  responseStatus: 200 json 200
+  serverTiming: [] json []
+  type: "navigate" json "navigate"
+  redirectCount: 0 json 0
+  renderBlockingStatus: "non-blocking" json "non-blocking"
+serverTiming: same true frozen true
+sizes: decoded true, encoded is decoded true, transfer 300
+getEntries: zero ENTRY m PAGE?entry
+by type navigation: ENTRY
+by type Navigation: none
+by type mark: zero m PAGE?entry
+by name PAGE?entry undefined: ENTRY PAGE?entry
+by name PAGE?entry navigation: ENTRY
+by name PAGE?entry mark: PAGE?entry
+by name PAGE?entry other: none
+by name zero undefined: zero
+by name nothing undefined: none
+cleared: ENTRY
+cleared resources: 1
+after pushState: PAGE?entry
+timing.domInteractive: true, measure true, as the entry true
+timing.domContentLoadedEventStart: true, measure true, as the entry true
+timing.domContentLoadedEventEnd: true, measure true, as the entry true
+timing.domComplete: true, measure true, as the entry true
+timing.loadEventStart: true, measure true, as the entry true
+timing.loadEventEnd: true, measure true, as the entry true
+timing.domLoading: true, measure true
+timing.responseEnd: true, measure true, as the entry true
+frame without src: navigation.type 0 0, entry document navigate 0, unload false false, redirect false, navigation 0 "" "" false, fetch none
+srcdoc: navigation.type 0 0, entry document navigate 0, unload false false, redirect false, navigation 0 "" "" false, fetch none, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+src: navigation.type 0 0, entry http://localhost/frame?first navigate 0, unload false false, redirect false, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+location: navigation.type 0 0, entry http://localhost/frame?second navigate 0, unload true true, redirect false, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+replace: navigation.type 255 0, entry http://localhost/frame?third navigate 0, unload true true, redirect false, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+reload: navigation.type 1 0, entry http://localhost/frame?third reload 0, unload true true, redirect false, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+src again: navigation.type 0 0, entry http://localhost/frame?fourth navigate 0, unload true true, redirect false, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+redirect: navigation.type 0 1, entry http://localhost/frame?fifth navigate 1, unload true true, redirect true, navigation 200 "text/html" "http/1.1" true, fetch domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+srcdoc later: navigation.type 0 0, entry document navigate 0, unload false false, redirect false, navigation 0 "" "" false, fetch none, load domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd
+done

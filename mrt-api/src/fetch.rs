@@ -1299,6 +1299,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                 return Ok(opaque(r.no_body, total_ms));
             }
         }
+        let encoded_length = answer.body.len();
         let body = decode_body(answer.body, header(&answer.headers, "content-encoding"), r.body_limit).map_err(Failure::Network)?;
         if !r.accepts(tainting, &body) {
             return Err(network(INTEGRITY));
@@ -1323,6 +1324,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                            "headers": listed, "body": text, "bodyBase64": text64, "took": total_ms });
         if r.navigation.is_some() {
             reply["referrer"] = json!(sent_referrer.unwrap_or_default());
+            // (for the document's navigation entry)
+            reply["redirects"] = json!(url_list.len() - 1);
+            reply["encodedLength"] = json!(encoded_length);
             // (such a document gets no view transition from the one before it)
             if crossed_origin {
                 reply["crossOriginRedirect"] = json!(true);

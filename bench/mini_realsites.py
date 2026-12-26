@@ -1671,6 +1671,8 @@ def env_context(rt, viewer):
     (serve_env, and the API process with MRT_DIRECT_ENV): its document's Trusted Types directives,
     navigation state, and what the viewer (`viewer`: an HTTP viewer run) and the driver offer it."""
     ctx = {"csp": rt.csp}
+    if rt.facts:
+        ctx["documentFacts"] = rt.facts
     if rt.navigation:
         ctx["navigation"] = rt.navigation
     if viewer:
@@ -2246,6 +2248,28 @@ def header_of(ok, name):
     return next((v for k, v in ok.get("headers") or [] if k.lower() == name), "")
 
 
+def document_facts(ok, kind=0, unloads=False, made=False):
+    """What a document's navigation entry says of its load (bridge.js startNavigationTiming), from the
+    fetch reply `ok`. `kind`: performance.navigation.type; `unloads`: a document of its origin was
+    unloaded for it; `made`: a script made the document, no server (a javascript: URL's string)."""
+    crossed = bool(ok.get("crossOriginRedirect"))
+    decoded = ok["length"] if ok.get("held") else len(ok["raw"]) if ok.get("raw") is not None else len((ok.get("body") or "").encode("utf-8", "replace"))
+    return {"type": kind, "status": ok.get("status") or 200, "contentType": header_of(ok, "content-type").split(";")[0].strip().lower(),
+            "redirects": 0 if crossed else ok.get("redirects", 1 if ok.get("redirected") else 0), "decoded": decoded,
+            "encoded": ok.get("encodedLength", decoded), "unloads": bool(unloads) and not crossed, "made": made}
+
+
+def navigation_type(req):
+    """performance.navigation.type for the document of the navigation `req`, as Firefox gives it: 255
+    (TYPE_RESERVED) for location.replace() and what counts as one, but 0 for a link or form that
+    replaces the history entry."""
+    if req.get("traverse") is not None:
+        return 2
+    if req.get("reload"):
+        return 1
+    return 255 if req.get("replace") and not req.get("link") and not req.get("form") else 0
+
+
 def document_fields(ok):
     """What a runtime needs to load a fetched document itself: its Content-Language and, when it was
     fetched as bytes, those and its Content-Type (B282)."""
@@ -2523,6 +2547,7 @@ class Runtime:
         self.api = None
         self.top = None
         self.navigation = None
+        self.facts = None           # what its document's navigation entry says of the load (document_facts)
         self.no_store = False       # its document came with Cache-Control: no-store
         # its document is the answer to a form's POST: (the kept answer's id, the document's URL without
         # its fragment, whether a reload sends the form again), else None (posted_answer, GAPS B526). No
@@ -2882,6 +2907,7 @@ class Frames:
             host.frames.append((fid, url))
             self.frame_host[fid] = host
             host.queue.append({"kind": "open", "frame": fid, "url": url, "html": doc["ok"]["body"] or "", **document_fields(doc["ok"]), "origin": origin,
+                               "facts": document_facts(doc["ok"], req.get("type") or 0),
                                "secure": bool(secure), "isolated": bool(isolated), "width": w, "height": h,
                                "time": float(req.get("time") or parent.time), "name": str(req.get("name") or "")})
             return {"ok": {"id": fid}}
@@ -2897,6 +2923,7 @@ class Frames:
         rt.ckpt_partition = f"{site or origin}^{self.page.site or site or origin}"
         # its browsing context's name, from its embedder (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
+        rt.facts = document_facts(doc["ok"], req.get("type") or 0)
         rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
         rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
         self.runtimes.append(rt)
@@ -2998,7 +3025,7 @@ class Frames:
         self.context_loaded.add(cid)
         self.context_owner[cid] = (rt, origin)
         return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
-                       "noStore": no_store(doc["ok"].get("headers")),
+                       "noStore": no_store(doc["ok"].get("headers")), "facts": document_facts(doc["ok"]),
                        **({"postedAnswer": doc["ok"]["postedAnswer"], "redirected": bool(doc["ok"].get("redirected"))} if doc["ok"].get("postedAnswer") else {}),
                        **({"crossOriginRedirect": True} if doc["ok"].get("crossOriginRedirect") else {}),
                        "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
@@ -3101,6 +3128,7 @@ class Frames:
         rt.under_other_site = bool(req.get("ancestor")) or parent is not self.page
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
+        rt.facts = document_facts(doc["ok"], req.get("type") or 0)
         # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
             rt.navigation.update(controls=kept["controls"], traversed=True)
@@ -3418,11 +3446,12 @@ class Frames:
             new.tab_document = documents["next"]
             documents["next"] += 1
         new.under_other_site = rt.under_other_site
+        kind = 2 if kept else navigation_type(req)
         new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
                           "referrer": ok.get("referrer") or "",
-                          # (performance.navigation.type: Firefox gives 255, TYPE_RESERVED, for a replace)
-                          "type": 2 if kept else 1 if reload else 255 if req.get("replace") else 0,
+                          "type": kind,
                           **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
+        new.facts = document_facts(ok, kind, not inherits and req.get("loaded") and new.origin == rt.origin != "null", inherit)
         if rt.left_transition is not None:
             new.navigation["viewTransition"] = rt.left_transition
         if reload and same_origin(url, new.url):
@@ -3812,7 +3841,7 @@ class Frames:
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport, "prefersDark": rt.prefers_dark,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
                  "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted,
-                 "referrer": rt.referrer}
+                 "referrer": rt.referrer, "facts": rt.facts}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
@@ -3884,6 +3913,7 @@ class Frames:
             rt.secure, rt.isolated, rt.ckpt_partition = e["secure"], e["isolated"], e["partition"]
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
+            rt.facts = e.get("facts")
             rt.no_store = bool(e.get("noStore"))
             rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
@@ -5249,6 +5279,7 @@ def run(name, url, app=None):
         # the Trusted Types directives of its CSP: the tab's (env) or its document's, read here
         page.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final)))
         page.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final))
+        page.facts = CHECKPOINT_MANIFEST["page"].get("facts") if CHECKPOINT_MANIFEST is not None else document_facts(doc["ok"])
         if WINDOW is not None:
             # (its referrer, a one-entry history, its opener's sessionStorage if of its origin, its name)
             kept = WINDOW.get("sessionStorage") or {}
@@ -5785,6 +5816,8 @@ def run(name, url, app=None):
                 # name, B390)
                 if rt.navigation and "navigation" not in reply["ok"]:
                     reply["ok"]["navigation"] = rt.navigation
+                if rt.facts and "documentFacts" not in reply["ok"] and not req.get("ctx"):
+                    reply["ok"]["documentFacts"] = rt.facts
                 # VIEWPORTS (task 32794): the page's top window has Firefox's innerWidth/innerHeight, not the
                 # bridge tab's own; a frame window's stays its frame element's size
                 if forced_viewport and rt is page and not req.get("ctx"):
@@ -5945,8 +5978,9 @@ def run(name, url, app=None):
             new.posted = posted_answer(got, dest)
             new.document = n if document is None else document
             new.referrer = got.get("referrer") or ""
-            new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, **returned}, "type": kind,
+            new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, **returned}, "type": navigation_type(req),
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
+            new.facts = document_facts(got, navigation_type(req), not inherit and req.get("loaded") and origin == rt.origin != "null", inherit)
             # (what the old document captured for the new one's view transition, task f2ecb: bridge.js pageSwap)
             if rt.left_transition is not None:
                 new.navigation["viewTransition"] = rt.left_transition

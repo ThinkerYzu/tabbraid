@@ -107,10 +107,16 @@
       fx.transitionLog.join() !== "AbortError,update,finished") fail("ViewTransition " + fx.transitionLog);
   if (!(fx.mql instanceof MediaQueryList) || fx.mql.media !== "(min-width: 1px)" || fx.mql.matches !== true || matchMedia("print").matches) fail("MediaQueryList");
   if (typeof fx.mql.onchange !== "function" || fx.mqlLog.length) fail("MediaQueryList handler");
-  const entries = performance.getEntries().map(e => e.name + ":" + e.entryType + ":" + e.startTime + ":" + e.duration).join();
+  const entries = performance.getEntries().filter(e => e !== fx.navigation).map(e => e.name + ":" + e.entryType + ":" + e.startTime + ":" + e.duration).join();
   if (entries !== "b:mark:2:0,ab:measure:2:3,a:mark:5:0") fail("performance entries " + entries);
   if (performance.getEntriesByName("a")[0] !== fx.markA || !(fx.markA instanceof PerformanceMark) || fx.markA.detail !== fx.markA.detail ||
       fx.markA.detail.k[0] !== 1) fail("performance mark");
+  if (performance.getEntriesByType("navigation")[0] !== fx.navigation || !(fx.navigation instanceof PerformanceNavigationTiming) ||
+      fx.navigation.serverTiming !== fx.serverTiming) fail("navigation entry");
+  // (a time that had not come when the fixture ran may have come since)
+  for (const [name, was] of Object.entries(fx.navigationJSON)) {
+    if (was && name !== "serverTiming" && fx.navigation[name] !== was) fail(`navigation entry's ${name}: ${fx.navigation[name]}, was ${was}`);
+  }
   // (task cdad1) the video's text track and cue, its MediaSource, a TimeRanges
   const v = fx.video, tr = fx.track;
   if (v.textTracks.length !== 1 || v.textTracks[0] !== tr || !(v.textTracks instanceof TextTrackList)) fail("textTracks");

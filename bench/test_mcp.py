@@ -1156,6 +1156,17 @@ class Headless(Service):
                 await said("a 3")
         self.run_async(flow())
 
+    # The navigation entry of a document and performance.navigation.type (GAPS B618,
+    # bridge-cases/navigation-timing.html, whose log in Firefox is beside it)
+    def test_navigation_types_of_the_page(self):
+        """What each document of the page gets when it is loaded by a link, location, replace(), a reload, history,
+        a form, a redirect, a javascript: string, or before the one before it has loaded; and the history's length"""
+        self.check_page_log("navigation-timing", part="types")
+
+    def test_navigation_entry(self):
+        """The entry's members, its times during and after the load, the calls that give it, and frames' entries"""
+        self.check_page_log("navigation-timing", part="entry")
+
     def check_page_log(self, case, part=None):
         """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's. `part`: the page is opened
         with that query and has only this part of Firefox's log, below the line "== <part>". It may load itself

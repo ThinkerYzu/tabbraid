@@ -2186,6 +2186,9 @@ bench/bridge-cases/mse-src-attribute.html
 bench/bridge-cases/mutation-observer-attr.html
 bench/bridge-cases/named-node-map.html
 bench/bridge-cases/native-bindings-verify.html
+bench/bridge-cases/navigation-timing.firefox.txt
+bench/bridge-cases/navigation-timing.html
+bench/bridge-cases/navigation-timing.html.headers
 bench/bridge-cases/node-lists.html
 bench/bridge-cases/node-namespaces.html
 bench/bridge-cases/number-language.actions.json

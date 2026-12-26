@@ -1,0 +1,146 @@
+<!doctype html>
+<!-- The navigation entry of a document (PerformanceNavigationTiming) and performance.navigation.type (GAPS
+     B618). ?types: the page loads itself again in each way there is, and each document says what it got.
+     ?entry: the entry's members and times during the load and after it, the calls that give it, and the
+     entries of frames.
+
+     Times differ from run to run, so the log has only which are 0, and their order.
+
+     test_mcp.py runs it in the viewer, against Firefox's log in navigation-timing.firefox.txt, which the
+     project's tools/own-window-open-firefox.py makes with its option for the timing page. -->
+<html><head><meta charset="utf-8"><title>navigation-timing</title></head><body>
+<a id="link">x</a><form id="form"><input name="types"><input name="at" value="form"></form>
+<script>
+  const navigationOf = win => win.performance.getEntriesByType("navigation")[0];
+  const shortURL = url => url.replace(/^http:\/\/localhost:\d+\/doc\/navigation-timing\.html/, "PAGE").replace(/:\d+\//g, "/");
+  const LOAD_TIMES = ["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"];
+  // (fetchStart is left out: Firefox rounds it to 0 or to 1 ms)
+  const FETCH_TIMES = ["domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd"];
+  const OTHER_TIMES = ["workerStart", "redirectStart", "redirectEnd", "secureConnectionStart", "firstInterimResponseStart", "finalResponseHeadersStart", "unloadEventStart", "unloadEventEnd"];
+  const set = (o, names) => names.filter(n => o[n] > 0).join(" ") || "none";
+  const ordered = (o, names) => names.every((n, i) => i === 0 || o[names[i - 1]] <= o[n]);
+  const kind = f => { try { const v = f(); return typeof v === "string" ? v : JSON.stringify(v); } catch (e) { return `${e.name}: ${e.message}`; } };
+  const describe = win => {
+    const e = navigationOf(win), legacy = win.performance.navigation;
+    return `navigation.type ${legacy.type} ${legacy.redirectCount}, ` + (e ? `entry ${shortURL(e.name)} ${e.type} ${e.redirectCount}, unload ${e.unloadEventStart > 0} ${e.unloadEventEnd > 0}, redirect ${e.redirectEnd > 0}` : "no entry");
+  };
+  const afterLoad = f => addEventListener("load", () => setTimeout(f, 50));
+  if (location.search.startsWith("?types")) runTypes(); else runEntry();
+
+  function runTypes() {
+    // (the response has Cache-Control: no-store, so that back and forward load the page again)
+    const state = JSON.parse(sessionStorage.getItem("state") || '{"step":0,"log":[]}');
+    const at = name => `${location.pathname}?types&at=${name}`;
+    const STEPS = [
+      ["link", () => { const a = document.getElementById("link"); a.href = at("link") + "#part"; a.click(); }],
+      ["location", () => { location.href = at("location"); }],
+      ["the same URL", () => { location.href = at("location"); }],
+      ["link to the same URL", () => { const a = document.getElementById("link"); a.href = at("location"); a.click(); }],
+      ["replace", () => { location.replace(at("replace")); }],
+      ["reload", () => { location.reload(); }],
+      ["pushState and reload", () => { history.pushState(null, "", at("pushed")); location.reload(); }],
+      ["back", () => { history.go(-2); }],
+      ["forward", () => { history.forward(); }],
+      ["form", () => { document.getElementById("form").submit(); }],
+      ["form to the same URL", () => { document.getElementById("form").submit(); }],
+      ["redirect", () => { location.href = `/frame?status=302&to=${encodeURIComponent(at("redirected"))}`; }],
+      ["replace through a redirect", () => { location.replace(`/frame?status=302&to=${encodeURIComponent(at("replaced"))}`); }],
+      ["reload after a redirect", () => { location.reload(); }],
+      ["javascript string", () => { location.href = `javascript:${JSON.stringify(document.documentElement.outerHTML)}`; }],
+      ["before load", () => { location.href = at("early"); }],
+      ["from a document that had not loaded", null],
+    ];
+    const frame = document.createElement("iframe");
+    frame.src = "/frame?inner";
+    document.body.append(frame);
+    if (location.search.endsWith("at=early") && !state.early) {
+      state.early = true;
+      sessionStorage.setItem("state", JSON.stringify(state));
+      location.href = at("late");
+      return;
+    }
+    afterLoad(() => {
+      const inner = frame.contentWindow.performance;
+      state.log.push(`${state.step === 0 ? "first" : STEPS[state.step - 1][0]}: ${describe(window)}, history ${history.length}, frame ${inner.navigation.type} ${navigationOf(frame.contentWindow)?.type}`);
+      const next = STEPS[state.step++];
+      if (!next || !next[1]) { state.log.push("done"); window.__log = state.log; return; }
+      sessionStorage.setItem("state", JSON.stringify(state));
+      next[1]();
+    });
+  }
+
+  function runEntry() {
+    const log = [], entry = navigationOf(window), wait = ms => new Promise(r => setTimeout(r, ms));
+    const times = when => log.push(`${when}: duration ${entry.duration > 0}, load ${set(entry, LOAD_TIMES)}, legacy ${set(performance.timing, LOAD_TIMES)}`);
+    const flags = (o, name) => { const d = Object.getOwnPropertyDescriptor(o, name); return `${d.get ? "get" : typeof d.value}${d.enumerable ? " enumerable" : ""}`; };
+    times("parsing");
+    document.addEventListener("readystatechange", () => times(`readyState ${document.readyState}`));
+    document.addEventListener("DOMContentLoaded", () => times("DOMContentLoaded"));
+    addEventListener("load", () => times("load"));
+    afterLoad(async () => {
+      times("loaded");
+      for (const name of ["PerformanceResourceTiming", "PerformanceNavigationTiming"]) {
+        const C = window[name];
+        log.push(`${name}: ${C && Object.getPrototypeOf(C).name} ${C && Object.getPrototypeOf(C.prototype).constructor.name} ${kind(() => new C())}`);
+        for (const member of C ? Object.getOwnPropertyNames(C.prototype) : []) log.push(`  ${member}: ${flags(C.prototype, member)}`);
+        log.push(`  not one: ${C && kind(() => Object.create(C.prototype).toJSON())}`);
+      }
+      log.push(`entry: ${entry} ${entry instanceof PerformanceEntry} ${Object.keys(entry).length} same ${entry === navigationOf(window)}`);
+      log.push(`start: ${entry.startTime}, duration is loadEventEnd ${entry.duration === entry.loadEventEnd}, is responseEnd ${entry.duration === entry.responseEnd}`);
+      log.push(`fetch: ${set(entry, FETCH_TIMES)}, ordered ${ordered(entry, FETCH_TIMES)}`);
+      log.push(`other: ${set(entry, OTHER_TIMES)}`);
+      log.push(`all ordered: ${ordered(entry, ["fetchStart", "requestStart", "responseStart", "responseEnd", ...LOAD_TIMES])}, past ${entry.loadEventEnd <= performance.now()}`);
+      const json = entry.toJSON();
+      log.push(`toJSON: ${Object.keys(json).join(" ")}`);
+      for (const name of ["name", "entryType", "initiatorType", "deliveryType", "nextHopProtocol", "contentType", "responseStatus", "serverTiming", "type", "redirectCount", "renderBlockingStatus"])
+        log.push(`  ${name}: ${kind(() => shortURL(String(JSON.stringify(entry[name]))))} json ${kind(() => shortURL(String(JSON.stringify(json[name]))))}`);
+      log.push(`serverTiming: same ${entry.serverTiming === entry.serverTiming} frozen ${Object.isFrozen(entry.serverTiming)}`);
+      log.push(`sizes: decoded ${entry.decodedBodySize > 0}, encoded is decoded ${entry.encodedBodySize === entry.decodedBodySize}, transfer ${entry.transferSize - entry.encodedBodySize}`);
+      const own = entry.name, given = list => list.map(e => (e === entry ? "ENTRY" : shortURL(e.name))).join(" ") || "none";
+      performance.mark("m");
+      performance.mark(own);
+      performance.mark("zero", { startTime: 0 });
+      log.push(`getEntries: ${given(performance.getEntries().filter(e => e === entry || e.entryType === "mark"))}`);
+      for (const type of ["navigation", "Navigation", "mark"]) log.push(`by type ${type}: ${given(performance.getEntriesByType(type))}`);
+      for (const [name, type] of [[own], [own, "navigation"], [own, "mark"], [own, "other"], ["zero"], ["nothing"]])
+        log.push(`by name ${shortURL(name)} ${type}: ${given(type === undefined ? performance.getEntriesByName(name) : performance.getEntriesByName(name, type))}`);
+      performance.clearMarks(own);
+      log.push(`cleared: ${given(performance.getEntriesByName(own))}`);
+      performance.clearResourceTimings();
+      log.push(`cleared resources: ${performance.getEntriesByType("navigation").length}`);
+      history.pushState(null, "", "?entry&pushed");
+      log.push(`after pushState: ${shortURL(navigationOf(window).name)}`);
+      for (const name of [...LOAD_TIMES, "domLoading", "responseEnd"]) {
+        const legacy = performance.timing[name], measured = kind(() => performance.measure("x", name).startTime > 0);
+        log.push(`timing.${name}: ${legacy > performance.timing.navigationStart - 1}, measure ${measured}${name in entry ? `, as the entry ${Math.abs(legacy - performance.timing.navigationStart - entry[name]) <= 2}` : ""}`);
+      }
+
+      const add = attributes => { const f = document.createElement("iframe"); Object.assign(f, attributes); document.body.append(f); return f; };
+      const loaded = (f, start) => new Promise(resolve => { f.addEventListener("load", () => setTimeout(resolve, 50), { once: true }); start(); });
+      const say = (name, f) => { const e = navigationOf(f.contentWindow); log.push(`${name}: ${describe(f.contentWindow)}${e ? `, ${e.initiatorType} ${e.responseStatus} "${e.contentType}" "${e.nextHopProtocol}" ${e.transferSize > 0}, fetch ${set(e, FETCH_TIMES)}${f === blank ? "" : `, load ${set(e, LOAD_TIMES)}`}` : ""}`); };
+      const blank = add({});
+      say("frame without src", blank);
+      const inner = add({ srcdoc: "<p>text" });
+      await wait(300);
+      say("srcdoc", inner);
+      const f = add({ src: "/frame?first" });
+      await loaded(f, () => {});
+      say("src", f);
+      await loaded(f, () => { f.contentWindow.location.href = "/frame?second"; });
+      say("location", f);
+      await loaded(f, () => { f.contentWindow.location.replace("/frame?third"); });
+      say("replace", f);
+      await loaded(f, () => { f.contentWindow.location.reload(); });
+      say("reload", f);
+      await loaded(f, () => { f.src = "/frame?fourth"; });
+      say("src again", f);
+      await loaded(f, () => { f.src = "/frame?status=302&to=" + encodeURIComponent("/frame?fifth"); });
+      say("redirect", f);
+      await loaded(f, () => { f.srcdoc = "<p>other"; });
+      say("srcdoc later", f);
+      log.push("done");
+      window.__log = log;
+    });
+  }
+</script>
+</body></html>

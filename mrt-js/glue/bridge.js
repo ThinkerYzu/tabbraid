@@ -11921,7 +11921,7 @@
   // the returned mark's name and startTime; when mark() returned undefined, the read threw in a Svelte
   // update, which drops every other pending update, and a quote page's news list never appeared
   // (task 2b4ea, B362). Not done: PerformanceObserver gets no entries (supportedEntryTypes stays
-  // empty), and there are no resource or navigation entries.
+  // empty), and there are no resource entries (B493).
   // (task cdad1) the entries in the order they were made, sorted by start time when read: a stable
   // sort keeps InsertElementSorted's order, and a checkpoint saves the Set as a "list" table
   const userEntries = new Set();
@@ -11946,7 +11946,53 @@
     "responseEnd", "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
     "loadEventStart", "loadEventEnd"]);
   const timingOrigin = Date.now();
-  const timing = { navigationStart: timingOrigin, responseStart: timingOrigin, domLoading: timingOrigin, domContentLoadedEventEnd: 0, loadEventEnd: 0 };
+  // What the navigation entry (PerformanceNavigationTiming) and performance.timing say of this window's
+  // document (GAPS B618). A checkpoint keeps the members that changed since the window was made.
+  //
+  // `type` is performance.navigation.type: 0 navigate, 1 reload, 2 back or forward, 255 location.replace()
+  // (Gecko's TYPE_RESERVED). `response` is when the document was here: the clock starts after its
+  // fetch, so every step of the fetch has this time. It is 0 for a document that no server sent.
+  // The rest are load times, 0 until each happens. (A frame's first, empty document has had its events.)
+  const madeAt = isFrameWindow ? mathMax(1, clockNow()) : 0;
+  const navigationTiming = { type: 0, name: "document", status: 0, contentType: "", redirects: 0, decoded: 0, encoded: 0, unloads: false,
+    parsed: madeAt, response: 0, domInteractive: 0, domContentLoadedEventStart: madeAt, domContentLoadedEventEnd: madeAt, domComplete: 0, loadEventStart: madeAt, loadEventEnd: madeAt };
+  // The window's entry, once a script has asked for it: none or one
+  const navigationEntries = new Set();
+  // Starts the times of a new document at `url`; `facts` are its response's (responseFacts), with `type`
+  // and `unloads` (whether a document of its origin was unloaded for it).
+  function startNavigationTiming(url, facts) {
+    const now = mathMax(1, clockNow()), sent = /^https?:/i.test(url) && !facts.made;
+    navigationEntries.clear();
+    objectAssign(navigationTiming, { type: facts.type || 0, name: sent ? url.replace(/(#.*?):~:.*$/s, "$1") : "document",
+      status: sent ? facts.status ?? 200 : 0, contentType: sent ? facts.contentType || "" : "", redirects: sent ? facts.redirects || 0 : 0,
+      decoded: sent ? facts.decoded || 0 : 0, encoded: sent ? facts.encoded || 0 : 0, unloads: sent && !!facts.unloads,
+      parsed: now, response: sent ? now : 0,
+      domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 });
+  }
+  // Notes that the load reached `name`; a document's later loads (document.open's) change nothing
+  function noteLoadTime(name) {
+    if (navigationTiming[name] === 0) navigationTiming[name] = mathMax(1, clockNow());
+  }
+  const LOAD_TIMES = new Set(["domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd"]);
+  // A time of the entry, in ms from the window's time origin
+  const navigationTime = name => {
+    const t = navigationTiming;
+    if (name === "domLoading") return t.parsed;
+    if (LOAD_TIMES.has(name)) return t[name];
+    if (name === "unloadEventStart" || name === "unloadEventEnd") return t.unloads ? t.response : 0;
+    if (name === "redirectStart" || name === "redirectEnd") return t.redirects > 0 ? t.response : 0;
+    if (name === "secureConnectionStart") return /^https:/i.test(t.name) ? t.response : 0;
+    if (name === "fetchStart" || name === "workerStart" || name === "firstInterimResponseStart") return 0;
+    return t.response;
+  };
+  const timing = {};
+  if (!isWorker) for (const name of TIMING_ATTRIBUTES) {
+    // (a time that has not come is 0, not the origin)
+    getter(timing, name, () => {
+      const t = navigationTime(name);
+      return t > 0 || name === "navigationStart" || name === "fetchStart" ? timingOrigin + (name === "navigationStart" ? 0 : t) : 0;
+    });
+  }
   // (ConvertMarkToTimestampWithString and ConvertNameToTimestamp)
   // (`member`: the operation, for the message, as Gecko's ErrorResult prefixes it)
   const markTime = (name, member = "Performance.measure") => {
@@ -11976,7 +12022,10 @@
     get name() { return entryState(this, "get name").name; }
     get entryType() { return entryState(this, "get entryType").entryType; }
     get startTime() { return entryState(this, "get startTime").startTime; }
-    get duration() { return entryState(this, "get duration").duration; }
+    get duration() {
+      const s = entryState(this, "get duration");
+      return s.entryType === "navigation" ? navigationTiming.loadEventEnd : s.duration;
+    }
     toJSON() {
       const s = entryState(this, "toJSON");
       return { name: s.name, entryType: s.entryType, startTime: s.startTime, duration: s.duration };
@@ -12004,7 +12053,77 @@
     constructor() { throw new TypeError("Illegal constructor."); }
     get detail() { return entryState(this, "get detail").detail; }
   }
-  for (const C of [PerformanceEntry, PerformanceMark, PerformanceMeasure]) define(global, C.name, C);
+  // The members of the window's navigation entry, in the order of Gecko's interfaces. No other resource
+  // has an entry yet (B493), so every PerformanceResourceTiming is this one.
+  const RESOURCE_TIMING = ["initiatorType", "deliveryType", "nextHopProtocol", "workerStart", "redirectStart", "redirectEnd", "fetchStart",
+    "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "requestStart", "finalResponseHeadersStart",
+    "firstInterimResponseStart", "responseStart", "responseEnd", "transferSize", "encodedBodySize", "decodedBodySize", "responseStatus",
+    "contentType", ...(global.isSecureContext ? ["serverTiming"] : []), "renderBlockingStatus"];
+  const NAVIGATION_TIMING = ["unloadEventStart", "unloadEventEnd", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd",
+    "domComplete", "loadEventStart", "loadEventEnd", "type", "redirectCount"];
+  const timingMember = (state, name) => {
+    const t = navigationTiming, sent = t.response > 0;
+    switch (name) {
+      case "initiatorType": return "navigation";
+      case "deliveryType": return "";
+      // (the API process speaks no other)
+      case "nextHopProtocol": return sent ? "http/1.1" : "";
+      // (Gecko's constant for the headers, whose size it does not tell)
+      case "transferSize": return sent ? t.encoded + 300 : 0;
+      case "encodedBodySize": return t.encoded;
+      case "decodedBodySize": return t.decoded;
+      case "responseStatus": return t.status;
+      case "contentType": return t.contentType;
+      case "serverTiming": return state.serverTiming;
+      case "renderBlockingStatus": return "non-blocking";
+      case "type": return t.type === 1 ? "reload" : t.type === 2 ? "back_forward" : "navigate";
+      case "redirectCount": return t.redirects;
+      default: return navigationTime(name);
+    }
+  };
+  const timingState = (e, member, iface) => {
+    const s = entryStates.get(e);
+    if (s === undefined || s.entryType !== "navigation") throw new TypeError(`'${member}' called on an object that does not implement interface ${iface}.`);
+    return s;
+  };
+  const defineTimingMembers = (C, names) => {
+    for (const name of names) getter(C.prototype, name, function () { return timingMember(timingState(this, "get " + name, C.name), name); });
+    // (after the members, as in Gecko's bindings)
+    delete C.prototype.constructor;
+    defineOwn(C.prototype, "constructor", { value: C, writable: true, enumerable: false, configurable: true });
+  };
+  class PerformanceResourceTiming extends PerformanceEntry {
+    constructor() { throw new TypeError("Illegal constructor."); }
+    toJSON() {
+      const s = timingState(this, "toJSON", "PerformanceResourceTiming"), json = { name: s.name, entryType: s.entryType, startTime: 0, duration: navigationTiming.loadEventEnd };
+      for (const name of RESOURCE_TIMING) json[name] = timingMember(s, name);
+      return json;
+    }
+  }
+  defineTimingMembers(PerformanceResourceTiming, RESOURCE_TIMING);
+  class PerformanceNavigationTiming extends PerformanceResourceTiming {
+    constructor() { throw new TypeError("Illegal constructor."); }
+    toJSON() {
+      const s = timingState(this, "toJSON", "PerformanceNavigationTiming"), json = { name: s.name, entryType: s.entryType, startTime: 0, duration: navigationTiming.loadEventEnd };
+      for (const name of [...RESOURCE_TIMING, ...NAVIGATION_TIMING]) json[name] = timingMember(s, name);
+      return json;
+    }
+  }
+  defineTimingMembers(PerformanceNavigationTiming, NAVIGATION_TIMING);
+  // [the window's navigation entry], made at the first call; a worker has none
+  const navigationEntry = () => {
+    if (!isWorker && navigationEntries.size === 0) {
+      const e = entryOf(PerformanceNavigationTiming, navigationTiming.name, "navigation", 0, 0);
+      entryStates.get(e).serverTiming = objectFreeze([]);
+      navigationEntries.add(e);
+    }
+    return arrayFrom(navigationEntries);
+  };
+  for (const C of [PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming]) {
+    defineOwn(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    if (C !== PerformanceNavigationTiming) define(global, C.name, C);
+  }
+  if (!isWorker) define(global, "PerformanceNavigationTiming", PerformanceNavigationTiming);
   const entriesBy = (name, type) => sortedUserEntries().filter(e => {
     const s = entryStates.get(e);
     return (name === undefined || s.name === name) && (type === undefined || s.entryType === type);
@@ -12018,11 +12137,24 @@
   objectAssign(performance, {
     timeOrigin: Date.now(),
     timing,
-    // (a navigated document's type: 1 reload, 2 back or forward)
-    navigation: { type: (!isFrameWindow && env.navigation && env.navigation.type) || 0, redirectCount: 0 },
-    getEntries: () => sortedUserEntries(),
-    getEntriesByType: type => (type === "mark" || type === "measure" ? entriesBy(undefined, type) : []),
-    getEntriesByName: (name, type) => entriesBy(String(name), type === undefined ? undefined : String(type)),
+    navigation: { get type() { return navigationTiming.type; }, get redirectCount() { return navigationTiming.redirects; } },
+    // (PerformanceMainThread::GetEntries: the navigation entry after the marks that start with it)
+    getEntries: () => {
+      const user = sortedUserEntries(), later = user.findIndex(e => entryStates.get(e).startTime > 0);
+      user.splice(later < 0 ? user.length : later, 0, ...navigationEntry());
+      return user;
+    },
+    getEntriesByType(type) {
+      type = String(type);
+      return type === "navigation" ? navigationEntry() : type === "mark" || type === "measure" ? entriesBy(undefined, type) : [];
+    },
+    // (PerformanceMainThread::GetEntriesByName puts the navigation entry first)
+    getEntriesByName(name, type) {
+      name = String(name);
+      if (type !== undefined) type = String(type);
+      const navigation = name === navigationTiming.name && (type === undefined || type === "navigation") ? navigationEntry() : [];
+      return [...navigation, ...entriesBy(name, type)];
+    },
     mark(name, options) {
       if (arguments.length < 1) throw new TypeError("Performance.mark: At least 1 argument required, but only 0 passed");
       const e = newMark(PerformanceMark, name, options === undefined || options === null ? undefined : options, "Performance.mark");
@@ -12728,6 +12860,10 @@
       const ownWindow = !rawTarget || target === "_self" || (!isFrameWindow && (target === "_top" || target === "_parent"));
       if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
     }
+    // so is one to the URL that the document has, but for a POST (nsDocShell's MaybeConvertToReplaceLoad
+    // and OnNewURI)
+    if (!inDocument && !opts.replace && !opts.reload && opts.traverse === undefined && (opts.method || "GET") === "GET" && url.href === pageURL.href)
+      opts = objectAssign({}, opts, { replace: true });
     if (inDocument) {
       // (another navigation goes on: InternalLoad stops no load for one within the document)
       return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
@@ -12745,6 +12881,8 @@
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
       const submission = opts.submission && opts.submission();
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form, base,
+        // (performance.navigation.type: a link's or form's is 0 also when it replaces the entry)
+        type: opts.reload ? 1 : opts.replace && !opts.link && !opts.form ? 255 : 0,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -13115,10 +13253,10 @@
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
         parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
-          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend }, nav.base);
+          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend }, nav.base, nav.type);
         return;
       }
-      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base);
+      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base, nav.type);
       return;
     }
     // the copy gets the document as it is now, before this runtime waits for the new one: the
@@ -13132,7 +13270,8 @@
     const controls = controlStates(), state = encodedState(), url = pageURL.href;
     const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
-      reply = bridge("navigate", { ...nav, rewritten: rewrittenEntry(current), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
+      // (`loaded`: Firefox tells the next document no unload times of one that had not loaded)
+      reply = bridge("navigate", { ...nav, loaded: loadFired, rewritten: rewrittenEntry(current), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: left.index, own: entries.map(e => !e.other), was: entries.map(e => e.was ?? null),
           states: own(encodeState), scrolls: own(e => e.scroll) },
         sessionStorage: { origin: pageURL.origin, items }, controls,
@@ -21440,6 +21579,8 @@
       // checkpoint, which leaves out entries never made, has them)
       if (!isFrameWindow && env.navigation && env.navigation.history && env.navigation.history.own) historyEntries();
       principalURL = pageURL.href;
+      // (`documentFacts` is the driver's: document_facts)
+      startNavigationTiming(pageURL.href, env.documentFacts || { type: env.navigation && env.navigation.type });
       // the runtime's first window: its site is the runtime's (SPEC decision 19)
       shared.rootURL = u;
     },
@@ -21448,7 +21589,8 @@
     // (`noStore`: its response had Cache-Control: no-store; `source`: an about:srcdoc document's text
     // that is not its element's attribute, else null; `answer`: a form's answer, as answerOf gives it)
     // (`base`: an about:blank document's base URL, null for its parent's now)
-    frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null) {
+    // (`facts`: startNavigationTiming's)
+    frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null, facts = {}) {
       global.__mrt.pageReplaced();
       // (a new document has no user activation; the first one keeps the initial about:blank's, whose
       // window Gecko reuses)
@@ -21462,6 +21604,7 @@
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
+      startNavigationTiming(pageURL.href, facts);
       staleEntry = historyState.entries ? historyState.entries[historyState.index] : null;
       answerRedirected = !!answer && answer.endsWith(" redirected");
       documentAnswer = answer ? answer.replace(" redirected", "") + " " + withoutFragment(pageURL.href) : null;
@@ -21501,6 +21644,7 @@
       global.__mrt.domContentLoaded();
       global.__mrt.documentLoaded(loaded);
     },
+    noteLoadTime,
     blockOnload,
     onloadBlockers: () => arrayFrom(onloadBlockers, b => b.what),
     // The document is parsed and DOMContentLoaded fired: readyState complete and the window's load
@@ -21535,6 +21679,7 @@
     // bubbling), before the driver's DOMContentLoaded or load
     setReadyState(s) {
       readyState = s;
+      if (s !== "loading") noteLoadTime(s === "interactive" ? "domInteractive" : "domComplete");
       document.dispatchEvent(trustEvent(new Event("readystatechange")));
     },
     // The page's document is parsed at its scripts' pace (Page::parse_step): the parser stops after
@@ -21724,7 +21869,9 @@
       // (Firefox fires it for a load that document.open stopped too)
       fireParsedLinkEvents();
       scrollInitialFragment();
+      noteLoadTime("domContentLoadedEventStart");
       document.dispatchEvent(trustEvent(new Event("DOMContentLoaded", { bubbles: true })));
+      noteLoadTime("domContentLoadedEventEnd");
       const deferred = deferredLinkEvents;
       deferredLinkEvents = [];
       for (const [el, apply] of deferred) el.dispatchEvent(trustEvent(new Event(apply())));
@@ -22043,6 +22190,18 @@
     try { sameOrigin = origin !== "null" && win.origin === origin; } catch (e) {}
     return win.__mrt.pageSwap(!again && sameOrigin);
   };
+  // What a response `r` of the API process says for the navigation entry of its document, `length` bytes long
+  const responseFacts = (r, length) => ({ status: r.status, contentType: headerOf(r.headers, "content-type").split(";")[0].trim().toLowerCase(),
+    redirects: r.crossOriginRedirect ? 0 : r.redirects ?? (r.redirected ? 1 : 0), decoded: length, encoded: r.encodedLength ?? length, crossed: !!r.crossOriginRedirect });
+  // For the navigation entries of each frame's documents: the `type` of the load that goes on, its
+  // response's `facts`, and the `origin` of the document that a server sent before, if the frame has it
+  const frameLoads = new WeakMap();
+  // startNavigationTiming's facts for the document at `url` that frame element `el` gets now
+  const frameFacts = global.__mrt.frameFacts = (el, url) => {
+    const load = frameLoads.get(el) || {}, facts = load.facts || {}, origin = /^https?:/i.test(url) ? parseURL(url).origin : null;
+    frameLoads.set(el, { origin });
+    return objectAssign({}, facts, { type: load.type || 0, unloads: origin !== null && load.origin === origin && !facts.crossed });
+  };
   const loadFrameHere = global.__mrt.loadFrame;
   const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
     const captured = html === null ? null : leaveFrameDocument(el, global.origin, again);
@@ -22065,7 +22224,8 @@
   // method, body, headers, the window it comes from, and a form's record of it; none for the frame
   // element's own src
   // `base`: an about:blank document's base URL, null for this document's
-  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null) => {
+  // `type`: performance.navigation.type for the document
+  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null, type = 0) => {
     // (first of all the document the frame has stops loading, whose error events may navigate or remove
     // the frame)
     const turn = global.__mrt.frameTurn(el), done = loaded, before = crossFrameOf.has(el) ? null : frameWindowOf(el);
@@ -22075,6 +22235,8 @@
       if (global.__mrt.frameTurn(el) === turn && frameWindowOf(el) === before) stays();
       done();
     };
+    const load = { type, origin: (frameLoads.get(el) || {}).origin };
+    frameLoads.set(el, load);
     let submission, unblock = loaded;
     if (request) ({ submission, ...request } = request);
     frameSubmission(el, submission);
@@ -22119,6 +22281,7 @@
         const type = headerOf(r.headers, "content-type"), language = headerOf(r.headers, "content-language");
         // (a reply without bytes, from a bridge that sent text, is parsed as that text)
         const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body || "";
+        load.facts = responseFacts(r, bytes.length);
         // the parent's encoding is the fallback of a same-origin response's (TryParentCharset)
         let sameOrigin = false;
         try { sameOrigin = parseURL(docURL).origin === global.origin; } catch (e) {}
@@ -22239,7 +22402,7 @@
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base);
+    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base, frameFacts(el, url));
     if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
@@ -22589,7 +22752,8 @@
     // the browsing context keeps its name
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
     win.__mrt.setBridgeContext(r.ctx, foreignAncestor);
-    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r));
+    if (frameLoads.has(el)) frameLoads.get(el).facts = r.facts;
+    win.__mrt.frameNavigated(r.url, r.referrer, !!r.noStore, null, answerOf(r), null, frameFacts(el, r.url));
     if (captured !== null) win.__mrt.pageArrival(captured);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
@@ -22897,7 +23061,7 @@
     // its browsing context's name, from its embedder (B390)
     if (typeof m.name === "string") setContextName(win, m.name);
     win.__mrt.becomeRootFrame(m.frame, `mrt-frame-${m.frame}`);
-    win.__mrt.frameNavigated(m.url);
+    win.__mrt.frameNavigated(m.url, "", false, null, null, null, m.facts);
     win.__mrt.runDocument(() => {});
   }
   // The driver's "close": a root window's frame took another document, or its element left its
@@ -23079,8 +23243,11 @@
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
     if (shared.tellTabHistory) shared.tellTabHistory(true);
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
+    // (that document is of another site, so the one after it has none of its origin to unload)
+    const { type } = frameLoads.get(el) || {};
+    frameLoads.delete(el);
     let r;
-    try { r = bridge("frameOpen", { url, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
+    try { r = bridge("frameOpen", { url, type, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
     if (kept && r.missing) { kept.missing(); return; }
     // (Firefox's bridge tab: no content, or refused; the frame's document stays)
     if (r.loaded === false) { unblock(); return; }

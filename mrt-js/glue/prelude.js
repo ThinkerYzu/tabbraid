@@ -1081,7 +1081,11 @@
     if (isFrameWindow && refresh.watchers > 0 && !visibility.background) __mrtRefresh(4);
     const event = new Event("load");
     recordOf(event)._legacyTarget = global.document;
+    // (for the navigation entry: bridge.js)
+    const { noteLoadTime } = global.__mrt;
+    if (noteLoadTime) noteLoadTime("loadEventStart");
     global.dispatchEvent(trustEvent(event));
+    if (noteLoadTime) noteLoadTime("loadEventEnd");
   }
   // the window gets them through its prototype chain (Window.prototype, then EventTarget.prototype);
   // the C++ layer's: add and remove check `this` themselves, and addEventListener takes its caller's
@@ -4036,7 +4040,7 @@
     const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin, language);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
-    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer, base);
+    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer, base, global.__mrt.frameFacts(el, url));
     // (`stopped`: another navigation cancelled this load, bridge.js cancelLoads)
     win.__mrt.runDocument(stopped => {
       if (!stopped) {

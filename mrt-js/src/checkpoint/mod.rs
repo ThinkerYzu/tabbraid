@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 41;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 49;
+pub const REGISTRY_VERSION: u64 = 50;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -880,6 +880,26 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // sorted by start time), and each entry's name, type, times and detail
     ("bridge.js userEntries", "list"),
     ("bridge.js entryStates", "objects"),
+    // (task a4a55e0e) the navigation entry, once made, and what it says of the document and its load
+    ("bridge.js navigationEntries", "list"),
+    ("bridge.js navigationTiming.type", "save"),
+    ("bridge.js navigationTiming.name", "save"),
+    ("bridge.js navigationTiming.status", "save"),
+    ("bridge.js navigationTiming.contentType", "save"),
+    ("bridge.js navigationTiming.redirects", "save"),
+    ("bridge.js navigationTiming.decoded", "save"),
+    ("bridge.js navigationTiming.encoded", "save"),
+    ("bridge.js navigationTiming.unloads", "save"),
+    ("bridge.js navigationTiming.parsed", "save"),
+    ("bridge.js navigationTiming.response", "save"),
+    ("bridge.js navigationTiming.domInteractive", "save"),
+    ("bridge.js navigationTiming.domContentLoadedEventStart", "save"),
+    ("bridge.js navigationTiming.domContentLoadedEventEnd", "save"),
+    ("bridge.js navigationTiming.domComplete", "save"),
+    ("bridge.js navigationTiming.loadEventStart", "save"),
+    ("bridge.js navigationTiming.loadEventEnd", "save"),
+    // (the frames' loads: a frame's next document says that none of its origin was unloaded for it)
+    ("bridge.js frameLoads", "rebuild"),
     // live connections (task 7cf87)
     ("bridge.js liveSockets", "rebuild"),
     ("bridge.js wsStates", "rebuild"),
