@@ -1,3 +1,4 @@
 {
-  "about": "Tab and an arrow key at a radio whose keydown the page cancels: the focus stays, also in the tab, where the next keys go (B614)"
+  "about": "Tab and an arrow key at a radio whose keydown the page cancels: the focus stays, also in the tab, where the next keys go (B614)",
+  "interactive_seconds": 14
 }
