@@ -514,6 +514,7 @@
     input.filePiece = own && own.filePiece;
     input.filesChosen = own && own.filesChosen;
     input.inputText = own && own.inputText;
+    input.valueTyped = own && own.valueTyped;
     input.StaticRange = null;
     input.ctors = { __proto__: null, Event: win.Event, MouseEvent: win.MouseEvent, PointerEvent: win.PointerEvent || win.MouseEvent,
                     KeyboardEvent: win.KeyboardEvent, InputEvent: win.InputEvent || win.Event };
@@ -959,7 +960,11 @@
 
   // (an input's text and not its value: that of a number input with "-" in it is "")
   const textValue = el => tag(el) === "textarea" ? call(on.prim.areaValue, el) : on.inputText(el);
-  const setTextValue = (el, v) => tag(el) === "textarea" ? call(on.prim.setAreaValue, el, v) : on.inputText(el, v);
+  const setTextValue = (el, v) => {
+    if (tag(el) !== "textarea") return on.inputText(el, v);
+    call(on.prim.setAreaValue, el, v);
+    on.valueTyped(el);
+  };
   // (an email or number input has a caret its members do not show: selectionStart is null and
   // setSelectionRange throws, so it stays where setting the value puts it, at the end)
   const hidesSelection = el => tag(el) === "input" && inList(["email", "number"], typeOf(el));

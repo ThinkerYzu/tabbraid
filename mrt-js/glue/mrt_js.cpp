@@ -32,6 +32,8 @@
 #include <js/Zone.h>
 #include <js/Object.h>
 #include <js/Promise.h>
+#include <js/RegExp.h>
+#include <js/RegExpFlags.h>
 #include <js/PropertyAndElement.h>
 #include <js/PropertySpec.h>
 #include <js/Proxy.h>
@@ -4956,6 +4958,8 @@ NATIVE(Global_mrtSetTarget) {
 //   1 (sample) an input's value from its value attribute (mrt_dom_default_input_value), or undefined
 //   2, 4 the first and the second language a number input reads numbers in, or undefined when there is none
 //   3 a document's content language (mrt_dom_content_language), "" for none
+// and for bridge.js's validation messages:
+//   5 the numbers in them (mrt_dom_value_limits), 6 the validity flags (mrt_dom_validity)
 NATIVE(Global_mrtFormState) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t id = NodeOf(args.get(0));
@@ -4966,6 +4970,14 @@ NATIVE(Global_mrtFormState) {
     args.rval().setUndefined();
     const char* s;
     size_t len;
+    if (op == 6) {
+      args.rval().setInt32(id ? mrt_dom_validity(tJs->host, id) : 0);
+      return true;
+    }
+    if (op == 5) {
+      mrt_dom_value_limits(tJs->host, id, &s, &len);
+      return NewString(cx, s, len, args.rval());
+    }
     if (op == 3) {
       mrt_dom_content_language(tJs->host, id, &s, &len);
       return NewString(cx, s, len, args.rval());
@@ -4979,13 +4991,20 @@ NATIVE(Global_mrtFormState) {
 }
 
 // __mrtSetFormState(element, mask, bits): bridge.js tells the arena what selectors need of a
-// control's state when it changes it (mrt_dom_set_form_state).
+// control's state when it changes it (mrt_dom_set_form_state). With a fourth argument, the control's
+// dirty value, the bits are those of that (mrt_dom_set_dirty_value).
 NATIVE(Global_mrtSetFormState) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   uint32_t mask = 0, bits = 0;
   if (!JS::ToUint32(cx, args.get(1), &mask) || !JS::ToUint32(cx, args.get(2), &bits)) return false;
   if (uint32_t id = NodeOf(args.get(0))) {
-    mrt_dom_set_form_state(tJs->host, id, mask, bits);
+    std::string value;
+    if (args.get(3).isString()) {
+      if (!ArgUTF8(cx, args[3], value)) return false;
+      mrt_dom_set_dirty_value(tJs->host, id, bits, value.data(), value.size());
+    } else {
+      mrt_dom_set_form_state(tJs->host, id, mask, bits);
+    }
     // (bridge.js keeps the value itself in a table keyed by the reflector: it must live as long as the
     // element, also when the page holds only the element, as after a reload gave it back)
     if ((mask & bits) && size_t(id) < tJs->preserved.size()) tJs->preserved[id] = 1;
@@ -13201,6 +13220,61 @@ static bool Global_mrtSetLegacyHook(JSContext* cx, unsigned argc, JS::Value* vp)
   JS_SetReservedSlot(global, SLOT_LEGACY_HOOK, args[0]);
   args.rval().setUndefined();
   return true;
+}
+
+// ---- the pattern attribute's regular expressions (pattern.rs) ----
+
+static bool RegExpInterrupt(JSContext*) { return false; }
+
+void* mrt_regexp_context_new(void) {
+  // (mrt_js_new initialized the engine: only a page's DOM asks)
+  if (!sEngineStarted.load()) return nullptr;
+  JSContext* cx = JS_NewContext(8 * 1024 * 1024);
+  if (!cx) return nullptr;
+  static const JSClass sGlobalClass = {"MrtPatternGlobal", JSCLASS_GLOBAL_FLAGS, &JS::DefaultGlobalClassOps};
+  JS_SetNativeStackQuota(cx, 1024 * 1024);
+  JS_AddInterruptCallback(cx, RegExpInterrupt);
+  JSObject* global = nullptr;
+  if (JS::InitSelfHostedCode(cx)) {
+    JS::RealmOptions options;
+    global = JS_NewGlobalObject(cx, &sGlobalClass, nullptr, JS::FireOnNewGlobalHook, options);
+  }
+  if (!global) {
+    JS_DestroyContext(cx);
+    return nullptr;
+  }
+  // (the realm stays entered, which keeps its global alive)
+  JS::EnterRealm(cx, global);
+  return cx;
+}
+
+void mrt_regexp_context_free(void* context) {
+  JSContext* cx = static_cast<JSContext*>(context);
+  JS::LeaveRealm(cx, nullptr);
+  JS_DestroyContext(cx);
+}
+
+void mrt_regexp_interrupt(void* context) { JS_RequestInterruptCallback(static_cast<JSContext*>(context)); }
+
+// nsContentUtils::IsPatternMatching
+int32_t mrt_regexp_matches(void* context, const char16_t* pattern, size_t pattern_len, const char16_t* value, size_t value_len) {
+  JSContext* cx = static_cast<JSContext*>(context);
+  const JS::RegExpFlags flags(JS::RegExpFlag::UnicodeSets);
+  // the pattern alone first: "a)(b" would be valid in the group below
+  JS::RootedValue error(cx), result(cx, JS::NullValue());
+  if (!JS::CheckRegExpSyntax(cx, pattern, pattern_len, flags, &error)) {
+    JS_ClearPendingException(cx);
+    return -1;
+  }
+  if (!error.isUndefined()) return 1;
+  std::u16string whole = u"^(?:" + std::u16string(pattern, pattern_len) + u")$";
+  JS::RootedObject expression(cx, JS::NewUCRegExpObject(cx, whole.data(), whole.size(), flags));
+  size_t index = 0;
+  if (!expression || !JS::ExecuteRegExpNoStatics(cx, expression, value, value_len, &index, true, &result)) {
+    JS_ClearPendingException(cx);
+    return -1;
+  }
+  return result.isNull() ? 0 : 1;
 }
 
 void mrt_js_shutdown(void) {

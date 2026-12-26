@@ -3,15 +3,13 @@
 //! that each control updates: dom/html/ConstraintValidation.cpp, HTMLInputElement,
 //! HTMLTextAreaElement, HTMLSelectElement, HTMLOptionElement, HTMLFieldSetElement, HTMLFormElement).
 //!
-//! The values themselves stay in the JS layer (bridge.js: a dirty value's text, a custom error's
-//! message); the arena keeps, per element, only the bits of them that selectors need
-//! (`Dom::form_state`, `FORM_*`), written by bridge.js whenever it changes them and saved with the
+//! The values themselves stay in the JS layer (bridge.js: a dirty value, a custom error's message); the arena keeps, per element, only what selectors need of them
+//! (`Dom::form_state`, `FORM_*`, and `Dom::dirty_value`), written by bridge.js whenever it changes them and saved with the
 //! page. Everything else is worked out here from the attributes and the tree when asked, so
 //! `validity.valueMissing` and `willValidate` (which bridge.js reads from here) and `:invalid` agree.
 //!
-//! The constraint checks are the runtime's reduced set (bridge.js `ValidityState`): a custom error
-//! and `required` with no value; the type, pattern, length, range and step checks are not made
-//! (GAPS B27).
+//! The checks of a value itself (its type, pattern, length, range and step) are validity.rs's.
+use crate::validity::{email_value, trim};
 use crate::{Dom, Kind, NodeId, NONE, NS_HTML};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -57,17 +55,19 @@ pub const FORM_MODAL: u32 = 1 << 12;
 pub const FORM_SHOWN: u32 = 1 << 13;
 /// The default value of a color input was computed with a dark color scheme (`Dom::keep_color_scheme`).
 pub const FORM_COLOR_DARK: u32 = 1 << 14;
+/// The value was last changed by someone typing, not by script (Gecko's mLastValueChangeWasInteractive).
+pub const FORM_VALUE_TYPED: u32 = 1 << 15;
 /// The validity flags `ElementInternals.setValidity` gave such an element, but customError, which is
 /// `FORM_CUSTOM_ERROR` as for the other controls. (Bits 16 and 17 are `mrt_dom_form_state`'s.)
 pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
 /// typeMismatch, patternMismatch, tooLong, tooShort, rangeUnderflow, rangeOverflow, stepMismatch and
 /// badInput, in this order.
 pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
-pub const FORM_STATE_ALL: u32 = ((1 << 15) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
+pub const FORM_STATE_ALL: u32 = ((1 << 16) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
 
 /// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
 /// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
-pub const FORM_CLONED: u32 = FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE;
+pub const FORM_CLONED: u32 = FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_VALUE_TYPED | FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE;
 
 /// The selector state of a form-related element (`Dom::form_selector_state`), as Gecko's
 /// `ElementState` bits would have them.
@@ -385,7 +385,14 @@ impl Dom {
     /// Replaces the bits of `mask` in an element's `FORM_*` bits with those of `bits`.
     pub fn set_form_state(&mut self, id: NodeId, mask: u32, bits: u32) {
         let old = self.form_state(id);
-        let new = (old & !mask) | (bits & mask & FORM_STATE_ALL);
+        let mut new = (old & !mask) | (bits & mask & FORM_STATE_ALL);
+        if new & FORM_VALUE_DIRTY == 0 {
+            new &= !FORM_VALUE_TYPED;
+        }
+        // (a new dirty value is given after its bits: set_dirty_value)
+        if mask & FORM_VALUE_DIRTY != 0 {
+            self.dirty_values.remove(&id);
+        }
         if (old ^ new) & (FORM_CHECKED_SET | FORM_CHECKED) != 0 && self.is_radio(id) {
             self.radio_groups.trees().clear();
         }
@@ -491,7 +498,7 @@ impl Dom {
 
     /// An input's type as bridge.js reads it: the `type` attribute, ASCII-lowercased ("" for none,
     /// which is text, as any unknown type is).
-    fn input_type(&self, id: NodeId) -> String {
+    pub(crate) fn input_type(&self, id: NodeId) -> String {
         self.attr_in(id, 0, "type").unwrap_or("").to_ascii_lowercase()
     }
 
@@ -529,7 +536,6 @@ impl Dom {
     pub fn default_input_value(&self, id: NodeId) -> Option<String> {
         let v = self.attr_in(id, 0, "value").unwrap_or("");
         let t = self.input_type(id);
-        let trim = |s: &str| s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_string();
         Some(match t.as_str() {
             "range" | "color" => v.to_string(),
             "number" if !v.is_empty() && !input_value_is_valid(&t, v) => return None,
@@ -547,14 +553,9 @@ impl Dom {
                 if seconds { v[..v.len() - 3].to_string() } else { v.to_string() }
             }
             "date" | "time" => v.to_string(),
-            _ => {
-                let v = v.replace(['\r', '\n'], "");
-                match t.as_str() {
-                    "email" if self.attr_in(id, 0, "multiple").is_some() => trim(&v).split(',').map(trim).collect::<Vec<_>>().join(","),
-                    "email" | "url" => trim(&v),
-                    _ => v,
-                }
-            }
+            "email" => email_value(v, self.attr_in(id, 0, "multiple").is_some()),
+            "url" => trim(&v.replace(['\r', '\n'], "")).to_string(),
+            _ => v.replace(['\r', '\n'], ""),
         })
     }
 
@@ -1075,10 +1076,10 @@ impl Dom {
         }
     }
 
-    /// Whether a candidate control does not satisfy its constraints (a custom error or a missing
-    /// value); false for an element that is not a candidate.
+    /// Whether a candidate control does not satisfy its constraints (a custom error, a missing value or
+    /// a wrong one, `value_errors`); false for an element that is not a candidate.
     pub fn is_invalid_control(&self, id: NodeId) -> bool {
-        self.will_validate(id) && (self.form_state(id) & (FORM_CUSTOM_ERROR | FORM_SET_OTHER_ERRORS) != 0 || self.value_missing(id))
+        self.will_validate(id) && (self.form_state(id) & (FORM_CUSTOM_ERROR | FORM_SET_OTHER_ERRORS) != 0 || self.value_missing(id) || self.value_errors(id) != 0)
     }
 
     /// The selector state of a form-related element (see `FormSelectorState`); the default for any
@@ -1328,7 +1329,7 @@ impl Dom {
 }
 
 /// The input types HTML defines (an unknown type is text).
-fn is_known_input_type(t: &str) -> bool {
+pub(crate) fn is_known_input_type(t: &str) -> bool {
     matches!(
         t,
         "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month" | "week" | "time" | "datetime-local" | "number"

@@ -51,6 +51,14 @@ void mrt_js_free(MrtJs* js);
 // After every context is freed, before the process exits (SpiderMonkey's helper threads hold locks
 // that its static destructors would otherwise destroy).
 void mrt_js_shutdown(void);
+// A JavaScript context for the pattern attribute's regular expressions, on the thread that makes it
+// (pattern.rs). It must be freed there, before mrt_js_shutdown.
+void* mrt_regexp_context_new(void);
+void mrt_regexp_context_free(void* context);
+// Whether all of `value` matches `pattern`, or `pattern` is not valid: 1 or 0, -1 for no answer.
+int32_t mrt_regexp_matches(void* context, const char16_t* pattern, size_t pattern_len, const char16_t* value, size_t value_len);
+// Ends the match that runs, from any thread.
+void mrt_regexp_interrupt(void* context);
 // Run a script; false if it threw (the exception is reported to stderr and counted).
 int mrt_js_eval(MrtJs* js, const char* src, size_t len, const char* filename);
 // Like mrt_js_eval, and the script's value as a number in *out (NaN when it is not a number).
@@ -299,6 +307,13 @@ int32_t mrt_dom_attr_index(void* host, uint32_t id, const char* name, size_t nam
 void mrt_dom_set_target(void* host, uint32_t doc, uint32_t element);
 // A form control's state bits (FORM_* in mrt-dom's forms.rs): those of `mask` set to `bits`.
 void mrt_dom_set_form_state(void* host, uint32_t id, uint32_t mask, uint32_t bits);
+// Gives an input or textarea its dirty value, with the FORM_VALUE_* bits of it.
+void mrt_dom_set_dirty_value(void* host, uint32_t id, uint32_t bits, const char* value, size_t len);
+// What is wrong with a control: the FORM_* bits, 1 << 17 for valueMissing, and the other validity flags
+// where FORM_SET_OTHER_ERRORS has them.
+int32_t mrt_dom_validity(void* host, uint32_t id);
+// The numbers of an input's validation messages: least, greatest, and the valid ones below and above its value.
+void mrt_dom_value_limits(void* host, uint32_t id, const char** out, size_t* len);
 int32_t mrt_dom_shown_within(void* host, uint32_t root);
 // Adds a name to an element's custom states (ElementInternals.states, for :state()), or removes it.
 void mrt_dom_set_custom_state(void* host, uint32_t id, const char* name, size_t len, int32_t on);

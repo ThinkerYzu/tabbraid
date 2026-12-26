@@ -9,6 +9,7 @@ mod images;
 mod lang;
 pub mod loaded;
 mod sink;
+mod validity;
 mod xml;
 pub use bases::BaseUrls;
 pub use dimension::{parse_html_dimension, parse_html_integer, parse_legacy_font_size, HtmlDimension};
@@ -16,6 +17,7 @@ pub use forms::*;
 pub use images::ImageState;
 pub use lang::lang_matches;
 pub use sink::{DocumentParser, ParserObserver};
+pub use validity::{ValueChecks, VALUE_CHECKS};
 pub use xml::XmlParser;
 
 use std::borrow::Cow;
@@ -436,6 +438,9 @@ pub struct Dom {
     /// dirty value's emptiness, checkedness, a custom error, option selectedness). Only elements with
     /// a bit set have an entry. Page state, kept through hibernation.
     pub form_state: HashMap<NodeId, u32>,
+    /// The dirty values that validity.rs checks: of each input that has one, and of a textarea someone typed
+    /// in. Page state, kept through hibernation.
+    pub(crate) dirty_values: HashMap<NodeId, Box<str>>,
     /// The open popovers and modal dialogs: the elements with `FORM_SHOWN`. Made from
     /// `form_state`; not saved.
     pub shown_elements: Vec<NodeId>,
@@ -660,6 +665,7 @@ impl Dom {
             manual_slot_nodes: HashMap::new(),
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
+            dirty_values: HashMap::new(),
             shown_elements: Vec::new(),
             dark_documents: HashSet::new(),
             parser_forms: ParserForms::default(),
@@ -2219,6 +2225,9 @@ impl Dom {
                 if let Some((original, bits)) = *controls {
                     self.set_form_state(id, bits, bits);
                     if bits & forms::FORM_VALUE_DIRTY != 0 {
+                        if let Some(value) = self.dirty_values.get(&original).cloned() {
+                            self.dirty_values.insert(id, value);
+                        }
                         values.push((original, id));
                     }
                 }
@@ -2722,6 +2731,14 @@ impl Dom {
             u32s(&mut out, e);
             u32s(&mut out, bits);
         }
+        // controls' dirty values (format 19): count, then element and value
+        let mut values: Vec<_> = self.dirty_values.iter().collect();
+        values.sort_by_key(|&(&e, _)| e);
+        u32s(&mut out, values.len() as u32);
+        for (&e, value) in values {
+            u32s(&mut out, e);
+            string(&mut out, value);
+        }
         // documents' encodings and content types (format 12): count, then document and name
         let mut encodings: Vec<_> = self.document_encodings.iter().collect();
         encodings.sort_by_key(|&(&d, _)| d);
@@ -2924,6 +2941,15 @@ impl Dom {
                 return None;
             }
         }
+        let nvalues = r.u32()? as usize;
+        let mut dirty_values = HashMap::with_capacity(nvalues.min(1 << 16));
+        for _ in 0..nvalues {
+            let e = r.u32()?;
+            let is_dirty = form_state.get(&e).is_some_and(|bits| bits & forms::FORM_VALUE_DIRTY != 0);
+            if !is_dirty || dirty_values.insert(e, r.string()?.into_boxed_str()).is_some() {
+                return None;
+            }
+        }
         let is_doc = |d: u32| (d as usize) < nn && nodes[d as usize].kind == Kind::Document;
         let nencodings = r.u32()? as usize;
         let mut document_encodings = HashMap::with_capacity(nencodings.min(1 << 16));
@@ -3073,7 +3099,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, shown_elements, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, dirty_values, shown_elements, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -3176,6 +3202,7 @@ impl Dom {
                 + self.manual_slot_nodes.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
                 + self.manual_slot_of.capacity() * 9
                 + self.form_state.capacity() * 9
+                + self.dirty_values.values().map(|v| v.len() + 24).sum::<usize>()
                 + self.parser_forms.owners.capacity() * 9
                 + self.custom_states.values().map(|v| v.iter().map(|s| s.len() + 16).sum::<usize>() + 40).sum::<usize>()
                 + self.image_states.capacity() * 17
@@ -3195,7 +3222,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM18";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM19";
 
 struct Reader<'a> {
     b: &'a [u8],

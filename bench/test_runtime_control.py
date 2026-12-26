@@ -2428,6 +2428,25 @@ class Actions(Evaluate):
         self.done(info, "page.key", "k1", key="Backspace")
         self.assertEqual(self.value(info, "() => values", "v9")["value"], ["2"])
 
+    def test_validity_of_what_is_typed(self):
+        """Only a typed value is too short or too long, and "-" typed into a number input is bad input; a
+        pattern that takes exponential time is given up (task 7441a, B623)"""
+        info = self.open("form.html")
+        self.value(info, """() => { document.body.insertAdjacentHTML('beforeend', '<input id=short minlength=4><textarea id=area minlength=4></textarea>' +
+            '<input type=number id=num><input id=pat pattern="y+">');
+            window.flags = id => { const e = document.getElementById(id), out = []; for (const f in e.validity) if (e.validity[f]) out.push(f);
+              return `${out} ${e.matches(':invalid')}`; }; }""", "make")
+        for i, (at, text, flags) in enumerate((("short", "abc", "tooShort true"), ("area", "abc", "tooShort true"), ("num", "-", "badInput true"),
+                                               ("pat", "z", "patternMismatch true"))):
+            self.done(info, "page.type", f"t{i}", target={"selector": "#" + at}, text=text)
+            self.assertEqual(self.value(info, f"() => flags('{at}')", f"v{i}")["value"], flags, at)
+        self.assertEqual(self.value(info, """() => ['short', 'area'].map(id => { const e = document.getElementById(id);
+            e.value = 'ab'; return flags(id); })""", "script")["value"], ["valid false"] * 2)
+        start = time.monotonic()
+        self.assertEqual(self.value(info, """() => { const e = document.getElementById('pat');
+            e.pattern = '(y+)+x'; e.value = 'y'.repeat(60); return [flags('pat'), flags('pat')]; }""", "slow")["value"], ["valid false"] * 2)
+        self.assertLess(time.monotonic() - start, 8)
+
     def test_target_ranges_in_editing_host(self):
         """page.type and page.key give an editing host's beforeinput its target range, so an editor that
         cancels it and edits its own model there keeps the text (task 0e329, B423)"""

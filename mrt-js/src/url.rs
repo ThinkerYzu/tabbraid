@@ -339,6 +339,11 @@ fn parse(spec: &str, base: Option<&str>) -> Option<Parsed> {
     if SIMPLE.contains(&url.scheme()) { Simple::new(&spec).map(Parsed::Simple) } else { Some(Parsed::Standard(url)) }
 }
 
+/// Whether `spec` is a URL without a base.
+pub(crate) fn is_url(spec: &str) -> bool {
+    parse(spec, None).is_some()
+}
+
 /// Whether `value`, given to a URL's protocol setter, names the scheme `file`.
 fn is_file_scheme(value: &str) -> bool {
     without_breaks(value.split(':').next().unwrap_or("")).eq_ignore_ascii_case("file")

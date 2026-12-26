@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 43;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 53;
+pub const REGISTRY_VERSION: u64 = 54;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -1427,7 +1427,7 @@ const fn rebuild(id: u16, class: &'static str, bootstrap: Option<usize>) -> Type
     entry(id, class, true, Policy::Rebuild { bootstrap })
 }
 
-/// The type registry, version [`REGISTRY_VERSION`]. Covers each embedding class name (the 46
+/// The type registry, version [`REGISTRY_VERSION`]. Covers each embedding class name (the 47
 /// descriptors of the native state audit; ordinary and legacy reflectors share `Node`) and the JS
 /// built-ins with a record codec. A test checks it against the `JSClass` definitions in `glue/`.
 /// The writer refuses any other JS class by name, with [`JS_TASK`].
@@ -1521,6 +1521,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     // (task 133e1) the global of the standalone application worker (glue/application.cpp, task
     // 1e0f0), a separate executable: a page process makes none, so one reached is refused.
     reject(81, "Application", "the application worker's global (task 133e1)"),
+    // (task 7441a) the global of the pattern attribute's expressions, in a context of its own (pattern.rs)
+    reject(82, "MrtPatternGlobal", "the global of the pattern attribute's expressions"),
     // Collections, element maps and CSS declarations (task 0f662): made again for their node and
     // key, from their members, or by their getter (types::LISTS)
     entry(types::NODE_LIST, "NodeList", true, Policy::Save),

@@ -1,0 +1,2 @@
+[["click", "#a"], ["type", "abc"], ["click", "#same"], ["type", "ab"], ["click", "#ta"], ["type", "xy"], ["click", "#n"], ["type", "-1"],
+ ["click", "#e"], ["type", "a@b"], ["click", "#p"], ["type", "yz"], ["pause", 300], ["click", "#go"], ["pause", 300]]

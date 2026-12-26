@@ -586,6 +586,7 @@ name = "mrt-js"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "idna",
  "libc",
  "libz-rs-sys",
  "mrt-layout",

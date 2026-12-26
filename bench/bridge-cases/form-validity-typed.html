@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<title>form-validity-typed</title>
+<!-- B623 (task 7441a): the validity flags that depend on typing (form-validity-typed.actions.json).
+     Logged lines are compared with Firefox. -->
+<style>input, textarea, button { display: block; margin: 2px } form:invalid #mark { padding-left: 7px }</style>
+<form id="f">
+  <input id="a" minlength="3" maxlength="5"><input id="same" minlength="3">
+  <textarea id="ta" minlength="3"></textarea><input id="n" type="number"><input id="e" type="email"><input id="p" pattern="y+">
+  <span id="mark"></span><button id="go" type="button">go</button>
+</form>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const FLAGS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
+const state = e => `${JSON.stringify(e.value)} ${FLAGS.filter(f => e.validity[f]).join("+") || "-"} ${e.checkValidity()} ${e.matches(":valid")} ${JSON.stringify(e.validationMessage)}`;
+$("f").addEventListener("input", e => {
+  // (as React does)
+  if (e.target.id === "same") e.target.value = e.target.value;
+  log(`typed ${e.target.id}: ${state(e.target)} ${getComputedStyle($("mark")).paddingLeft}`);
+});
+$("go").addEventListener("click", () => {
+  const a = $("a"), ta = $("ta");
+  a.removeAttribute("minlength"); a.maxLength = 2;
+  log(`maxlength 2: ${state(a)}`);
+  log(`clone: ${state(a.cloneNode())} | ${state(ta.cloneNode(true))}`);
+  a.type = "url"; log(`url: ${state(a)}`);
+  a.type = "text"; log(`text: ${state(a)}`);
+  a.value = "abcd"; log(`script: ${state(a)}`);
+  ta.value = ta.value; log(`textarea, same: ${state(ta)}`);
+  ta.minLength = 1; log(`textarea, minlength 1: ${state(ta)}`);
+  ta.maxLength = 1; log(`textarea, maxlength 1: ${state(ta)}`);
+  ta.value = "zz"; log(`textarea, script: ${state(ta)}`);
+  $("same").value = "q"; log(`same, script: ${state($("same"))}`);
+  $("f").reset();
+  log(`reset: ${["a", "same", "ta", "n", "e", "p"].map(id => state($(id))).join(" | ")}`);
+});
+</script>

@@ -488,6 +488,7 @@ mrt-dom/build.rs
 mrt-dom/src/bin/domcount.rs
 mrt-dom/src/lib.rs
 mrt-dom/src/sink.rs
+mrt-dom/src/validity.rs
 mrt-dom/src/xml.rs
 mrt-js/.cargo/config.toml
 mrt-js/Cargo.lock
@@ -528,6 +529,7 @@ mrt-js/src/integrity.rs
 mrt-js/src/lib.rs
 mrt-js/src/procmem.rs
 mrt-js/src/procmem/linux.rs
+mrt-js/src/pattern.rs
 mrt-js/src/url.rs
 mrt-js/src/utf8.rs
 mrt-js/src/worker.rs
@@ -1712,6 +1714,11 @@ bench/bridge-cases/input-type-change.html
 bench/bridge-cases/form-owner-child.html
 bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html
+bench/bridge-cases/form-validity-typed.actions.json
+bench/bridge-cases/form-validity-typed.case.json
+bench/bridge-cases/form-validity-typed.html
+bench/bridge-cases/form-validity.case.json
+bench/bridge-cases/form-validity.html
 bench/bridge-cases/form-target.html
 bench/bridge-cases/form-values.html
 bench/bridge-cases/fragment-after-scroll.case.json

@@ -375,6 +375,7 @@ impl PresShell {
 impl Host {
     pub fn new(dom: Dom) -> Host {
         mrt_style::mrt_dom::METAS_ARE_DARK.get_or_init(|| mrt_style::metas_are_dark);
+        crate::pattern::install();
         let mut shells = BTreeMap::new();
         shells.insert(mrt_style::mrt_dom::DOCUMENT, PresShell::new(NONE, Some(crate::viewport())));
         Host {
@@ -3475,6 +3476,63 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.is_custom_control(id) {
         h.mirror_touch(id);
     }
+}
+
+/// Gives element `id`, an input or textarea, the dirty value `value`, whose `FORM_VALUE_*` bits are `bits`.
+/// The elements whose selector states follow it restyle.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_set_dirty_value(h: *mut c_void, id: u32, bits: u32, value: *const c_char, len: usize) {
+    use mrt_style::mrt_dom::{FORM_VALUE_DIRTY, FORM_VALUE_EMPTY, FORM_VALUE_TYPED};
+    let h = unsafe { host(h) };
+    let value = unsafe { text(value, len) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
+        return;
+    }
+    let mask = FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_VALUE_TYPED;
+    let changed = (h.dom.form_state(id) ^ bits) & mask;
+    if changed == 0 && h.dom.dirty_value(id) == Some(value) {
+        return;
+    }
+    // Selectors see of a value only whether it is empty and whether it is a right one. Most values change
+    // neither, and then nothing restyles: whether it is right is known once the control has the value.
+    let same_bits = changed & !FORM_VALUE_TYPED == 0;
+    let (old_bits, old_value) = (h.dom.form_state(id), h.dom.dirty_value(id).map(str::to_string));
+    let was_wrong = same_bits && h.dom.value_errors(id) != 0;
+    h.dom.set_form_state(id, mask, bits);
+    h.dom.set_dirty_value(id, value);
+    if same_bits && was_wrong == (h.dom.value_errors(id) != 0) {
+        return;
+    }
+    // (the old states are taken from the old value)
+    h.dom.set_form_state(id, mask, old_bits);
+    if let Some(old) = old_value {
+        h.dom.set_dirty_value(id, &old);
+    }
+    form_state_will_change(h, id, h.dom.node(id).parent, Some(("", None)));
+    h.dom.set_form_state(id, mask, bits);
+    h.dom.set_dirty_value(id, value);
+    h.changed();
+    h.form_state_changes += 1;
+}
+
+/// What is wrong with element `id` for its ValidityState: its `FORM_*` bits, 1 << 17 when its value is
+/// missing and `Dom::value_errors`. 0 for a node that is not an element.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_validity(h: *mut c_void, id: u32) -> i32 {
+    let h = unsafe { host(h) };
+    if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
+        return 0;
+    }
+    (h.dom.form_state(id) | h.dom.value_errors(id)) as i32 | (h.dom.value_missing(id) as i32) << 17
+}
+
+/// The numbers of input `id`'s validation messages (`Dom::value_limits`). `out` stays valid until the
+/// next call.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_value_limits(h: *mut c_void, id: u32, out: *mut *const c_char, len: *mut usize) {
+    let h = unsafe { host(h) };
+    let limits = if valid(h, id) { h.dom.value_limits(id) } else { String::new() };
+    h.give(limits, out, len);
 }
 
 /// Whether an open popover or a modal dialog is node `root` or below it (`Dom::shown_within`).

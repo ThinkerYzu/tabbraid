@@ -1480,6 +1480,8 @@ function capture(e) {
   }
   if (["input", "change"].includes(e.type) && ["input", "textarea"].includes(path[0].localName)) {
     ev.value = [path[0].value, !!path[0].checked];
+    // (a number input's text that is no number: its value is "")
+    if (path[0].type === "number" && path[0].validity.badInput) ev.badInput = true;
     if (lastValues.has(path[0])) ev.base = lastValues.get(path[0]);
     lastValues.set(path[0], path[0].value);
     if (keyStart?.node === path[0] && e.type === "input") keyStart.after = path[0].value;

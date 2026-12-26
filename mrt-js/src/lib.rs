@@ -12,6 +12,7 @@ pub mod preload_scan;
 pub use direct_fetch::take_held_document;
 mod host;
 mod integrity;
+mod pattern;
 pub mod procmem;
 mod url;
 mod utf8;
@@ -305,6 +306,7 @@ pub fn take_native_times(max: usize) -> String {
 }
 
 pub fn shutdown() {
+    pattern::stop();
     unsafe { mrt_js_shutdown() }
 }
 

@@ -23,6 +23,8 @@ serde = "1"
 sha2 = "0.10"
 # the URL parser (task 24d5b), in the tree through Stylo
 url = "2"
+# the domain of an email address (task 7441a), in the tree through url
+idna = "1"
 # TextDecoder's UTF-8, in the tree through mrt-dom
 encoding_rs = "=0.8.42"
 

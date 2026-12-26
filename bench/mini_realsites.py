@@ -960,7 +960,11 @@ const listener = e => {
   const sel = window.getSelection();
   if (sel) ev.selection = [sel.type, sel.toString(), idOf(sel.anchorNode), sel.anchorOffset, idOf(sel.focusNode), sel.focusOffset];
   const t = path[0];
-  if ((e.type === "input" || e.type === "change") && (t.localName === "input" || t.localName === "textarea")) ev.value = [t.value, !!t.checked];
+  if ((e.type === "input" || e.type === "change") && (t.localName === "input" || t.localName === "textarea")) {
+    ev.value = [t.value, !!t.checked];
+    // (a number input's text that is no number: its value is "")
+    if (t.type === "number" && t.validity.badInput) ev.badInput = true;
+  }
   // (a checkbox's or radio's click: what the tab toggled it to. It follows no link around the box in
   // Firefox, and canceled here it would be toggled back)
   const box = e.type === "click" && t.localName === "input" && ["checkbox", "radio"].includes(t.type);

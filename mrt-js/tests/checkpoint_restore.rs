@@ -3358,7 +3358,7 @@ mod linux {
                 names.insert(value[..value.find('"').unwrap()].to_string());
             }
         }
-        assert_eq!(descriptors, 46, "the native state audit's descriptor count changed");
+        assert_eq!(descriptors, 47, "the native state audit's descriptor count changed");
         for name in &names {
             let entry = checkpoint::registry_entry(name).unwrap_or_else(|| panic!("{name} has no registry entry"));
             assert!(entry.native, "{name}");

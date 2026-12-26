@@ -649,14 +649,14 @@ static bool Global_mrtLazyMember(JSContext* cx, unsigned argc, JS::Value* vp) {
   return true;
 }
 
-// ---- checkpoint 6e: ValidityState (dom/html/ValidityState.cpp), reduced as bridge.js had it ----
+// ---- checkpoint 6e: ValidityState (dom/html/ValidityState.cpp) ----
 //
 // A ValidityState is a native object over its control (the reflector in its reserved slot). Its
-// members read the arena's form state, which bridge.js writes whenever a control's value, custom
-// error or checkedness changes (FORM_CUSTOM_ERROR: a non-empty custom validity message; bit 17: the
-// arena's value-missing check, Dom::value_missing). The type, pattern, length, range and step checks
-// are not made (GAPS B27): their bits (FORM_SET_OTHER_ERRORS) are set only for a form-associated
-// custom element, by ElementInternals.setValidity.
+// members read what the arena works out (mrt_dom_validity) from its form state, which bridge.js writes
+// whenever a control's value, custom error or checkedness changes: FORM_CUSTOM_ERROR for a non-empty
+// custom validity message, bit 17 for a missing value (Dom::value_missing), and the other flags where
+// FORM_SET_OTHER_ERRORS has them: Dom::value_errors' for an input or textarea, and those that
+// ElementInternals.setValidity gave a form-associated custom element.
 static const JSClass kValidityStateClass = {"ValidityState", JSCLASS_HAS_RESERVED_SLOTS(1)};
 static bool ValidityState_implements(JSContext* cx, JS::HandleObject obj, bool* yes) {
   *yes = JS::GetClass(obj) == &kValidityStateClass;
@@ -667,7 +667,7 @@ static int32_t ValidityFormState(const JS::CallArgs& args) {
   if (js::IsCrossCompartmentWrapper(obj)) obj = js::CheckedUnwrapStatic(obj);
   JS::RootedValue el(tJs->cx, JS::GetReservedSlot(obj, 0));
   uint32_t id = NodeOf(el);
-  return id ? mrt_dom_form_state(tJs->host, id) : 0;
+  return id ? mrt_dom_validity(tJs->host, id) : 0;
 }
 enum {
   VS_CUSTOM_ERROR = 16, VS_VALUE_MISSING = 1 << 17,

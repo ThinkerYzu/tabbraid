@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<title>form-validity</title>
+<!-- B623 (task 7441a): the validity flags of the browser's own controls. Each line has the flags that
+     are set, checkValidity(), what :valid and :invalid match, and the message. Logged lines are
+     compared with Firefox. -->
+<style>
+  #styled input:invalid { outline-width: 2px } #styled input:valid { outline-width: 1px }
+  #styled form:invalid .mark { padding-left: 7px }
+</style>
+<div id="markup">
+  <input id="m-pattern" pattern="y+" value="zz"><input id="m-pattern-ok" pattern="y+" value="yy">
+  <input id="m-email" type="email" value="nobody"><input id="m-url" type="url" value="nowhere">
+  <input id="m-min" type="number" min="5" value="3"><input id="m-max" type="number" max="5" value="7">
+  <input id="m-step" type="number" step="2" min="0" value="3"><input id="m-long" maxlength="2" value="abcdef">
+  <input id="m-date" type="date" min="2020-05-05" value="2020-05-04"><input id="m-bad" type="number" value="abc">
+</div>
+<div id="styled"><form id="f"><input id="s1" pattern="[0-9]{3}" value="12"><fieldset id="fs"><input id="s2" type="number" min="2" value="2"></fieldset><span class="mark" id="mark"></span></form></div>
+<iframe name="sink" srcdoc="x"></iframe>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const FLAGS = ["valueMissing", "typeMismatch", "patternMismatch", "tooLong", "tooShort", "rangeUnderflow", "rangeOverflow", "stepMismatch", "badInput", "customError"];
+const flags = e => FLAGS.filter(f => e.validity[f]).join("+") || "-";
+const state = e => `${flags(e)} valid=${e.validity.valid} check=${e.checkValidity()} ${e.matches(":valid") ? "V" : ""}${e.matches(":invalid") ? "I" : ""} ${JSON.stringify(e.validationMessage)}`;
+// an input in no document, its attributes set, then its value
+const make = (attrs, value) => {
+  const e = document.createElement(attrs.tag || "input");
+  for (const [k, v] of Object.entries(attrs)) if (k !== "tag") e.setAttribute(k, v);
+  if (value !== undefined) e.value = value;
+  return e;
+};
+const show = (attrs, ...values) => {
+  for (const value of values.length ? values : [undefined]) {
+    let line;
+    try { line = state(make(attrs, value)); } catch (e) { line = `${e.name}: ${e.message}`; }
+    log(`${JSON.stringify(attrs)} ${JSON.stringify(value)}: ${line}`);
+  }
+};
+
+for (const e of $("markup").children) log(`${e.id}: ${state(e)}`);
+
+// pattern
+show({ pattern: "y+" }, "zz", "yy", "", "yyz", "zyy");
+show({ pattern: "a|b" }, "a", "ab", "b");
+show({ pattern: "" }, "", "x");
+show({ pattern: "(" }, "x");
+show({ pattern: "a)(b" }, "ab");
+show({ pattern: "[a-z&&b]" }, "a", "b");
+show({ pattern: "[\\p{L}--[a-z]]+" }, "é", "e");
+show({ pattern: "." }, "\u{1f600}", "ab");
+show({ pattern: "A+" }, "aa");
+show({ pattern: "y+", title: "only y" }, "z");
+show({ pattern: "y+", title: "t".repeat(300) }, "z");
+show({ pattern: "y+", multiple: "" }, "y,yy", "y,z");
+for (const type of ["search", "tel", "url", "email", "password", "month", "week", "nonsense", "hidden", "number", "date", "range", "color", "checkbox", "submit", "button"])
+  show({ type, pattern: "y+" }, "zz");
+show({ type: "email", pattern: ".+@b\\.c", multiple: "" }, "a@b.c, d@b.c", "a@b.c,d@e.f");
+show({ tag: "textarea", pattern: "y+" }, "zz");
+
+// type
+show({ type: "email" }, "a@b.c", "a", "@b", "a@", "a@b", "a@b.", "a@b-", "a@-b", "a@.b", "a@b..c", "a@b-.c", "a@b.-c", "a b@c", "a@b c", "a@b@c", "a\"@b", "é@b.c", "a@é.fr", " a@b.c ", "a.@b", ".a@b",
+  "a@" + "b".repeat(63) + ".c", "a@" + "b".repeat(64) + ".c", "a@b_c", "!#$%&'*+/=?^_`{|}~-@b", "a@b.c,d@e.f", "", "a@xn--a.b", "a@B.C");
+show({ type: "email", multiple: "" }, "a@b.c,d@e.f", "a@b.c,", ",a@b.c", "a@b.c, d", "a@b.c , d@e.f", ",", "");
+show({ type: "url" }, "http://a.b/", "a.b", "/x", "http://", "http:", "mailto:x", "x:y", "x:", "http://a b/", "http://[::1", "http://a.b:99999/", "javascript:1", "data:,x", "about:blank", " http://a.b ", "HTTP://X", "//a.b", "file:///x", "1:2", "http:/a", "foo://bar baz", "");
+
+// range
+show({ type: "number", min: "2", max: "6" }, "1", "2", "4", "6", "7", "", "1.9999", "6.0000001", "-3", "1e1");
+show({ type: "number", min: "x", max: "" }, "1");
+show({ type: "number", min: "6", max: "2" }, "1", "4", "7");
+show({ type: "number", min: "0.5" }, "0.4", "0.5", "1");
+show({ type: "number", max: "-1e2" }, "-99.5", "-100");
+show({ type: "date", min: "2020-01-10", max: "2020-02-10" }, "2020-01-09", "2020-01-10", "2020-02-11", "x");
+show({ type: "date", min: "2020-13-10", max: "275760-09-13" }, "2020-01-09", "275760-09-13", "275760-09-14");
+show({ type: "time", min: "10:00", max: "12:00" }, "09:59", "10:00", "12:00:00.001", "11:00");
+show({ type: "time", min: "22:00", max: "06:00" }, "23:00", "05:00", "12:00", "22:00", "06:00");
+show({ type: "datetime-local", min: "2020-01-10T10:00", max: "2020-01-10T12:00:01" }, "2020-01-10T09:00", "2020-01-10T12:00", "2020-01-10T13:00");
+show({ type: "range", min: "2", max: "6" }, "1", "9");
+show({ type: "range", min: "6", max: "2" }, "1", "9");
+show({ type: "range", min: "0", max: "3", step: "5", value: "2" });
+show({ type: "month", min: "2020-05" }, "2020-04");
+show({ type: "week", min: "2020-W05" }, "2020-W04");
+show({ min: "5" }, "3");
+
+// step
+show({ type: "number" }, "1", "1.5", "0.1");
+show({ type: "number", step: "0.1" }, "0.3", "0.35", "1.1", "4.35");
+show({ type: "number", step: "0.01" }, "1.13", "19.99", "19.999");
+show({ type: "number", step: "any" }, "1.5");
+show({ type: "number", step: "ANY" }, "1.5");
+show({ type: "number", step: "0" }, "1.5", "2");
+show({ type: "number", step: "-2" }, "3");
+show({ type: "number", step: "x" }, "1.5");
+show({ type: "number", step: "3", min: "1" }, "4", "5", "0");
+show({ type: "number", step: "3", min: "1", max: "5" }, "5");
+show({ type: "number", step: "3", value: "1" });
+show({ type: "number", step: "3", value: "1" }, "4", "5", "3");
+show({ type: "number", step: "1e-3" }, "0.0015", "1e-3");
+show({ type: "number", step: "7" }, "1e18", "123456789012345680000");
+show({ type: "date", step: "7" }, "1970-01-08", "1970-01-09");
+show({ type: "date", step: "1.6" }, "1970-01-02", "1970-01-03");
+show({ type: "date", step: "0.2" }, "1970-01-02");
+show({ type: "date", step: "2", min: "2020-01-01", max: "2020-01-04" }, "2020-01-03", "2020-01-04");
+show({ type: "time" }, "10:00", "10:00:30", "10:00:00.5");
+show({ type: "time", step: "1" }, "10:00:30", "10:00:00.5");
+show({ type: "time", step: "0.001" }, "10:00:00.5");
+show({ type: "time", step: "900", min: "10:05" }, "10:20", "10:30");
+show({ type: "datetime-local", step: "3600" }, "2020-01-10T10:00", "2020-01-10T10:30");
+
+// lengths, of values script sets
+show({ maxlength: "2" }, "abc");
+show({ minlength: "5" }, "abc");
+show({ tag: "textarea", maxlength: "2" }, "abc");
+show({ tag: "textarea", minlength: "5" }, "abc");
+
+// a missing value's message, by type; more than one flag
+show({ required: "" });
+show({ tag: "textarea", required: "" });
+for (const type of ["number", "email", "date", "checkbox", "radio", "file", "url"]) show({ type, required: "", name: "x" });
+{ const s = make({ tag: "select", required: "" }); s.innerHTML = "<option value=''>pick"; log(`select: ${state(s)}`); }
+show({ type: "email", pattern: "y+", required: "" }, "zz", "");
+show({ type: "number", min: "4", step: "2" }, "3");
+{ const e = make({ pattern: "y+" }, "z"); e.setCustomValidity("own"); log(`custom and pattern: ${state(e)}`); e.setCustomValidity("c".repeat(300)); log(`long: ${e.validationMessage.length}`); }
+
+// barred controls keep their flags
+for (const extra of [{ readonly: "" }, { disabled: "" }]) {
+  const e = make({ pattern: "y+", ...extra }, "z");
+  log(`barred ${JSON.stringify(extra)}: ${state(e)} ${e.willValidate}`);
+}
+
+// changes of attributes, the type and the value
+{
+  const e = make({}, "zz"), steps = [
+    ["pattern", () => e.setAttribute("pattern", "y+")], ["pattern z", () => { e.pattern = "z+"; }], ["pattern y", () => { e.pattern = "y+"; }],
+    ["type email", () => { e.type = "email"; }], ["type number", () => { e.type = "number"; }], ["value 3", () => { e.value = "3"; }],
+    ["min 4", () => { e.min = "4"; }], ["step 2, min gone", () => { e.step = "2"; e.removeAttribute("min"); }], ["attribute 1", () => { e.setAttribute("value", "1"); }],
+    ["type text", () => { e.type = "text"; }], ["no pattern", () => e.removeAttribute("pattern")], ["type range", () => { e.type = "range"; }],
+    ["max 1", () => { e.max = "1"; }], ["type date", () => { e.type = "date"; }],
+  ];
+  for (const [name, step] of steps) { step(); log(`${name}: ${JSON.stringify(e.value)} ${state(e)}`); }
+}
+{
+  const host = document.createElement("div");
+  host.innerHTML = "<form><input pattern='y+' value='zz'><input type='email' value='x'></form>";
+  const form = host.firstChild, [a, b] = form.elements;
+  log(`innerHTML: ${state(a)} | ${state(b)} | ${form.matches(":invalid")}`);
+  a.value = "q";
+  const copy = form.cloneNode(true);
+  log(`clone: ${copy.elements[0].value} ${state(copy.elements[0])} | ${state(copy.elements[1])}`);
+  a.value = "y"; b.value = "";
+  log(`made valid: ${state(a)} | ${state(b)} | ${form.matches(":valid")} ${copy.matches(":valid")}`);
+  form.reset();
+  log(`reset: ${state(a)} | ${state(b)} | ${form.matches(":valid")}`);
+}
+// styles
+const cs = () => `${getComputedStyle($("s1")).outlineWidth} ${getComputedStyle($("s2")).outlineWidth} ${getComputedStyle($("mark")).paddingLeft} fs=${$("fs").matches(":invalid")} all=${document.querySelectorAll("#styled :invalid").length}`;
+log(`styles: ${cs()}`);
+$("s1").value = "123"; log(`s1 valid: ${cs()}`);
+$("s2").value = "1"; log(`s2 invalid: ${cs()}`);
+$("s2").min = "1"; log(`s2 min: ${cs()}`);
+$("s1").pattern = "x"; log(`s1 pattern: ${cs()}`);
+$("s1").removeAttribute("pattern"); log(`s1 none: ${cs()}`);
+$("s1").pattern = "[0-9]{4}"; log(`s1 again: ${cs()}`);
+// submission
+{
+  const f = $("f"), seen = [];
+  f.target = "sink"; f.action = "about:blank";
+  f.addEventListener("invalid", e => { seen.push(e.target.id); e.preventDefault(); }, true);
+  f.addEventListener("submit", e => { seen.push("submit"); e.preventDefault(); });
+  f.requestSubmit();
+  $("s1").value = "1234";
+  f.requestSubmit();
+  log(`submission: ${seen}`);
+}
+</script>

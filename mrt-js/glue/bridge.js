@@ -8901,16 +8901,15 @@
       if (isFrameWindow) shared.refresh.watchers += lists.length;
     },
   });
-  // ---- form constraint validation (dom/html/ConstraintValidation.cpp), reduced ----
+  // ---- form constraint validation (dom/html/ConstraintValidation.cpp) ----
   //
-  // A custom error (setCustomValidity) and `required` with an empty value; the type, pattern,
-  // length, range and step checks are not made (GAPS B27). willValidate and valueMissing are the
-  // arena's (mrt-dom forms.rs, which :valid and :invalid match from), worked out from the attributes,
-  // the tree and the state bits this file writes with setFormState whenever it changes a control's
-  // value, checkedness, custom error or option selectedness (FORM_*, as in forms.rs).
+  // willValidate and the validity flags are the arena's (mrt-dom forms.rs and validity.rs, which
+  // :valid and :invalid match from), worked out from the attributes, the tree, and what this file
+  // gives setFormState whenever it changes a control's value, checkedness, custom error or option
+  // selectedness: the state bits (FORM_*, as in forms.rs) and an input's dirty value.
   const FORM_VALUE_DIRTY = 1, FORM_VALUE_EMPTY = 2, FORM_CHECKED_SET = 4, FORM_CHECKED = 8, FORM_CUSTOM_ERROR = 16,
     FORM_SELECTED_SET = 32, FORM_SELECTED = 64, FORM_SELECT_NONE = 128, FORM_DEFAULT_PICK = 256, FORM_INDETERMINATE = 512,
-    FORM_POPOVER_OPEN = 2048, FORM_MODAL = 4096, FORM_SHOWN = 8192;
+    FORM_POPOVER_OPEN = 2048, FORM_MODAL = 4096, FORM_SHOWN = 8192, FORM_VALUE_TYPED = 32768;
   const formStateOf = global.__mrtFormState, setFormState = global.__mrtSetFormState;
   // What the C++ layer knows of a form control (mrt_js.cpp's Global_mrtFormControl): its form owner,
   // whether it is a form-associated custom element (whose constructor has finished), whether the page
@@ -8923,8 +8922,11 @@
   // an element's text set, its first text node kept (SetTextContentReusingText); only within ceReactions
   const setElementText = (el, text) => formControlNative(19, el, text);
   const isCustomControl = el => formControlNative(1, el) === 2, hasCustomControls = () => formControlNative(1) === 2;
-  // a dirty value: set, and whether it is empty
-  const setDirtyValue = (el, v) => setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, FORM_VALUE_DIRTY | (v === "" ? FORM_VALUE_EMPTY : 0));
+  // a dirty value: set, whether it is empty, whether someone typed it (Gecko's
+  // mLastValueChangeWasInteractive), and `text`, what the arena checks (undefined: nothing to check)
+  const setDirtyValue = (el, v, typed, text) => setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_VALUE_TYPED,
+    FORM_VALUE_DIRTY | (v === "" ? FORM_VALUE_EMPTY : 0) | (typed ? FORM_VALUE_TYPED : 0), text);
+  const wasTyped = el => (formStateOf(el) & FORM_VALUE_TYPED) !== 0;
   // ValidityState is the C++ layer's (native_html.h, task bd9f6): over the form state above; its name
   // goes on the global here, where the global's key order has it, and __mrtValidity(el) makes one
   const nativeValidity = global.__mrtValidity;
@@ -8949,9 +8951,14 @@
     const values = el.localName === "textarea" ? "area" : "input";
     if (value === undefined) return global.__mrt.controlRead[values](el);
     controlCopies[values](el, value);
-    setDirtyValue(el, value);
   };
   const controlCopies = { __proto__: null };
+  // A person or a driver typed the value that the input or textarea `el` was just given: only such a
+  // value can be too long or too short. `bad`: the text is no number, so the value given is "".
+  const typedMarks = { __proto__: null };
+  if (!isWorker) global.__mrt.valueTyped = (el, bad = false) => typedMarks[el.localName](el, bad);
+  // [the number `n` as the number input `el` shows one] for the validation messages
+  const controlNumbers = { __proto__: null };
   // (this table and the others of a control's state are one for all the windows: a window's members can
   // be called on another's controls, and a control can move to another window's document; GAPS B538)
   const customValidity = share("customValidity", () => new WeakMap());
@@ -8986,8 +8993,6 @@
   const KEYED_WAS_PASSWORD = 1, KEYED_DISABLED_CHANGED = 2, KEYED_HIDDEN_SET = 4;
   // IsBarredFromConstraintValidation and willValidate (Dom::will_validate)
   const willValidate = el => (formStateOf(el) & (1 << 16)) !== 0;
-  // IsValueMissing (Dom::value_missing)
-  const valueMissing = el => (formStateOf(el) & (1 << 17)) !== 0;
   // HTMLTextAreaElement's value (Gecko's TextControlState): its default value is its text; its value
   // is the default value until script sets one (the dirty flag), line breaks normalized to LF
   if (!isWorker) {
@@ -8995,14 +9000,20 @@
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_TEXTAREA);
     const textareaValues = share("textareaValues", () => new WeakMap());
     global.__mrt.controlRead.area = el => listLengthOf(textareaValues, el);
-    controlCopies.area = (el, value) => listLengthSet(textareaValues, el, value);
+    // (a textarea's text is checked only when typed)
+    const areaChanged = (el, typed) => {
+      const v = listLengthOf(textareaValues, el);
+      setDirtyValue(el, v, typed, typed ? v : undefined);
+    };
+    controlCopies.area = (el, value) => { listLengthSet(textareaValues, el, value); areaChanged(el, wasTyped(el)); };
+    typedMarks.textarea = el => { if (listLengthHas(textareaValues, el)) areaChanged(el, true); };
     const normalizeLines = v => v.replace(/\r\n?/g, "\n");
     LZ(HTMLTextAreaElement.prototype, "defaultValue", "accessor");
     LZ(HTMLTextAreaElement.prototype, "value", "accessor");
     valueGetters.textarea = objectGetOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").get;
     valueSetters.textarea = (el, v) => {
       textareaValues.set(el, normalizeLines(v));
-      setDirtyValue(el, textareaValues.get(el));
+      areaChanged(el, false);
     };
     LZ(HTMLTextAreaElement.prototype, "textLength", "getter");
     // HTMLOutputElement's value and defaultValue: its value is its text. The default value is its text
@@ -9026,7 +9037,7 @@
           }, function (v) {
             const old = this.value;
             textareaValues.set(this, normalizeLines(v === null ? "" : String(v)));
-            setDirtyValue(this, textareaValues.get(this));
+            areaChanged(this, false);
             textValueSet(this, old);
           });
       def("HTMLTextAreaElement", "textLength", function () { return this.value.length; });
@@ -9049,12 +9060,12 @@
       textValueSet(el, old);
     };
     controlKeeps.textarea = [
-      el => (textareaValues.has(el) ? { value: textareaValues.get(el) } : null),
+      el => (textareaValues.has(el) ? { value: textareaValues.get(el), typed: wasTyped(el) || undefined } : null),
       (el, kept) => {
         if (kept.value === undefined) return;
         const old = el.value;
         textareaValues.set(el, kept.value);
-        setDirtyValue(el, kept.value);
+        areaChanged(el, kept.typed);
         // (RestoreState calls SetValue, which puts the caret at the end; an input's does not)
         textValueSet(el, old);
       },
@@ -9218,7 +9229,7 @@
     const LZ = (proto, name, kind, length = 0) => lazyMember(proto, name, kind, length, LAZY_INPUT);
     const inputValues = share("inputValues", () => new WeakMap());
     global.__mrt.controlRead.input = el => listLengthOf(inputValues, el);
-    controlCopies.input = (el, value) => listLengthSet(inputValues, el, value);
+    controlCopies.input = (el, value) => { listLengthSet(inputValues, el, value); inputChanged(el, wasTyped(el)); };
     const DEFAULT_MODE = new Set(["hidden", "submit", "image", "reset", "button"]);
     const modeOfType = t => (t === "checkbox" || t === "radio" ? "default/on" : DEFAULT_MODE.has(t) ? "default" : t === "file" ? "filename" : "value");
     const valueMode = el => modeOfType(typeOf(el));
@@ -9394,6 +9405,7 @@
       }
       return numberFormats.get(lang);
     };
+    controlNumbers.format = (el, n) => (numberFormatOf(formControlNative(21, el, 0) || "en") || numberFormatOf("en")).format(n);
     // the value of a decimal digit of any script: the digits of each are ten characters in a row
     const digitValue = c => {
       const at = c.codePointAt(0);
@@ -9444,6 +9456,14 @@
     // value is what that text is sanitized to
     const KEEPS_TEXT = new Set(["number", "email"]);
     const dirtyValue = (el, t) => (KEEPS_TEXT.has(t) ? sanitizeFor(el, t, listLengthOf(inputValues, el), true) : listLengthOf(inputValues, el));
+    // inputValues has a new value for `el`. What the arena checks is the text, but the number a number
+    // input reads in its language.
+    const inputChanged = (el, typed, bad = false) => {
+      const t = typeOf(el), text = listLengthOf(inputValues, el), v = dirtyValue(el, t);
+      // (which text it is does not matter for one that is no number)
+      setDirtyValue(el, v, typed, t === "number" ? v || (bad ? "-" : text) : text);
+    };
+    typedMarks.input = (el, bad) => { if (listLengthHas(inputValues, el)) inputChanged(el, true, bad); };
     // the value of an input in the value mode that is not dirty; `attr`: its value attribute
     const cleanValue = (el, t, attr) => (t === "range" && listLengthHas(rangeValues, el) ? listLengthOf(rangeValues, el) : sanitizeFor(el, t, attr, true));
     // An attribute that a range's or color's value is sanitized by changes, for the C++ layer's
@@ -9458,7 +9478,10 @@
           rangeValues.set(el, cleanValue(el, "range", readAttribute(el, "value") ?? ""));
           formControlNative(5, el);
         }
-      } else if (dirty) inputValues.set(el, sanitize(el, listLengthOf(inputValues, el)));
+      } else if (dirty) {
+        inputValues.set(el, sanitize(el, listLengthOf(inputValues, el)));
+        inputChanged(el, wasTyped(el));
+      }
       else if (listLengthHas(rangeValues, el)) rangeValues.set(el, sanitize(el, listLengthOf(rangeValues, el)));
     };
     // HTML's input type change steps (HTMLInputElement::HandleTypeChange), for the C++ layer's
@@ -9482,9 +9505,8 @@
         return to !== "filename" && value !== "" ? value : undefined;
       }
       if (dirty) {
-        const sanitized = sanitizeFor(el, newType, value);
-        inputValues.set(el, sanitized);
-        setDirtyValue(el, sanitized);
+        inputValues.set(el, sanitizeFor(el, newType, value));
+        inputChanged(el, wasTyped(el));
       }
       const was = knownType(oldType), is = knownType(newType);
       if (!SINGLE_LINE_TYPES.has(is)) textSelections.delete(el);
@@ -9497,17 +9519,19 @@
     valueGetters.input = function () { return KEEPS_TEXT.has(typeOf(this)) && inputValues.has(this) ? inputValues.get(this) : reflectApply(inputValueOf, this, []); };
     valueSetters.input = (el, v) => {
       inputValues.set(el, sanitize(el, v));
-      setDirtyValue(el, inputValues.get(el));
+      inputChanged(el, false);
     };
     // The text in an input, for the MCP and test drivers' typing: read, or, given `text`, typed. `value`
     // would drop a "-" that starts a number.
     global.__mrt.inputText = (el, text) => {
       const old = controlText(el);
       if (text === undefined) return old;
-      if (!KEEPS_TEXT.has(typeOf(el))) return reflectApply(setInputValue, el, [text]);
-      inputValues.set(el, text.replace(/[\r\n]/g, ""));
-      setDirtyValue(el, dirtyValue(el, typeOf(el)));
-      textValueSet(el, old);
+      if (!KEEPS_TEXT.has(typeOf(el))) reflectApply(setInputValue, el, [text]);
+      else {
+        inputValues.set(el, text.replace(/[\r\n]/g, ""));
+        textValueSet(el, old);
+      }
+      typedMarks.input(el);
     };
     const setInputValue = objectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
     // the indeterminate IDL attribute (HTMLInputElement::SetIndeterminate), kept in the arena alone
@@ -9591,7 +9615,7 @@
         if (mode === "filename") return inputFiles.has(el) ? keepFiles(inputFiles.get(el)) : null;
         if (mode === "default/on") return checkedSet(el) ? { checked: isChecked(el) } : null;
         if (flags & KEYED_WAS_PASSWORD) return null;
-        if (mode === "value") return inputValues.has(el) ? { value: dirtyValue(el, typeOf(el)) } : null;
+        if (mode === "value") return inputValues.has(el) ? { value: dirtyValue(el, typeOf(el)), typed: wasTyped(el) || undefined } : null;
         return typeOf(el) === "hidden" && flags & KEYED_HIDDEN_SET ? { value: readAttribute(el, "value") ?? "" } : null;
       },
       (el, kept) => {
@@ -9607,7 +9631,7 @@
         } else if (kept.value === undefined) return;
         else if (mode === "value") {
           inputValues.set(el, sanitize(el, kept.value));
-          setDirtyValue(el, inputValues.get(el));
+          inputChanged(el, kept.typed);
         } else if (typeOf(el) === "hidden") {
           writeAttribute(el, "value", kept.value);
           formControlNative(15, el);
@@ -9629,8 +9653,12 @@
       };
       const setValue = (el, v) => {
         const mode = valueMode(el);
-        if (mode === "value") { const old = controlText(el); inputValues.set(el, sanitize(el, v)); setDirtyValue(el, inputValues.get(el)); textValueSet(el, old); }
-        else if (mode === "filename") {
+        if (mode === "value") {
+          const old = controlText(el);
+          inputValues.set(el, sanitize(el, v));
+          inputChanged(el, false);
+          textValueSet(el, old);
+        } else if (mode === "filename") {
           if (v !== "") throw invalidState();
           dropFiles(el);
         } else {
@@ -10123,6 +10151,44 @@
   }
   if (!isWorker) lazyPieces[LAZY_VALIDATION] = () => {
     // @PIECE forms-validation
+    // InputType::GetValidationMessage and those of the other controls, in Firefox's English: the first
+    // flag in ConstraintValidation::GetValidationMessage's order says what is wrong.
+    const MISSING = { __proto__: null, checkbox: "Please check this box if you want to proceed.", radio: "Please select one of these options.",
+      file: "Please select a file.", number: "Please enter a number." };
+    const dateFormats = { __proto__: null };
+    // a date's or time's milliseconds, or a number, as the messages show it
+    const shown = (el, type, n) => {
+      if (type === "number") return controlNumbers.format(el, n);
+      if (type === "range") return `${n}`;
+      const day = type !== "time", clock = type !== "date", second = clock && n % 60000 !== 0, rest = clock && n % 1000 !== 0;
+      const format = dateFormats[`${type} ${second} ${rest}`] ??= new Intl.DateTimeFormat("en-US", { timeZone: "UTC",
+        ...(day && { year: "numeric", month: "2-digit", day: "2-digit" }), ...(clock && { hour: "2-digit", minute: "2-digit" }),
+        ...(second && { second: "2-digit" }), ...(rest && { fractionalSecondDigits: 3 }) });
+      return format.format(n);
+    };
+    const messageOf = el => {
+      const flags = formStateOf(el, 6), has = bit => (flags & 1 << bit) !== 0, isInput = el.localName === "input";
+      const type = isInput ? inputType(el) : "", limit = name => parseInt(readAttribute(el, name), 10);
+      if (has(21)) return `Please shorten this text to ${limit("maxlength")} characters or less (you are currently using ${el.textLength} characters).`;
+      if (has(22)) return `Please use at least ${limit("minlength")} characters (you are currently using ${el.textLength} characters).`;
+      if (has(17)) return MISSING[type] || (el.localName === "select" ? "Please select an item in the list." : "Please fill out this field.");
+      if (has(19)) return type === "url" ? "Please enter a URL." : "Please enter an email address.";
+      if (has(20)) {
+        const title = readAttribute(el, "title");
+        return title ? `Please match the requested format: ${title.slice(0, 256)}.` : "Please match the requested format.";
+      }
+      const [min, max, low, high] = formStateOf(el, 5).split(" ").map(n => (n === "-" ? null : Number(n))), show = n => shown(el, type, n);
+      const isTime = type !== "number" && type !== "range";
+      if (type === "time" && has(23) && has(24)) return `Please select a value between ${show(min)} and ${show(max)}.`;
+      if (has(24)) return `Please select a value that is no ${isTime ? "later" : "more"} than ${show(max)}.`;
+      if (has(23)) return `Please select a value that is no ${isTime ? "earlier" : "less"} than ${show(min)}.`;
+      if (has(25)) {
+        const below = show(low), above = high === null ? below : show(high);
+        return below === above ? `Please select a valid value. The nearest valid value is ${below}.`
+          : `Please select a valid value. The two nearest valid values are ${below} and ${above}.`;
+      }
+      return has(26) ? (type === "email" ? "Please enter an email address." : "Please enter a number.") : "";
+    };
     const check = function () {
       if (!willValidate(this) || nativeValidity(this).valid) return true;
       this.dispatchEvent(trustEvent(new Event("invalid", { cancelable: true })));
@@ -10138,8 +10204,7 @@
       lazyDef(iface, "willValidate", function () { return willValidate(this); });
       lazyDef(iface, "validationMessage", function () {
         if (!willValidate(this)) return "";
-        if (customValidity.get(this)) return customValidity.get(this);
-        return valueMissing(this) ? "Please fill out this field." : "";
+        return customValidity.get(this) ? customValidity.get(this).slice(0, 256) : messageOf(this);
       });
       lazyDefM(iface, "checkValidity", check);
       lazyDefM(iface, "reportValidity", check);
@@ -15078,9 +15143,8 @@
     for (const c of chunks) { bytes.set(c, at); at += c.length; }
     return { bytes, contentType: "multipart/form-data; boundary=" + boundary };
   }
-  // Whether the form's controls satisfy their constraints (HTMLFormElement::CheckFormValidity: a custom
-  // error, a missing value or a flag setValidity gave; GAPS B27: the other checks are not made). Fires
-  // `invalid` at each that does not.
+  // Whether the form's controls satisfy their constraints (HTMLFormElement::CheckFormValidity: any flag
+  // of its ValidityState). Fires `invalid` at each that does not.
   //
   // The controls are those the form has at the start, but each is checked only when its turn comes, so an
   // `invalid` listener can change the outcome for a later one (GAPS B539). One that failed still counts
@@ -22028,9 +22092,19 @@
       const value = typeof ev.base === "string" && typeof ev.value[0] === "string" ? rebaseEdit(ev.base, ev.value[0], now) : ev.value[0];
       if (target.localName === "input") {
         // (only when it differs: a checkbox's value is its attribute, which setting would add)
-        if (domCall(DOM_OWN.inputValue, target) !== value) domCall(DOM_OWN.setInputValue, target, value);
+        // (or when the text in the tab is no number any more, or is one again: its value is "" for both)
+        const bad = ev.badInput === true && value === "";
+        if (domCall(DOM_OWN.inputValue, target) !== value || bad !== ((formStateOf(target, 6) & 1 << 26) !== 0)) {
+          domCall(DOM_OWN.setInputValue, target, value);
+          global.__mrt.valueTyped(target, bad);
+        }
         if (domCall(DOM_OWN.inputChecked, target) !== checked) domCall(DOM_OWN.setInputChecked, target, checked);
-      } else domCall(DOM_OWN.setTextareaValue, target, value);
+      } else {
+        // (a change event has the value typed before)
+        const typed = now !== value || wasTyped(target);
+        domCall(DOM_OWN.setTextareaValue, target, value);
+        if (typed) global.__mrt.valueTyped(target);
+      }
       // the tab has it: no "v" op back, unless the tab's value is not the runtime's
       const rec = mirror.sent.get(target);
       if (rec) rec.v = value === ev.value[0] ? controlState(target) : jsonStringify(ev.value);
@@ -22640,7 +22714,7 @@
             const start = ranged ? element.selectionStart : v.length, end = ranged ? element.selectionEnd : v.length;
             const typed = v.slice(0, start) + f.key + v.slice(end);
             if (isInput) global.__mrt.inputText(element, typed);
-            else element.value = typed;
+            else { element.value = typed; global.__mrt.valueTyped(element); }
             if (ranged) element.setSelectionRange(start + 1, start + 1);
           } }));
           recs.push({ ...record("input", "InputEvent", element, edit, { skip: () => prevented }), cancelable: false });

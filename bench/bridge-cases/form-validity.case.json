@@ -1,0 +1,3 @@
+{
+  "about": "constraint validation of inputs and textareas (GAPS B623): each ValidityState flag by type, value and attribute, from markup, script and clones, with validationMessage, checkValidity, :valid and :invalid, the styles that follow and form submission"
+}

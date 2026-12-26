@@ -1,0 +1,3 @@
+{
+  "about": "constraint validation of what someone types (GAPS B623): tooShort and tooLong, a number and an address that are not finished, a pattern, script that sets the typed value again or another one, a clone and a reset"
+}
