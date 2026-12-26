@@ -3419,6 +3419,146 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.assertEqual(self.posted[1][2], b"f=a.bin&f=b+c.txt&none=")
         self.assertEqual(self.posted[2][2], b"f=a.bin\r\nf=b c.txt\r\nnone=\r\n")
 
+    def test_person_uses_clipboard(self):
+        """A person's paste and copy in the viewer, and navigator.clipboard, in a page and in a frame of another
+        origin (task 3395f7bd). A driver's click gives no user activation, so it reads and writes nothing."""
+        info = self.open("framed.html")
+        info, child = self.wait_frame(info["runtime_id"])
+        in_child = {"frame": child["frame_id"], "document_id": child["document_id"]}
+        made = """() => {
+            document.body.insertAdjacentHTML('beforeend', '<textarea id="area">abc</textarea><button id="read">r</button><button id="write">w</button><div id="edit" contenteditable>x</div>');
+            window.seen = [];
+            const area = document.getElementById('area'), items = d => d && [...d.items].map(i => [i.kind, i.type]).concat(d.getData('text/plain').length);
+            for (const t of ['copy', 'cut', 'paste', 'beforeinput', 'input', 'keydown']) document.addEventListener(t, e => {
+                seen.push([t, e.target.id, e.isTrusted, items(e.clipboardData ?? e.dataTransfer ?? null)]);
+                if (e.clipboardData?.files[0]) e.clipboardData.files[0].bytes().then(b => seen.push(['bytes', ...b]));
+                if (window.cancel === t) e.preventDefault();
+                if (t === 'copy' && cancel === t) { e.clipboardData.setData('text/plain', 'mine'); e.clipboardData.setData('a/own', 'too'); }
+                if (t === 'paste') seen.push([area.selectionStart, area.selectionEnd]);
+            }, true);
+            const note = p => p.then(v => seen.push(['done', v ?? null]), e => seen.push([e.name, e.message]));
+            document.getElementById('read').onclick = () => note(navigator.clipboard.readText());
+            document.getElementById('write').onclick = () => note(navigator.clipboard.write([new ClipboardItem({'text/plain': 'w', 'image/png': new Blob([Uint8Array.of(1, 2)])})]));
+        }"""
+        self.value(info, made, "made")
+        self.value(info, made, "made-child", **in_child)
+        self.done(info, "page.click", "driver-read", target={"selector": "#read"})
+        self.done(info, "page.click", "driver-write", target={"selector": "#write"})
+        count = 0
+
+        def seen(name, n, **where):
+            """The page's log once it has `n` entries, which it then forgets."""
+            nonlocal count
+            end = time.monotonic() + 10
+            while True:
+                count += 1
+                got = self.value(info, "() => seen", f"{name}{count}", **where)["value"]
+                if len(got) >= n:
+                    break
+                self.assertLess(time.monotonic(), end, got)
+                time.sleep(0.05)
+            self.value(info, "() => { seen.length = 0; }", f"{name}-over", **where)
+            return got
+
+        self.assertEqual(seen("driver", 2), [["NotAllowedError", f"Clipboard {what} blocked due to lack of user activation."] for what in ("read request was", "write was")])
+        ids = {}
+
+        def visit(spec):
+            if isinstance(spec, dict):
+                name = dict((a[0], a[1]) for a in spec.get("a", [])).get("id")
+                if name in ("area", "read", "write", "edit"):
+                    ids.setdefault((spec["i"] >= 1e9, name), spec["i"])
+                for c in spec.get("c", []):
+                    visit(c)
+                visit(spec.get("f"))
+
+        session, batches = self.snapshot()
+        ack = batches[-1]["seq"]
+        end = time.monotonic() + 10
+        while len(ids) < 8:
+            self.assertLess(time.monotonic(), end, ids)
+            for b in batches:
+                for op in b["ops"]:
+                    for spec in op[2] if op[0] == "c" else [op[2]] if op[0] == "rf" else []:
+                        visit(spec)
+            batches = self.api(f"poll?session={session}&after={ack}")["batches"]
+            ack = batches[-1]["seq"] if batches else ack
+
+        task = 0
+
+        def send(kind, iface, target, fields=None, **more):
+            nonlocal task
+            task += 1
+            self.api("input", {"session": session, "ack": ack, "events": [
+                {"type": kind, "iface": iface, "target": target, "active": target, "task": task, "bubbles": True, "cancelable": True, "composed": True,
+                 "fields": fields or {}, **more}]})
+
+        def clips(n=1):
+            """The viewer's next "clip" ops."""
+            nonlocal ack
+            found, end = [], time.monotonic() + 10
+            while len(found) < n:
+                self.assertLess(time.monotonic(), end, found)
+                for b in self.api(f"poll?session={session}&after={ack}")["batches"]:
+                    ack = b["seq"]
+                    found += [op for op in b["ops"] if op[0] == "clip"]
+            return found
+
+        plain, png = {"type": "text/plain", "text": "words"}, {"type": "image/png", "size": 3, "name": "image.png", "lastModified": 5}
+        area = ids[False, "area"]
+        # a paste with an image, whose bytes come first, at the caret the person had
+        self.api("file-data", {"session": session, "choice": 1, "target": area, "data": base64.b64encode(b"\1\2\3").decode()})
+        send("paste", "ClipboardEvent", area, clipboard=[plain, png], choice=1, range=[1, 2, "forward"])
+        self.assertEqual(seen("paste", 3), [["paste", "area", True, [["string", "text/plain"], ["file", "image/png"], 5]], [1, 2], ["bytes", 1, 2, 3]])
+        # an editing host's beforeinput and input have the paste's data, once
+        for kind in ("beforeinput", "input"):
+            send(kind, "InputEvent", ids[False, "edit"], {"inputType": "insertFromPaste", "data": None})
+        send("input", "InputEvent", ids[False, "edit"], {"inputType": "insertFromPaste", "data": None})
+        data = [["string", "text/plain"], ["file", "image/png"], 5]
+        self.assertEqual(seen("edit", 3), [["beforeinput", "edit", True, data], ["input", "edit", True, data], ["input", "edit", True, None]])
+        # a paste the page cancels makes no edit; a key it cancels makes no paste
+        self.value(info, "() => { window.cancel = 'paste'; }", "cancel-paste")
+        send("paste", "ClipboardEvent", area, clipboard=[plain])
+        send("input", "InputEvent", area, {"inputType": "insertFromPaste", "data": "words"}, value=["abcwords", False])
+        self.assertEqual([s[0] for s in seen("canceled", 2)], ["paste", 1])
+        self.value(info, "() => { window.cancel = 'keydown'; }", "cancel-key")
+        send("keydown", "KeyboardEvent", area, {"key": "v", "ctrlKey": True})
+        send("paste", "ClipboardEvent", area, clipboard=[plain])
+        send("input", "InputEvent", area, {"inputType": "insertFromPaste", "data": "words"}, value=["abcwords", False])
+        self.assertEqual([s[0] for s in seen("canceled-key", 1)], ["keydown"])
+        self.assertEqual(self.value(info, "() => document.getElementById('area').value", "kept")["value"], "abc")
+        # what the page sets for a copy it cancels goes to the viewer; nothing for one it lets through
+        self.value(info, "() => { window.cancel = ''; }", "cancel-none")
+        send("copy", "ClipboardEvent", area)
+        self.value(info, "() => { window.cancel = 'copy'; }", "cancel-copy")
+        send("copy", "ClipboardEvent", area)
+        self.assertEqual([op[2:] for op in clips()], [["copy", [["text/plain", "mine"], ["a/own", "too"]]]])
+        self.assertEqual(seen("copy", 2), [["copy", "area", True, [0]]] * 2)
+
+        # navigator.clipboard, answered by the viewer, in the page and in the frame
+        for framed, where in ((False, {}), (True, in_child)):
+            send("click", "MouseEvent", ids[framed, "write"], {"button": 0})
+            (_, target, *asked), = clips()
+            self.assertEqual((asked, target >= 1e9), (["write", [["text/plain", "w"], ["image/png", None, "AQI="]]], framed))
+            send("viewer-clipboard", None, target, clipboard=[])
+            self.assertEqual(seen(f"write{framed}", 1, **where), [["done", None]])
+            send("click", "MouseEvent", ids[framed, "read"], {"button": 0})
+            (_, target, *asked), = clips()
+            self.assertEqual(asked[:2], ["read", True])
+            self.assertTrue(asked[2].startswith("http://"), asked)
+            send("viewer-clipboard", None, target, clipboard=[plain])
+            self.assertEqual(seen(f"read{framed}", 1, **where), [["done", "words"]])
+        # a request without an answer is asked again of the next viewer, and can be refused
+        send("click", "MouseEvent", ids[False, "read"], {"button": 0})
+        first, = clips()
+        session, batches = self.snapshot()
+        ack = batches[-1]["seq"]
+        again = [op for b in batches for op in b["ops"] if op[0] == "clip"] or clips()
+        self.assertEqual(again, [first])
+        self.api("input", {"session": session, "ack": ack, "events": []})
+        send("viewer-clipboard", None, first[1], clipboard=[], failure=["NotAllowedError", "no"])
+        self.assertEqual(seen("refused", 1), [["NotAllowedError", "no"]])
+
     def test_person_chooses_files(self):
         """A person's click on a file input, or one the page makes in it, asks the viewer for a picker; its
         files come back with input and change, or cancel without any (task 7e1656e7). A driver's click asks

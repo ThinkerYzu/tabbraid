@@ -346,6 +346,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js cryptoBox.subtle", "firstUse"),
     ("bridge.js schedulerBox.scheduler", "firstUse"),
     ("bridge.js lockLink.manager", "firstUse"),
+    ("bridge.js clipboardBox.manager", "firstUse"),
     // the scheduler's queue of postTask tasks (bridge.js webTaskLoop): the queued tasks and the order
     // counter are the graph's webTasks (task 80601), made again through bridge.js's restoreWebTasks
     ("bridge.js shared.webTaskLoop", "rebuild"),
@@ -597,6 +598,12 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js filePieces", "busy:files on their way from the viewer"),
     // (task 9d122) what the piece data-transfer gives makeClipboardData: made again with the piece
     ("bridge.js transferHooks", "rebuild"),
+    // (task 3395f) the state of ClipboardItems, and what the piece clipboard gives the viewer's answers; a
+    // paste is over when a page is saved, so its data is not kept
+    ("bridge.js shared.clipboardItems", "objects"),
+    ("bridge.js clipboardBox.answer", "rebuild"),
+    ("bridge.js clipboard.transfer", "rebuild"),
+    ("bridge.js clipboard.pasted", "rebuild"),
     ("bridge.js textareaValues", "nodes"),
     ("bridge.js shared.textareaValues", "nodes"),
     // (task 4400a) an output's default value, while its value is script's
@@ -1006,6 +1013,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("DataTransfer", "save"),
     ("DataTransferItemList", "save"),
     ("DataTransferItem", "save"),
+    // (task 3395f) its state is in bridge.js's shared.clipboardItems
+    ("ClipboardItem", "save"),
     // (task ef9bb084) their state is in bridge.js's shared.fileSystemEntries
     ("FileSystem", "save"),
     ("FileSystemFileEntry", "save"),

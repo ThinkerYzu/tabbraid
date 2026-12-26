@@ -1915,6 +1915,7 @@ bench/bridge-cases/image-attributes.firefox.json
 bench/bridge-cases/file-input-files.html
 bench/bridge-cases/file-input-files.case.json
 bench/http-viewer/choose-files.html
+bench/http-viewer/clipboard.html
 bench/bridge-cases/controls-restore-state-changed.html
 bench/bridge-cases/controls-restore-state-changed.firefox.txt
 bench/bridge-cases/controls-restore-state-undefined.html
@@ -1994,6 +1995,8 @@ bench/bridge-cases/click-resent.html
 bench/bridge-cases/click-targets.html
 bench/bridge-cases/client-rects.case.json
 bench/bridge-cases/client-rects.html
+bench/bridge-cases/clipboard-api.case.json
+bench/bridge-cases/clipboard-api.html
 bench/bridge-cases/clipboard-event.case.json
 bench/bridge-cases/clipboard-event.html
 bench/bridge-cases/color-scheme-frame-child.html

@@ -1,0 +1,3 @@
+{
+  "about": "navigator.clipboard, Clipboard and ClipboardItem (GAPS B598): the interfaces, what the constructor and the operations refuse, a ClipboardItem's data, and reads, writes and execCommand without user activation"
+}

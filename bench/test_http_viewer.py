@@ -324,6 +324,35 @@ class Protocol(unittest.TestCase):
         self.assertTrue(v.wait({"now": 0, "busy": True})["ok"]["hidden"])
         self.assertFalse(v.snapshot_needed)
 
+    def test_clipboard(self):
+        """What a person pastes, and the answer to a page's read, reach the runtime checked, with the number
+        of the bytes sent before them (B598)."""
+        v = Viewer("demo", "https://example.test/", [800, 600])
+        session = v.attach([800, 600])["session"]
+        v.wait({"now": 0, "busy": True})
+        v.publish([["c", 0, []]], session)
+        taken = lambda: v.wait({"now": 0, "busy": True})["ok"]["events"]
+        paste = lambda *entries, **more: {"type": "paste", "target": 7, "clipboard": list(entries), **more}
+        text, sized = {"type": "text/plain", "text": "words"}, {"type": "text/html", "size": 3}
+        image = {"type": "image/png", "size": 2, "name": "image.png", "lastModified": 5}
+        v.input(session, 1, [paste(text, data=99), paste(), {"type": "copy", "target": 7}])
+        self.assertEqual(taken(), [paste(text), paste(), {"type": "copy", "target": 7}])
+        v.file_data(session, 4, 7, base64.b64encode(b"<b>PN").decode())
+        for bad in ([sized], [sized, dict(image, size=3)], [dict(image, size=-1)], [dict(image, name=1)], [dict(image, lastModified=None)],
+                    [dict(text, size=5)], [{"type": "a"}], [{"text": "a"}], [dict(text, text=1)], "text", [text] * 4097):
+            with self.assertRaises(ValueError):
+                v.input(session, 1, [dict(paste(choice=4), clipboard=bad)])
+        for event in (paste(sized, image, choice=5), paste(sized, image, choice=4, target=8), dict(paste(sized, image, choice=4), type="copy")):
+            with self.assertRaises(ValueError):
+                v.input(session, 1, [event])
+        v.input(session, 1, [paste(sized, image, choice=4)])
+        self.assertEqual(taken()[1:], [paste(sized, image, data=1)])
+        # while a navigation loads, input is dropped, but for the answer, which the page may still wait for
+        v.navigating = "https://example.test/next"
+        reply = {"type": "viewer-clipboard", "target": 9, "clipboard": [text]}
+        v.input(session, 1, [paste(text), reply])
+        self.assertEqual(list(v.events), [reply])
+
     def test_chosen_files(self):
         """The bytes of the files a person chose go to the runtime piece by piece, before the event that
         names them, and are dropped when that does not come (B576)."""
@@ -2452,6 +2481,8 @@ class Runtime(unittest.TestCase):
             page = "label-focus.html?closed"
         if self._testMethodName == "test_browser_choose_files":
             page = "choose-files.html"
+        if self._testMethodName == "test_browser_clipboard":
+            page = "clipboard.html"
         if self._testMethodName == "test_browser_box_clicks":
             page = "box-clicks.html"
         if self._testMethodName == "test_browser_closed_shadow":
@@ -8218,6 +8249,150 @@ onmessage = e => {{
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_clipboard(self):
+        # Task 3395f7bd (B598): a person copies, cuts and pastes in the copy with the keyboard. The page gets
+        # the events with the clipboard's data, can take a paste over or cancel it, and sets what a copy
+        # puts on the clipboard. navigator.clipboard writes after a click, and reads once the person allows it.
+        from marionette_driver.keys import Keys
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        seen = 0
+        lines = lambda: [line.split("CLIP ", 1)[1].strip() for line in log.read_text().splitlines() if "CLIP " in line]
+        def expect(*wanted):
+            """The next lines of the log are `wanted`, and no more."""
+            nonlocal seen
+            try:
+                self.until(lambda: len(lines()) >= seen + len(wanted))
+            except AssertionError:
+                pass
+            self.assertEqual(lines()[seen:], list(wanted))
+            seen += len(wanted)
+        def event(kind, target, items=(), text="", html="", inputs="", data=None):
+            data = data or "null"
+            shown = "null" if items is None else json.dumps([list(items), text, html], separators=(",", ":"))
+            return f"{kind} {target} true {inputs} {data} {shown}"
+        def copy(*frames):
+            browser.switch_to_frame()
+            for name in ("page",) + frames:
+                browser.switch_to_frame(browser.find_element("id", name))
+        def press(letter):
+            ActionSequence(browser, "key", "keys").key_down(Keys.CONTROL).key_down(letter).key_up(letter).key_up(Keys.CONTROL).perform()
+        def select(name, start, end):
+            browser.execute_script("const t = document.getElementById(arguments[0]); t.focus(); t.setSelectionRange(arguments[1], arguments[2])", script_args=(name, start, end))
+        value = lambda name: browser.execute_script("return document.getElementById(arguments[0]).value", script_args=(name,))
+        def clipboard(*types):
+            """What the browser's clipboard has."""
+            with browser.using_context("chrome"):
+                return browser.execute_script("""return arguments[0].map(type => {
+                    const t = Cc["@mozilla.org/widget/transferable;1"].createInstance(Ci.nsITransferable), out = {};
+                    t.init(null); t.addDataFlavor(type);
+                    try { Services.clipboard.getData(t, Services.clipboard.kGlobalClipboard); t.getTransferData(type, out); } catch (e) { return null; }
+                    return out.value.QueryInterface(Ci.nsISupportsString).data; })""", script_args=(list(types),))
+        def put(script, *args):
+            with browser.using_context("chrome"):
+                browser.execute_script(script, script_args=args)
+        def answer(button):
+            browser.switch_to_frame()
+            allow = browser.find_element("id", button)
+            self.until(allow.is_displayed)
+            self.assertIn("wants to read what you last copied", browser.find_element("id", "clipboard-text").text)
+            # (Allow waits a second, so that the page cannot have it clicked by surprise)
+            if button == "clipboard-allow":
+                self.assertFalse(allow.is_enabled())
+                self.until(allow.is_enabled)
+            allow.click()
+            self.until(lambda: not allow.is_displayed())
+            copy()
+        plain = ("string text/plain",)
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            copy()
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            # the browser's own copy, paste and cut
+            select("text", 0, 5); press("c")
+            expect(event("copy", "text"))
+            self.assertEqual(clipboard("text/plain"), ["alpha"])
+            select("text", 10, 10); press("v")
+            expect(event("paste", "text", plain, "alpha"), event("beforeinput", "text", None, inputs="insertFromPaste", data="alpha"),
+                   event("input", "text", None, inputs="insertFromPaste", data="alpha"))
+            select("text", 0, 6); press("x")
+            expect(event("cut", "text"), event("beforeinput", "text", None, inputs="deleteByCut"), event("input", "text", None, inputs="deleteByCut"))
+            self.assertEqual(value("text"), "betaalpha")
+            # an editing host: beforeinput and input have the data too
+            browser.execute_script("document.getElementById('host').focus(); getSelection().collapse(document.getElementById('host').firstChild, 3)")
+            press("v")
+            expect(event("paste", "host", plain, "alpha "), *[event(t, "host", plain, "alpha ", inputs="insertFromPaste") for t in ("beforeinput", "input")])
+            # the page sets what is copied and cut, and takes a paste over, at the caret
+            select("own", 0, 3); press("c")
+            expect(event("copy", "own"))
+            self.until(lambda: clipboard("text/plain", "text/html") == ["from the page", "<b data-mine=1>from the page</b>"])
+            select("own", 2, 4); press("v")
+            expect(event("paste", "own", ("string text/html",) + plain, "from the page", "<b data-mine=1>from the page</b>"),
+                   'own ow[from the page]d NoModificationAllowedError 13 []', "after [0,0]")
+            self.until(lambda: value("own") == "ow[from the page]d")
+            select("own", 0, 2); press("x")
+            expect(event("cut", "own"))
+            self.until(lambda: clipboard("text/plain") == ["cut by the page"])
+            self.until(lambda: value("own") == "ow[from the page]d")
+            # a paste the page cancels leaves the text as it was, and the next key types
+            select("guard", 7, 7); press("v")
+            expect(event("paste", "guard", plain, "cut by the page"))
+            self.until(lambda: value("guard") == "guarded")
+            # a frame's document
+            copy("frame")
+            select("inner", 0, 0); press("v")
+            expect(event("frame paste", "inner", plain, "cut by the page"), event("frame beforeinput", "inner", None, inputs="insertFromPaste", data="cut by the page"),
+                   event("frame input", "inner", None, inputs="insertFromPaste", data="cut by the page"))
+            copy()
+            # an image, whose bytes go before the event; and a text too long for the event
+            put("""const bytes = Uint8Array.from(atob(arguments[0]), c => c.charCodeAt(0)), t = Cc["@mozilla.org/widget/transferable;1"].createInstance(Ci.nsITransferable);
+                const image = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools).decodeImageFromArrayBuffer(bytes.buffer, "image/png");
+                t.init(null); t.addDataFlavor("application/x-moz-nativeimage"); t.setTransferData("application/x-moz-nativeimage", image);
+                Services.clipboard.setData(t, null, Services.clipboard.kGlobalClipboard);""", self.PNG)
+            select("own", 0, 0); press("v")
+            self.until(lambda: len(lines()) >= seen + 3)
+            got = lines()[seen:]; seen += 3
+            self.assertEqual(got[0], event("paste", "own", ("file image/png",)))
+            self.assertRegex(got[1], r'^own \[\]ow\[from the page\]d NoModificationAllowedError 0 \[\["image.png","image/png",\d+,"80,78,71"\]\]$')
+            put("""Cc["@mozilla.org/widget/clipboardhelper;1"].getService(Ci.nsIClipboardHelper).copyString("long ".repeat(60000))""")
+            select("own", 0, 0); press("v")
+            long = ("long " * 60000)[:40]
+            expect(event("paste", "own", plain, long), f"own [{long}][]ow[from the page]d NoModificationAllowedError 300000 []", "after [0,0]")
+            # navigator.clipboard and execCommand
+            browser.find_element("id", "write").click()
+            expect("written")
+            self.assertEqual(clipboard("text/plain"), ["written \u00e9"])
+            browser.find_element("id", "read").click()
+            answer("clipboard-allow")
+            expect("read written \u00e9")
+            browser.find_element("id", "read").click()
+            answer("clipboard-refuse")
+            expect("refused NotAllowedError Clipboard read operation is not allowed.")
+            browser.find_element("id", "command").click()
+            expect(event("copy", "words"), "command true")
+            self.until(lambda: clipboard("text/plain", "text/html") == ["plain slanted words", "plain <i>slanted</i> words"])
+            browser.find_element("id", "readall").click()
+            answer("clipboard-allow")
+            expect('items ["text/html","text/plain"] ["text/html","text/plain"] plain slanted words')
+            browser.switch_to_frame()
+            self.assertTrue(browser.execute_script(status).startswith("Connected"))
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+    PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
     def test_browser_box_clicks(self):

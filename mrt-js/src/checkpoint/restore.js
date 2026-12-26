@@ -134,7 +134,7 @@
   const WINDOW_VALUES = ["performance", "navigator", "clientInformation", "screen", "crypto", "localStorage", "sessionStorage"];
   for (const name of WINDOW_VALUES) hidden["%window." + name + "%"] = g => getOwnPropertyDescriptor(g, name).get.call(g);
   // (task cdad1) the objects a window makes once (bootstrap.js MADE_ONCE), made by the check already
-  for (const name of ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage", "navigator.userActivation",
+  for (const name of ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.clipboard", "navigator.permissions", "navigator.storage", "navigator.userActivation",
     "cssRuleListHandler", "adoptedHandler"]) {
     hidden["%made." + name + "%"] = g => { const entry = g.__mrt.madeOnce[name]; entry[1](); return entry[0](); };
   }

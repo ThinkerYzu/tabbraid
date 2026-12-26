@@ -1906,6 +1906,9 @@ mod linux {
                 const { pasted, typed } = lists;
                 if (!(pasted instanceof ClipboardEvent) || pasted.clipboardData.getData("text") !== "pasted" || pasted.clipboardData.effectAllowed !== "uninitialized" ||
                     typed.dataTransfer !== transfer || new ClipboardEvent("x", { dataType: "a", data: "b" }).clipboardData.getData("a") !== "b") fail("ClipboardEvent");
+                const { clip, clipboard } = lists;
+                if (clip && (!(clip instanceof ClipboardItem) || clip.types.join() !== "text/plain,image/png" || clip.presentationStyle !== "inline" ||
+                    clipboard !== navigator.clipboard || !(clipboard instanceof Clipboard))) fail("ClipboardItem");
                 // (the checks run again on a page saved after them, so they leave everything as it was)
                 const added = transfer.items.add(new File([], "three.txt"));
                 if (picked.files.length !== 3 || picked.files[2] !== added.getAsFile() || new FormData(pickedForm).getAll("picked").length !== 1) fail("a restored DataTransfer changed");

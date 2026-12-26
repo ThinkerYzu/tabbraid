@@ -120,6 +120,10 @@ if (lists.bridged) {
     { name: "deep.txt", type: "text/plain", lastModified: 5, path: "docs/deep.txt", size: 4 }], 1, true);
   lists.droppedEntry = dropped.webkitEntries[0];
   // (task 9d122: events with a DataTransfer, one made with the event)
+  if (isSecureContext) {
+    lists.clip = new ClipboardItem({ "text/plain": "clip", "image/png": new Blob(["png"], { type: "image/png" }) }, { presentationStyle: "inline" });
+    lists.clipboard = navigator.clipboard;
+  }
   lists.pasted = new ClipboardEvent("paste", { dataType: "text", data: "pasted" });
   lists.typed = new InputEvent("input", { dataTransfer: transfer });
   select.selectedIndex = 2;

@@ -7553,8 +7553,8 @@
   // The command table of EnsureInitializeInternalCommandDataHashtable, looked up without case;
   // contentReadOnly and insertBrOnReturn are off by their prefs, and justifynone, saveas and print are
   // Command::Undefined (not supported). Nothing is editable here (no editor, no selection):
-  // queryCommandEnabled answers as Firefox does with nothing selected (selectAll only), execCommand does
-  // nothing and answers false (GAPS B55).
+  // queryCommandEnabled answers as Firefox does with nothing selected (selectAll, and copy within a user
+  // activation), execCommand does only copy (copyCommand) and answers false to all else (GAPS B55).
   const EDIT_COMMANDS = new Set(["bold", "italic", "underline", "strikethrough", "subscript", "superscript", "cut", "copy", "paste",
     "delete", "forwarddelete", "selectall", "undo", "redo", "indent", "outdent", "backcolor", "hilitecolor", "forecolor", "fontname",
     "fontsize", "inserthorizontalrule", "createlink", "insertimage", "inserthtml", "inserttext", "justifyleft", "justifyright",
@@ -7565,7 +7565,8 @@
   if (!isWorker) define(Document.prototype, "queryCommandSupported", function (name) { return commandSupported(name); });
   if (!isWorker) define(Document.prototype, "queryCommandEnabled", function (name) {
     stub("Document.queryCommandEnabled");
-    return String(name).toLowerCase() === "selectall";
+    const command = String(name).toLowerCase();
+    return command === "selectall" || (command === "copy" && userActive());
   });
   if (!isWorker) define(Document.prototype, "queryCommandState", function () { stub("Document.queryCommandState"); return false; });
   if (!isWorker) define(Document.prototype, "queryCommandIndeterm", function () { return false; });
@@ -7961,7 +7962,9 @@
     });
   }
   if (!isWorker) define(Document.prototype, "hasStorageAccess", () => promiseResolve(true));
-  if (!isWorker) define(Document.prototype, "execCommand", () => false);
+  if (!isWorker) define(Document.prototype, "execCommand", function (command) {
+    return this === document && `${command}`.toLowerCase() === "copy" && copyCommand();
+  });
   // The document's Selection (Gecko's Selection.webidl): the bridge tab's, as the owner's input
   // left it (realsite --interactive: each event brings the tab's type, text, anchor and focus); with
   // no input, nothing selected ("None"). Its range is a live Range from the anchor to the focus,
@@ -9037,6 +9040,13 @@
         else pieces[0] = pieces[0].subarray(part.length);
       }
       return bytes;
+    };
+    // the bytes held as `data`, cut into parts of these sizes, or null when they are not as many
+    if (!isWorker) global.__mrt.takePieces = (data, sizes) => {
+      const pieces = filePieces.get(data) || [];
+      filePieces.delete(data);
+      const sum = list => list.reduce((n, v) => n + v, 0);
+      return sum(sizes) === sum(pieces.map(p => p.length)) ? sizes.map(size => takeBytes(pieces, size)) : null;
     };
     const filesOver = (files, pieces) => arrayFrom(files, f => global.__mrt.makeBlob(takeBytes(pieces, f.size), f.type, f.name, f.lastModified, f.path));
     // `byDriver`: a driver gave them (runtime_control.js page.set_files), which is no user activation.
@@ -15611,11 +15621,12 @@
 
   // ---- DataTransfer, DataTransferItemList and DataTransferItem (dom/events; GAPS B523) ----
   //
-  // Only what a page makes, with new DataTransfer() or new ClipboardEvent(), and can always write to:
-  // the runtime has no drag or clipboard of its own to give one. The state of all three is in one table:
-  //   a DataTransfer      { dropEffect, effectAllowed, cursor, list, items, files, types }: `list` its
-  //                       DataTransferItemList, `items` its items in order, `files` its FileList and
-  //                       `types` its types array once read, else null
+  // One a page makes, with new DataTransfer() or new ClipboardEvent(), or one of a person's copy, cut or
+  // paste in the viewer (personTransfer, GAPS B598). There is no drag. The state of all three is in one table:
+  //   a DataTransfer      { dropEffect, effectAllowed, cursor, list, items, files, types, readOnly }: `list`
+  //                       its DataTransferItemList, `items` its items in order, `files` its FileList and
+  //                       `types` its types array once read, else null; `readOnly` a paste's, and any
+  //                       other of a person's once its event is over (Gecko's Mode::ReadOnly, Protected)
   //   a list              { transfer }, its DataTransfer
   //   an item             { file, type, data }: `data` a string, or for a `file` the File
   // The list and the FileList are live: their members are written again at each change (syncTransfer).
@@ -15625,7 +15636,8 @@
   // The clipboardData of a new ClipboardEvent (native_events.h; ClipboardEvent::Constructor): a
   // DataTransfer with `data` as its string of type `dataType`, or empty when that is "". Throws what
   // setData throws for Gecko's internal types.
-  const transferHooks = { __proto__: null, forEvent: null };
+  // (forPerson, read and close: personTransfer's)
+  const transferHooks = { __proto__: null, forEvent: null, forPerson: null, read: null, close: null };
   // ---- FileSystem, FileSystemEntry and its kinds, FileSystemDirectoryReader (dom/filesystem/compat) ----
   //
   // What a drop on a file input gives its webkitEntries, and webkitGetAsEntry a File a page added to a
@@ -15788,7 +15800,7 @@
     } }.DataTransfer;
     const initTransfer = (transfer, effectAllowed) => {
       brand(transfer, DataTransfer);
-      const st = { dropEffect: "none", effectAllowed, cursor: "auto", list: makeList(DataTransferItemList, []), items: [], files: null, types: null };
+      const st = { dropEffect: "none", effectAllowed, cursor: "auto", list: makeList(DataTransferItemList, []), items: [], files: null, types: null, readOnly: false };
       states.set(brand(st.list), { transfer });
       states.set(transfer, st);
       return st;
@@ -15827,9 +15839,13 @@
       syncTransfer(st);
       return item;
     };
+    const needWritable = st => {
+      if (st.readOnly) throw new DOMException("Modifications are not allowed for this document", "NoModificationAllowedError");
+    };
     // DataTransfer::SetDataAtInternal, for a string
     const setString = (st, format, data) => {
       if (format === "") return;
+      needWritable(st);
       if (format === "application/x-moz-custom-clipdata") throw new DOMException("Operation is not supported", "NotSupportedError");
       const type = realFormat(format), item = stringItem(st, type);
       checkType(type);
@@ -15843,6 +15859,21 @@
       const transfer = objectCreate(DataTransfer.prototype);
       setString(initTransfer(transfer, "uninitialized"), dataType, data);
       return transfer;
+    };
+    transferHooks.forPerson = (entries, readOnly) => {
+      const transfer = objectCreate(DataTransfer.prototype), st = initTransfer(transfer, "uninitialized");
+      for (const [type, data] of entries) addItem(st, typeof data !== "string", type, data);
+      st.readOnly = readOnly;
+      return transfer;
+    };
+    transferHooks.read = transfer => states.get(transfer).items.map(item => states.get(item)).map(item => [item.type, item.data]);
+    transferHooks.close = (transfer, clear) => {
+      const st = states.get(transfer);
+      st.readOnly = true;
+      if (clear) {
+        st.items = [];
+        syncTransfer(st);
+      }
     };
     const members = (C, name, own) => {
       for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(own))) defineOwn(C.prototype, key, { ...desc, enumerable: true });
@@ -15875,6 +15906,7 @@
       // (the strings of a format, or all of them: files stay)
       clearData() {
         const st = states.get(this), type = arguments[0] === undefined ? "" : realFormat(`${arguments[0]}`);
+        needWritable(st);
         const kept = st.items.filter(item => { const s = states.get(item); return s.file || (type !== "" && s.type !== type); });
         if (kept.length === st.items.length) return;
         st.items = kept;
@@ -15920,6 +15952,7 @@
         if (arguments.length > 1) {
           data = `${data}`;
           const type = realFormat(`${arguments[1]}`);
+          if (st.readOnly) return null;
           checkType(type);
           if (stringItem(st, type)) throw new DOMException("Operation is not supported", "NotSupportedError");
           return addItem(st, false, type, data);
@@ -15929,18 +15962,21 @@
           const isObject = data !== null && (typeof data === "object" || typeof data === "function");
           throw new TypeError(`DataTransferItemList.add: Argument 1 ${isObject ? "does not implement interface File" : "is not an object"}.`);
         }
+        if (st.readOnly) return null;
         checkType(impl.contentType);
         return addItem(st, true, impl.contentType, data);
       },
       remove(index) {
         needArguments(arguments, 1, "DataTransferItemList.remove");
         const st = transferOf(this), i = Number(index) >>> 0;
+        if (st.readOnly) throw new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
         if (i >= st.items.length) return;
         st.items = st.items.filter((item, k) => k !== i);
         syncTransfer(st);
       },
       clear() {
         const st = transferOf(this);
+        if (st.readOnly) return;
         st.items = [];
         syncTransfer(st);
       },
@@ -15972,6 +16008,278 @@
   global.__mrt.makeClipboardData = (dataType, data) => {
     makeTransfers();
     return transferHooks.forEvent(dataType, data);
+  };
+
+  // ---- a person's copy, cut and paste, and navigator.clipboard (dom/events/Clipboard.cpp, ClipboardItem.cpp; GAPS B598) ----
+  //
+  // The clipboard is the viewer's browser's. A page gets what is on it by a person's paste in the copy (the
+  // "paste" event of fireInput), or by read() and readText(), which the viewer asks the person about. It
+  // puts data on it by the data it sets in a copy or cut event it cancels, by write() and writeText(), and by
+  // execCommand("copy"). All but the paste need user activation, which no driver's click gives. The ops
+  // for the viewer are in flushClipboard.
+  //
+  // The items of a clipboard as [type, data], `data` a string or a File, from what the viewer sent
+  // (`entries`: { type, text }, or { type, size } and for a file { name, lastModified }), whose bytes, in a
+  // row, are the pieces `number` (filePiece). null when a piece did not come.
+  const clipboardEntries = (entries, number) => {
+    const sized = entries.filter(entry => typeof entry.text !== "string");
+    const parts = sized.length ? global.__mrt.takePieces(number, sized.map(entry => entry.size)) : [];
+    if (!parts) return null;
+    return entries.map(({ type, text, name, lastModified }) => {
+      if (typeof text === "string") return [type, text];
+      const bytes = parts.shift();
+      return [type, name === undefined ? new TextDecoder().decode(bytes) : global.__mrt.makeBlob(bytes, type, name, lastModified)];
+    });
+  };
+  // `transfer`: the DataTransfer of the paste event that is being dispatched, else null, which read() and
+  // readText() take without asking. `pasted`: the items of the last paste that the page let through, for the
+  // dataTransfer of the beforeinput and input it makes in an editing host.
+  const clipboard = { transfer: null, pasted: null };
+  // Fires `event`, a copy, cut or paste with a personTransfer, by `dispatch` (nsCopySupport::FireClipboardEvent).
+  // The page can no longer change its data afterwards, nor read a paste's. The strings the page set for a
+  // copy or cut it canceled go to the clipboard; then, or for a paste, returns whether it was canceled.
+  const runClipboardEvent = (event, type, transfer, dispatch) => {
+    const paste = type === "paste", outer = clipboard.transfer;
+    if (paste) {
+      clipboard.transfer = transfer;
+      clipboard.pasted = transferHooks.read(transfer);
+    }
+    try { dispatch(); } finally {
+      clipboard.transfer = outer;
+      transferHooks.close(transfer, paste);
+    }
+    if (event.defaultPrevented) {
+      if (paste) clipboard.pasted = null;
+      else putOnClipboard(transferHooks.read(transfer));
+    }
+    return event.defaultPrevented;
+  };
+  const putOnClipboard = items => {
+    const strings = items.filter(([, data]) => typeof data === "string");
+    // (a WPT run's own clipboard: the piece clipboard's `inside`)
+    if (strings.length && env.testDriver) share("testClipboard", () => ({ items: [] })).items = strings;
+    else if (strings.length && env.httpViewer) mirror.copies.push(["clip", mirror.next++, "copy", strings]);
+  };
+  const personTransfer = (items, readOnly) => {
+    makeTransfers();
+    return transferHooks.forPerson(items, readOnly);
+  };
+  // Document.execCommand("copy") of a page's Copy button: a copy event at the selection, then the data the page
+  // set, or else what is selected (never a password), goes to the clipboard.
+  const copyCommand = () => {
+    if (!userActive()) return false;
+    const focused = document.activeElement, control = focused && isControl(focused) && keepsTextSelection(focused) ? focused : null;
+    const range = !control && selection.rangeCount ? selection.getRangeAt(0) : null;
+    const start = range && range.startContainer;
+    const target = control || (start && (start.nodeType === 1 ? start : start.parentElement)) || document.body;
+    if (!target) return false;
+    const transfer = personTransfer([], false);
+    const event = events.setFields(new eventInterfaces.ClipboardEvent("copy", { bubbles: true, cancelable: true, composed: true }),
+      { clipboardData: transfer, isTrusted: true });
+    if (runClipboardEvent(browserEvent(event), "copy", transfer, () => { reflectApply(ownDispatch, target, [event]); })) return true;
+    if (control) {
+      const { start: from, end: to } = textSelection(control);
+      if (from !== to && typeOf(control) !== "password") putOnClipboard([["text/plain", controlText(control).slice(from, to)]]);
+    } else if (selection.rangeCount && !selection.isCollapsed) {
+      const holder = reflectApply(domCreateElement, document, ["div"]), selected = selection.getRangeAt(0);
+      holder.append(selected.cloneContents());
+      // (the Selection has the text only of what the person or selectAllChildren selected)
+      putOnClipboard([["text/html", holder.innerHTML], ["text/plain", selection.toString() || selected.toString()]]);
+    }
+    return true;
+  };
+  // the window's Clipboard, once made; and what the piece gives the viewer's answers (clipboardAnswer)
+  const clipboardBox = { manager: null, answer: null };
+  // Asks the viewer for a "write" or "read" (flushClipboard). What waits for its answer is in the mirror by the
+  // request's id: { resolve, reject, op, window, sent }. (Not in the piece: a checkpoint takes a new binding
+  // of `mirror` for a page that is mirrored.)
+  const askViewer = (what, ...rest) => new Promise((resolve, reject) => {
+    const id = mirror.next++;
+    mirror.clipboardRequests.set(id, { resolve, reject, window: global, sent: false, op: ["clip", id, what, ...rest] });
+  });
+  const makeClipboard = !global.isSecureContext || isWorker ? () => {} : lazyGlobals(["Clipboard", "ClipboardItem"], () => {
+    // @PIECE clipboard
+    const CLIPBOARD_TYPES = ["text/html", "text/plain", "image/png"];
+    // ClipboardItem::ParseMimeType: { type, writable }, `type` as an item keeps it, or null when it is no type.
+    // The clipboard takes the three types only when written just so (`writable`), and custom formats, "web "
+    // and a MIME type, without parameters.
+    const clipboardType = name => {
+      if (CLIPBOARD_TYPES.includes(name)) return { type: name, writable: true };
+      const custom = name.startsWith("web "), parsed = parseMimeType(custom ? name.slice(4) : name);
+      return parsed && { type: (custom ? "web " : "") + serializeMimeType(parsed), writable: custom && parsed.params.size === 0 };
+    };
+    const notAllowed = message => new DOMException(message, "NotAllowedError");
+    // Each ClipboardItem's { style, types, entries }: `types` its frozen array once read, else null. An entry
+    // is { type, writable, promise, state, data } (clipboardType): `promise` settles once its data is here, `state` is then "string" or
+    // "blob", with `data`, or "failed", and "loading" before.
+    const items = share("clipboardItems", () => new WeakMap());
+    // ItemEntry::LoadDataFromDataPromise
+    const loadEntry = ({ type, writable }, data) => {
+      const entry = { type, writable, promise: null, state: "loading", data: null };
+      entry.promise = data.then(value => {
+        if (blobImpl(value)) entry.state = "blob";
+        else {
+          try { value = `${value}`; } catch (e) { entry.state = "failed"; return; }
+          entry.state = "string";
+        }
+        entry.data = value;
+      }, () => { entry.state = "failed"; });
+      return entry;
+    };
+    const makeItem = (item, style, entries) => {
+      brand(item, ClipboardItem);
+      items.set(item, { style, types: null, entries });
+      return item;
+    };
+    const clipboardError = message => new TypeError("ClipboardItem constructor: " + message);
+    const ClipboardItem = { ClipboardItem: function (data) {
+      if (new.target === undefined) throw clipboardError("'new' is required");
+      if (arguments.length < 1) throw clipboardError("At least 1 argument required, but only 0 passed");
+      if (data === null || (typeof data !== "object" && typeof data !== "function")) throw clipboardError("Argument 1 is not an object.");
+      const found = new Map();
+      for (const key of reflectOwnKeys(data)) {
+        const own = reflectGetOwnPropertyDescriptor(data, key);
+        if (!own || !own.enumerable) continue;
+        found.set(`${key}`, promiseResolve(data[key]));
+      }
+      const options = arguments[1];
+      if (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function") throw clipboardError("Argument 2 can't be converted to a dictionary.");
+      let style = options === undefined || options === null ? undefined : options.presentationStyle;
+      style = style === undefined ? "unspecified" : `${style}`;
+      if (!["unspecified", "inline", "attachment"].includes(style))
+        throw clipboardError(`'${style}' (value of 'presentationStyle' member of ClipboardItemOptions) is not a valid value for enumeration PresentationStyle.`);
+      if (!found.size) throw clipboardError("At least one entry required");
+      const entries = [];
+      for (const [name, value] of found) {
+        const kind = clipboardType(name);
+        if (!kind) throw clipboardError(`Type '${name}' is not a valid type`);
+        if (entries.some(entry => entry.type === kind.type)) throw clipboardError(`Re-define the item of the type '${name}'`);
+        entries.push(loadEntry(kind, value));
+      }
+      makeItem(this, style, entries);
+    } }.ClipboardItem;
+    // (Web IDL's order: the operations, the attributes, then the constructor)
+    const members = (C, name, own) => {
+      delete C.prototype.constructor;
+      for (const [key, desc] of objectEntries(objectGetOwnPropertyDescriptors(own))) defineOwn(C.prototype, key, { ...desc, enumerable: true });
+      defineOwn(C.prototype, "constructor", { value: C, writable: true, configurable: true });
+      defineOwn(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      define(global, name, C);
+    };
+    const Clipboard = { Clipboard: function () { throw new TypeError("Illegal constructor."); } }.Clipboard;
+    objectSetPrototypeOf(Clipboard, EventTarget);
+    objectSetPrototypeOf(Clipboard.prototype, EventTarget.prototype);
+    // (`failure`: [an exception's name, its message]; `got`: the items read)
+    clipboardBox.answer = ({ resolve, reject }, failure, got) => {
+      if (failure) reject(failure[0] === "TypeError" ? new TypeError(failure[1]) : new DOMException(failure[1], failure[0]));
+      else resolve(got);
+    };
+    // A WPT run has no viewer: there the clipboard is this one, and its test preference is on, which lets a
+    // page use it without user activation (dom.events.testing.asyncClipboard).
+    const inside = env.testDriver ? share("testClipboard", () => ({ items: [] })) : null;
+    // the clipboard's items as [type, data] (`text`: only its text): the paste's that is being
+    // dispatched, or what the viewer reads (Clipboard::ReadHelper)
+    const readItems = async text => {
+      const here = clipboard.transfer ? transferHooks.read(clipboard.transfer) : inside && inside.items;
+      // (in a task: Gecko's answer comes from another process, when the paste event is over)
+      if (here) return new Promise(resolve => global.__mrt.queueTask(callTask(resolve, [here])));
+      if (!userActive()) throw notAllowed("Clipboard read request was blocked due to lack of user activation.");
+      if (!env.httpViewer) throw notAllowed("Clipboard read operation is not allowed.");
+      return askViewer("read", text, global.origin);
+    };
+    // GetNativeEntry: an entry's data as the clipboard takes it, [type, a string or a Blob]
+    const nativeEntry = async entry => {
+      await entry.promise;
+      const { type, state, data } = entry;
+      if (state === "failed") throw new DOMException("Data provided to an operation does not meet requirements", "DataError");
+      const bare = name => (name.startsWith("web ") ? name.slice(4) : name), own = state === "blob" ? blobImpl(data).contentType : "";
+      if (own !== "" && bare(own) !== bare(type)) throw notAllowed(`Blob type '${own}' does not match ClipboardItem type '${type}'`);
+      if (type.startsWith("web ") && state === "blob") return [type, data];
+      if (type === "image/png") {
+        if (state === "string") throw new TypeError("DOMString not supported for 'image/png' as image data.");
+        return [type, data];
+      }
+      return [type, state === "string" ? data : new TextDecoder().decode(readBlobImpl(blobImpl(data)))];
+    };
+    // Clipboard::Write
+    const writeItems = async list => {
+      if (!inside && !userActive()) throw notAllowed("Clipboard write was blocked due to lack of user activation.");
+      if (list.length > 1) throw notAllowed("Clipboard write is only supported with one ClipboardItem at the moment");
+      if (!list.length) return;
+      if (!inside && !env.httpViewer) throw notAllowed("Clipboard write is not allowed.");
+      const { entries } = items.get(list[0]), made = [];
+      if (entries.filter(({ type }) => type.startsWith("web ")).length > 100) throw notAllowed("More than 100 custom format for write");
+      for (const { type, writable } of entries) if (!writable) throw notAllowed(`Type '${type}' not supported for write`);
+      // (the first that fails fails the write, whichever the others wait for)
+      await new Promise((resolve, reject) => {
+        let left = entries.length;
+        entries.forEach((entry, i) => nativeEntry(entry).then(got => { made[i] = got; if (!--left) resolve(); }, reject));
+      });
+      if (inside) inside.items = made;
+      else await askViewer("write", made.map(([type, data]) => (typeof data === "string" ? [type, data] : [type, null, toBase64(readBlobImpl(blobImpl(data)))])));
+    };
+    members(Clipboard, "Clipboard", {
+      async read() {
+        const got = await readItems(false), entries = [];
+        for (const type of [...got.map(entry => entry[0]).filter(type => type.startsWith("web ")), ...CLIPBOARD_TYPES]) {
+          const item = got.find(entry => entry[0] === type);
+          if (!item) continue;
+          const [, data] = item, bytes = typeof data === "string" ? new TextEncoder().encode(data) : readBlobImpl(blobImpl(data));
+          entries.push({ type, writable: true, promise: promiseResolve(), state: "blob", data: global.__mrt.makeBlob(bytes, type) });
+        }
+        return entries.length ? [makeItem(objectCreate(ClipboardItem.prototype), "unspecified", entries)] : [];
+      },
+      async readText() {
+        const item = (await readItems(true)).find(entry => entry[0] === "text/plain");
+        return item ? item[1] : "";
+      },
+      async write(data) {
+        if (arguments.length < 1) throw new TypeError("Clipboard.write: At least 1 argument required, but only 0 passed");
+        await writeItems(webidlSequence(data, item => {
+          if (item === null || (typeof item !== "object" && typeof item !== "function")) throw new TypeError("Clipboard.write: Element of argument 1 is not an object.");
+          if (!items.has(item)) throw new TypeError("Clipboard.write: Element of argument 1 does not implement interface ClipboardItem.");
+          return item;
+        }, () => new TypeError("Clipboard.write: Argument 1 can't be converted to a sequence.")));
+      },
+      async writeText(data) {
+        if (arguments.length < 1) throw new TypeError("Clipboard.writeText: At least 1 argument required, but only 0 passed");
+        const entry = { type: "text/plain", writable: true, promise: promiseResolve(), state: "string", data: `${data}` };
+        await writeItems([makeItem(objectCreate(ClipboardItem.prototype), "unspecified", [entry])]);
+      },
+    });
+    members(ClipboardItem, "ClipboardItem", {
+      async getType(type) {
+        if (arguments.length < 1) throw new TypeError("ClipboardItem.getType: At least 1 argument required, but only 0 passed");
+        const name = `${type}`;
+        const kind = clipboardType(name);
+        if (!kind) throw new TypeError(`ClipboardItem.getType: Type '${name}' is not a valid type`);
+        const entry = items.get(this).entries.find(e => e.type === kind.type);
+        if (!entry) throw new DOMException(`The type '${name}' was not found`, "NotFoundError");
+        const waited = entry.state === "loading";
+        await entry.promise;
+        if (entry.state === "failed") throw new DOMException(waited ? "Data provided to an operation does not meet requirements" : `The data for type '${type}' was not found`, "DataError");
+        return entry.state === "blob" ? entry.data : global.__mrt.makeBlob(new TextEncoder().encode(entry.data), entry.type);
+      },
+      get presentationStyle() { return items.get(this).style; },
+      get types() {
+        const st = items.get(this);
+        return st.types ??= objectFreeze(st.entries.map(entry => entry.type));
+      },
+    });
+    defineOwn(ClipboardItem, "supports", { value: { supports(type) {
+      if (arguments.length < 1) throw new TypeError("ClipboardItem.supports: At least 1 argument required, but only 0 passed");
+      return !!clipboardType(`${type}`)?.writable;
+    } }.supports, writable: true, configurable: true, enumerable: true });
+    clipboardBox.manager = brand(objectCreate(Clipboard.prototype));
+    // @END clipboard
+  }, ["Clipboard", "ClipboardItem"]);
+  if (global.isSecureContext && !isWorker) getter(navigator, "clipboard", () => { makeClipboard(); return clipboardBox.manager; });
+  if (!isWorker) global.__mrt.madeOnce["navigator.clipboard"] = [() => clipboardBox.manager, () => { makeClipboard(); }];
+  // the viewer's answer to a request of this window's Clipboard (fireInput's "viewer-clipboard")
+  if (!isWorker) global.__mrt.clipboardAnswer = (request, failure, entries, number) => {
+    const got = failure || !entries ? null : clipboardEntries(entries, number);
+    if (!failure && entries && !got) failure = ["NotAllowedError", "Clipboard read operation is not allowed."];
+    clipboardBox.answer(request, failure, got);
   };
 
   // ---- FileReader and FileReaderSync (Gecko's dom/file/FileReader.cpp, FileReaderSync.cpp) ----
@@ -18295,6 +18603,7 @@
   //                                 its attributes and text give; for a file input with files, their
   //                                 names follow, for an indeterminate checkbox true
   //   ["pick", id, accept, multiple, folder] (HTTP viewer) open a file picker (openFilePicker)
+  //   ["clip", id, what, ...] (HTTP viewer) write or read the clipboard (flushClipboard)
   //   ["ce", id, data]              (HTTP viewer) a custom element's state, for the pseudo-classes that
   //                                 follow it (mirrorCustom), also in a new element's spec
   //   ["cv", id, message]           (HTTP viewer) the error setCustomValidity() gave a form control, or
@@ -18315,7 +18624,7 @@
   // (`byId`: each id's node at the last flush, for the owner's input, which names nodes by id;
   // `windows`: the window that mirrored each node, whose fireInput runs the input on it (a frame's).
   // Unlike `sent` it outlives a detach, so input queued before one still reaches its frame.)
-  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, resend: null, fileHolders: new Map(),
+  const mirror = share("viewerMirror", () => ({ on: false, next: 1, ids: new WeakMap(), windows: new WeakMap(), snapshot: null, pendingSnapshot: null, sent: new WeakMap(), byId: new Map(), last: -Infinity, href: "", adopted: "", history: "", historyAck: 0, pick: null, resend: null, fileHolders: new Map(), copies: [], clipboardRequests: new Map(),
     full: true, removed: [], controls: new Set(), frames: new Set(), roots: new Set(), resync: new Set(), templates: new WeakMap(),
     images: new WeakMap(), resourcesTouched: new Set(), styles: new WeakMap() }));
   // A frame runtime of the HTTP viewer (B201, task d0ea9; the driver's env `remoteFrame`, its frame
@@ -19239,6 +19548,7 @@
     if (env.httpViewer) mediaResources.flush();
     canvas2dLink.flush(ops);
     flushPick(ops);
+    flushClipboard(ops);
     if (ops.length || mirror.snapshot) bridge("mirror", { ops, snapshot: mirror.snapshot });
     mirror.snapshot = null;
     return ops.length;
@@ -19251,6 +19561,19 @@
     if (!pick || (pick.sent && !mirror.snapshot)) return;
     pick.sent = true;
     ops.push(["pick", pick.id, ...pick.ask]);
+  }
+
+  // What the page puts on the viewer's clipboard or wants to read from it, as ["clip", id, what, ...]:
+  // "copy" and [[type, string]...] (putOnClipboard), "write" and [[type, string or null, a Blob's
+  // base64]...], "read", whether only its text, and the page's origin. The last two are answered
+  // (a "viewer-clipboard" event) and asked again with a snapshot, whose viewer may be a new one.
+  function flushClipboard(ops) {
+    ops.push(...mirror.copies.splice(0));
+    for (const request of mirror.clipboardRequests.values()) {
+      if (request.sent && !mirror.snapshot) continue;
+      request.sent = true;
+      ops.push(request.op);
+    }
   }
 
   // A frame runtime's flush (B201): its document as a frame document of the page's copy, ["rf",
@@ -19307,6 +19630,7 @@
     mediaResources.flush();
     canvas2dLink.flush(ops);
     flushPick(ops);
+    flushClipboard(ops);
     if (ops.length || mirror.snapshot) bridge("mirror", { ops, snapshot: mirror.snapshot });
     mirror.snapshot = null;
     return ops.length;
@@ -19768,7 +20092,7 @@
   // already done the default actions (focus, typing, scrolling); a click on a link the page did not
   // cancel, or a submit, would navigate, which the runtime does not do (GAPS B151): counted in
   // `input.unhandled`.
-  const INPUT_INTERFACES = new Set(["Event", "UIEvent", "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent", "FocusEvent", "InputEvent", "SubmitEvent"]);
+  const INPUT_INTERFACES = new Set(["ClipboardEvent", "Event", "UIEvent", "MouseEvent", "PointerEvent", "WheelEvent", "KeyboardEvent", "FocusEvent", "InputEvent", "SubmitEvent"]);
   const input = { events: 0, missed: 0, dropped: 0, unhandled: [] };
   const inputGroups = [];
   let inputQueued = false;
@@ -19945,7 +20269,8 @@
     // bytes come first, for the input's window to keep; `drop` when the rest will not come
     if (env.httpViewer && (ev.type === "viewer-file-data" || ev.type === "viewer-files")) {
       const pick = mirror.pick && mirror.pick.id === ev.target ? mirror.pick : null;
-      const el = pick ? pick.el : mirror.byId.get(ev.target), win = pick ? pick.window : el && mirror.windows.get(el);
+      const el = pick ? pick.el : mirror.byId.get(ev.target);
+      const win = pick ? pick.window : mirror.clipboardRequests.get(ev.target)?.window ?? (el && mirror.windows.get(el));
       let holder = mirror.fileHolders.get(ev.data);
       if (ev.type === "viewer-file-data") {
         if (!holder && win) mirror.fileHolders.set(ev.data, holder = win);
@@ -19962,6 +20287,22 @@
       if (!win || (ev.files && ev.data !== null && holder !== win)) { input.missed++; return; }
       input.events++;
       win.__mrt.filesChosen(el, ev.files, ev.data, !!ev.dropped);
+      return;
+    }
+    // The answer to a request of navigator.clipboard. Its bytes, as those of a paste, came before as a
+    // person's files do, for the window they are for; whatever is not taken goes.
+    if (env.httpViewer && ev.type === "viewer-clipboard") {
+      const request = mirror.clipboardRequests.get(ev.target), holder = mirror.fileHolders.get(ev.data);
+      mirror.clipboardRequests.delete(ev.target);
+      mirror.fileHolders.delete(ev.data);
+      if (request) request.window.__mrt.clipboardAnswer(request, ev.failure, ev.clipboard, ev.data);
+      if (holder) holder.__mrt.filePiece(ev.data, null);
+      return;
+    }
+    if (env.httpViewer && ev.type === "paste" && mirror.fileHolders.has(ev.data)) {
+      const holder = mirror.fileHolders.get(ev.data);
+      mirror.fileHolders.delete(ev.data);
+      try { fireInput(ev); } finally { holder.__mrt.filePiece(ev.data, null); }
       return;
     }
     // a driver control command (bench/runtime_control.py, or the background driver's probes in a
@@ -20126,15 +20467,27 @@
       const rec = mirror.sent.get(target);
       if (rec) rec.v = value === ev.value[0] ? controlState(target) : jsonStringify(ev.value);
     }
+    // The selection of the text control in the tab: a page that takes the paste itself puts it there.
+    const isClipboard = ev.iface === "ClipboardEvent" && ["copy", "cut", "paste"].includes(ev.type);
+    if (isClipboard && arrayIsArray(ev.range) && isControl(target) && hasTextSelection(target)) setTextSelection(target, ...ev.range);
+    if (ev.type === "keydown") clipboard.pasted = null;
     const C = INPUT_INTERFACES.has(ev.iface) && global[ev.iface] ? global[ev.iface] : Event;
     const init = { bubbles: ev.bubbles, cancelable: ev.cancelable, composed: ev.composed };
-    if (C !== Event && C !== global.SubmitEvent) init.view = global;
+    if (C !== Event && C !== global.SubmitEvent && !isClipboard) init.view = global;
     if (ev.type === "beforeinput" && ev.iface === "InputEvent" && ev.editSelection)
       init.targetRanges = beforeInputRanges(ev, target, node(ev.editSelection.host));
     const e = new C(ev.type, init);
     const extra = { isTrusted: true };
     if ("related" in ev) extra.relatedTarget = node(ev.related);
     if ("submitter" in ev) extra.submitter = node(ev.submitter);
+    const pasted = isClipboard && ev.type === "paste" ? clipboardEntries(ev.clipboard ?? [], ev.data) ?? [] : [];
+    if (isClipboard) extra.clipboardData = personTransfer(pasted, ev.type === "paste");
+    // (an editing host's: a text control has the text in `data`)
+    if (ev.iface === "InputEvent" && ev.fields && ev.fields.data === null) {
+      const items = ev.fields.inputType === "insertFromPaste" ? clipboard.pasted : ev.transfer;
+      if (items) extra.dataTransfer = personTransfer(items, true);
+    }
+    if (ev.type === "input") clipboard.pasted = null;
     // the tab's values (Firefox's own: pageX, which, charCode, ...) in the event's record, over the
     // prototype's computed ones (prelude.js's setEventFields)
     browserEvent(events.setFields(e, { ...ev.fields, ...extra }));
@@ -20147,13 +20500,14 @@
     if (activatesUser(ev)) notifyActivation();
     navigation.input++;
     try {
-      if (labelEcho) {
+      if (isClipboard) runClipboardEvent(e, ev.type, extra.clipboardData, () => fireInputDefault(target, e, ev));
+      else if (labelEcho) {
         setClickFlag(e, "_handled");
         dispatchUnmeasured(e, () => fireInputDefault(target, e, ev));
       }
       else fireInputDefault(target, e, ev);
     } finally { navigation.input--; }
-    editCanceled(ev, e);
+    editCanceled(ev, e, target);
     keyClickCanceled(ev, e);
   }
   // The value of a control after the edit the tab made from `base` to `edited`, made on the runtime's
@@ -20188,13 +20542,18 @@
   // edit itself if nothing was edited after it: the rest of the key's events may never run here, as
   // when the cancelling handler starts a navigation (Google's search), which blocks this runtime
   // until the new document commits and drops the input that comes meanwhile.
-  let canceledEdit = false, keydownTask = 0;
-  function editCanceled(ev, e) {
+  // A canceled cut or paste (`target`: where) makes no edit either, and a canceled key no copy, cut or
+  // paste (keyCanceled): the tab has made those too (B598).
+  let canceledEdit = false, keyCanceled = false, keydownTask = 0;
+  function editCanceled(ev, e, target) {
     if (ev.type === "keydown") keydownTask = ev.task;
-    if (ev.type === "keydown" || ev.type === "keyup" || ev.type === "input") canceledEdit = false;
-    if (!e.defaultPrevented || !["keydown", "keypress", "beforeinput"].includes(ev.type)) return;
+    if (["keydown", "keyup", "input"].includes(ev.type)) canceledEdit = keyCanceled = false;
+    if (!e.defaultPrevented) return;
+    if ((ev.type === "cut" || ev.type === "paste") && (isControl(target) || target.isContentEditable)) canceledEdit = true;
+    if (!["keydown", "keypress", "beforeinput"].includes(ev.type)) return;
     if (ev.fields && (ev.fields.isComposing || ev.fields.keyCode === 229)) return;
     canceledEdit = true;
+    keyCanceled = ev.type !== "beforeinput";
     if (env.httpViewer && ev.type !== "beforeinput" && keydownTask) mirror.keyCanceled = keydownTask;
   }
   // The click a key makes in the tab, when the page cancels the key here (task b065b, B548).
@@ -20300,11 +20659,13 @@
     return echo;
   }
   function droppedEdit(ev, target) {
-    if (ev.type === "keydown" || ev.type === "keyup") canceledEdit = false;
+    // (after a canceled paste of what the control takes none of, no input event came)
+    if (["keydown", "keyup", "pointerdown"].includes(ev.type)) canceledEdit = keyCanceled = false;
+    if (keyCanceled && ["copy", "cut", "paste"].includes(ev.type)) { input.dropped++; return true; }
     if (!canceledEdit || !["keypress", "beforeinput", "input"].includes(ev.type)) return false;
     input.dropped++;
     if (ev.type !== "input") return true;
-    canceledEdit = false;
+    canceledEdit = keyCanceled = false;
     const rec = mirror.sent.get(target);
     if (ev.value && isControl(target) && rec && rec.v !== undefined) rec.v = jsonStringify(ev.value);
     else if (arrayIsArray(ev.editable) && ev.editSelection) {

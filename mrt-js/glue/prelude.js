@@ -495,7 +495,7 @@
   // rejects rather than throws (Web IDL #dfn-create-operation-function step 2, "return a promise
   // rejected with"); async functions are found without this list.
   const PROMISE_MEMBERS = {
-    __proto__: null, Blob: "arrayBuffer bytes text", CSSStyleSheet: "replace", CustomElementRegistry: "whenDefined",
+    __proto__: null, Blob: "arrayBuffer bytes text", Clipboard: "read readText write writeText", ClipboardItem: "getType", CSSStyleSheet: "replace", CustomElementRegistry: "whenDefined",
     Document: "hasStorageAccess requestStorageAccess exitFullscreen mozCancelFullScreen",
     Element: "mozRequestFullScreen requestFullscreen requestPointerLock", HTMLImageElement: "decode",
     HTMLMediaElement: "play", IDBFactory: "databases", LockManager: "query request", Permissions: "query",
@@ -1630,7 +1630,7 @@
   // `guarded`: more names whose members are guarded once made (bridge.js's GUARDED_INTERFACES).
   // Returns the maker, which a caller runs itself when something other than a name needs the group.
   // (task d1db6) the names of __mrt.madeOnce (below), as checkpoint bootstrap.js MADE_ONCE lists them
-  const MADE_ONCE_NAMES = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions",
+  const MADE_ONCE_NAMES = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.clipboard", "navigator.permissions",
     "navigator.storage", "navigator.userActivation", "cssRuleListHandler", "adoptedHandler"];
   // The object the window made once under `key`, or null when it is not made yet. The table is read
   // through __mrt, its only path: a binding of it here would be a second one, which a checkpoint's

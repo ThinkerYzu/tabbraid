@@ -73,6 +73,16 @@ Click a page's file input, or its own upload button, and your browser's file pic
 - **After Back or a reload** the page's inputs have their files again, as in Firefox. Meanwhile the bytes are in files beside the session's logs that only your user can read. They are removed when the service stops, with `page.clear_history`, or earlier when newer files need the room (256 MB for a tab). Files over 64 MB in one input are not kept.
 - **Dropped files and folders** also fill the input's `webkitEntries`; a choice in the picker does not, as in Firefox. A dropped folder is read whole, and counts toward the limits with all its files and folders.
 
+## Copy, cut and paste
+
+Copy, cut and paste in the page as in any other page, with the keyboard or the browser's menu. The page gets the `copy`, `cut` and `paste` events with their data, also images and files, and can set what is copied.
+
+- **When a page wants to read your clipboard** without a paste, a bar above the page asks you. Press **Allow**, which works after a second, or **Don't allow**. Firefox may then show its own **Paste** button; press that too.
+- **A page can write your clipboard** only within 5 seconds of your last click or key in it, as in Firefox. If the browser refuses, the status line says so: click the page and copy again.
+- **An agent's click does not count as yours,** so it lets a page neither write your clipboard nor ask to read it. Only you can press **Allow**.
+- **Limits.** One paste can hold 64 MB. The page gets no data from a larger one, and the status line says so.
+- **A page cannot stop a copy.** If it cancels one without giving other data, the text you selected is still copied.
+
 ## Reloading the answer to a form
 
 When a page, or a frame in it, is the answer to a form that was posted, a reload sends the form again. That can repeat an order, for example. So a bar over the page asks you first:

@@ -71,7 +71,7 @@ function discardInput() {
   // (an image's or stylesheet's failure is no input captured in the old geometry: it is sent once the
   // copy is ready)
   for (const e of events) if (e.type === "viewer-image" || e.type === "viewer-style") imageFailures.push({type: e.type, target: e.target, url: e.url});
-  events = events.filter(e => ["viewer-history", "viewer-files"].includes(e.type)); hover = {};
+  events = events.filter(e => ["viewer-history", "viewer-files", "viewer-clipboard"].includes(e.type) || e.waiting || e.choice !== undefined); hover = {};
 }
 // The files a person gives the page (GAPS B576). The copy opens no picker of its own: the page may
 // cancel the click, or click an input the copy does not have. The runtime asks for one with a "pick"
@@ -139,19 +139,24 @@ async function sendFiles(current, target, files, entries) {
   } else if (files) {
     say("sending files…");
     // (small files go together: a folder of a thousand is not a thousand calls)
-    const all = new Blob(files);
-    for (let at = 0; at < total && list; at += FILE_CHUNK) {
-      let data;
-      try { data = await base64Of(all.slice(at, at + FILE_CHUNK)); }
-      catch (e) { list = null; break; }
-      if (session !== current) return;
-      await api("file-data", {session: current, choice, target, data});
-      if (session !== current) return;
-    }
+    if (!await sendBytes(current, choice, target, new Blob(files))) list = null;
+    if (session !== current) return;
     say(list ? "" : "a file could not be read, so none was given to the page");
   }
   chosenFiles.push({type: "viewer-files", target, choice, files: list, ...(entries && list ? {dropped: true} : {}), task: ++task});
   sendChosenFiles();
+}
+// The bytes `all` of a choice in pieces; false if they could not be read
+async function sendBytes(current, choice, target, all) {
+  for (let at = 0; at < all.size; at += FILE_CHUNK) {
+    let data;
+    try { data = await base64Of(all.slice(at, at + FILE_CHUNK)); }
+    catch (e) { return false; }
+    if (session !== current) return true;
+    await api("file-data", {session: current, choice, target, data});
+    if (session !== current) return true;
+  }
+  return true;
 }
 const base64Of = blob => new Promise((resolve, reject) => {
   const reader = new FileReader();
@@ -164,6 +169,121 @@ function sendChosenFiles() {
   events.push(...chosenFiles.splice(0));
   urgent = true; sendSoon();
 }
+// The clipboard of this browser for the page (GAPS B598). A person's copy, cut or paste in the copy goes to
+// the page as an event (capture), and this browser does its own part of it here at once. What the page asks
+// comes as a "clip" op: "copy", the data it set for a copy or cut; "write" and "read", navigator.clipboard's,
+// which are answered. This browser allows the writes only shortly after the person's last input. A read is
+// also asked about in a bar of this page: every page shown here has this service's origin, so the browser
+// itself would not tell a page's own data from another page's, or would remember one permission for all.
+const TEXT_IN_EVENT = 128 * 1024;
+const clipboardBar = document.getElementById("clipboard-question");
+let clipboardReads = [], clipboardSeen = new Set(), copying = null;
+// Give `ev`, a paste or an answer that is in the queue already, its data: [{type, text} or {type, blob}, and
+// for a file {name, lastModified}]. Files and long texts go before it in pieces, and the queue waits.
+function giveClipboard(ev, entries) {
+  if (entries.every(e => e.text !== undefined) && entries.reduce((n, e) => n + e.text.length, 0) <= TEXT_IN_EVENT) {
+    ev.clipboard = entries;
+    return;
+  }
+  const blobs = entries.map(e => e.blob ?? new Blob([e.text])), all = new Blob(blobs), current = session;
+  ev.clipboard = [];
+  if (all.size > MAX_CHOICE_BYTES || entries.length > MAX_CHOICE_FILES) {
+    notice = `the clipboard was not given to the page: the limit is ${MAX_CHOICE_BYTES / 1048576} MB`;
+    connectedStatus();
+    return;
+  }
+  const choice = ++choices;
+  ev.waiting = true;
+  sendingFiles = sendingFiles.then(async () => {
+    if (!current || session !== current) return;
+    const sent = await sendBytes(current, choice, ev.target, all);
+    if (session !== current) return;
+    if (sent) {
+      ev.clipboard = entries.map(({type, name, lastModified}, i) => ({type, size: blobs[i].size, ...(name === undefined ? {} : {name, lastModified})}));
+      ev.choice = choice;
+    }
+    delete ev.waiting;
+    urgent = true; sendSoon();
+  }).catch(e => failed(e, current));
+}
+// The data of a paste: its strings and files in their order, a file's type as Firefox and Chrome give it
+const pasteEntries = transfer => [...transfer.items].map(item => {
+  if (item.kind === "string") return {type: item.type, text: transfer.getData(item.type)};
+  const file = item.getAsFile();
+  return file && {type: file.type, blob: file, name: file.name, lastModified: file.lastModified};
+}).filter(Boolean);
+function answerClipboard(target, failure, entries = []) {
+  const ev = {type: "viewer-clipboard", target, task: ++task, clipboard: []};
+  if (failure) ev.failure = [failure.name, failure.message]; else giveClipboard(ev, entries);
+  events.push(ev);
+  urgent = true; sendSoon();
+}
+const refused = message => new DOMException(message, "NotAllowedError");
+function clipboardOp(id, what, arg, origin) {
+  if (clipboardSeen.has(id)) return;
+  clipboardSeen.add(id);
+  const current = session, answer = (...rest) => { if (session === current) answerClipboard(id, ...rest); };
+  if (what === "copy") putCopy(arg);
+  else if (what === "write") {
+    (async () => {
+      if (!navigator.clipboard) throw refused("Clipboard write is not allowed.");
+      const bytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      await navigator.clipboard.write([new ClipboardItem(Object.fromEntries(arg.map(([type, text, b64]) =>
+        [type, new Blob([text ?? bytes(b64)], {type})])))]);
+    })().then(() => answer(null), e => answer(e));
+  } else if (what === "read") {
+    clipboardReads.push({text: arg, origin, answer});
+    if (clipboardReads.length === 1) showClipboardRead();
+  }
+}
+// Put the page's data for a copy on the clipboard. Only a copy event takes every type, so one is made: it is
+// fired at the document with the focus, and takeCopy gives it the data.
+function putCopy(strings) {
+  copying = {strings, done: false};
+  try { document.execCommand("copy"); } catch (e) {}
+  const {done} = copying;
+  copying = null;
+  if (done) return;
+  const kept = strings.filter(([type]) => ["text/plain", "text/html"].includes(type));
+  const failedCopy = () => { notice = "the page's copy did not reach the clipboard: click the page and copy again"; connectedStatus(); };
+  if (!kept.length || !navigator.clipboard) failedCopy();
+  else navigator.clipboard.write([new ClipboardItem(Object.fromEntries(kept.map(([type, text]) => [type, new Blob([text], {type})])))]).catch(failedCopy);
+}
+function takeCopy(e) {
+  if (!copying || !e.isTrusted) return false;
+  for (const [type, text] of copying.strings) e.clipboardData.setData(type, text);
+  copying.done = true;
+  e.preventDefault(); e.stopImmediatePropagation();
+  return true;
+}
+window.addEventListener("copy", takeCopy, true);
+// (Allow works only after a second: the page decides when the bar comes, and must not get it under a click
+// that was meant for the page)
+let allowTimer = 0;
+function showClipboardRead() {
+  const allow = document.getElementById("clipboard-allow");
+  clipboardBar.hidden = !clipboardReads.length;
+  allow.disabled = true;
+  clearTimeout(allowTimer);
+  if (clipboardReads.length) allowTimer = setTimeout(() => { allow.disabled = false; }, 1000);
+  if (clipboardReads.length) document.getElementById("clipboard-text").textContent = `${clipboardReads[0].origin} wants to read what you last copied.`;
+}
+async function readClipboard({text, answer}) {
+  try {
+    if (text) { answer(null, [{type: "text/plain", text: await navigator.clipboard.readText()}]); return; }
+    const entries = [];
+    for (const item of await navigator.clipboard.read()) for (const type of item.types) {
+      const blob = await item.getType(type);
+      entries.push(type.startsWith("text/") ? {type, text: await blob.text()} : {type, blob, name: "", lastModified: 0});
+    }
+    answer(null, entries);
+  } catch (e) { answer(refused("Clipboard read operation is not allowed.")); }
+}
+document.getElementById("clipboard-allow").onclick = () => { const read = clipboardReads.shift(); showClipboardRead(); if (read) readClipboard(read); };
+document.getElementById("clipboard-refuse").onclick = () => { clipboardReads.shift()?.answer(refused("Clipboard read operation is not allowed.")); showClipboardRead(); };
+// (the page keeps the focus)
+clipboardBar.onmousedown = e => e.preventDefault();
+function forgetClipboard() { clipboardReads = []; clipboardSeen = new Set(); showClipboardRead(); }
 // The names of the files a file input has in the page, shown by the copy's: empty files of those names
 function showFileNames(input, names) {
   if (input.files.length === names.length && names.every((name, i) => input.files[i].name === name)) return;
@@ -561,7 +681,7 @@ function failed(e, current) {
 }
 function disconnected(message) {
   gpu?.dispose(); c2d?.dispose(); media?.dispose(); mediaEvents = [];
-  chosenFiles = []; closePicker();
+  chosenFiles = []; closePicker(); forgetClipboard();
   session = null; ready = false; inputPending = false; events = []; hover = {}; restoring = null; scrollEcho = null;
   disconnect.disabled = true; connect.disabled = false; frame.style.pointerEvents = "none";
   historyState = null; historyPending = null; historyControls();
@@ -585,7 +705,9 @@ async function send() {
   const current = session, size = viewport();
   const changed = !syncedViewport || size[0] !== syncedViewport[0] || size[1] !== syncedViewport[1];
   // Input captured in the old geometry must not be sent with a new viewport.
-  const batch = changed || navigating ? [] : events.splice(0, INPUT_BATCH);
+  // (a paste whose data is still on its way holds what comes after it: giveClipboard)
+  const waiting = events.findIndex(e => e.waiting);
+  const batch = changed || navigating ? [] : events.splice(0, waiting < 0 ? INPUT_BATCH : Math.min(waiting, INPUT_BATCH));
   if (!events.length) urgent = false;
   if (changed) { discardInput(); ready = false; historyControls(); frame.style.pointerEvents = "none"; }
   try {
@@ -604,7 +726,7 @@ async function send() {
   finally {
     posting = false;
     // (while the service's queue is full, the timers retry instead)
-    if (urgent && events.length && session && !inputPending) sendSoon();
+    if (urgent && events.length && !events[0].waiting && session && !inputPending) sendSoon();
   }
 }
 const XHTML = "http://www.w3.org/1999/xhtml";
@@ -1110,6 +1232,7 @@ function apply(batch) {
     if (kind === "kc") { undoKey(id); keyScrollCanceled(id); continue; }
     if (kind === "mode") continue;
     if (kind === "pick") { openPicker(id, arg, fourth, fifth, !batch.snapshot); continue; }
+    if (kind === "clip") { clipboardOp(id, arg, fourth, fifth); continue; }
     if (kind === "rf") { remoteFrameDocument(id, arg); continue; }
     if (kind === "hl") { const known = highlights.get(id); if (known) clearHighlights(known); highlights.set(id, {list: arg, win: null, ranges: []}); continue; }
     const node = nodes.get(id);
@@ -1187,9 +1310,10 @@ const OWN = {
   KeyboardEvent: ["UIEvent", ["key", "code", "keyCode", "charCode", "location", "repeat", "isComposing", "ctrlKey", "shiftKey", "altKey", "metaKey"]],
   FocusEvent: ["UIEvent", []], InputEvent: ["UIEvent", ["data", "inputType", "isComposing"]], SubmitEvent: [null, []]
 };
-const TYPES = "pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture mouseover mouseenter mousemove mousedown mouseup mouseout mouseleave click auxclick dblclick contextmenu wheel keydown keypress keyup focus blur focusin focusout beforeinput input change submit reset select scroll scrollend".split(" ");
+const TYPES = "pointerover pointerenter pointerdown pointermove pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture mouseover mouseenter mousemove mousedown mouseup mouseout mouseleave click auxclick dblclick contextmenu wheel keydown keypress keyup focus blur focusin focusout beforeinput input change copy cut paste submit reset select scroll scrollend".split(" ");
 const idOf = n => n && ids.has(n) ? ids.get(n) : null;
 function capture(e) {
+  if (e.type === "copy" && takeCopy(e)) return;
   const path = e.composedPath(), target = idOf(path[0]);
   if (!e.isTrusted || target === null) return;
   if (["keydown", "wheel", "pointerdown", "mousedown"].includes(e.type)) keyScroll = null;
@@ -1210,7 +1334,7 @@ function capture(e) {
     if (e.type === "input") giveFiles(target, [...path[0].files], [...path[0].webkitEntries ?? []]);
     return;
   }
-  if (inputPending && ["keydown", "keypress", "beforeinput"].includes(e.type)) e.preventDefault();
+  if (inputPending && ["keydown", "keypress", "beforeinput", "cut", "paste"].includes(e.type)) e.preventDefault();
   if (!ready || !session) return;
   // (an element's scroll goes with its offset, unless it is the echo of the page's: elementScroll)
   const scrolled = e.type === "scroll" || e.type === "scrollend", element = scrolled && path[0].nodeType === 1 ? path[0] : null;
@@ -1286,6 +1410,17 @@ function capture(e) {
   }
   // (what this Firefox toggled the box to, for the runtime to undo here when the page cancels the click)
   if (box) ev.value = [path[0].value, path[0].checked];
+  if (["copy", "cut", "paste"].includes(e.type)) {
+    if (["input", "textarea"].includes(path[0].localName)) {
+      try { if (path[0].selectionStart !== null) ev.range = [path[0].selectionStart, path[0].selectionEnd, path[0].selectionDirection]; } catch (err) {}
+    }
+    if (e.type === "paste") giveClipboard(ev, pasteEntries(e.clipboardData));
+  }
+  // (a drop or a spelling correction in an editing host; a paste's is the paste event's)
+  if (iface === "InputEvent" && e.dataTransfer && e.inputType !== "insertFromPaste") {
+    const strings = [...e.dataTransfer.types].filter(t => t !== "Files").map(t => [t, e.dataTransfer.getData(t)]);
+    if (strings.reduce((n, [, text]) => n + text.length, 0) <= TEXT_IN_EVENT) ev.transfer = strings;
+  }
   if (e.type === "keydown") {
     const el = path[0];
     keyStart = null;
@@ -1326,7 +1461,7 @@ function watch(root) {
 async function attach() {
   if (session) await api("detach", {session}).catch(() => {});
   ready = false; inputPending = false; events = []; hover = {}; after = 0; syncedViewport = null; restoring = null; scrollEcho = null;
-  imageFailures = []; chosenFiles = []; closePicker();
+  imageFailures = []; chosenFiles = []; closePicker(); forgetClipboard();
   focusSeq = 0; focusWanted = null; keyScroll = null;
   navigating = null; notice = ""; noticeSeq = 0;
   showSlowScript(null); showQuestion(null);

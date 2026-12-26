@@ -849,14 +849,15 @@ class Viewer:
                 # input that lags the copy is; refusing it disconnected the viewer (task d71f3). The
                 # reply's ready false pauses capture until the new snapshot is applied.
                 self.stats["resync_input"] += len(events)
-            events = [self._chosen_files(ev) if ev.get("type") == "viewer-files" else ev for ev in events]
+            events = [self._chosen_files(ev) if ev.get("type") == "viewer-files" else
+                      self._clipboard(ev) if "clipboard" in ev else ev for ev in events]
             if events and self.navigating:
                 # (the old document is frozen and about to go: its input is dropped, not an error
                 # that would disconnect the viewer). A toolbar Back, Forward or Reload is kept: if the load
                 # fails, the document stays and the command runs; a commit drops it with the old
                 # document. Dropping it here left the viewer waiting for its answer (task 1a148).
-                # So are the files a person chose.
-                history = [ev for ev in events if ev.get("type") in ("viewer-history", "viewer-files")]
+                # So are the files a person chose, and what the page asked of the clipboard.
+                history = [ev for ev in events if ev.get("type") in ("viewer-history", "viewer-files", "viewer-clipboard")]
                 self.events.extend(history)
                 self.stats["navigation_input_dropped"] += len(events) - len(history)
                 if history:
@@ -977,6 +978,26 @@ class Viewer:
             raise ValueError("the chosen files are incomplete")
         self.choices.pop(ev.get("choice"), None)
         return dict(out, data=held["data"])
+
+    def _clipboard(self, ev):
+        """The "paste" event of a person or the "viewer-clipboard" answer for the runtime, its `clipboard`
+        entries checked (held lock): each has its `text`, or its `size` in bytes sent before it as those of a
+        choice of files (`choice`), whose number there becomes `data`."""
+        entries = ev["clipboard"]
+        if ev.get("type") not in ("paste", "viewer-clipboard") or not isinstance(entries, list) or len(entries) > MAX_CHOICE_FILES or any(
+                not isinstance(e, dict) or not isinstance(e.get("type"), str)
+                or ("text" in e) == ("size" in e) or not isinstance(e.get("text", ""), str)
+                or type(e.get("size", 0)) is not int or e.get("size", 0) < 0
+                or ("name" in e and (not isinstance(e["name"], str) or type(e.get("lastModified")) not in (int, float))) for e in entries):
+            raise ValueError("invalid clipboard data")
+        out = {k: v for k, v in ev.items() if k not in ("choice", "data")}
+        if any("size" in e for e in entries):
+            held = self.choices.get(ev.get("choice")) or {"data": None, "target": ev.get("target"), "size": 0}
+            if held["target"] != ev.get("target") or sum(e.get("size", 0) for e in entries) != held["size"]:
+                raise ValueError("the clipboard data is incomplete")
+            self.choices.pop(ev.get("choice"), None)
+            out["data"] = held["data"]
+        return out
 
     @staticmethod
     def _due(queue):

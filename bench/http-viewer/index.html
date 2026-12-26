@@ -5,11 +5,12 @@
 html,body{height:100%;margin:0;font:14px system-ui;background:#f6f7fa;color:#202124}
 body{display:flex;flex-direction:column}header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #ccc}
 button,select{font:inherit;padding:5px 10px}#status{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}iframe{width:100%;flex:1;border:0;min-height:0;background:white}
-#question-place{position:relative;height:0;z-index:1}#question{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #ccc;background:#fff4d6}#question[hidden]{display:none}#question span{flex:1;min-width:0;overflow-wrap:anywhere}
+#question-place{position:relative;height:0;z-index:1}#question,.question{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #ccc;background:#fff4d6}#question[hidden],.question[hidden]{display:none}#question span,.question span{flex:1;min-width:0;overflow-wrap:anywhere}
 </style>
 <header><button id="back" title="Go back" disabled>Back</button><button id="forward" title="Go forward" disabled>Forward</button><button id="reload" title="Reload the page" disabled>Reload</button><label>Runtime <select id="runtime"></select></label><button id="attach">Connect</button>
 <button id="detach" disabled>Disconnect</button><button id="open-window" hidden>Open window</button><button id="choose-files" title="Choose files for the page" hidden>Choose files</button><button id="stop-script" title="Stop the page's script that is running" hidden>Stop script</button><span id="status">Connecting…</span></header>
-<div id="question-place"><div id="question" role="alertdialog" aria-labelledby="question-text" hidden><span id="question-text"></span><button id="send-again">Send again</button><button id="cancel-question">Cancel</button></div></div>
+<div id="question-place"><div id="question" role="alertdialog" aria-labelledby="question-text" hidden><span id="question-text"></span><button id="send-again">Send again</button><button id="cancel-question">Cancel</button></div>
+<div id="clipboard-question" class="question" role="alertdialog" aria-labelledby="clipboard-text" hidden><span id="clipboard-text"></span><button id="clipboard-allow">Allow</button><button id="clipboard-refuse">Don't allow</button></div></div>
 <iframe id="page" title="Runtime page" sandbox="allow-same-origin" src="/frame"></iframe>
 <script src="/media.js" defer></script>
 <script src="/webgl.js" defer></script>

@@ -1,0 +1,50 @@
+<!doctype html><title>clipboard</title>
+<!-- Task 3395f7bd (B598): a person's copy, cut and paste, and navigator.clipboard. Each event of the log is what the page got. -->
+<p><textarea id="text">alpha beta</textarea> <textarea id="own">owned</textarea> <input id="guard" value="guarded"></p>
+<div id="host" contenteditable>one <b>two</b></div>
+<p id="words">plain <i>slanted</i> words</p>
+<p><button id="write">writeText</button> <button id="read">readText</button> <button id="readall">read</button> <button id="command">execCommand</button></p>
+<iframe id="frame" srcdoc="<textarea id=inner></textarea>"></iframe>
+<script>
+const $ = id => document.getElementById(id);
+const say = (...parts) => console.log("CLIP", ...parts.map(p => typeof p === "string" ? p : JSON.stringify(p)));
+const shown = d => d && [[...d.items].map(i => i.kind + " " + i.type), d.getData("text/plain").slice(0, 40), d.getData("text/html")];
+let last = null;
+const watch = (doc, name) => {
+  for (const type of ["copy", "cut", "paste", "beforeinput", "input"]) doc.addEventListener(type, e => {
+    const d = e.clipboardData ?? e.dataTransfer, t = e.target;
+    say(name + type, t.id || t.localName, e.isTrusted, e.inputType ?? "", e.data ?? null, shown(d ?? null));
+    if (e.clipboardData) last = d;
+  }, true);
+};
+watch(document, "");
+$("frame").onload = () => watch($("frame").contentDocument, "frame ");
+// a control with its own copy, cut and paste, as an editor has them
+$("own").addEventListener("copy", e => { e.clipboardData.setData("text/plain", "from the page"); e.clipboardData.setData("text/html", "<b data-mine=1>from the page</b>"); e.preventDefault(); });
+$("own").addEventListener("cut", e => { e.clipboardData.setData("text/plain", "cut by the page"); e.preventDefault(); });
+$("own").addEventListener("paste", async e => {
+  e.preventDefault();
+  const { selectionStart, selectionEnd } = $("own"), files = [...e.clipboardData.files];
+  let refused;
+  try { e.clipboardData.setData("a", "b"); } catch (error) { refused = error.name; }
+  $("own").setRangeText("[" + e.clipboardData.getData("text/plain").slice(0, 40) + "]", selectionStart, selectionEnd, "end");
+  say("own", $("own").value, refused, await navigator.clipboard.readText().then(t => t.length), await Promise.all(files.map(async f => [f.name, f.type, f.size, (await f.bytes()).slice(1, 4).join()])));
+  say("after", [last.types.length, last.items.length]);
+});
+$("guard").addEventListener("paste", e => e.preventDefault());
+$("write").onclick = () => navigator.clipboard.writeText("written \u00e9").then(() => say("written"), e => say("refused", e.name));
+$("read").onclick = () => navigator.clipboard.readText().then(t => say("read", t), e => say("refused", e.name, e.message));
+$("readall").onclick = async () => {
+  try {
+    const [item] = await navigator.clipboard.read();
+    const blobs = await Promise.all(item.types.map(t => item.getType(t)));
+    say("items", item.types, blobs.map(b => b.type), await blobs[item.types.indexOf("text/plain")].text());
+  } catch (e) { say("refused", e.name, e.message); }
+};
+$("command").onclick = () => {
+  const range = document.createRange();
+  range.selectNodeContents($("words"));
+  getSelection().removeAllRanges(); getSelection().addRange(range);
+  say("command", document.execCommand("copy"));
+};
+</script>

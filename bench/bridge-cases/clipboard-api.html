@@ -1,0 +1,67 @@
+<!doctype html>
+<!-- navigator.clipboard, Clipboard and ClipboardItem against release Firefox: bench/compare_bridge.py
+     clipboard-api (GAPS B598). The page has no user activation, so every read and write is refused. -->
+<html><head><meta charset="utf-8"><title>clipboard-api</title></head><body><p id="here">clipboard api</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const text = v => (v instanceof Blob ? `${v.constructor.name} ${v.type} ${v.size}` : JSON.stringify(v));
+  const error = e => (e instanceof Error || e instanceof DOMException ? `${e.name}: ${e.message}` : `value ${String(e)}`);
+  const T = async (title, f) => { try { log.push(`${title} ${text(await f())}`); } catch (e) { log.push(`${title} throws ${error(e)}`); } };
+  const E = async f => { try { return text(await f()); } catch (e) { return error(e); } };
+  const c = navigator.clipboard, item = (data, ...rest) => new ClipboardItem(data, ...rest);
+  const desc = (o, key) => { const d = Object.getOwnPropertyDescriptor(o, key); return d && [typeof d.get, typeof d.set, typeof d.value, d.enumerable, d.configurable, d.writable, (d.value ?? d.get).name, (d.value ?? d.get).length]; };
+
+  await T("navigator.clipboard", () => [String(c), c === navigator.clipboard, c instanceof EventTarget, c instanceof Clipboard, desc(Navigator.prototype, "clipboard")]);
+  for (const C of [Clipboard, ClipboardItem]) {
+    await T(`${C.name} interface`, () => [C.length, Object.getPrototypeOf(C).name, Object.getOwnPropertyNames(C.prototype), Object.getOwnPropertyNames(C).sort(), C.prototype[Symbol.toStringTag]]);
+    for (const key of Object.getOwnPropertyNames(C.prototype)) await T(`${C.name}.${key}`, () => desc(C.prototype, key));
+  }
+  await T("ClipboardItem.supports", () => [desc(ClipboardItem, "supports"), ["text/plain", "text/html", "image/png", "TEXT/PLAIN", "image/svg+xml", "text/uri-list", "web a/b", "", null].map(t => ClipboardItem.supports(t))]);
+  await T("supports()", () => ClipboardItem.supports());
+  await T("Clipboard()", () => Clipboard());
+  await T("new Clipboard", () => new Clipboard());
+  await T("events", () => { let n = 0; c.addEventListener("x", () => n++); c.dispatchEvent(new Event("x")); return n; });
+
+  // the constructor
+  await T("ClipboardItem()", () => ClipboardItem({ "a/a": "b" }));
+  await T("no arguments", () => new ClipboardItem());
+  for (const v of [null, undefined, 5, "x", {}, [], ["x"], () => {}]) await T(`items ${typeof v} ${JSON.stringify(v)}`, () => item(v).types);
+  for (const type of ["x", "", "0", "a/", "web", "web ", "web a", "web text/plain", "WEB a/b", "web  a/b", " a/b ", "a/b;c", "text/plain;charset=utf-8", "web a/b;c=d", "text/plain "])
+    await T(`type ${JSON.stringify(type)}`, async () => [await E(() => item({ [type]: "1" }).types), ClipboardItem.supports(type), await E(() => item({ "text/plain": "1" }).getType(type))]);
+  await T("the same type twice", () => item({ "TEXT/html": "1", "text/html": "2" }));
+  await T("symbol key", () => item({ [Symbol("s")]: "x" }).types);
+  await T("inherited and hidden keys", () => item(Object.create({ "a/a": "1" }, { "b/b": { value: "2" }, "c/c": { value: "3", enumerable: true } })).types);
+  await T("throwing getter", () => item({ get a() { throw new RangeError("mine"); } }));
+  await T("types", () => { const i = item({ "text/plain": "a", "x/y; q=\"1 2\"": "b", "TEXT/html": "c", "web A/b": "d" }); return [i.types, Object.isFrozen(i.types), i.types === i.types, i.presentationStyle, String(i)]; });
+  for (const o of [null, undefined, 5, "x", {}, { presentationStyle: undefined }, { presentationStyle: "inline" }, { presentationStyle: "attachment" }, { presentationStyle: "x" }, { presentationStyle: null }])
+    await T(`options ${JSON.stringify(o)}`, () => item({ "text/plain": "b" }, o).presentationStyle);
+  await T("order", () => { const seen = []; item(new Proxy({ "a/a": "1" }, { get: (t, k) => { seen.push(String(k)); return t[k]; }, ownKeys: t => { seen.push("keys"); return Reflect.ownKeys(t); } }), { get presentationStyle() { seen.push("style"); return "inline"; } }); return seen; });
+
+  // getType
+  const png = new Blob(["png"], { type: "image/png" });
+  await T("getType()", () => item({ "a/a": "b" }).getType());
+  await T("getType of none", () => item({ "a/a": "b" }).getType("c/c"));
+  await T("getType string", async () => { const b = await item({ "text/plain": "h\u00e9\ud800" }).getType("text/plain"); return [b.type, b.size, await b.text()]; });
+  await T("getType blob", async () => { const i = item({ "text/plain": png }); return [await i.getType("text/plain") === png, await E(() => i.getType("text/plain"))]; });
+  await T("getType strings are new blobs", async () => { const i = item({ "a/a": "b" }); return await i.getType("a/a") === await i.getType("a/a"); });
+  for (const v of [5, null, undefined, {}, Symbol("s"), Promise.resolve("later"), Promise.resolve(png)]) await T(`data ${typeof v}`, async () => { const b = await item({ "a/a": v }).getType("a/a"); return [b.type, b.size, await b.text()]; });
+  await T("rejected data", async () => { const i = item({ "a/a": Promise.reject(new RangeError("mine")) }); return [await E(() => i.getType("a/a")), await E(() => i.getType("a/a"))]; });
+  await T("getType receiver", () => ClipboardItem.prototype.getType.call({}, "a"));
+  await T("types receiver", () => ClipboardItem.prototype.types);
+
+  // without user activation
+  for (const key of ["read", "readText", "write", "writeText"]) {
+    await T(`${key}()`, () => c[key]());
+    await T(`${key} returns`, () => { const p = c[key]("x"); p.catch(() => {}); return [p instanceof Promise, String(p)]; });
+    await T(`${key} receiver`, () => Clipboard.prototype[key].call({}, []));
+  }
+  await T("writeText symbol", () => c.writeText(Symbol("s")));
+  for (const v of [null, 5, "x", {}, [], [5], [null], [{}], [item({ "a/a": "b" })], [item({ "text/plain": "b" })], [item({ "a/a": "b" }), item({ "a/a": "b" })], new Set([item({ "a/a": "b" })])]) await T(`write ${JSON.stringify(v)}`, () => c.write(v));
+  let copies = 0;
+  addEventListener("copy", () => copies++);
+  await T("execCommand", () => ["copy", "COPY", "cut", "paste"].map(n => [document.queryCommandSupported(n), document.queryCommandEnabled(n), document.execCommand(n)]).concat(copies));
+  document.body.insertAdjacentHTML("beforeend", "<p>end</p>");
+  log.push("done");
+})();
+</script></body></html>
