@@ -21,7 +21,7 @@
     objectGetPrototypeOf = Object.getPrototypeOf, objectSetPrototypeOf = Object.setPrototypeOf;
   const arrayFrom = Array.from.bind(Array), arrayIsArray = Array.isArray;
   const numberIsNaN = Number.isNaN, numberIsFinite = Number.isFinite, numberIsInteger = Number.isInteger;
-  const stringFromCharCode = String.fromCharCode, stringFromCodePoint = String.fromCodePoint;
+  const stringFromCharCode = String.fromCharCode;
   const promiseReject = Promise.reject.bind(Promise), promiseResolve = Promise.resolve.bind(Promise);
   const promiseThen = Promise.prototype.then;
   const reflectApply = Reflect.apply, reflectConstruct = Reflect.construct, reflectDefineProperty = Reflect.defineProperty,
