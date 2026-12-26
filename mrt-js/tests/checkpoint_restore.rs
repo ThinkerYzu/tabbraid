@@ -504,6 +504,22 @@ mod linux {
         assert!(builtins.iter().any(|b| b["path"] == json!(["RangeError", "prototype"])), "no change of RangeError.prototype");
     }
 
+    /// Run the page's queued tasks, and those they queue, until none is due within 100 ms.
+    ///
+    /// (task 17325) The 100 ms count from the page's clock at each step, not from the start: on a busy
+    /// machine one frame's load can take seconds, and a fixed end would leave the next one queued.
+    fn run_queued(page: &mut Page) {
+        for _ in 0..100 {
+            let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+            let now = page.eval_number("__mrt.clockNow()", "driver");
+            if next < 0.0 || next > now + 100.0 {
+                return;
+            }
+            page.run_timers_stepwise(next.ceil() as u32, 1);
+        }
+        panic!("the page still queues tasks after 100");
+    }
+
     /// Run the page's timers that are due (the rejection events' tasks).
     fn run_due(page: &mut Page) {
         let next = page.eval_number("__mrt.nextTimerTime()", "driver");
@@ -908,8 +924,7 @@ mod linux {
         assert!(page.eval(QUERIES, "queries.js"));
         if bridge {
             assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
-            let now = page.eval_number("performance.now()", "driver") as u32;
-            page.run_timers_stepwise(now + 100, 100);
+            run_queued(&mut page);
         }
         page
     }
@@ -1030,8 +1045,7 @@ mod linux {
         assert!(page.eval(SCHEDULED, "scheduled.js"));
         if bridge {
             assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
-            let now = page.eval_number("performance.now()", "driver") as u32;
-            page.run_timers_stepwise(now + 100, 100);
+            run_queued(&mut page);
         }
         // (the timers once the load's have run)
         assert!(page.eval("scheduled.arm();", "scheduled.js"));
@@ -1047,12 +1061,10 @@ mod linux {
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(FRAMES, "frames.js"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(&mut page);
         assert!(page.eval("framesFixture.arm();", "frames.js"));
         // (the window message with the port, then the messages: their delivery waits for the save)
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         assert!(page.eval("framesFixture.post();", "frames.js"));
         page
     }
@@ -1075,25 +1087,20 @@ mod linux {
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(REMOTE, "remote.js"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(&mut page);
         remote_message(&mut page, "{ kind: 'load' }");
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         assert!(page.eval("remote.arm(); remote.check(); remote.ask(1);", "remote.js"));
         remote_message(&mut page, &format!("{{ data: {} }}", remote_answer(1)));
         // the root window opened, and asked once
         remote_message(&mut page, ROOT_OPEN);
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         remote_message(&mut page, &root_ask(1));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         // a message over the channel, then a message each for the page, the root window and the
         // channel's port, not arrived at the save
         remote_message(&mut page, &port_message(1));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         remote_message(&mut page, &format!("{{ data: {} }}", remote_answer(2)));
         remote_message(&mut page, &root_ask(2));
         remote_message(&mut page, &port_message(2));
@@ -1122,21 +1129,18 @@ mod linux {
         if !last {
             return;
         }
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(page);
         assert!(page.eval("remote.ask(3);", "checkpoint-remote-verify"));
         remote_message(page, &format!("{{ data: {} }}", remote_answer(3)));
         remote_message(page, &root_ask(3));
         assert!(page.eval("remote.channel.port1.postMessage({ back: 3 });", "checkpoint-remote-verify"));
         remote_message(page, &port_message(3));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(page);
         assert_eq!(page.eval_string("remote.log.join('|')", "checkpoint-remote-verify"), REMOTE_LOG);
         // the frame navigates (its runtime is closed, another opened, its WindowProxy kept), then is
         // removed (closed again): the driver's log shows both
         assert!(page.eval("document.getElementById('far').src = 'http://other.test/next.html';", "checkpoint-remote-verify"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(page);
         assert_eq!(page.eval_string("String(document.getElementById('far').contentWindow === remote.held)", "checkpoint-remote-verify"), "true");
         assert!(page.eval("document.getElementById('far').remove();", "checkpoint-remote-verify"));
     }
@@ -1153,11 +1157,9 @@ mod linux {
         checkpoint::prepare(&mut page).expect("bootstrap baseline");
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(XORIGIN, "xorigin.js"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(&mut page);
         assert!(page.eval("xorigin.arm(); xorigin.check(); xorigin.ask(1);", "xorigin.js"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         assert!(page.eval("xorigin.ask(2);", "xorigin.js"));
         page
     }
@@ -1170,17 +1172,14 @@ mod linux {
         if !last {
             return;
         }
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(page);
         assert!(page.eval("xorigin.ask(3);", "checkpoint-xorigin-verify"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(page);
         assert_eq!(page.eval_string("xorigin.log.join('|')", "checkpoint-xorigin-verify"), XORIGIN_LOG);
         // (task f73cc) then remove the data: frame: its window closes, and no load event follows. A new
         // data: frame still loads: one load event of its own, and the page's load state is as it was
         assert!(page.eval("xorigin.replaceOpaque();", "checkpoint-xorigin-verify"));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(page);
         assert_eq!(page.eval_string("xorigin.replaced()", "checkpoint-xorigin-verify"), r#"[["new"],true,false,2,"complete"]"#);
     }
     /// What the other-origin frames fixture's page received after three exchanges.
@@ -1387,8 +1386,7 @@ mod linux {
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(HISTORY, "history.js"));
         // (the hashchange the fragment navigation queued fires before the save)
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(&mut page);
         assert!(page.eval("historyFixture.log.length = 0;", "history.js"));
         page
     }
@@ -1407,8 +1405,7 @@ mod linux {
         assert!(page.eval("__mrt.mirrorSnapshot(1);", "checkpoint-history-verify"));
         let step = |page: &mut Page, script: &str| {
             assert!(page.eval(script, "checkpoint-history-verify"), "{script}");
-            let now = page.eval_number("performance.now()", "driver") as u32;
-            page.run_timers_stepwise(now + 100, 50);
+            run_queued(page);
         };
         step(page, "history.back();");
         step(page, "history.back();");
@@ -1685,8 +1682,7 @@ mod linux {
                [e.data.length, e.data[0].name, e.data[0].size, e.data[0].type, e.data[0].lastModified].join('/') : JSON.stringify(e.data))); fx.channel.port1.postMessage('back'); }",
             "checkpoint-frames-verify"
         ));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 100, 50);
+        run_queued(page);
         assert_eq!(
             page.eval_string("framesFixture.log.join() + '|' + frames[0].eval('state.seen.join()')", "checkpoint-frames-verify"),
             r#"w:"w1",w:{"n":2},w:1/one.txt/3/text/plain/5|port:back"#
@@ -1695,8 +1691,7 @@ mod linux {
             "framesFixture.before = frames[0]; document.getElementById('inner').srcdoc = '<p id=q>second</p>';",
             "checkpoint-frames-verify"
         ));
-        let now = page.eval_number("performance.now()", "driver") as u32;
-        page.run_timers_stepwise(now + 300, 50);
+        run_queued(page);
         let after = page.eval_string(
             "{ const fx = framesFixture, inner = document.getElementById('inner');\
              JSON.stringify([frames[0] === fx.before, inner.contentDocument.getElementById('q').textContent, fx.next() === fx.expected++,\
@@ -1732,8 +1727,7 @@ mod linux {
         if bridge {
             assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
             // the events the fixture's changes queued (selection, scroll) fire before the save
-            let now = page.eval_number("performance.now()", "driver") as u32;
-            page.run_timers_stepwise(now + 100, 100);
+            run_queued(&mut page);
         }
         page
     }
