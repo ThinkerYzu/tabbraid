@@ -1,0 +1,135 @@
+== pairs
+location, location: location2
+location, link: link2
+location, form: form2
+location, reload: here
+location, back: before
+location, fragment: location1
+location, fragment link: location1
+link, location: link1
+link, link: link2
+link, form: link1
+link, reload: link1
+link, back: before
+link, fragment: link1
+link, fragment link: link1
+form, location: location2
+form, link: link2
+form, form: form2
+form, reload: form1
+form, back: before
+form, fragment: form1
+form, fragment link: form1
+reload, location: location2
+reload, link: link2
+reload, reload: here
+reload, back: before
+reload, fragment: here
+reload, fragment link: here
+back, location: before
+back, link: before
+back, form: before
+back, reload: before
+back, back: before
+back, fragment: stays
+back, fragment link: stays
+fragment, location: location2
+fragment, link: link2
+fragment, form: form2; at #f1
+fragment, reload: here; at #f1
+fragment, back: stays
+fragment, fragment: stays; at #f2
+fragment, fragment link: stays; at #f2
+fragment link, location: location2
+fragment link, link: link2
+fragment link, form: form2; at #f1
+fragment link, reload: here; at #f1
+fragment link, back: stays
+fragment link, fragment: stays; at #f2
+fragment link, fragment link: stays; at #f2
+link, replace: link1
+replace, link: link2
+link, open _self: link1
+open _self, link: link2
+back, fragment, location: location3
+done
+== scripts
+javascript void, location: location2
+location, javascript void: location1; ran 2
+javascript void, link: link2; ran 1
+link, javascript void: link1
+javascript void, form: form2
+form, javascript void: form1
+javascript void, reload: here; ran 1
+javascript void, back: before; ran 1
+back, javascript void: before; ran 2
+javascript void, fragment: stays; ran 1; at #f2
+fragment, javascript void: stays; ran 2; at #f1
+javascript void, fragment link: stays; ran 1; at #f2
+fragment link, javascript void: stays; ran 2; at #f1
+javascript string, location: location2
+location, javascript string: string2; ran 2
+javascript string, link: link2; ran 1
+link, javascript string: link1
+javascript string, form: form2
+form, javascript string: form1
+javascript string, reload: string1; ran 1
+reload, javascript string: here
+javascript string, back: before; ran 1
+back, javascript string: before; ran 2
+javascript string, fragment: string1; ran 1
+fragment, javascript string: string2; ran 2
+javascript string, fragment link: string1; ran 1
+fragment link, javascript string: string2; ran 2
+javascript link, location: location2; ran 1
+location, javascript link: location1; ran 2
+javascript link, link: link2
+link, javascript link: link1; ran 2
+javascript link, form: form2
+form, javascript link: form1; ran 2
+javascript link, reload: here
+reload, javascript link: here
+javascript link, back: before; ran 1
+javascript link, fragment: stays; ran 1; at #f2
+fragment, javascript link: stays; ran 2; at #f1
+javascript link, fragment link: stays; ran 1; at #f2
+fragment link, javascript link: stays; ran 2; at #f1
+javascript void, javascript void: stays; ran 1 2
+javascript void, javascript string: string2; ran 1 2
+javascript void, javascript link: stays; ran 1 2
+javascript string, javascript void: string1; ran 1
+javascript string, javascript string: string1; ran 1
+javascript string, javascript link: string1; ran 1
+javascript link, javascript void: stays; ran 2 1
+javascript link, javascript string: string2; ran 2
+javascript link, javascript link: stays; ran 1 2
+done
+== triples
+location, location, location: location3
+location, location, link: link3
+location, location, form: form3
+location, link, location: link2
+location, link, link: link3
+location, link, form: link2
+location, form, location: location3
+location, form, link: link3
+location, form, form: form3
+link, location, location: link1
+link, location, link: link3
+link, location, form: link1
+link, link, location: link2
+link, link, link: link3
+link, link, form: link2
+link, form, location: link1
+link, form, link: link3
+link, form, form: link1
+form, location, location: location3
+form, location, link: link3
+form, location, form: form3
+form, link, location: link2
+form, link, link: link3
+form, link, form: link2
+form, form, location: location3
+form, form, link: link3
+form, form, form: form3
+done

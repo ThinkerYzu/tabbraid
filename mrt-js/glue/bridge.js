@@ -104,6 +104,8 @@
       return permissionAnswerTask(a, b, c);
     }
     if (kind === "navigate" && (a === null || (a && typeof a === "object")) && !isWorker) {
+      // (a clicked link or a javascript: URL that waits for its own task: queueNavigationStep)
+      if (a && a.waits) return navigationTask(a);
       navigation.pending = a;
       navigation.queued = true;
       return startNavigation;
@@ -11537,7 +11539,7 @@
       delta = mathTrunc(Number(delta)) || 0;
       const to = historyState.index + delta;
       if (delta === 0 || to < 0 || to >= historyEntries().length) return;
-      if (historyEntries()[to].other) { navigateTo(historyEntries()[to].url, { traverse: to }); return; }
+      if (historyEntries()[to].other) { navigateTo(historyEntries()[to].url, { traverse: to, delta }); return; }
       global.__mrt.queueTask(() => {
         const entries = historyEntries();
         if (to >= entries.length || entries[to].other) return;
@@ -11642,7 +11644,8 @@
   // the page starts then is the user's, Sec-Fetch-User)
   // (`activatedAt`: when the owner's last activating input was dispatched, Gecko's transient user
   // activation, which a new window consumes: GAPS B188)
-  const navigation = { pending: null, queued: false, input: 0, activatedAt: -Infinity };
+  // (`links`, `scripts`: the clicked links and the javascript: URLs whose tasks have not come yet)
+  const navigation = { pending: null, queued: false, links: [], scripts: [], input: 0, activatedAt: -Infinity };
   const navigable = !isWorker && !isFrameWindow;
   // The URL a document's <base href> and URLs resolve against when it has no <base>: its own URL,
   // except in a frame whose document is about:blank or about:srcdoc, which has none to resolve
@@ -11824,9 +11827,7 @@
       if (href === null) return;
       const owner = isFrameWindow ? opts.frame || frameOwner() : null;
       if (owner) return runOwnJavascriptURL(owner, href, !!opts.started);
-      navigation.pending = { javascript: href, link: !!opts.link };
-      if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
-      return;
+      return queueNavigationStep({ javascript: href, link: !!opts.link });
     }
     // a new window (or one this window opened by that name): the driver's, in a runtime and browser
     // tab of its own (DESIGN "Top-level windows in the HTTP viewer", GAPS B188); the window's own
@@ -11846,8 +11847,7 @@
       if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
     }
     if (inDocument) {
-      // (a frame's other navigation goes on: InternalLoad stops no load for one within the document)
-      if (!isFrameWindow) navigation.pending = null;
+      // (another navigation goes on: InternalLoad stops no load for one within the document)
       return navigateFragment(url, !!opts.replace || url.href === pageURL.href);
     }
     // another document in a frame's window: its frame element loads it, as a change of its src
@@ -11864,7 +11864,7 @@
       const submission = opts.submission && opts.submission();
       navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
-      if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
+      queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
       return;
     }
@@ -11875,12 +11875,79 @@
       input.unhandled.push("navigation " + url.href);
       return;
     }
-    navigation.pending = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, link: !!opts.link, form: !!opts.form,
+    const nav = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, delta: opts.delta, link: !!opts.link, form: !!opts.form,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}) };
-    if (!navigation.queued) { navigation.queued = true; global.__mrt.queueTask(startNavigation); }
+    if (nav.link) queueNavigationStep(nav); else startPageNavigation(nav);
   }
+  // ---- several navigations of the page's own window in one task (GAPS B542) ----
+  //
+  // The one that starts last loads, as in Firefox: location and a form start when they are made, a
+  // clicked link in a task of its own (Gecko's OnLinkClickEvent), a history traversal after all others.
+  // `navigation.pending` is the one that loads so far; startNavigation's task loads it.
+  function queueNavigation() {
+    if (navigation.queued) return;
+    navigation.queued = true;
+    global.__mrt.queueTask(startNavigation);
+  }
+  // Makes `nav` the navigation that loads, unless Firefox keeps the one there is: a traversal to another
+  // document, or a form over a reload.
+  //
+  // It also ends the javascript: URLs that have not run. A reload and a form do that when their task
+  // comes (makeNavigation), the form at once too; a traversal never.
+  function startPageNavigation(nav) {
+    const { pending } = navigation, traverses = nav.traverse !== undefined;
+    if (!traverses && !nav.reload) dropScripts();
+    if (pending && ((!traverses && traversesAway(pending)) || (pending.form && nav.reload))) return;
+    navigation.pending = nav;
+    queueNavigation();
+  }
+  // Whether `nav` is a traversal that leaves the document: it counts from the entry there is now, which
+  // a fragment or pushState may have added since it was asked for
+  function traversesAway(nav) {
+    const entry = nav.traverse !== undefined && historyEntries()[historyState.index + nav.delta];
+    return !!entry && !!entry.other;
+  }
+  // The javascript: URLs whose tasks have not come will not run
+  function dropScripts() {
+    for (let i = 0; i < navigation.scripts.length; i++) navigation.scripts[i].dropped = true;
+    navigation.scripts = [];
+  }
+  // Queues a clicked link or a javascript: URL (`step`: a record of primitives, which a checkpoint saves)
+  function queueNavigationStep(step) {
+    step.waits = true;
+    global.__mrt.queueTask(navigationTask(step));
+  }
+  // The task of such a step, counted until it runs. A link starts its navigation; one to a javascript:
+  // URL queues its script, as location does at once.
+  function navigationTask(navigationStepData) {
+    const waiting = navigationStepData.link ? "links" : "scripts";
+    if (!navigationStepData.dropped) navigation[waiting] = [...navigation[waiting], navigationStepData];
+    return function navigationStep() {
+      navigation[waiting] = navigation[waiting].filter(step => step !== navigationStepData);
+      if (navigationStepData.javascript === undefined) startPageNavigation(navigationStepData);
+      else if (navigationStepData.link) queueNavigationStep({ javascript: navigationStepData.javascript, link: false });
+      else if (!navigationStepData.dropped) runPageScript(navigationStepData.javascript);
+      if (frameLoadHeld) tellFrameLoaded();
+    };
+  }
+  // Runs a javascript: URL in this window. A string becomes its new document, unless the script made a
+  // navigation of its own.
+  function runPageScript(href) {
+    const { pending } = navigation, html = evaluateJavascriptURL(href);
+    if (html === null || navigation.pending !== pending) return;
+    // (a frame whose element is reached from here: runOwnJavascriptURL)
+    if (isFrameWindow) return report("console", "warn", ["navigation is not supported:", href]);
+    if (!env.httpViewer) {
+      report("console", "warn", ["navigation is not supported:", href]);
+      input.unhandled.push("navigation " + href);
+      return;
+    }
+    startPageNavigation({ url: pageURL.href, replace: true, method: "GET", user: navigation.input > 0, document: html });
+  }
+  // Whether a navigation of this window waits for a task
+  const navigationWaits = () => navigation.pending !== null || navigation.links.length > 0 || navigation.scripts.length > 0;
   // ---- links and forms whose target names a frame (GAPS B462) ----
   //
   // The window a navigation comes from, as its request needs it: the driver checks `ctx` and
@@ -11980,13 +12047,13 @@
     owner.mrt.takeFrameTurn(owner.el);
     owner.mrt.stopFrameLoad(owner.el);
   }
-  // Ends the navigation of the page's own window whose task has not come yet, for stop() and
-  // document.open (`opened`), unless it is one that Firefox has not started by then (GAPS B600): a
-  // clicked link and a history traversal start in a later task. A form and a reload do too, but
-  // stop() ends them.
+  // Ends the navigation of the page's own window that has started, for stop() and document.open
+  // (`opened`), and the javascript: URLs that have not run (GAPS B600). A clicked link and a history
+  // traversal start in a later task, so they still load. A form and a reload do too, but stop() ends them.
   function endPageNavigation(opened) {
+    dropScripts();
     const nav = navigation.pending;
-    if (!nav || nav.link || nav.traverse !== undefined || (opened && (nav.form || nav.reload))) return;
+    if (!nav || nav.traverse !== undefined || (opened && (nav.form || nav.reload))) return;
     navigation.pending = null;
   }
   // Runs a javascript: URL in this frame's window, in a task, unless another navigation of the frame
@@ -12103,12 +12170,12 @@
   // comes to nothing, the embedder gets this one then.
   let frameLoadHeld = false;
   function tellFrameLoaded() {
-    frameLoadHeld = navigation.pending !== null;
+    frameLoadHeld = navigationWaits();
     if (!frameLoadHeld) bridge("frameLoaded", { frame: rootFrameId });
   }
   function makeNavigation() {
     navigation.queued = false;
-    let nav = navigation.pending;
+    const nav = navigation.pending;
     navigation.pending = null;
     if (!nav) return;
     if (nav.turn !== undefined) {
@@ -12122,18 +12189,21 @@
         return;
       }
     }
-    if (nav.javascript !== undefined) {
-      const html = evaluateJavascriptURL(nav.javascript);
-      // (a navigation its script made, a submitted form's, stands: the string is not loaded)
-      if (html === null || navigation.pending) return;
-      // (a frame whose element is reached from here: runOwnJavascriptURL)
-      if (isFrameWindow) return report("console", "warn", ["navigation is not supported:", nav.javascript]);
-      if (!env.httpViewer) {
-        report("console", "warn", ["navigation is not supported:", nav.javascript]);
-        input.unhandled.push("navigation " + nav.javascript);
+    // Behind what still waits, in the page's own window (B542): the clicked links, which start later and
+    // win, then the javascript: URLs, which run before the document goes. None runs after a reload or a
+    // javascript: URL's document has started.
+    if (nav.frame === undefined) {
+      if ((nav.form || nav.reload) && !nav.started) { nav.started = true; dropScripts(); }
+      if (navigation.links.length || (navigation.scripts.length && !nav.reload && nav.document === undefined)) {
+        navigation.pending = nav;
+        queueNavigation();
         return;
       }
-      nav = { url: pageURL.href, replace: true, method: "GET", user: navigation.input > 0, document: html };
+      if (nav.traverse !== undefined) {
+        if (!traversesAway(nav)) return historyImpl.go(nav.delta);
+        nav.traverse = historyState.index + nav.delta;
+        nav.url = historyEntries()[nav.traverse].url;
+      }
     }
     // (no "Leave page?" prompt: a canceled beforeunload stops the navigation, and the viewer says so)
     // (a reload whose user agreed to send the form again had its beforeunload before the question)
@@ -20236,14 +20306,14 @@
       const entries = historyEntries(), i = historyState.index;
       const kind = e => (e ? (e.other ? "other-document" : "same-document") : null);
       return { index: i, length: entries.length, back: kind(entries[i - 1]), forward: kind(entries[i + 1]),
-               pending: navigation.pending ? navigation.pending.url : null };
+               pending: (navigation.links[navigation.links.length - 1] || navigation.pending || { url: null }).url };
     },
     // (HTTP viewer control) page.clear_history: forget what this runtime holds of the tab's earlier
     // documents. The session history keeps only its current entry, sessionStorage is emptied for
     // every origin of the runtime, and document.referrer, the previous page's URL, becomes "".
     // False, with nothing changed, while a navigation of this document is about to start.
     forgetEarlierDocuments() {
-      if (navigation.pending) return false;
+      if (navigationWaits()) return false;
       if (!isFrameWindow) {
         const entries = historyEntries();
         historyState.entries = [entries[historyState.index]];

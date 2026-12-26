@@ -1039,6 +1039,19 @@ class Headless(Service):
         """the same in a frame of another site, which loads other documents in its own window (GAPS B608)"""
         self.check_page_log("own-window-open-loading", part="frame")
 
+    # Of several navigations a page starts in its own window in one task, the one that loads (GAPS B542,
+    # bridge-cases/own-window-navigation-order.html, whose log in Firefox is beside it)
+    def test_navigations_of_its_own_window_in_one_task(self):
+        """location, links, forms, reloads, history.back() and fragments, each before and after each other"""
+        self.check_page_log("own-window-navigation-order", part="pairs")
+
+    def test_javascript_urls_and_navigations_of_its_own_window(self):
+        """javascript: URLs before and after those, and each other: which scripts run"""
+        self.check_page_log("own-window-navigation-order", part="scripts")
+
+    def test_three_navigations_of_its_own_window(self):
+        self.check_page_log("own-window-navigation-order", part="triples")
+
     def test_frame_of_another_site_navigates_itself(self):
         """What a frame's next document and the page around it see when the frame's own script loads it: location,
         a link, forms, a reload, a redirect, no content, and a removal meanwhile (GAPS B608)"""

@@ -282,6 +282,8 @@ var interfacesFixture = (() => {
       e.url.startsWith("http") + " " + (e.storageArea === storageFrame.contentWindow.localStorage)));
     localStorage.setItem("runtime", "1");
     location.href = "javascript:void interfacesFixture.runtimeLog.push('javascript')";
+    // (task 0ae2a) a clicked link's, which starts in a task of its own and queues its script then
+    Object.assign(document.createElement("a"), { href: "javascript:void interfacesFixture.runtimeLog.push('javascript link')" }).click();
     field.focus();
     runtimeLog.focused = field;
     // (task 9f3f1) an inserted module script, run in a task; a frame's srcdoc document, loaded in a

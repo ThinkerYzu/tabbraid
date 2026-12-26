@@ -1,0 +1,85 @@
+<!doctype html>
+<!-- Several navigations that a page starts in its own window, in one task (GAPS B542). The log says for each
+     case which documents loaded, by the navigation that asked for each and its place in the case, or that
+     the page stayed; then the scripts of javascript: URLs that ran, and the fragment at the end.
+
+     The page loads itself again for every case: the case it is at and the log are in sessionStorage.
+     `by` in a document's query is what loaded it. ?pairs, ?scripts and ?triples are the parts.
+
+     test_mcp.py runs it in the viewer, against Firefox's log in own-window-navigation-order.firefox.txt.
+     The project's tools/own-window-open-firefox.py makes that log. -->
+<html><head><meta charset="utf-8"><title>own-window-navigation-order</title></head><body><p>first</p>
+<a id="link">x</a><form id="form"><input type="hidden" name="again"><input type="hidden" name="part"><input type="hidden" name="by"></form>
+<script>
+  const query = new URLSearchParams(location.search), by = query.get("by");
+  const part = query.get("part") || location.search.slice(1);
+  const state = JSON.parse(sessionStorage.getItem("state") || '{"at": 0, "begun": false, "log": []}');
+  const save = () => sessionStorage.setItem("state", JSON.stringify(state));
+  const url = by => `${location.pathname}?again=&part=${part}&by=${by}`;
+  const link = document.getElementById("link"), form = document.getElementById("form");
+  const click = href => { link.href = href; link.click(); };
+  window.ran = n => { state.ran.push(n); save(); };
+  // (a javascript: URL's document, which goes on with this page)
+  window.string = n => { ran(n); return `<script>location.replace(${JSON.stringify(url("string" + n))})<\/script>`; };
+
+  const NAV = {
+    location(n) { location.href = url("location" + n); },
+    link(n) { click(url("link" + n)); },
+    form(n) { form.elements.part.value = part; form.elements.by.value = "form" + n; form.submit(); },
+    reload() { location.reload(); },
+    back() { history.back(); },
+    fragment(n) { location.hash = "f" + n; },
+    "fragment link"(n) { click("#f" + n); },
+    replace(n) { location.replace(url("replace" + n)); },
+    "open _self"(n) { open(url("open" + n), "_self"); },
+    "javascript void"(n) { location.href = `javascript:void ran(${n})`; },
+    "javascript string"(n) { location.href = `javascript:string(${n})`; },
+    "javascript link"(n) { click(`javascript:void ran(${n})`); },
+  };
+  const cases = [];
+  // (not here, as Firefox gives now one result and now the other: a form or a javascript: URL after a
+  // reload, a link to a javascript: URL after history.back())
+  const VARIES = ["reload, form", "reload, javascript void", "back, javascript link"];
+  const add = (...navs) => { if (!VARIES.includes(navs.join(", "))) cases.push(navs); };
+  const pairs = (as, bs) => { for (const a of as) for (const b of bs) add(a, b); };
+  const documents = ["location", "link", "form", "reload", "back", "fragment", "fragment link"];
+  const scripts = ["javascript void", "javascript string", "javascript link"];
+  if (part === "pairs") {
+    pairs(documents, documents);
+    for (const a of ["replace", "open _self"]) { add("link", a); add(a, "link"); }
+    add("back", "fragment", "location");
+  } else if (part === "scripts") {
+    for (const a of scripts) for (const b of documents) { add(a, b); add(b, a); }
+    pairs(scripts, scripts);
+  } else {
+    const three = ["location", "link", "form"];
+    for (const a of three) for (const b of three) for (const c of three) add(a, b, c);
+  }
+
+  function begin() {
+    Object.assign(state, { begun: true, docs: [], ran: [] });
+    save();
+    cases[state.at].forEach((nav, i) => NAV[nav](i + 1));
+    setTimeout(finish, state.at ? 1000 : 4000);   // (the first load can be slow)
+  }
+  function finish() {
+    const { docs, ran } = state;
+    state.log.push(`${cases[state.at].join(", ")}: ${docs.join(" | ") || "stays"}${ran.length ? `; ran ${ran.join(" ")}` : ""}${location.hash ? "; at " + location.hash : ""}`);
+    state.at++;
+    state.begun = false;
+    save();
+    // (a case with history.back() has an entry before its own)
+    location.replace(url((cases[state.at] || []).includes("back") ? "before" : "here"));
+  }
+  // (no document comes back from Firefox's back/forward cache)
+  addEventListener("unload", () => {});
+  if (state.begun) { state.docs.push(by); save(); }
+  addEventListener("load", () => setTimeout(() => {
+    if (state.begun) setTimeout(finish, 150);
+    else if (state.at >= cases.length) {
+      sessionStorage.removeItem("state");
+      window.__log = [...state.log, "done"];
+    } else if (by !== "here") location.href = url("here");
+    else begin();
+  }, 20));
+</script></body></html>

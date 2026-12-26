@@ -1460,7 +1460,7 @@ mod linux {
         // loadend have run (seen in 3c5e4, 6284c, and every full run with CHECKPOINT_JSON in ef234).
         for _ in 0..32 {
             // (and the runtime's tasks pending at the save: task 750b8)
-            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 33 && \
+            if page.eval_number("typeof interfacesFixture.bodies === 'string' && interfacesFixture.runtimeLog.length >= 34 && \
                 interfacesFixture.runtimeLog.some(e => String(e).startsWith('reader loadend')) ? 1 : 0",
                 "checkpoint-interfaces-verify") == 1.0
             {
@@ -1484,7 +1484,7 @@ mod linux {
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => !{ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
              toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
-             written load written complete,image error true true,locks query 0 0,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
+             written load written complete,image error true true,locks query 0 0,javascript link,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => {ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "permission geolocation prompt true,estimate 1000 10,persist true,notification callback denied,notification denied,position 1.5 1000 true,watch 2.5");
@@ -4079,14 +4079,15 @@ mod linux {
             // (task 3c5e4) and two details toggles (the first dropped by the second click), a
             // selectionchange, a select event, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
-            // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation, an
+            // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation (and
+            // task 0ae2a, a clicked javascript: link's), an
             // inserted module script's run and a frame's srcdoc load, a SourceBuffer's updatestart and the
             // end of its append
             // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task,
             // a written frame document's load events (and that frame's window's storage event), and seven
             // permission and geolocation answers (a cleared watch's among them)
             assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
-                "storage", "storage", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
+                "storage", "storage", "navigate", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
                 "writtenLoad", "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
             assert!(image["graph"]["focus"][0][0] == "r" && image["graph"]["focus"][1].as_u64() > Some(0), "{}", image["graph"]["focus"]);

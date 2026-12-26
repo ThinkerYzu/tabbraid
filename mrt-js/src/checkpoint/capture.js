@@ -3268,10 +3268,13 @@
       // good (task 30f05: Gecko's BFCacheStatus::PAGE_LOADING, until the document's pageshow)
       if (callback.name === "fireLoad" && env.find("loadFired")) throw new Error(spec.loading);
       // (task 9f3f1) a navigation the window started ("navigate": its pending record, [[key,
-      // primitive]...], or null when window.stop() canceled it)
-      if (callback.name === "startNavigation" && env.find("navigation")) {
-        const navigation = env.find("navigation").getVariable("navigation");
-        const pending = navigation instanceof Debugger.Object ? own(navigation, "pending") : undefined;
+      // primitive]...], or null when window.stop() canceled it), or (task 0ae2a) a clicked link or a
+      // javascript: URL that waits for its own task: the record of its step
+      const step = callback.name === "navigationStep" ? env.find("navigationStepData") : null;
+      if (step || (callback.name === "startNavigation" && env.find("navigation"))) {
+        const navigation = step ? undefined : env.find("navigation").getVariable("navigation");
+        const pending = step ? step.getVariable("navigationStepData") :
+          navigation instanceof Debugger.Object ? own(navigation, "pending") : undefined;
         if (pending === null) {
           saved.navigate = null;
         } else if (pending instanceof Debugger.Object && pending.class === "Object" && !pending.getOwnPropertySymbols().length) {
