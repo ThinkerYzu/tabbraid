@@ -1,3 +1,3 @@
 {
-  "about": "the strings URLSearchParams parses (GAPS B485), in the page and in a worker: malformed escapes, bytes that are not UTF-8, a BOM, lone surrogates, a URL's searchParams"
+  "about": "the strings URLSearchParams parses (GAPS B485) and its members (B518), in the page and in a worker: malformed escapes, bytes that are not UTF-8, a BOM, lone surrogates, a URL's searchParams, delete, has, set, append, get and sort, their arguments, records and pairs"
 }

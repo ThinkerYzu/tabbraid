@@ -22,7 +22,7 @@
     objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors,
     objectGetOwnPropertyNames = Object.getOwnPropertyNames, objectGetPrototypeOf = Object.getPrototypeOf,
     objectIs = Object.is, objectKeys = Object.keys, objectSetPrototypeOf = Object.setPrototypeOf;
-  const arrayFrom = Array.from.bind(Array), arrayIsArray = Array.isArray;
+  const arrayFrom = Array.from.bind(Array), arrayIsArray = Array.isArray, arraySort = Array.prototype.sort;
   const numberIsFinite = Number.isFinite, numberIsInteger = Number.isInteger, numberIsNaN = Number.isNaN,
     numberIsSafeInteger = Number.isSafeInteger;
   const stringFromCharCode = String.fromCharCode;
@@ -486,51 +486,128 @@
     for (const key of ["entries", "keys", "values", "forEach"]) defineOwn(C.prototype, key, { value: methods[key], writable: true, enumerable: true, configurable: true });
     defineOwn(C.prototype, Symbol.iterator, { value: methods.entries, writable: true, enumerable: false, configurable: true });
   }
+  // URLSearchParams (dom/url/URLSearchParams.cpp, and URLParams in netwerk/base/nsURLHelper.cpp):
+  // `_list` has its [name, value] pairs, `_url` is the URL object it belongs to, if any.
   class URLSearchParams {
     constructor(init = "") {
       brand(this, URLSearchParams);
       this._list = [];
-      // a primitive is the USVString branch
-      if (init === null || (typeof init !== "object" && typeof init !== "function")) init = String(init);
-      if (typeof init === "string") {
-        this._list = searchEntries(init);
-      } else if (init !== null && (typeof init === "object" || typeof init === "function")) {
-        // (sequence<sequence<USVString>> or record<USVString, USVString> or USVString), Web IDL's
-        // union conversion: an object with an @@iterator is the sequence (read once, #es-union
-        // step 11), each element a sequence of exactly two; any other object the record
-        const fail = what => () => new TypeError(`URLSearchParams constructor: ${what} can't be converted to a sequence.`);
-        const method = init[iteratorSymbol];
-        if (method !== undefined && method !== null) {
-          const pairs = webidlSequence(init, pair => webidlSequence(pair, String, fail("Element of sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)")), fail("sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)"), method);
-          for (let i = 0; i < pairs.length; i++) {
-            if (pairs[i].length !== 2) throw new TypeError("URLSearchParams constructor: Expected a sequence of length 2");
-            appendOwn(this._list, pairs[i]);
-          }
-        } else {
-          const entries = objectEntries(init);
-          for (let i = 0; i < entries.length; i++) appendOwn(this._list, [String(entries[i][0]), String(entries[i][1])]);
-        }
+      if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+        this._list = searchEntries(`${init}`);
+        return;
+      }
+      // (sequence<sequence<UTF8String>> or record<UTF8String, UTF8String> or UTF8String), Web IDL's
+      // union conversion: an object with an @@iterator is the sequence (read once, #es-union
+      // step 11; null is one that is not callable, as in Gecko), each element a sequence of exactly
+      // two; any other object is the record
+      const method = init[iteratorSymbol];
+      if (method === undefined) { this._list = recordEntries(init); return; }
+      const fail = what => () => new TypeError(`URLSearchParams constructor: ${what} can't be converted to a sequence.`);
+      const pairs = webidlSequence(init, pair => webidlSequence(pair, toUSVString, fail("Element of sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)")), fail("sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)"), method);
+      for (let i = 0; i < pairs.length; i++) {
+        if (pairs[i].length !== 2) throw new TypeError(`URLSearchParams constructor: Expected 2 items in pair but got ${pairs[i].length}`);
+        appendOwn(this._list, pairs[i]);
       }
     }
-    get(k) { const e = this._list.find(p => p[0] === k); return e ? e[1] : null; }
-    getAll(k) { return this._list.filter(p => p[0] === k).map(p => p[1]); }
-    has(k) { return this._list.some(p => p[0] === k); }
-    set(k, v) { this.delete(k); this._list.push([String(k), String(v)]); this._update(); }
-    append(k, v) { this._list.push([String(k), String(v)]); this._update(); }
-    delete(k) { this._list = this._list.filter(p => p[0] !== k); this._update(); }
-    forEach(f, self) { for (const [k, v] of this._list) f.call(self, v, k, this); }
-    keys() { return this._list.map(p => p[0])[Symbol.iterator](); }
-    values() { return this._list.map(p => p[1])[Symbol.iterator](); }
-    entries() { return this._list.map(p => [p[0], p[1]])[Symbol.iterator](); }
-    [Symbol.iterator]() { return this.entries(); }
+    append(name, value) {
+      requireArgs(2, arguments.length, "URLSearchParams.append");
+      name = toUSVString(name);
+      value = toUSVString(value);
+      appendOwn(this._list, [name, value]);
+      searchParamsChanged(this);
+    }
+    delete(name, value = undefined) {
+      requireArgs(1, arguments.length, "URLSearchParams.delete");
+      name = toUSVString(name);
+      if (value !== undefined) value = toUSVString(value);
+      this._list = entriesWithout(this._list, 0, name, value);
+      searchParamsChanged(this);
+    }
+    get(name) {
+      requireArgs(1, arguments.length, "URLSearchParams.get");
+      name = toUSVString(name);
+      const at = entryIndex(this._list, name);
+      return at < 0 ? null : this._list[at][1];
+    }
+    getAll(name) {
+      requireArgs(1, arguments.length, "URLSearchParams.getAll");
+      name = toUSVString(name);
+      const values = [];
+      for (let i = 0; i < this._list.length; i++) if (this._list[i][0] === name) appendOwn(values, this._list[i][1]);
+      return values;
+    }
+    has(name, value = undefined) {
+      requireArgs(1, arguments.length, "URLSearchParams.has");
+      name = toUSVString(name);
+      if (value !== undefined) value = toUSVString(value);
+      return entryIndex(this._list, name, value) >= 0;
+    }
+    // (the first entry of the name takes the value, in its place; the others go)
+    set(name, value) {
+      requireArgs(2, arguments.length, "URLSearchParams.set");
+      name = toUSVString(name);
+      value = toUSVString(value);
+      const at = entryIndex(this._list, name);
+      if (at < 0) appendOwn(this._list, [name, value]);
+      else {
+        this._list = entriesWithout(this._list, at + 1, name);
+        this._list[at] = [name, value];
+      }
+      searchParamsChanged(this);
+    }
+    // (by the names' UTF-16 code units; entries of one name keep their order)
+    sort() {
+      reflectApply(arraySort, this._list, [(a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)]);
+      searchParamsChanged(this);
+    }
+    // (pairIterable makes these four; they are here for the order of the prototype's members)
+    entries() {}
+    keys() {}
+    values() {}
+    forEach() {}
+    toString() { return formSerialize(this._list); }
     get size() { return this._list.length; }
-    // the application/x-www-form-urlencoded serializer: a space as "+", and !'()~ escaped too
-    toString() { return this._list.map(([k, v]) => formEncode(k) + "=" + formEncode(v)).join("&"); }
-    _update() { if (this._url) setURLPart(this._url, "search", this.toString(), false); }
   }
+  // The index in `list` of the first entry named `name`, with the value `value` unless that is undefined; -1 if none
+  const entryIndex = (list, name, value) => {
+    for (let i = 0; i < list.length; i++) if (list[i][0] === name && (value === undefined || list[i][1] === value)) return i;
+    return -1;
+  };
+  // A copy of `list` without the entries, from index `from` on, that are named `name` and have the value `value` (undefined: any)
+  const entriesWithout = (list, from, name, value) => {
+    const left = [];
+    for (let i = 0; i < list.length; i++) {
+      if (i < from || list[i][0] !== name || (value !== undefined && list[i][1] !== value)) appendOwn(left, list[i]);
+    }
+    return left;
+  };
+  // The entries of the object `init` as a record<USVString, USVString> (#js-record): its own
+  // enumerable properties, a symbol among them an error. Of names that are equal once converted,
+  // the first gives the place and the last the value.
+  const recordEntries = init => {
+    const list = [], keys = reflectOwnKeys(init);
+    for (let i = 0; i < keys.length; i++) {
+      const desc = reflectGetOwnPropertyDescriptor(init, keys[i]);
+      if (desc === undefined || !desc.enumerable) continue;
+      const name = toUSVString(keys[i]), value = toUSVString(init[keys[i]]), at = entryIndex(list, name);
+      if (at < 0) appendOwn(list, [name, value]);
+      else list[at][1] = value;
+    }
+    return list;
+  };
+  // the application/x-www-form-urlencoded serializer: a space as "+", and !'()~ escaped too
+  const formSerialize = list => {
+    let text = "";
+    for (let i = 0; i < list.length; i++) text += (i === 0 ? "" : "&") + formEncode(list[i][0]) + "=" + formEncode(list[i][1]);
+    return text;
+  };
+  // The URL that `params` belongs to gets its entries as the query (URL::URLSearchParamsUpdated)
+  const searchParamsChanged = params => {
+    if (params._url) setURLPart(params._url, "search", formSerialize(params._list), false);
+  };
   // the entries of a query, with or without its "?"
   const searchEntries = query => urlEncodedEntries(new TextEncoder().encode(query.startsWith("?") ? query.slice(1) : query));
-  const formEncode = v => encodeURIComponent(String(v).isWellFormed() ? v : String(v).toWellFormed())
+  const formEncode = text => encodeURIComponent(text)
     .replace(/[!'()~]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, "+");
   // Strings in an encoding (mrt_js.cpp's Global_mrtEncode)
   const encodeNative = global.__mrtEncode;
@@ -4807,7 +4884,7 @@
     return r;
   };
   const requireArgs = (n, have, what) => {
-    if (have < n) throw new TypeError(`${what}: At least ${n} argument required, but only ${have} passed`);
+    if (have < n) throw new TypeError(`${what}: At least ${n} argument${n === 1 ? "" : "s"} required, but only ${have} passed`);
   };
   // WebIDL's unsigned long
   const unsignedLong = v => Number(v) >>> 0;
