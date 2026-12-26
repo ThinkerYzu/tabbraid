@@ -2220,6 +2220,9 @@ bench/bridge-cases/window-unforgeable.html
 bench/bridge-cases/xhr-method-worker.js
 bench/bridge-cases/xhr-method.case.json
 bench/bridge-cases/xhr-method.html.in
+bench/bridge-cases/xhr-reopen-worker.js
+bench/bridge-cases/xhr-reopen.case.json
+bench/bridge-cases/xhr-reopen.html.in
 bench/checkpoint_pages.py
 bench/frame-ad-rules/reviewed.json
 bench/frame-policy/check-reviewed.js

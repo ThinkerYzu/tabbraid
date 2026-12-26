@@ -1,0 +1,6 @@
+{
+  "about": "what a successful XMLHttpRequest.open leaves of the request before it (GAPS B590), in the page and in a worker: the headers the server gets, the status, the response and its headers, after a request that is open, under way, done, failed or aborted",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

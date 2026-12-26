@@ -2703,6 +2703,13 @@
     ["onloadstart", "onprogress", "onabort", "onerror", "onload", "ontimeout", "onloadend"]);
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
   const unusableRequest = () => new DOMException("An attempt was made to use an object that is not, or is no longer, usable", "InvalidStateError");
+  // XMLHttpRequestMainThread::ResetResponse, and what its getters give while there is no answer: no status, no
+  // headers, and null as the response of a responseType that is not text
+  const resetResponse = xhr => {
+    const text = xhr.responseType === "" || xhr.responseType === "text";
+    objectAssign(xhr, { status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, ...(isWorker ? {} : { responseXML: null }),
+      _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
+  };
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
     constructor() {
       super(xhrToken);
@@ -2722,7 +2729,8 @@
       this.upload = new XMLHttpRequestUpload(xhrToken);
     }
     // XMLHttpRequestMainThread::Open: both arguments are converted, then the method and the URL are
-    // checked, and only then does the request before this one end. A worker's request (XMLHttpRequestWorker::Open)
+    // checked, and only then does the request before this one end, with its headers and its answer; the
+    // overriding MIME type, responseType, timeout and withCredentials stay. A worker's request (XMLHttpRequestWorker::Open)
     // is let go of when a check fails: it ends without events, and only a new open() makes it usable again.
     open(method, url, async = true) {
       if (arguments.length < 2) throw new TypeError(`XMLHttpRequest.open: ${arguments.length} is not a valid argument count for any overload.`);
@@ -2748,6 +2756,9 @@
       this._url = resolved;
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
+      this._aborted = false;
+      this._headers = new Headers();
+      resetResponse(this);
       this.readyState = 1;
     }
     _checkUsable() { if (this._released) throw unusableRequest(); }
@@ -2857,9 +2868,8 @@
       const load = trackOtherLoad(nested => {
         if (this._aborted || this._fetchGeneration !== generation) return;
         this._fetchGeneration = null;
-        const text = this.responseType === "" || this.responseType === "text";
-        objectAssign(this, { readyState: 4, status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, ...(isWorker ? {} : { responseXML: null }),
-          _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
+        this.readyState = 4;
+        resetResponse(this);
         for (const type of nested ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
           this.dispatchEvent(trustEvent(new Event(type)));
         }

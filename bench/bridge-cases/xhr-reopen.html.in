@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- What a second XMLHttpRequest.open leaves of the request before it, against release Firefox:
+     bench/compare_bridge.py xhr-reopen (GAPS B590). The cases are in xhr-reopen-worker.js, which runs them in the
+     page and in a worker; ws_echo.py's /h answers with the headers it got. -->
+<html><head><meta charset="utf-8"><title>xhr-reopen</title></head><body><p>xhr reopen</p>
+<script src="xhr-reopen-worker.js"></script>
+<script>
+(async function () {
+  const log = [], fromWorker = [], server = "http://localhost:@WS_PORT@";
+  try {
+    // (the worker sends each line by itself, so that one that stops still shows where)
+    const worker = new Worker("xhr-reopen-worker.js");
+    const workerDone = new Promise((resolve, reject) => {
+      worker.onmessage = e => { if (e.data === null) resolve(); else fromWorker.push("worker " + e.data); };
+      worker.onerror = reject;
+      setTimeout(() => { fromWorker.push("failed: the worker did not finish"); resolve(); }, 5000);
+    });
+    worker.postMessage(server);
+    await xhrReopenCases(log, server);
+    await workerDone;
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = [...log, ...fromWorker];
+})();
+</script></body></html>
