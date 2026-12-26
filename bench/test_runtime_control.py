@@ -4505,9 +4505,25 @@ class Read(Service):
         return self.control("page.read", {"runtime_id": info["runtime_id"], "frame_id": frame, "document_id": doc, **params})
 
     def read(self, info, **params):
-        out = self.read_raw(info, **params)
-        self.assertIn("result", out, out)
-        return out["result"]
+        """One answer of page.read, as a machine with time to spare gives it.
+
+        A call also stops after 300 ms (runtime_control.js READ_MS). A runtime's first read takes most
+        of that, so on a busy machine it can end after a few items. Such a call is made again: later
+        ones take a few milliseconds. A test of the time limit itself uses read_raw."""
+        for _ in range(5):
+            out = self.read_raw(info, **params)
+            self.assertIn("result", out, out)
+            out = out["result"]
+            if not self.cut_by_time(out, params.get("max_chars", runtime_control.READ_CHARS)):
+                break
+        return out
+
+    @staticmethod
+    def cut_by_time(out, max_chars):
+        """Whether an answer of page.read has more to come but reached neither max_chars nor 500 references"""
+        size = len(json.dumps(out["items"], ensure_ascii=False, separators=(",", ":")))
+        refs = sum("node_ref" in i or "frame_ref" in i for i in out["items"])
+        return out["has_more"] and size < max_chars and refs < 500
 
     def read_error(self, info, **params):
         out = self.read_raw(info, **params)
@@ -5193,8 +5209,10 @@ class Read(Service):
         slowest, out, texts = 0, None, 0
         while out is None or out["has_more"]:
             start = time.monotonic()
-            out = self.read(info, max_chars=200000, **({"cursor": out["next_cursor"]} if out else {}))
+            out = self.read_raw(info, max_chars=200000, **({"cursor": out["next_cursor"]} if out else {}))
             slowest = max(slowest, time.monotonic() - start)
+            self.assertIn("result", out, out)
+            out = out["result"]
             texts += sum(1 for i in out["items"] if i["text"].startswith("row "))
         self.assertEqual(texts, 12000)
         self.assertLess(slowest, 1.0)
