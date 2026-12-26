@@ -11982,7 +11982,9 @@
     if (name === "unloadEventStart" || name === "unloadEventEnd") return t.unloads ? t.response : 0;
     if (name === "redirectStart" || name === "redirectEnd") return t.redirects > 0 ? t.response : 0;
     if (name === "secureConnectionStart") return /^https:/i.test(t.name) ? t.response : 0;
-    if (name === "fetchStart" || name === "workerStart" || name === "firstInterimResponseStart") return 0;
+    // (after the redirects; else at once, as 1 since pages take 0 for a time that has not come)
+    if (name === "fetchStart") return t.redirects > 0 ? t.response : t.response > 0 ? 1 : 0;
+    if (name === "workerStart" || name === "firstInterimResponseStart") return 0;
     return t.response;
   };
   const timing = {};
@@ -12137,7 +12139,8 @@
   objectAssign(performance, {
     timeOrigin: Date.now(),
     timing,
-    navigation: { get type() { return navigationTiming.type; }, get redirectCount() { return navigationTiming.redirects; } },
+    navigation: { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255,
+      get type() { return navigationTiming.type; }, get redirectCount() { return navigationTiming.redirects; } },
     // (PerformanceMainThread::GetEntries: the navigation entry after the marks that start with it)
     getEntries: () => {
       const user = sortedUserEntries(), later = user.findIndex(e => entryStates.get(e).startTime > 0);

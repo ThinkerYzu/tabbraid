@@ -128,7 +128,8 @@
       if (key.startsWith("g.") && windowChanged.has(key.slice(2).replace(/^[gs]et /, ""))) continue;
       const holdsPage = list.some(slot => slot.value instanceof Debugger.Object && isPage(slot.value));
       // (task 65c24) a frame window's slots that the loader's frameNavigated changes are saved anyway
-      const reset = realm.index > 0 && spec.runtime.frameResets.includes(ruleKey(key));
+      // (task a4a55e0e) and so is what the runtime set from the document's response before the baseline
+      const reset = (realm.index > 0 && spec.runtime.frameResets.includes(ruleKey(key))) || ruleKey(key).startsWith(spec.runtime.alwaysSaved);
       if (before === tags[key] && !holdsPage && !reset) continue;
       // Slots that hold no value (optimized out, as a wrapper's unused `arguments`): more scopes of a
       // runtime function made since, such as the [CEReactions] wrappers of a piece made on first use.

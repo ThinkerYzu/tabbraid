@@ -3841,7 +3841,7 @@ class Frames:
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport, "prefersDark": rt.prefers_dark,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
                  "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted,
-                 "referrer": rt.referrer, "facts": rt.facts}
+                 "referrer": rt.referrer}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store,
@@ -3913,7 +3913,6 @@ class Frames:
             rt.secure, rt.isolated, rt.ckpt_partition = e["secure"], e["isolated"], e["partition"]
             rt.frames = [tuple(f) for f in e["frames"]]
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
-            rt.facts = e.get("facts")
             rt.no_store = bool(e.get("noStore"))
             rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
@@ -5279,7 +5278,8 @@ def run(name, url, app=None):
         # the Trusted Types directives of its CSP: the tab's (env) or its document's, read here
         page.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final)))
         page.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], document_url(doc["ok"]["url"], final))
-        page.facts = CHECKPOINT_MANIFEST["page"].get("facts") if CHECKPOINT_MANIFEST is not None else document_facts(doc["ok"])
+        # (a restored page's are in its image)
+        page.facts = document_facts(doc["ok"]) if CHECKPOINT_MANIFEST is None else None
         if WINDOW is not None:
             # (its referrer, a one-entry history, its opener's sessionStorage if of its origin, its name)
             kept = WINDOW.get("sessionStorage") or {}

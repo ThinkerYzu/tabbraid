@@ -882,6 +882,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js entryStates", "objects"),
     // (task a4a55e0e) the navigation entry, once made, and what it says of the document and its load
     ("bridge.js navigationEntries", "list"),
+    // (saved also when they equal the baseline: ALWAYS_SAVED)
     ("bridge.js navigationTiming.type", "save"),
     ("bridge.js navigationTiming.name", "save"),
     ("bridge.js navigationTiming.status", "save"),
@@ -955,6 +956,11 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
 /// frame that never loaded a document. Each needs a "save" rule. What else frameNavigated sets is the
 /// baseline's value, so a slot that differs is saved as any other.
 pub const FRAME_RESETS: &[&str] = &["bridge.js readyState", "bridge.js loadGeneration"];
+
+/// The object whose members a save writes for every window even when they equal the baseline (task
+/// a4a55e0e): loading the runtime sets them from the document's response and the clock, before the
+/// baseline, and a restored process has another response and another time. Each needs a "save" rule.
+pub const ALWAYS_SAVED: &str = "bridge.js navigationTiming.";
 
 /// The most frame windows an image may have (task 5da5c).
 pub const MAX_WINDOWS: usize = 64;
@@ -1814,6 +1820,7 @@ fn runtime_spec(worker: bool) -> Value {
         "interfaces": INTERFACE_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "frameRules": FRAME_RULES.iter().map(|&(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "frameResets": FRAME_RESETS,
+        "alwaysSaved": ALWAYS_SAVED,
     })
 }
 
