@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- 8 slow requests of one kind (the query) to /slow?1 to 8, of which a server gets 6 at once: which of the
+     other two does it still get when the page goes? "frame-" and a kind: a frame sends them, and leave()
+     removes or navigates it. test_runtime_control's SENT_AFTER has the answers of release Firefox. -->
+<html><head><meta charset="utf-8"><title>keepalive-leave</title></head><body><p>leaving</p>
+<script>
+const kind = location.search.slice(1), abort = new AbortController();
+const send = {
+  keepalive: url => fetch(url, { keepalive: true }),
+  "keepalive-post": url => fetch(url, { keepalive: true, method: "POST", body: "x" }),
+  aborted: url => fetch(url, { keepalive: true, signal: abort.signal }),
+  fetch: url => fetch(url),
+  xhr: url => { const x = new XMLHttpRequest(); x.open("GET", url); x.send(); },
+  beacon: url => navigator.sendBeacon(url, "x"),
+}[kind];
+const urls = Array.from({ length: 8 }, (_, i) => `${location.origin}/slow?${i + 1}`);
+if (kind.startsWith("frame-")) {
+  const frame = document.createElement("iframe");
+  frame.src = `?${kind.slice(6)}`;
+  document.body.append(frame);
+  window.leave = (how, next = "/next.html") => { if (how === "removed") frame.remove(); else frame.contentWindow.location = next; };
+} else if (kind === "worker") {
+  const code = `onmessage = e => { for (const url of e.data) fetch(url, { keepalive: true }).catch(() => {}); }`;
+  window.worker = new Worker(URL.createObjectURL(new Blob([code])));
+  worker.postMessage(urls);
+} else {
+  for (const url of urls) send(url)?.catch?.(() => {});
+}
+if (kind === "aborted") addEventListener("pagehide", () => abort.abort());
+</script></body></html>

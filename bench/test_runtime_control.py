@@ -2249,6 +2249,93 @@ class Actions(Evaluate):
     def log(self, info, op_id):
         return self.value(info, "() => log.splice(0)", op_id)["value"]
 
+    def requests_after(self, leave, kinds):
+        """bridge-cases/keepalive-leave.html for each of `kinds`: the numbers of the requests that the
+        server gets only once the page has gone by `leave(info, origin)`. It answers none before."""
+        page, got, release = (HERE / "bridge-cases" / "keepalive-leave.html").read_bytes(), [], threading.Event()
+
+        class Held(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                self.rfile.read(int(self.headers["Content-Length"] or 0))
+                if path == "/slow":
+                    got.append(query)
+                    release.wait(30)
+                with contextlib.suppress(OSError):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(page if path == "/leave.html" else b"<!doctype html><title>next</title>next")
+
+            do_POST = do_GET
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Held)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+
+        def until(count, timeout):
+            end = time.monotonic() + timeout
+            while len(got) < count and time.monotonic() < end:
+                time.sleep(0.02)
+
+        self.start()
+        out = {}
+        for kind in kinds:
+            got.clear()
+            release.clear()
+            info = self.ok("runtime.open", {"url": f"http://localhost:{server.server_port}/leave.html?{kind}"})
+            until(6, 20)
+            time.sleep(0.2)
+            self.assertEqual(sorted(got), list("123456"), kind)
+            start = time.monotonic()
+            leave(info, f"http://localhost:{server.server_port}")
+            # (a process that still has requests to send is not waited for)
+            self.assertLess(time.monotonic() - start, 5, kind)
+            self.assertEqual(len(got), 6, kind)
+            release.set()
+            until(8, 1.5)
+            out[kind] = " ".join(sorted(got[6:]))
+            if self.ok("runtime.list")["runtimes"]:
+                self.ok("runtime.close", {"runtime_id": info["runtime_id"]})
+        return out
+
+    # What release Firefox sends for a page that has gone (task 2d53b32c): the same however it goes. It
+    # sends nothing for "aborted", a keepalive request that pagehide aborts; here fetch has no `signal`
+    # yet (GAPS B108).
+    SENT_AFTER = {"keepalive": "7 8", "keepalive-post": "7 8", "worker": "7 8", "beacon": "7 8", "fetch": "", "xhr": ""}
+
+    def test_requests_of_a_page_that_left(self):
+        """Keepalive requests and beacons that wait for a connection are still sent when the page
+        navigates; other requests are not."""
+        def leave(info, origin):
+            self.done(info, "page.navigate", "leave" + str(time.monotonic()), action="goto", url=origin + "/next.html")
+        self.assertEqual(self.requests_after(leave, self.SENT_AFTER), self.SENT_AFTER)
+
+    def test_requests_of_a_page_that_left_for_another_site(self):
+        def leave(info, origin):
+            self.done(info, "page.navigate", "leave" + str(time.monotonic()), action="goto", url=origin.replace("localhost", "127.0.0.1") + "/next.html")
+        self.assertEqual(self.requests_after(leave, ["keepalive", "beacon", "fetch"]), {"keepalive": "7 8", "beacon": "7 8", "fetch": ""})
+
+    def test_requests_of_a_frame_that_left(self):
+        for how in ("removed", "navigated"):
+            with self.subTest(how):
+                def leave(info, origin):
+                    self.value(info, f"() => leave('{how}')", "leave" + str(time.monotonic()))
+                    time.sleep(0.5)   # (the frame navigates in a later task)
+                sent = {"frame-keepalive": "7 8", "frame-beacon": "7 8", "frame-fetch": ""}
+                self.assertEqual(self.requests_after(leave, sent), sent)
+
+    def test_requests_of_a_closed_page(self):
+        """The same when the runtime is closed, as a tab of Firefox."""
+        def leave(info, origin):
+            self.ok("runtime.close", {"runtime_id": info["runtime_id"]})
+        self.assertEqual(self.requests_after(leave, self.SENT_AFTER), self.SENT_AFTER)
+
     def test_click_type_and_keys(self):
         info = self.open("form.html")
         self.log(info, "l0")

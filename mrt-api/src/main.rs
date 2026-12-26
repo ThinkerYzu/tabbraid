@@ -45,6 +45,7 @@ mod ws;
 
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -226,4 +227,25 @@ fn main() {
         }
     }
     ws::Sockets::retire(&sockets);
+    finish_requests(&fetch_jobs, &mut out);
+}
+
+/// How long the process stays for the requests that outlive their page. Firefox has no such limit.
+const FINISH: Duration = Duration::from_secs(30);
+
+/// Finishes the keepalive requests and beacons of the pages that have gone (task 2d53b32c), once the
+/// driver has closed the pipe.
+///
+/// The driver is told with a last line, {"finishing": n}, so that it does not wait for the process.
+/// Without a driver to tell, they are given up.
+fn finish_requests(jobs: &Mutex<fetch_jobs::Jobs>, out: &mut impl Write) {
+    let left = || jobs.lock().unwrap().outliving();
+    jobs.lock().unwrap().leave();
+    if left() == 0 || writeln!(out, "{}", json!({ "finishing": left() })).and_then(|_| out.flush()).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + FINISH;
+    while left() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

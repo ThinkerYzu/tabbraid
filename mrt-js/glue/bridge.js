@@ -2507,7 +2507,8 @@
       if (isFrameWindow) return new Promise((resolve, reject) => {
         // (a navigation of the frame ends it: FetchDriver's OnStopRequest, B562)
         const load = trackOtherLoad(() => reject(networkError()));
-        receiveResponse(r, load.dropped).then(response => {
+        // (a keepalive request is still sent then, so its job is not canceled: task 2d53b32c)
+        receiveResponse(r, req.keepalive ? undefined : load.dropped).then(response => {
           load();
           if (!load.dropped()) resolve(new Response(response.body, response));
         }, () => { throw networkError(); }).catch(reject);

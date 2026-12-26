@@ -9,11 +9,13 @@ the request asks. Task 1e33a: with one lock for every process, Yahoo's page wait
 document.cookie behind its ad frames' media loads.
 """
 import ast
+import atexit
 import contextlib
 import errno
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -25,10 +27,11 @@ HERE = Path(__file__).resolve().parent
 
 # The stand-in mrt-api: one reply line per request line, {"ok": [site, op]}, `sleep` seconds late (1 s
 # for a URL with "slow" in it); a job (a request with `call`) is pending that long after its start,
-# then {"ok": {"status": 200, "id": <job>}}.
+# then {"ok": {"status": 200, "id": <job>}}. After a request with `finishing`, it has requests to finish for
+# that long once its input ends.
 FAKE_API = r'''
 import json, sys, time
-jobs = {}
+jobs, finishing = {}, None
 for line in sys.stdin:
     req = json.loads(line)
     sleep = 1.0 if "slow" in req.get("url", "") else req.get("sleep", 0)
@@ -42,7 +45,11 @@ for line in sys.stdin:
         print(json.dumps({"ok": {"status": 200, "id": req["id"]} if done else {"job": req["id"], "pending": True}}), flush=True)
         continue
     time.sleep(sleep)
+    finishing = finishing or req.get("finishing")
     print(json.dumps({"ok": [req["site"], req["op"]]}), flush=True)
+if finishing:
+    print(json.dumps({"finishing": 1}), flush=True)
+    time.sleep(finishing)
 '''
 
 
@@ -51,7 +58,7 @@ def load_class(name, api_bin, out_dir, also=()):
     media_job read; `also`: the other definitions it calls, in its namespace."""
     tree = ast.parse((HERE / "mini_realsites.py").read_text())
     nodes = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in (name, *also)]
-    namespace = {"contextlib": contextlib, "json": json, "os": os, "queue": __import__("queue"), "sys": sys, "shutil": __import__("shutil"),
+    namespace = {"atexit": atexit, "select": select, "contextlib": contextlib, "json": json, "os": os, "queue": __import__("queue"), "sys": sys, "shutil": __import__("shutil"),
                  "subprocess": subprocess, "threading": threading, "time": time,
                  "API_BIN": api_bin, "OUT_DIR": out_dir, "PROFILE": out_dir, "VIEWER_STORE": None,
                  "API_ROUTED": set(), "API_ENV_CHECK": False, "API_SLOW_MS": 0,
@@ -129,6 +136,22 @@ class ApiProcessLocks(unittest.TestCase):
         req = {"op": "fetch", "navigate": True, "frame": True, "url": "https://sync.test/slow", "origin": "https://a.test", "ancestor": True}
         reply = api_job(self.api, "https://a.test", "https://top.test", req)
         self.assertEqual(reply, {"ok": {"status": 200, "id": "0"}})
+
+    def test_close_leaves_a_process_that_finishes_requests(self):
+        """Task 2d53b32c: close() waits for a process, but not for one with keepalive requests to send,
+        which ends later."""
+        self.api.call("https://a.test", "https://a.test", {"op": "x", "finishing": 1.5})
+        self.api.call("https://b.test", "https://a.test", {"op": "x"})
+        finishing, other = self.api.procs["https://a.test"], self.api.procs["https://b.test"]
+        start = time.monotonic()
+        self.api.close()
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual((finishing.poll(), other.poll()), (None, 0))
+        self.assertEqual(self.api.procs, {})
+        end = time.monotonic() + 10
+        while finishing.returncode is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(finishing.returncode, 0)   # (set by the thread that waits for it)
 
     def test_drop_waits_for_requests_in_flight(self):
         out = []

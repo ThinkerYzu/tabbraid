@@ -180,7 +180,7 @@ HEAP_SCAN=1         at the report, the runtime's resident anonymous memory split
 Every request the runtime makes through the bridge is listed in realsites-mini/<site>-requests.jsonl
 (method, URL, status or error), to diff against the proxy's log of a Firefox run.
 """
-import contextlib, errno, functools, json, os, queue, re, resource, shlex, shutil, subprocess, sys, tempfile, threading, time
+import atexit, contextlib, errno, functools, json, os, queue, re, resource, select, shlex, shutil, subprocess, sys, tempfile, threading, time
 
 VIEWER_MCP_STDIO = bool(os.environ.get("VIEWER_HTTP")) and os.environ.get("VIEWER_MCP_STDIO") == "1"
 if VIEWER_MCP_STDIO:
@@ -2017,9 +2017,19 @@ class ApiProcesses:
                 proc.kill()
 
     def close(self):
+        """End the processes. One with keepalive requests or beacons left to send says so with a last
+        line and is not waited for: it ends by itself within 30 s (finish_requests in mrt-api), or
+        with this driver (task 2d53b32c)."""
         for proc in self.procs.values():
             try:
                 proc.stdin.close()
+                # (poll: a descriptor may be over select()'s 1024)
+                ended = select.poll()
+                ended.register(proc.stdout, select.POLLIN)
+                if ended.poll(5000) and proc.stdout.readline():
+                    atexit.register(proc.kill)
+                    threading.Thread(target=self.reap, args=(proc,), name="api-finishing", daemon=True).start()
+                    continue
                 proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 proc.kill()
@@ -2028,6 +2038,11 @@ class ApiProcesses:
                 proc.stdout.close()
         self.procs = {}
         self.close_fetch_sockets()
+
+    @staticmethod
+    def reap(proc):
+        proc.wait()
+        atexit.unregister(proc.kill)
 
     def close_fetch_sockets(self):
         if self.fetch_socket_dir is not None:

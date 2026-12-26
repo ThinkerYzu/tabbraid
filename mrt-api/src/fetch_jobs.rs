@@ -90,6 +90,13 @@ struct Request {
     queued: Instant,
     send: mpsc::Sender<Answer>,
     keepalive: Option<KeepalivePlace>,
+    /// a share of Jobs::outliving, for a request that is sent even when its page has gone
+    outlives: Option<Arc<()>>,
+}
+/// Whether the request is sent even when its page has gone: a keepalive fetch (FetchInstance::Cancel
+/// leaves it alone) or a beacon (`noBody`; SendBeaconInternal gives it a load group of its own).
+fn outlives_page(req: &Value) -> bool {
+    req["op"] == "fetch" && (req["keepalive"] == true || req["noBody"] == true)
 }
 #[derive(Default)]
 struct Queue {
@@ -129,6 +136,8 @@ pub struct Jobs {
     // only the viewer makes, never hold up the page's own fetches and images.
     viewer_queue: Arc<Mutex<Queue>>,
     keepalive: KeepaliveCounts,
+    // Shared with each request, waiting or running, that outlives its page: its count tells how many.
+    outliving: Arc<()>,
     // The workers' connection pools (B222), made at the first start; each worker takes a share.
     net: Option<fetch::Net>,
 }
@@ -177,6 +186,8 @@ impl Jobs {
         self.handle_owned(req, stores, None)
     }
 
+    /// Forgets the jobs of a closed connection. Its waiting requests are dropped, but for those that
+    /// outlive their page: they are still sent, and nobody gets the answer.
     pub fn disconnect(&mut self, connection: &str) {
         let ids: std::collections::HashSet<_> = self.jobs.iter()
             .filter(|(_, job)| job.owner.4.as_ref().is_some_and(|(token, _)| token == connection))
@@ -186,8 +197,21 @@ impl Jobs {
         self.uploads.retain(|id, _| !ids.contains(id));
         // (the viewer's media loads on the launcher's connection wait in their own queue, task 2b7f7)
         for queue in [&self.queue, &self.viewer_queue] {
-            queue.lock().unwrap().waiting.retain(|request| !ids.contains(&request.id));
+            queue.lock().unwrap().waiting.retain(|request| request.outlives.is_some() || !ids.contains(&request.id));
         }
+    }
+
+    /// Drops every waiting request that does not outlive its page, as all pages of this process have gone.
+    pub fn leave(&mut self) {
+        self.uploads.clear();
+        for queue in [&self.queue, &self.viewer_queue] {
+            queue.lock().unwrap().waiting.retain(|request| request.outlives.is_some());
+        }
+    }
+
+    /// How many requests that outlive their page wait or run.
+    pub fn outliving(&self) -> usize {
+        Arc::strong_count(&self.outliving) - 1
     }
 
     /// Runs `request` now, or queues it until its host has room.
@@ -234,7 +258,7 @@ impl Jobs {
                 let counted = req["op"] == "fetch" && req["keepalive"] == true;
                 let keepalive = if counted { KeepalivePlace::take(&self.keepalive, keepalive_origin(req, connection)) } else { None };
                 let refused = counted && keepalive.is_none();
-                let request = Request { id: id.clone(), host: host(req), request: req.clone(), started: started.clone(), queued: Instant::now(), send, keepalive };
+                let request = Request { id: id.clone(), host: host(req), request: req.clone(), started: started.clone(), queued: Instant::now(), send, keepalive, outlives: outlives_page(req).then(|| self.outliving.clone()) };
                 if refused {
                     // (a job all the same: the page sees the error in a later task, as in Firefox)
                     let _ = started.set(Instant::now());
@@ -504,6 +528,41 @@ mod tests {
     }
 
     #[test]
+    fn waiting_keepalive_requests_and_beacons_outlive_their_page() {
+        // (task 2d53b32c)
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let jobs = Mutex::new(Jobs::default());
+        let (release, held) = mpsc::channel();
+        let mut plain = live_start(&held_server(held));
+        plain["op"] = json!("fetch");
+        let (mut keepalive, mut beacon) = (plain.clone(), plain.clone());
+        keepalive["keepalive"] = json!(true);
+        beacon["noBody"] = json!(true);
+        let begin = |start: &Value| handle_shared(&jobs, start, &stores, Some("old")).unwrap()["job"].as_str().unwrap().to_owned();
+        for _ in 0..HOST_LIMIT { begin(&plain); }
+        begin(&plain);
+        let kept = [begin(&keepalive), begin(&beacon)];
+        // one that the page aborts is dropped
+        let mut cancel = request("cancel");
+        cancel["op"] = json!("fetch"); cancel["id"] = json!(begin(&keepalive));
+        handle_shared(&jobs, &cancel, &stores, Some("old")).unwrap();
+        let waiting = || jobs.lock().unwrap().queue.lock().unwrap().waiting.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        jobs.lock().unwrap().disconnect("old");
+        assert_eq!(waiting(), kept);
+        // a job with no connection of its own (MRT_DIRECT_FETCH=0) goes when the process is left
+        handle_shared(&jobs, &plain, &stores, None).unwrap();
+        jobs.lock().unwrap().leave();
+        assert_eq!(waiting(), kept);
+        assert_eq!(jobs.lock().unwrap().outliving(), 2);
+        for _ in 0..HOST_LIMIT + 2 { release.send(()).unwrap(); }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while jobs.lock().unwrap().outliving() > 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
     fn held_viewer_media_leaves_page_jobs_free_and_disconnect_clears_its_queue() {
         // (task 2b7f7) a viewer connection's media loads, all held by their server, fill the viewer
         // queue to its host limit and queue beyond it; a page fetch of the same host still runs,
@@ -602,9 +661,9 @@ mod tests {
         };
         while !ids[..HOST_LIMIT].iter().enumerate().any(|(i, id)| answered(id, if i % 2 == 0 { "next" } else { "other" })) { assert!(Instant::now() < deadline); }
         assert_eq!(counts()["http://localhost"], KEEPALIVE_ORIGIN_LIMIT - 1);
-        // and so do those that a closed page leaves in the queue
+        // those that a closed page leaves in the queue are still sent, and keep theirs
         jobs.lock().unwrap().disconnect("other");
-        assert!(counts()["http://localhost"] <= KEEPALIVE_ORIGIN_LIMIT / 2 + HOST_LIMIT);
+        assert_eq!(counts()["http://localhost"], KEEPALIVE_ORIGIN_LIMIT - 1);
         for i in 0..KEEPALIVE_LIMIT { let _ = KeepalivePlace::take(&jobs.lock().unwrap().keepalive, i.to_string()).map(std::mem::forget); }
         assert_eq!(counts().values().sum::<usize>(), KEEPALIVE_LIMIT);
         for _ in 0..KEEPALIVE_ORIGIN_LIMIT + 4 { let _ = release.send(()); }
