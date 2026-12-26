@@ -1,4 +1,4 @@
-//! The value of a color attribute: `bgcolor`, and `color` on an `<hr>`.
+//! The value of a color attribute: `bgcolor`, and `color` on an `<hr>` and a `<font>`.
 
 use style::color::AbsoluteColor;
 

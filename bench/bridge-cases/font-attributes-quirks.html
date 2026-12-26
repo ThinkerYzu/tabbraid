@@ -1,0 +1,23 @@
+<meta charset="utf-8">
+<title>The size and color attributes of a font element in quirks mode (GAPS B609)</title>
+<!-- No doctype: the page is in quirks mode. A table does not take its color from its parent there, which the runtime
+     does not do yet: only its font size is compared. -->
+<div id="root"></div>
+<script>
+const L = window.__log = [document.compatMode], root = document.getElementById("root");
+const all = s => `${s.color} ${s.fontSize} '${s.textDecorationLine}' '${s.textDecoration}'`;
+const say = (name, html, get = all) => { root.innerHTML = html; L.push(`${name}: ${get(getComputedStyle(root.querySelector(".t")))}`); };
+for (const base of [10, 13, 16, 20]) {
+  root.style.fontSize = base + "px";
+  for (const size of [1, 2, 3, 4, 5, 6, 7]) say(`size ${size} in ${base}px`, `<font class=t size=${size}>a</font>`);
+}
+root.style.fontSize = "";
+say("color", "<font class=t color=red>a</font>");
+say("invalid color", "<font class=t color=''>a</font>");
+say("color in a link", "<a href='x:y'><font class=t color=red>a</font></a>");
+say("the link", "<a class=t href='x:y' style='color: blue'><font color=red>a</font></a>");
+say("underlined by style", "<font class=t color=red style='text-decoration: underline'>a</font>");
+say("child", "<font color=red><i class=t>a</i></font>");
+say("table", "<font color=red size=6><table><tr><td class=t>a</td></tr></table></font>", s => s.fontSize);
+L.push("end");
+</script>

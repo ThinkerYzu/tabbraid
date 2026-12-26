@@ -3765,6 +3765,12 @@
     for (const [prop, attr] of objectEntries({ marginHeight: "marginheight", marginWidth: "marginwidth" })) reflectAs(prop, ["string", attr, "null-empty"]);
     reflectAs("noResize", ["bool", "noresize"]);
   }
+  // A <font>'s attributes (HTMLFontElement.webidl; GAPS B609)
+  if (!isWorker) onHTMLInterface("HTMLFontElement", ({ prototype: proto }) => {
+    nativeReflect(proto, "color", ["string", "color", "null-empty"]);
+    nativeReflect(proto, "face", ["string", "face"]);
+    nativeReflect(proto, "size", ["string", "size"]);
+  });
   // Numeric reflected attributes (GAPS B11), as Gecko's getters read the attribute its element's
   // ParseAttribute stored: an integer (nsContentUtils::ParseHTMLInteger: whitespace, a sign, digits,
   // anything after them ignored), a non-negative or positive one, a clamped one, a dimension (the

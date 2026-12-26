@@ -137,6 +137,15 @@ fn author_value_context(url_data: &UrlExtraData) -> style::parser::ParserContext
     )
 }
 
+/// The families that the text `value` lists, or None when it is not a valid list (Gecko's
+/// Servo_DeclarationBlock_SetFontFamily). A CSS-wide keyword such as `inherit` is no family.
+pub(crate) fn parse_font_families(value: &str) -> Option<style::properties::longhands::font_family::SpecifiedValue> {
+    use style::parser::Parse;
+    let url_data = url_data();
+    let context = author_value_context(&url_data);
+    cssparser::Parser::new(value).parse_entirely(|i| style::properties::longhands::font_family::SpecifiedValue::parse(&context, i)).ok()
+}
+
 /// The schemes that `value` names, or None when it is not a valid `color-scheme` value (Gecko's
 /// Servo_ColorScheme_Parse).
 pub(crate) fn parse_color_scheme(value: &str) -> Option<style::values::specified::color::ColorSchemeFlags> {

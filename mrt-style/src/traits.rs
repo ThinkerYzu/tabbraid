@@ -871,6 +871,24 @@ impl<'a> TElement for H<'a> {
             }
         }
 
+        // Gecko: HTMLFontElement::MapAttributesIntoRule (face, size, color). In quirks mode a color also
+        // overrides the one of the link's underline. The viewer paints that, but it shows in the computed
+        // text-decoration-line, which is then the empty string.
+        if is_html && *tag == local_name!("font") {
+            if let Some(families) = self.attr(&local_name!("face")).and_then(crate::cssom::parse_font_families) {
+                push(PropertyDeclaration::FontFamily(families));
+            }
+            if let Some(size) = self.attr(&local_name!("size")).and_then(mrt_dom::parse_legacy_font_size) {
+                push(PropertyDeclaration::FontSize(style::values::specified::FontSize::from_html_size(size)));
+            }
+            if let Some(color) = self.attr(&local_name!("color")).and_then(crate::color_attribute::parse) {
+                push(PropertyDeclaration::Color(style::values::specified::ColorPropertyValue(style::values::specified::Color::from_absolute_color(color))));
+                if quirks == QuirksMode::Quirks {
+                    push(PropertyDeclaration::TextDecorationLine(style::values::specified::TextDecorationLine::COLOR_OVERRIDE));
+                }
+            }
+        }
+
         // Gecko: HTMLTableCellElement::WalkContentStyleRules and HTMLTableElement::BuildInheritedAttributes: a
         // cell takes its padding from the `cellpadding` of its table (the cell's parent is a row, whose
         // parent is the table or a row group).

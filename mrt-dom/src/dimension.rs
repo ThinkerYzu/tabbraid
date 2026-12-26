@@ -52,9 +52,42 @@ pub fn parse_html_integer(value: &str, min: i32, max: i32) -> Option<i32> {
     v[..end].parse::<i32>().ok().map(|n| n.clamp(min, max))
 }
 
+/// Parses the `size` of a `<font>` into HTML's font sizes, 1 to 7 (Gecko: nsContentUtils::ParseLegacyFontSize);
+/// None when it is no size.
+///
+/// White space, a sign and digits; whatever follows is ignored. With a sign it is relative to 3, the normal size.
+pub fn parse_legacy_font_size(value: &str) -> Option<u8> {
+    let v = value.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+    let digits = v.strip_prefix(['-', '+']).unwrap_or(v);
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    // (more than 7 makes no difference, and a long number must not overflow)
+    let n = digits.bytes().take_while(u8::is_ascii_digit).fold(0, |n, d| (10 * n + i32::from(d - b'0')).min(7));
+    let size = match v.as_bytes()[0] {
+        b'-' => 3 - n,
+        b'+' => 3 + n,
+        _ => n,
+    };
+    Some(size.clamp(1, 7) as u8)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_html_dimension as parse, parse_html_integer, HtmlDimension::*};
+    use super::{parse_html_dimension as parse, parse_html_integer, parse_legacy_font_size, HtmlDimension::*};
+
+    #[test]
+    fn legacy_font_sizes() {
+        for (value, want) in [
+            ("1", 1), ("7", 7), ("0", 1), ("8", 7), (" \n5", 5), ("5.9", 5), ("4em", 4), ("007", 7), ("+0", 3), ("-0", 3), ("+1", 4), ("-1", 2),
+            ("+4", 7), ("+9", 7), ("-2", 1), ("-9", 1), ("99999999999999999999", 7), ("-99999999999999999999", 1),
+        ] {
+            assert_eq!(parse_legacy_font_size(value), Some(want), "{value:?}");
+        }
+        for value in ["", " ", "x", "+", "-", "+-1", "+ 1", ".5", "large", "\u{a0}5", "\u{665}"] {
+            assert_eq!(parse_legacy_font_size(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn html_integers() {

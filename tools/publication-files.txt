@@ -71,6 +71,12 @@ bench/bridge-cases/fetch-xframe-child.html
 bench/bridge-cases/fetch-xframe.html
 bench/bridge-cases/fetch.html
 bench/bridge-cases/file-entries.html
+bench/bridge-cases/font-attributes-quirks.case.json
+bench/bridge-cases/font-attributes-quirks.firefox.json
+bench/bridge-cases/font-attributes-quirks.html
+bench/bridge-cases/font-attributes.case.json
+bench/bridge-cases/font-attributes.firefox.json
+bench/bridge-cases/font-attributes.html
 bench/bridge-cases/foreign-attributes.html
 bench/bridge-cases/fragment-context.html
 bench/bridge-cases/fragment-popstate.case.json

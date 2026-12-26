@@ -317,7 +317,7 @@ bitflags! {
         ///
         /// For example, this gives <a href=foo><font color="red">text</font></a>
         /// a red text decoration
-        #[cfg(feature = "gecko")]
+        // (TabBraid: in the Servo build too)
         const COLOR_OVERRIDE = 1 << 7;
     }
 }

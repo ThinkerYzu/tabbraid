@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>The face, size and color attributes of a font element (GAPS B609)</title>
+<!-- Sizes in em are boxes, so that no size depends on a font. -->
+<style>
+  body { margin: 0; width: 700px; font: 16px serif; color: rgb(1, 2, 3) }
+  b { display: inline-block; width: 1em; height: 1em; vertical-align: top }
+  .rule { color: rgb(4, 5, 6); font-size: 21px; font-family: monospace }
+</style>
+<div id="shown"></div>
+<div id="none" style="display: none"></div>
+<script>
+const L = window.__log = [document.compatMode], $ = id => document.getElementById(id);
+const read = e => { const s = getComputedStyle(e); return `${s.color} ${s.fontSize} ${s.fontFamily}`; };
+const both = (name, html, get = read) => {
+  const got = ["shown", "none"].map(where => { const p = $(where); p.innerHTML = html; const v = get(p.querySelector(".t") || p.firstElementChild); p.innerHTML = ""; return v; });
+  L.push(`${name}: ${got[0]}${got[0] === got[1] ? "" : " | none: " + got[1]}`);
+};
+const attr = (name, value) => { const e = document.createElement("font"); e.setAttribute(name, value); return e.outerHTML; };
+
+for (const v of ["red", " ReD ", "#0f8", "#00FF80", "00ff80", "chucknorris", "transparent", "", " ", "#", "rgb(1,2,3)", "inherit", "currentcolor"]) both(`color ${JSON.stringify(v)}`, attr("color", v), e => getComputedStyle(e).color);
+for (const v of ["0", "1", "2", "3", "4", "5", "6", "7", "8", "+0", "-0", "+1", "+3", "+9", "-1", "-2", "-9", " 5", "\n6", "5.9", "4em", "007", "99999999999999999999", "", " ", "+", "-", "+-1", "+ 1", "x", ".5", "large", "\u00a05"]) both(`size ${JSON.stringify(v)}`, attr("size", v), e => getComputedStyle(e).fontSize);
+for (const v of ["Arial", "arial, Times New Roman ,serif", "Times New Roman", "monospace", "MONOSPACE", "", " ", ",", "Arial,", "1abc", "'1 open", "inherit", "initial", "serif; color: red", "serif !important", "Arial, inherit", "a b, c"]) both(`face ${JSON.stringify(v)}`, attr("face", v), e => getComputedStyle(e).fontFamily);
+
+both("all", "<font color=red size=5 face=Arial>a</font>");
+both("rule", "<font class=rule color=red size=5 face=Arial>a</font>");
+both("style", "<font style='color: blue; font-size: 9px; font-family: cursive' color=red size=5 face=Arial>a</font>");
+both("inherited", "<font color=red size=6 face=Arial><i class=t>a</i></font>");
+both("nested", "<font color=red size=6 face=Arial><font class=t size=-1>a</font></font>");
+both("in a big parent", "<div style='font-size: 40px'><font class=t size=3>a</font></div>");
+both("monospace and size", "<font face=monospace size=3>a</font>");
+both("size in monospace", "<div style='font-family: monospace'><font class=t size=5>a</font></div>");
+both("in a link", "<a href='x:y'><font class=t color=red>a</font></a>", e => getComputedStyle(e).color + getComputedStyle(e).textDecorationLine + getComputedStyle(e.parentNode).textDecorationLine);
+for (const tag of ["span", "basefont", "big", "div"]) both(`<${tag}>`, `<${tag} class=t color=red size=5 face=Arial>a</${tag}>`);
+{
+  // a font element that is not HTML (the color of an SVG one is a presentation attribute, which is not mapped here)
+  for (const ns of ["http://www.w3.org/2000/svg", ""]) for (const where of ["shown", "none"]) {
+    const e = document.createElementNS(ns, "font");
+    e.setAttribute("size", "5"); e.setAttribute("face", "Arial"); $(where).append(e); L.push(`namespace '${ns}', ${where}: ${read(e)}`); e.remove();
+  }
+  const e = document.createElement("font"); e.setAttributeNS("urn:x", "x:color", "red"); $("shown").append(e); L.push(`x:color: ${read(e)}`); e.remove();
+}
+
+// changes, through a style object made before them
+for (const where of ["shown", "none"]) {
+  const p = $(where); p.innerHTML = "<font><i>a</i></font>";
+  const f = p.firstChild, s = getComputedStyle(f), i = getComputedStyle(f.firstChild), say = what => L.push(`${where}, ${what}: ${s.color} ${s.fontSize} ${s.fontFamily}; child ${i.color} ${i.fontSize} ${i.fontFamily}`);
+  say("made");
+  f.color = "red"; say("color"); f.setAttribute("color", "#00f"); say("setAttribute color"); f.color = null; say("color null");
+  f.size = "5"; say("size"); f.setAttribute("size", "-1"); say("setAttribute size"); f.size = "x"; say("size x");
+  f.face = "Arial"; say("face"); f.setAttribute("face", "cursive, serif"); say("setAttribute face"); f.face = ","; say("face ,");
+  f.color = "green"; f.size = 7; f.face = "fantasy"; say("all");
+  f.removeAttribute("color"); say("no color"); f.removeAttribute("size"); say("no size"); f.removeAttribute("face"); say("no face");
+  p.innerHTML = "";
+}
+
+// the properties
+{
+  const f = document.createElement("font"), show = what => L.push(`${what}: ${f.outerHTML} ${JSON.stringify([f.color, f.size, f.face])}`);
+  show("new"); f.color = f.size = f.face = null; show("null"); f.color = f.size = f.face = undefined; show("undefined"); f.color = f.size = f.face = 5; show("5");
+  for (const n of ["color", "face", "size"]) { const d = Object.getOwnPropertyDescriptor(HTMLFontElement.prototype, n); L.push(`${n}: ${d.get.name}, ${d.set.name}, ${d.enumerable}, ${d.configurable}`); }
+}
+
+// layout: boxes in em
+{
+  $("shown").innerHTML = "<font><b></b></font><font size=5><b></b></font><font size=1><b></b></font>";
+  const box = what => L.push(`layout, ${what}: ${[...$("shown").querySelectorAll("b")].map(e => { const r = e.getBoundingClientRect(); return `${r.x},${r.width}x${r.height}`; }).join(" ")}`);
+  box("made"); $("shown").firstChild.size = "7"; box("size 7"); $("shown").children[1].removeAttribute("size"); box("no size"); $("shown").firstChild.face = "monospace"; box("face");
+}
+L.push("end");
+</script>
