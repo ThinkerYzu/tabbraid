@@ -1631,7 +1631,7 @@ mod linux {
         wait_for(page, "streamsFixture.done");
         assert_eq!(
             page.eval_string("JSON.stringify([streamsFixture.log, streamsFixture.out])", "checkpoint-streams-verify"),
-            r#"[["w2 done","read:x:false","closed","writer closed"],["idle:a","idle:bb:pull|pull|pull","idle:pull|pull|pull|cancel:bye","written:w1|w2|w3|<close>","t:ONE","t:TWO","t:END","t:done=true","dec:€","enc:97","enc:240.159.152.128","body:hello body","body:done=true","response2:second","blob:blob","bytes:1.2.3.4.5:16","errored:boom","pull:p1","pull:p2","start:after start","s1 done","slow:s1|s2|<close>","st:t1!","tee1:z","tee2:x|y|z","it:2","it:done=true","wait:late:false","wait:stop:true","from:f2","fromAsync:async","piped:q1|q2|<close>","through:H2","bodyText:part","bodyForm:true:a,1|b,é","inflated:hello hello hello"]]"#
+            r#"[["w2 done","read:x:false","closed","writer closed"],["idle:a","idle:bb:pull|pull|pull","idle:pull|pull|pull|cancel:bye","written:w1|w2|w3|<close>","t:ONE","t:TWO","t:END","t:done=true","dec:€","enc:97","enc:240.159.152.128","body:hello body","body:done=true","response2:second","blob:blob","bytes:1.2.3.4.5:16","errored:boom","pull:p1","pull:p2","start:after start","s1 done","slow:s1|s2|<close>","st:t1!","tee1:z","tee2:x|y|z","it:2","it:done=true","wait:late:false","wait:stop:true","from:f2","fromAsync:async","piped:q1|q2|<close>","through:H2","bodyText:part","requestText:part","requestCopy:xy","requestClone:xy:true","bodyForm:true:a,1|b,é","inflated:hello hello hello"]]"#
         );
     }
 

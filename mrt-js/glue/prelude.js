@@ -1942,29 +1942,32 @@
       }
       // ReadableStreamDefaultTee: both branches get every chunk; a branch's pull reads from the source.
       // Its state is a plain object its steps share (task 11b1a).
-      tee() {
-        const reader = this.getReader();
-        const tee = { stream: this, reader, reading: false, canceled1: false, canceled2: false, reason1: undefined, reason2: undefined,
-          branch1: null, branch2: null, cancelDone: newPromise() };
-        const pull = step("teePull", tee);
-        tee.branch1 = new ReadableStream({ pull, cancel: step("teeCancel", tee, 1) });
-        tee.branch2 = new ReadableStream({ pull, cancel: step("teeCancel", tee, 2) });
-        react(reader.closed, undefined, step("teeClosed", tee));
-        return [tee.branch1, tee.branch2];
-      }
+      tee() { return readableStreamTee(this); }
       // The async iterator: its methods are steps over its reader (task 11b1a)
-      values(options = {}) {
-        const iteration = { reader: this.getReader(), preventCancel: !!(options && options.preventCancel) };
-        const iterator = { next: step("iteratorNext", iteration), return: step("iteratorReturn", iteration) };
-        iterator[Symbol.asyncIterator] = step("self", iterator);
-        return iterator;
-      }
+      values(options = {}) { return readableStreamValues(this, options); }
       [Symbol.asyncIterator](options) { return this.values(options); }
       // a stream over the page's iterator, which its source's steps take (task 11b1a)
       static from(iterable) {
         const it = iterable[Symbol.asyncIterator] ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
         return new ReadableStream({ pull: step("fromPull", it), cancel: step("fromCancel", it) }, { highWaterMark: 0 });
       }
+    }
+
+    function readableStreamTee(stream) {
+      const reader = new ReadableStreamDefaultReader(stream);
+      const tee = { stream, reader, reading: false, canceled1: false, canceled2: false, reason1: undefined, reason2: undefined,
+        branch1: null, branch2: null, cancelDone: newPromise() };
+      const pull = step("teePull", tee);
+      tee.branch1 = new ReadableStream({ pull, cancel: step("teeCancel", tee, 1) });
+      tee.branch2 = new ReadableStream({ pull, cancel: step("teeCancel", tee, 2) });
+      react(reader.closed, undefined, step("teeClosed", tee));
+      return [tee.branch1, tee.branch2];
+    }
+    function readableStreamValues(stream, options) {
+      const iteration = { reader: new ReadableStreamDefaultReader(stream), preventCancel: !!(options && options.preventCancel) };
+      const iterator = { next: step("iteratorNext", iteration), return: step("iteratorReturn", iteration) };
+      iterator[Symbol.asyncIterator] = step("self", iterator);
+      return iterator;
     }
 
     // ReadableStreamPipeTo, one chunk at a time: its state is a plain object its steps share (task 11b1a)
@@ -2239,8 +2242,30 @@
       const stream = new ReadableStream();
       if (bytes.length) stream._controller.enqueue(bytes);
       stream._controller.close();
+      stream._overBytes = true;
       return stream;
     };
+    // (task 99bc6) for bridge.js's Request: the bytes of a stream made by `bytes` that nothing has
+    // read or locked, as a copy; null for any other stream
+    streamHooks.unread = stream => {
+      if (!stream._overBytes || stream._disturbed || stream._reader) return null;
+      const chunk = stream._controller._queue[0];
+      return chunk ? chunk.value.slice() : new Uint8Array(0);
+    };
+    // (task 99bc6) for bridge.js's Request: a stream that reads `stream`, which is then locked and
+    // used, one chunk ahead of its own reader (as the pipe of Gecko's Request::Constructor)
+    streamHooks.proxy = stream => {
+      const iterator = readableStreamValues(stream, {});
+      stream._disturbed = true;
+      return new ReadableStream({ pull: step("fromPull", iterator), cancel: step("fromCancel", iterator) }, { highWaterMark: 1 });
+    };
+    // (task 99bc6) for bridge.js's fetch: locks `stream` for good, for an upload that will fail.
+    // Returned: a function that reads its first chunk, and one that cancels it.
+    streamHooks.startUpload = stream => {
+      const reader = new ReadableStreamDefaultReader(stream);
+      return [() => { settled(reader.read()); }, reason => { settled(readableStreamCancel(stream, reason)); }];
+    };
+    streamHooks.tee = stream => readableStreamTee(stream);
     // (task d7bae) for bridge.js's Response: a stream whose bytes were read another way, locked for good
     streamHooks.lock = stream => { new ReadableStreamDefaultReader(stream); };
     // (task 11b1a) for bridge.js's Response: a stream body read to its end (BodyConsumer), its bytes
@@ -4417,6 +4442,10 @@
     isStreamObject(v) { return streamHooks.is ? streamHooks.is(v) : false; },
     bytesStream(bytes) { makeStreams(); return streamHooks.bytes(bytes); },
     lockStream(stream) { makeStreams(); streamHooks.lock(stream); },
+    unreadBytes(stream) { makeStreams(); return streamHooks.unread(stream); },
+    proxyStream(stream) { makeStreams(); return streamHooks.proxy(stream); },
+    startUpload(stream) { makeStreams(); return streamHooks.startUpload(stream); },
+    teeStream(stream) { makeStreams(); return streamHooks.tee(stream); },
     readAllBytes(stream, method, mimeType) { makeStreams(); return streamHooks.readAll(stream, method, mimeType); },
     takeQueuedBytes(stream) { makeStreams(); return streamHooks.takeQueued(stream); },
     // A persistent checkpoint's animations (task 7858b, src/checkpoint/capture.js and restore.js): a

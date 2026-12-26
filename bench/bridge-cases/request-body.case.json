@@ -1,0 +1,6 @@
+{
+  "about": "Request.body and a ReadableStream as a Request's body (task 99bc6), in the page and in a worker: the errors and their order, the stream's identity, copies and clones, what a read or a fetch leaves of it",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

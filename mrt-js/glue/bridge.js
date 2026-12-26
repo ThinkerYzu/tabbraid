@@ -1917,6 +1917,34 @@
     referrerPolicy: ["ReferrerPolicy", ["", "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "unsafe-url",
       "same-origin", "strict-origin", "strict-origin-when-cross-origin"]],
   };
+  const isStream = value => value !== null && typeof value === "object" && global.__mrt.isReadableStream(value);
+  // ---- a Request's body (task 99bc6; Gecko's FetchBody) ----
+  //
+  // An internal request holds its body in one of two ways: `body`, its bytes, a string or a Blob (null
+  // for none), or, with `fromStream`, only `stream`, the page's ReadableStream. For the first way,
+  // `stream` is the stream over the bytes, once the page has asked for it. `streaming` says that the
+  // page gave a stream, whichever way it is held (InternalRequest::HasStreamBody).
+  const requestBodyUsed = request => request.bodyUsed || !!(request.stream && request.stream._disturbed);
+  const requestBodyUnusable = request => requestBodyUsed(request) || !!(request.stream && request.stream._reader);
+  // A held body's bytes, a copy of its own
+  const heldBytes = body => bytesOf(body) || bodyAsBytes(bodyText(body));
+  // The stream that `Request.body` gives, or null. A body that was used gives a locked one.
+  function requestStream(request) {
+    if (!request.stream && request.body !== null) {
+      request.stream = global.__mrt.bytesStream(heldBytes(request.body));
+      if (request.bodyUsed) global.__mrt.lockStream(request.stream);
+    }
+    return request.stream ?? null;
+  }
+  // Use up a body that is held, and return it (FetchBody::SetBodyUsed). What stays is an empty one:
+  // the request still has a body, so `Request.body` is still a stream.
+  function takeRequestBody(request) {
+    const held = request.body;
+    request.bodyUsed = true;
+    request.body = "";
+    if (request.stream) global.__mrt.lockStream(request.stream);
+    return held;
+  }
   // The members of the page's `init` as Web IDL converts a RequestInit: each read once, in the
   // alphabetical order of the reads below. A member that is not there is undefined; `any` tells
   // whether one is.
@@ -1936,7 +1964,7 @@
     });
     const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
     return {
-      body: read("body", value => (value === null ? null : bodyInit(bufferChecks(value, `${member}: 'body' member of RequestInit`)))),
+      body: read("body", value => (value === null || isStream(value) ? value : bodyInit(bufferChecks(value, `${member}: 'body' member of RequestInit`)))),
       cache: enumeration("cache"),
       credentials: enumeration("credentials"),
       duplex: enumeration("duplex"),
@@ -1977,7 +2005,7 @@
     // init's body, or else (also for null) the input Request's, which this one then takes
     const initBody = given.body ?? null;
     const taken = initBody === null ? inputReq : null;
-    if (taken && taken.bodyUsed) throw bodyConsumed(member);
+    if (taken && requestBodyUnusable(taken)) throw bodyConsumed(member);
     const url = inputReq ? inputReq.url : requestURL(input, member);
     const mode = from("mode", "cors"), cache = from("cache", "default");
     if (mode === "navigate") throw new TypeError(`${member}: Invalid request mode navigate.`);
@@ -1991,21 +2019,35 @@
     if (mode === "no-cors" && !["GET", "HEAD", "POST"].includes(method)) throw invalidMethod(member, method);
     const headers = given.headers ?? new Headers(inputReq ? inputReq.headers : undefined);
     let body = taken ? taken.body : initBody;
-    if (body !== null && (method === "GET" || method === "HEAD")) throw new TypeError(`${member}: HEAD or GET Request cannot have a body.`);
+    const streaming = taken ? !!taken.streaming : isStream(initBody);
+    if ((body !== null || taken?.fromStream) && (method === "GET" || method === "HEAD")) throw new TypeError(`${member}: HEAD or GET Request cannot have a body.`);
+    if (streaming) {
+      if (!taken && given.duplex === undefined) throw new TypeError(`${member}: duplex parameter is required when body is a ReadableStream`);
+      if (mode !== "same-origin" && mode !== "cors") throw new TypeError(`${member}: ReadableStream bodies require same-origin or cors mode`);
+    }
+    let stream = null, fromStream = false;
+    if (streaming && !taken) {
+      if (given.keepalive) throw new TypeError(`${member}: keepalive cannot be used with a ReadableStream body`);
+      if (initBody._disturbed || initBody._reader) throw bodyConsumed(member);
+      // (a stream the runtime made over bytes is held as those: MaybeGetInputStreamIfUnread)
+      stream = initBody;
+      body = global.__mrt.unreadBytes(stream);
+      fromStream = body === null;
+    }
     const form = formDataBody(body);
     if (form) {
       body = form.bytes;
       if (!headers.has("content-type")) headers.set("content-type", form.contentType);
     }
     // (a taken body had its type set when its own Request was made, and the page may have deleted it)
-    if (!taken) {
+    if (!taken && !streaming) {
       setBlobContentType(headers, body);
       // The body as it is now (B514): the page may change its buffer or URLSearchParams later. A Blob
       // cannot change, so it is kept and read when the body is.
       if (!form && !blobImplOf(body)) body = bytesOf(body) || bodyText(body);
     }
     const request = {
-      url, method, headers, body, bodyUsed: false,
+      url, method, headers, body, bodyUsed: false, stream, fromStream, streaming,
       credentials: from("credentials", "same-origin"),
       mode, cache,
       redirect: from("redirect", "follow"),
@@ -2016,7 +2058,14 @@
     };
     // a blob: URL's revoked flag, taken when it is parsed (BlobURLProtocolHandler::CreateNewURI)
     if (isBlobURL(url)) request.blobLive = inputReq ? inputReq.blobLive : __mrtBlobURL(3, url);
-    if (taken && taken.body !== null) { taken.body = null; taken.bodyUsed = true; }
+    if (taken?.fromStream) {
+      // The page's stream goes on through another one, which reads it as it is read itself (step 41)
+      request.stream = global.__mrt.proxyStream(taken.stream);
+      request.fromStream = true;
+    } else if (taken && taken.body !== null) {
+      takeRequestBody(taken);
+      taken.body = null;
+    }
     return request;
   }
   // The request lives in a private field, as Gecko's Request holds an InternalRequest; the
@@ -2051,24 +2100,27 @@
     get integrity() { return this.#request.integrity; }
     get duplex() { this.#request; return "half"; }
     get keepalive() { return this.#request.keepalive; }
-    get bodyUsed() { return this.#request.bodyUsed; }
+    get bodyUsed() { return requestBodyUsed(this.#request); }
+    get body() { return requestStream(this.#request); }
     clone() {
-      const request = this.#request, body = request.body;
-      if (request.bodyUsed) throw bodyConsumed("Request.clone");
-      const copy = new Request(this);
-      // the constructor took the body; a clone leaves it
-      request.body = body;
-      request.bodyUsed = false;
-      copy.#request.keepalive = request.keepalive;
+      const request = this.#request;
+      if (requestBodyUnusable(request)) throw bodyConsumed("Request.clone");
+      const copy = new Request("about:blank"), state = { ...request, headers: new Headers(request.headers), stream: null };
+      // a page's stream is split in two; bytes are shared, and each side makes its own stream of them
+      if (request.fromStream) [request.stream, state.stream] = global.__mrt.teeStream(request.stream);
+      copy.#request = state;
       return copy;
     }
     // the body mixin, over the body the request was made with
     #consume(method) {
-      const request = this.#request, body = request.body;
-      if (request.bodyUsed) return promiseReject(bodyConsumed(`Request.${method}`));
-      if (body !== null) { request.body = null; request.bodyUsed = true; }
-      const bytes = body === null ? new Uint8Array(0) : bytesOf(body) || bodyAsBytes(bodyText(body));
+      const request = this.#request;
+      if (requestBodyUnusable(request)) return promiseReject(bodyConsumed(`Request.${method}`));
       const mimeType = bodyMimeType(request.headers);
+      if (request.fromStream) {
+        request.bodyUsed = true;
+        return global.__mrt.readAllBytes(request.stream, method, mimeType);
+      }
+      const bytes = request.body === null ? new Uint8Array(0) : heldBytes(takeRequestBody(request));
       return promiseResolve(bytes).then(b => bodyAs(method, b, mimeType));
     }
     text() { return this.#consume("text"); }
@@ -2211,6 +2263,45 @@
         throw new TypeError(`'fetch' called on an object that does not implement interface ${owner}.`);
       if (arguments.length < 1) throw missingArgument(member);
       const req = newRequestState(input, init, member);
+      if (req.streaming) return fetchStreaming(req);
+      return startFetch(req);
+    } catch (e) {
+      return promiseReject(e);
+    }
+  }
+  // fetch for a request whose body the page gave as a stream (FetchDriver::HttpFetch). Such an upload
+  // needs HTTP/2, so only an https: URL gets one; any other http one fails, and the other schemes
+  // take no body.
+  //
+  // The body is sent once all of it is there, over HTTP/1.1: a page sees no answer before its stream
+  // ends, and a server that has no HTTP/2 is not refused as Gecko refuses it.
+  function fetchStreaming(req) {
+    const failed = () => new TypeError("NetworkError when attempting to fetch resource.");
+    const scheme = req.url.slice(0, req.url.indexOf(":"));
+    const reading = req.fromStream && scheme === "https" ? global.__mrt.readAllBytes(req.stream, "bytes", null) : null;
+    if (reading) return reading.then(bytes => { req.body = bytes; return startFetch(req); }, () => { throw failed(); });
+    if (scheme !== "http") {
+      if (req.stream) global.__mrt.lockStream(req.stream);
+      return startFetch(req);
+    }
+    if (!isWorker || !req.fromStream) {
+      if (req.stream) global.__mrt.lockStream(req.stream);
+      return new Promise((resolve, reject) => afterNetwork(null, () => reject(failed())));
+    }
+    // A worker, unlike a window, has begun to read the page's stream by the time its request fails,
+    // and cancels it afterwards.
+    const [readChunk, cancel] = global.__mrt.startUpload(req.stream);
+    return new Promise((resolve, reject) => afterNetwork(null, () => {
+      readChunk();
+      afterNetwork(null, () => {
+        reject(failed());
+        afterNetwork(null, () => cancel(new DOMException("The operation was aborted. ", "AbortError")));
+      });
+    }));
+  }
+  // Sends the internal request `req`: the promise of its Response
+  function startFetch(req) {
+    try {
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
         if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");
@@ -2225,6 +2316,7 @@
       const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
         { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive,
           ...(req.integrity === "" ? {} : { integrity: req.integrity.toWellFormed() }),
+          ...(req.streaming ? { streamingBody: true } : {}),
           ...(req.referrer === CLIENT_REFERRER ? {} : { requestReferrer: req.referrer }) });
       if (r.pending && !r.job) return new Promise(() => {});
       if (isFrameWindow) return new Promise((resolve, reject) => {

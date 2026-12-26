@@ -495,6 +495,12 @@ const PENDING_MS = """ + str(PENDING_MS) + """;
           init.body = bytes;
         }
         else if (req.body != null) init.body = req.body;
+        // a body the page gave as a stream: Firefox's rules for one (HTTP/2, a CORS preflight, no
+        // second sending) come with a stream here too
+        if (req.streamingBody && init.body !== undefined && "duplex" in window.Request.prototype) {
+          init.body = new window.Response(init.body).body;
+          init.duplex = "half";
+        }
       }
       // a fetch Firefox has not answered in PENDING_MS is a long poll the server (or the replay,
       // replay_addon.py LONG_POLL_S) holds open: the runtime keeps it in flight, as the page in

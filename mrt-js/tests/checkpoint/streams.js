@@ -138,6 +138,12 @@ var streamsFixture = (() => {
     { headers: { "content-type": "application/x-www-form-urlencoded" } })
     .formData().then(form => fx.out.push("bodyForm:" + (form instanceof FormData) + ":" + [...form].join("|")));
 
+  // (task 99bc6) a Request over a page's stream being read, and a copy and a clone of another
+  fx.requestText = new Request("/api", { method: "POST", duplex: "half", body: new ReadableStream({ start(c) { fx.requestController = c; c.enqueue(enc("par")); } }) })
+    .text().then(t => fx.out.push("requestText:" + t));
+  fx.requestCopy = new Request(new Request("/api", { method: "POST", duplex: "half", body: new ReadableStream({ start(c) { c.enqueue(enc("x")); c.enqueue(enc("y")); c.close(); } }) }));
+  fx.requestClone = fx.requestCopy.clone();
+
   fx.gzip = new CompressionStream("gzip");
   const gzipWriter = fx.gzip.writable.getWriter();
   gzipWriter.write(enc("hello hello hello"));
@@ -190,6 +196,9 @@ var streamsFixture = (() => {
     p = p.then(() => { fx.throughController.enqueue("h2"); fx.throughController.close(); return readAll(fx.throughReader, []); })
       .then(c => out.push("through:" + c.join("|")));
     p = p.then(() => { fx.bodyController.enqueue(enc("t")); fx.bodyController.close(); return fx.bodyText; });
+    p = p.then(() => { fx.requestController.enqueue(enc("t")); fx.requestController.close(); return fx.requestText; });
+    p = p.then(() => fx.requestCopy.text()).then(t => fx.out.push("requestCopy:" + t));
+    p = p.then(() => fx.requestClone.text()).then(t => fx.out.push("requestClone:" + t + ":" + fx.requestClone.bodyUsed));
     p = p.then(() => { fx.formController.enqueue(enc("b=%C3%A9")); fx.formController.close(); return fx.bodyForm; });
     p = p.then(() => readAll(fx.gzipReader, [])).then(chunks => {
       for (const c of chunks) fx.inflateWriter.write(c);

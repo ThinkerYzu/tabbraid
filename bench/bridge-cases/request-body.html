@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- Request.body, and a ReadableStream as a Request's body, against Firefox: bench/compare_bridge.py request-body.
+     The cases are in request-body-worker.js, which runs them in the page and in a worker. -->
+<html><head><meta charset="utf-8"><title>request-body</title></head><body><p>request body</p>
+<script src="request-body-worker.js"></script>
+<script>
+(async function () {
+  const log = [];
+  try {
+    await requestBodyCases(log);
+    const worker = new Worker("request-body-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = reject; worker.postMessage(0); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

@@ -119,7 +119,7 @@ self.requestMethodCases = async (log, server) => {
   const all = r => (r instanceof Request ? place(ATTRIBUTES.map(k => show(r[k])).join(" ")) : r);
   const of = (init, input = URL_) => all(sync(() => new Request(input, init)));
   // (without signal, B108, and body, a stream)
-  log.push(`attributes: ${Object.keys(Request.prototype).filter(k => k !== "signal" && k !== "body").sort().join(" ")}`);
+  log.push(`attributes: ${Object.keys(Request.prototype).filter(k => k !== "signal").sort().join(" ")}`);
   log.push(`no init: ${of()}`);
 
   // the enumerations: every value, and values that are none

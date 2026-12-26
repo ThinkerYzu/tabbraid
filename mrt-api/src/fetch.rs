@@ -486,6 +486,9 @@ struct Request {
     method: String,
     headers: Vec<(String, Vec<u8>)>,
     body: Option<Vec<u8>>,
+    /// The page gave the body as a ReadableStream (InternalRequest::HasStreamBody): it always needs a
+    /// CORS preflight, and it cannot be sent a second time, after a redirect or a 401
+    streaming: bool,
     mode: String,
     credentials: String,
     redirect: String,
@@ -865,6 +868,7 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         method,
         headers,
         body,
+        streaming: req["streamingBody"] == true,
         mode,
         credentials: if script {
             if destination == "worker" { "same-origin".into() } else { "include".into() }
@@ -966,12 +970,12 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         let url = r.url.clone();
         url_list.push(url.clone());
         let same_origin = r.origin != "null" && origin_of(&url) == r.origin;
-        // data: answers at once, as a basic response in any mode
+        // data: answers at once, as a basic response in any mode, whatever the method (nsDataChannel has none)
         if url.scheme() == "data" {
-            if r.method != "GET" && !r.script {
-                return Err(network("data: with a method other than GET"));
+            let (mime, mut bytes) = data_url(&url).ok_or_else(|| network("bad data: URL"))?;
+            if r.method == "HEAD" && !r.script {
+                bytes.clear();
             }
-            let (mime, bytes) = data_url(&url).ok_or_else(|| network("bad data: URL"))?;
             if bytes.len() as u64 > r.body_limit { return Err(network("response body limit exceeded")); }
             let headers = vec![("content-type".to_string(), mime.clone()), ("content-length".to_string(), bytes.len().to_string())];
             let type_ = if tainting == "basic" { "basic" } else { tainting };
@@ -1118,7 +1122,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             let simple_method = matches!(r.method.as_str(), "GET" | "HEAD" | "POST");
             // LOAD_BYPASS_CACHE (no-store, reload) also bypasses the preflight cache
             let bypass = matches!(r.cache.as_str(), "no-store" | "reload");
-            if (!simple_method || !unsafe_names.is_empty())
+            if (!simple_method || !unsafe_names.is_empty() || r.streaming)
                 && (bypass || !net.cached_preflight(&serialized_origin, &url, credentialed, &r.method, &unsafe_names))
             {
                 let mut ph: Vec<(String, Vec<u8>)> = vec![
@@ -1195,6 +1199,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             return Err(network("CORS header 'Access-Control-Allow-Origin' missing or not matching"));
         }
         let location = header(&answer.headers, "location").map(str::to_string);
+        if r.streaming && credentialed && answer.status == 401 {
+            return Err(network("a streamed body cannot be sent again with credentials"));
+        }
         if matches!(answer.status, 301 | 302 | 303 | 307 | 308) && location.is_some() {
             match r.redirect.as_str() {
                 "error" => return Err(network("redirect mode error")),
@@ -1215,6 +1222,10 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
                 }
                 _ => {}
             }
+            // (FetchDriver::AsyncOnChannelRedirect)
+            if r.streaming && answer.status != 303 {
+                return Err(network("a streamed body cannot follow a redirect"));
+            }
             if tainting == "opaque" && r.redirect != "follow" {
                 return Err(network("no-cors redirect"));
             }
@@ -1232,6 +1243,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             if ((answer.status == 301 || answer.status == 302) && r.method == "POST") || (answer.status == 303 && r.method != "GET" && r.method != "HEAD") {
                 r.method = "GET".into();
                 r.body = None;
+                r.streaming = false;
                 r.headers.retain(|(k, _)| !matches!(k.as_str(), "content-encoding" | "content-language" | "content-location" | "content-type"));
             }
             // a cross-origin hop from another origin than the request's taints the origin
@@ -1381,7 +1393,9 @@ fn opaque(no_body: bool, took: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range, data_url, Net};
+    use super::{byte_range, data_url, handle, Net};
+    use crate::store::Stores;
+    use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -1393,6 +1407,52 @@ mod tests {
         while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
             head.push(b[0]);
         }
+    }
+
+    #[test]
+    fn streamed_body_is_preflighted_and_not_sent_again() {
+        // The request lines a server on another origin gets for a POST whose body the page gave as a
+        // stream, or not, when it answers the POST with `status`; and whether the page gets an answer.
+        let lines = |streaming: bool, status: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for connection in listener.incoming() {
+                    let mut s = connection.unwrap();
+                    let mut head = String::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with("\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
+                        head.push(b[0] as char);
+                    }
+                    let line = head.lines().next().unwrap_or("").replace(" HTTP/1.1", "");
+                    if line == "GET /stop" {
+                        return seen;
+                    }
+                    if line.starts_with("POST") {
+                        s.read_exact(&mut [0u8; 3]).unwrap();
+                    }
+                    let answer = if line == "POST /" { status } else { "200 OK" };
+                    write!(s, "HTTP/1.1 {answer}\r\nLocation: /next\r\nAccess-Control-Allow-Origin: http://a.test\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    seen.push(line);
+                }
+                seen
+            });
+            let request = json!({ "op": "fetch", "url": format!("http://{address}/"), "method": "POST", "mode": "cors", "credentials": "include",
+                "origin": "http://a.test", "site": "http://a.test", "top": "http://a.test", "headers": [], "bodyBase64": "YWJj", "streamingBody": streaming });
+            let answered = handle(&request, &mut Net::from_env(), &mut Stores::default()).is_ok();
+            std::net::TcpStream::connect(address).unwrap().write_all(b"GET /stop HTTP/1.1\r\n\r\n").unwrap();
+            (server.join().unwrap().join(", "), answered)
+        };
+        let is = |streaming, status, seen: &str, answered| assert_eq!(lines(streaming, status), (seen.to_string(), answered), "{streaming} {status}");
+        is(false, "200 OK", "POST /", true);
+        is(true, "200 OK", "OPTIONS /, POST /", true);
+        is(false, "307 Temporary Redirect", "POST /, POST /next", true);
+        is(true, "307 Temporary Redirect", "OPTIONS /, POST /", false);
+        is(true, "302 Found", "OPTIONS /, POST /", false);
+        is(true, "303 See Other", "OPTIONS /, POST /, GET /next", true);
+        is(false, "401 Unauthorized", "POST /", true);
+        is(true, "401 Unauthorized", "OPTIONS /, POST /", false);
     }
 
     #[test]
