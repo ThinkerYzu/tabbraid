@@ -1064,6 +1064,98 @@ class Headless(Service):
         a link, forms, a reload, a redirect, no content, and a removal meanwhile (GAPS B608)"""
         self.check_page_log("remote-frame-navigates")
 
+    # The tab's history when a frame of another site loads other documents itself (GAPS B616): the parts of
+    # one page, each in a test of its own so that they run at the same time.
+    def test_history_of_a_frame_of_another_site_walk(self):
+        self.check_page_log("remote-frame-history", part="walk")
+
+    def test_history_of_a_frame_of_another_site_blank(self):
+        self.check_page_log("remote-frame-history", part="blank")
+
+    def test_history_of_a_frame_of_another_site_page(self):
+        self.check_page_log("remote-frame-history", part="page")
+
+    def test_history_of_a_frame_of_another_site_ends(self):
+        self.check_page_log("remote-frame-history", part="ends")
+
+    def test_history_of_a_frame_of_another_site_leave(self):
+        self.check_page_log("remote-frame-history", part="leave")
+
+    def test_back_in_a_frame_of_another_site(self):
+        """page.navigate back and forward go through the documents of a frame of another site; several at
+        once end at the last; a document that does not come again leaves the frame and the history as they are"""
+        cut = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path, _, name = self.path.partition("?")
+                if name in cut:
+                    self.connection.close()
+                    return
+                text = ("""<!doctype html><title>page</title><script>const said = []; onmessage = e => said.push(e.data);</script>
+                        <iframe src="http://127.0.0.1:PORT/frame?a"></iframe>""".replace("PORT", str(self.server.server_port)) if path == "/page" else
+                        """<!doctype html><script>onmessage = e => { if (e.data === 'say') say(); else location.href = e.data; };
+                        const say = () => parent.postMessage(location.search.slice(1) + ' ' + history.length, '*'); onload = () => setTimeout(say);</script>""")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text.encode())
+                except OSError:
+                    pass
+
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        site.daemon_threads = True
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        self.start(f"http://localhost:{site.server_port}/page")
+
+        async def flow():
+            async with self.client() as client:
+                rid = (await self.ok(client, "runtime.list"))["runtimes"][0]["runtime_id"]
+                doc = (await self.frames(client, rid))["main"]["document_id"]
+
+                async def said(want):
+                    end = time.monotonic() + 60
+                    while (last := await self.value_of(client, rid, doc, "() => said[said.length - 1]")) != want and time.monotonic() < end:
+                        await asyncio.sleep(0.1)
+                    self.assertEqual(last, want)
+
+                async def run(script):
+                    await self.value_of(client, rid, doc, "() => { said.length = 0; " + script + " }")
+
+                async def go(action):
+                    await run("")
+                    out = await self.ok(client, "page.navigate", runtime_id=rid, document_id=doc, operation_id=self.op(), action=action)
+                    self.assertEqual(out["result"]["value"].get("document_id", doc), doc, out)
+                await said("a 1")
+                await run("frames[0].postMessage('/frame?b', '*')")
+                await said("b 2")
+                await run("frames[0].postMessage('/frame?c', '*')")
+                await said("c 3")
+                await go("back")
+                await said("b 3")
+                await go("forward")
+                await said("c 3")
+                await run("history.back(); history.back();")
+                await said("a 3")
+                # b does not come: a stays, and what follows is dropped by the frame's next document
+                cut.append("b")
+                await run("history.forward()")
+                await asyncio.sleep(1)
+                await run("frames[0].postMessage('say', '*')")
+                await said("a 3")
+                await run("frames[0].postMessage('/frame?d', '*')")
+                await said("d 3")
+                await go("back")
+                await said("a 3")
+        self.run_async(flow())
+
     def check_page_log(self, case, part=None):
         """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's. `part`: the page is opened
         with that query and has only this part of Firefox's log, below the line "== <part>". It may load itself

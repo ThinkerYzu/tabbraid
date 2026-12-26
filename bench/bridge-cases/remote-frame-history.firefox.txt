@@ -1,0 +1,88 @@
+== walk
+src: {"hello":"a","length":0,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":0}, length 0, loads 1, state null
+location: {"hello":"b","length":1,"state":null,"field":"","referrer":"?child=a","last":"a","name":"first name","type":0}, length 1, loads 1, state null
+link: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":0}, length 2, loads 1, state null
+page back: {"hello":"b","length":2,"state":{"of":"b"},"field":"","referrer":"?child=a","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+frame back: {"hello":"a","length":2,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+frame go 2: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+frame go -2: {"hello":"a","length":2,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+page forward: {"hello":"b","length":2,"state":{"of":"b"},"field":"","referrer":"?child=a","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+reload: {"hello":"b","length":2,"state":{"of":"b"},"field":"","referrer":"?child=a","last":"b","name":"first name","type":1}, length 2, loads 1, state null
+page forward again: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+frame forward at the end: nothing, length 2, loads 0, state null
+page back twice: {"hello":"a","length":2,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+ping: {"hello":"a","kind":"pong","length":2,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"b","name":"first name","type":2}, length 2, loads 0, state null
+page go 2: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+page back once more: {"hello":"b","length":2,"state":{"of":"b"},"field":"","referrer":"?child=a","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+replace: {"hello":"d","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":255}, length 2, loads 1, state null
+back after replace: {"hello":"a","length":2,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+forward after replace: {"hello":"d","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+location drops what follows: {"hello":"e","length":2,"state":null,"field":"","referrer":"?child=d","last":"b","name":"first name","type":0}, length 2, loads 1, state null
+no content: nothing, length 2, loads 0, state null
+back after no content: {"hello":"d","length":2,"state":null,"field":"","referrer":"?child=b","last":"b","name":"first name","type":2}, length 2, loads 1, state null
+post: {"request":{"method":"POST","body":"n=1"},"name":"first name"}, length 2, loads 1, state null
+done
+== blank
+src: {"hello":"a","length":0,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":0}, length 0, loads 1, state null
+blank: nothing, length 1, loads 1, state null
+blank document: SecurityError
+back from blank: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+blank again: nothing, length 1, loads 1, state null
+back from blank again: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+blank fragment: nothing, length 1, loads 1, state null
+back from blank fragment: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+data: {"hello":"data","origin":"null","secure":true,"referrer":"","name":"first name","length":1}, length 1, loads 1, state null
+frame back from data: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+forward to data: {"hello":"data","origin":"null","secure":true,"referrer":"","name":"first name","length":1}, length 1, loads 1, state null
+page back from data: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+location: {"hello":"b","length":1,"state":null,"field":"","referrer":"?child=a","last":"a","name":"first name","type":0}, length 1, loads 1, state null
+replace blank: nothing, length 1, loads 1, state null
+back from replace blank: {"hello":"a","length":1,"state":{"of":"a"},"field":"","referrer":"http://localhost/","last":"a","name":"first name","type":2}, length 1, loads 1, state null
+done
+== page
+src: {"hello":"a","length":0,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":0}, length 0, loads 1, state null
+location: {"hello":"b","length":1,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":0}, length 1, loads 1, state null
+pushState: nothing, length 2, loads 0, state "page 1"
+location after pushState: {"hello":"c","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 3, loads 1, state "page 1"
+replaceState: nothing, length 3, loads 0, state "page 2"
+ping: {"hello":"c","kind":"pong","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 3, loads 0, state "page 2"
+back over the frame's: {"hello":"b","length":3,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":2}, length 3, loads 1, state "page 2"
+back over pushState: nothing, length 3, loads 0, state null, popstate [null]
+go -1 and the frame's own: {"hello":"a","length":3,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":2}, length 3, loads 1, state null
+go 3 over both: {"hello":"c","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":2}, length 3, loads 1, state "page 2", popstate ["page 2"]
+go -2 over both: {"hello":"b","length":3,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":2}, length 3, loads 1, state null, popstate [null]
+back twice within the page: nothing, length 3, loads 0, state null, popstate ["p",null]
+fragment of the page: nothing, length 2, loads 0, state null, popstate [null]
+location after the fragment: {"hello":"d","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 3, loads 1, state null
+go -2: {"hello":"b","length":3,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":2}, length 3, loads 1, state null, popstate [null]
+post: {"request":{"method":"POST","body":"n=1"},"name":"first name"}, length 2, loads 1, state null
+back from the answer: {"hello":"b","length":2,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":2}, length 2, loads 1, state null
+done
+== ends
+early: {"hello":"after early","length":0,"state":null,"field":"","referrer":"?child=early","last":null,"name":"first name","type":255}, length 0, loads 1, state null
+location: {"hello":"b","length":1,"state":null,"field":"","referrer":"?child=after%20early","last":null,"name":"first name","type":0}, length 1, loads 1, state null
+second frame: {"hello":"a","length":1,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"second","type":0}, length 1, loads 1, state null
+second location: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=a","last":null,"name":"second","type":0}, length 2, loads 1, state null
+first location: {"hello":"d","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 3, loads 1, state null
+first back: {"hello":"b","length":3,"state":null,"field":"","referrer":"?child=after%20early","last":null,"name":"first name","type":2}, length 3, loads 1, state null
+second back: {"hello":"a","length":3,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"second","type":2}, length 3, loads 1, state null
+both forward: {"hello":"c","length":3,"state":null,"field":"","referrer":"?child=a","last":null,"name":"second","type":2} + {"hello":"d","length":3,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":2}, another source, length 3, loads 2, state null
+second removed: nothing, length 2, loads 0, state null
+back after removal: {"hello":"b","length":2,"state":null,"field":"","referrer":"?child=after%20early","last":null,"name":"first name","type":2}, length 2, loads 1, state null
+nested: {"hello":"inner","length":2,"state":null,"field":"","referrer":"http://127.0.0.1/","last":null,"name":"","type":0,"inner":true}, length 2, loads 0, state null
+inner location: {"hello":"e","length":2,"state":null,"field":"","referrer":"?child=inner","last":null,"name":"","type":0,"inner":true}, length 2, loads 0, state null
+inner back: {"hello":"inner","length":2,"state":null,"field":"","referrer":"http://127.0.0.1/","last":null,"name":"","type":2,"inner":true}, length 2, loads 0, state null
+inner forward: {"hello":"e","length":2,"state":null,"field":"","referrer":"?child=inner","last":null,"name":"","type":2,"inner":true}, length 2, loads 0, state null
+location over inner: {"hello":"f","length":2,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 2, loads 1, state null
+back to the outer document: {"hello":"b","length":2,"state":null,"field":"","referrer":"?child=after%20early","last":null,"name":"first name","type":2}, length 2, loads 1, state null
+done
+== leave
+src: {"hello":"a","length":0,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":0}, length 0, loads 1, state null
+location: {"hello":"b","length":1,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":0}, length 1, loads 1, state null
+location again: {"hello":"c","length":2,"state":null,"field":"","referrer":"?child=b","last":null,"name":"first name","type":0}, length 2, loads 1, state null
+back: {"hello":"b","length":2,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":2}, length 2, loads 1, state null
+away: length 1
+after the page's Back: {"hello":"a","length":1,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":0}, length 1, loads 1, state "the page's"
+location after Back: {"hello":"d","length":1,"state":null,"field":"","referrer":"?child=a","last":null,"name":"first name","type":0}, length 1, loads 1, state "the page's"
+frame back after Back: {"hello":"a","length":1,"state":null,"field":"","referrer":"http://localhost/","last":null,"name":"first name","type":2}, length 1, loads 1, state "the page's"
+done

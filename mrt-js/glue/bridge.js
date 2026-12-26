@@ -12068,19 +12068,31 @@
   // holds it as {state}, or is null. So what the page writes into that object is not in the entry
   // (GAPS B580; Gecko's Document::GetStateObject and SetStateObject). The text is bridgeEncode's,
   // which a page's toJSON cannot change.
-  const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null };
+  //
+  // A frame of another site that loads another document in its own window adds an entry too (GAPS B616).
+  // Its place in `entries` holds the page's current entry again, the same object, so that going between
+  // the two changes nothing of the page. `frames` says for each place which document each such frame has:
+  // {the driver's number for the frame: its number for the document}. This runtime never gets their URLs.
+  // `ofFrame`: this is such a frame's own runtime, whose entries are a part of the tab's history.
+  const historyState = { entries: null, index: 0, scrollRestoration: "auto", made: null, frames: null,
+    ofFrame: !isWorker && !isFrameWindow && !!env.navigation && !!env.navigation.ofFrame };
   const saveHistoryScroll = () => {
     historyEntries()[historyState.index].scroll = [rootScroll.x, rootScroll.y];
   };
   const historyEntries = () => {
     if (historyState.entries) return historyState.entries;
     const given = !isFrameWindow && env.navigation && env.navigation.history;
-    if (!given) return (historyState.entries = [{ url: pageURL.href, state: null }]);
+    if (!given) {
+      historyState.frames = [{}];
+      return (historyState.entries = [{ url: pageURL.href, state: null }]);
+    }
     const { index, own = [], states = [], scrolls = [] } = given;
     historyState.index = index;
+    historyState.frames = given.entries.map(() => ({}));
+    // (`was`: its place when this document started, by which the driver finds what it keeps of it)
     historyState.entries = given.entries.map((url, i) => {
-      if (i !== index && !own[i]) return { url, state: null, other: true };
-      const entry = { url: i === index ? pageURL.href : url, state: null };
+      if (i !== index && !own[i]) return { url, state: null, other: true, was: i };
+      const entry = { url: i === index ? pageURL.href : url, state: null, was: i };
       if (scrolls[i]) entry.scroll = scrolls[i];
       if (states[i] !== null && states[i] !== undefined) entry.state = bridgeEncode(states[i]);
       return entry;
@@ -12088,6 +12100,65 @@
     delete given.states;
     delete given.scrolls;
     return historyState.entries;
+  };
+  // Add an entry after the current one, in place of those that followed it, and make it the current one.
+  // `frames`: the documents of the frames of other sites there; without it, those they have now.
+  const addEntry = (entry, frames = historyState.frames[historyState.index]) => {
+    const at = historyState.index + 1;
+    historyState.entries.splice(at, historyState.entries.length, entry);
+    historyState.frames.splice(at, historyState.frames.length, frames);
+    historyState.index = at;
+    tellTabHistory();
+  };
+  // Tell the driver the current place in the tab's history and its length, for history.length in the
+  // frames of other sites. Only the page's own runtime does, once such a frame opens (`first`).
+  let toldHistory = "";
+  const tellTabHistory = first => {
+    if (isWorker || isFrameWindow || isFrameRuntime || !env.httpViewer || !(first || shared.crossFrames)) return;
+    const length = historyEntries().length, told = `${historyState.index} ${length}`;
+    if (told === toldHistory) return;
+    toldHistory = told;
+    bridge("tabHistory", { at: historyState.index, length });
+  };
+  if (!isWorker && !isFrameWindow) shared.tellTabHistory = tellTabHistory;
+  // The places of the history that stay when neighbours that differ only in frames become one, as in
+  // Firefox (nsSHistory::RemoveDuplicate): when a frame is gone, or when the page is left, whose next
+  // document has frames of its own. `same(i, j)`: whether the places i and j are the same; the current
+  // place always stays.
+  const mergedPlaces = same => {
+    const places = [];
+    for (let i = 0; i < historyState.entries.length; i++) {
+      const last = places.length - 1;
+      if (last < 0 || !same(places[last], i)) places.push(i);
+      else if (i === historyState.index) places[last] = i;
+    }
+    return places;
+  };
+  // What a frame of another site did to the tab's history, as the driver tells the page's runtime:
+  // `push` (it left document `was` for `doc`), `at` (it has `doc` at the current place), `drop` (the frames
+  // `slots` are gone), or `go` (it called history.go(delta)).
+  const frameHistoryChanged = m => {
+    const entries = historyEntries(), { frames, index } = historyState;
+    if (m.do === "go") { historyImpl.go(m.delta); return; }
+    if (m.do === "drop") {
+      historyState.frames = frames.map(docs => objectFromEntries(objectEntries(docs).filter(([slot]) => !m.slots.includes(+slot))));
+      const sameDocs = (a, b) => objectKeys(a).length === objectKeys(b).length && objectKeys(a).every(slot => a[slot] === b[slot]);
+      const places = mergedPlaces((i, j) => entries[i] === entries[j] && sameDocs(historyState.frames[i], historyState.frames[j]));
+      historyState.entries = places.map(i => entries[i]);
+      historyState.frames = places.map(i => historyState.frames[i]);
+      historyState.index = places.indexOf(index);
+      tellTabHistory();
+      return;
+    }
+    frames[index] = objectAssign({}, frames[index], { [m.slot]: m.do === "push" ? m.was : m.doc });
+    if (m.do === "push") addEntry(entries[index], objectAssign({}, frames[index], { [m.slot]: m.doc }));
+  };
+  // The history as the page is left: {entries, index, places}, without what its frames added.
+  // `replaced`: the next document takes the current entry's place, which then is not one with its neighbours.
+  const leftHistory = replaced => {
+    const entries = historyEntries(), { index } = historyState;
+    const places = mergedPlaces((i, j) => entries[i] === entries[j] && !(replaced && (i === index || j === index)));
+    return { entries: places.map(i => entries[i]), index: places.indexOf(index), places };
   };
   // The text for an entry of a state the page gave. undefined has one too, and stays undefined (GAPS B583).
   const cloneState = state => (state === null ? null : bridgeEncode(encodeMessage(state, [], "local").d));
@@ -12140,7 +12211,7 @@
   };
   // This window's History: what the interface's methods do when called on this window's `history`
   const historyImpl = {
-    length() { return historyEntries().length; },
+    length() { return historyEntries().length + (historyState.ofFrame ? bridge("tabHistory", {}) - 1 : 0); },
     scrollRestoration() { return historyState.scrollRestoration; },
     setScrollRestoration(v) { v = String(v); if (v === "auto" || v === "manual") historyState.scrollRestoration = v; },
     state: currentState,
@@ -12148,14 +12219,28 @@
       delta = mathTrunc(Number(delta)) || 0;
       // (first the entries, which set the index when they are made: this may be the page's first use of them)
       const known = historyEntries(), to = historyState.index + delta;
-      if (delta === 0 || to < 0 || to >= known.length) return;
-      if (known[to].other) { navigateTo(known[to].url, { traverse: to, delta }); return; }
+      // (beyond a frame document's own entries, of pushState and fragments, are the tab's)
+      if (historyState.ofFrame && delta !== 0 && (to < 0 || to >= known.length)) {
+        bridge("tabHistory", { go: to < 0 ? to : to - known.length + 1 });
+        return;
+      }
+      if (delta === 0) return;
+      const leave = at => navigateTo(historyEntries()[at].url, { traverse: at, delta });
+      if (known[to] && known[to].other) { leave(to); return; }
+      // (counted from the entry there is then: two calls of back() go back twice, as in Firefox)
       global.__mrt.queueTask(() => {
-        const entries = historyEntries();
-        if (to >= entries.length || entries[to].other) return;
+        const entries = historyEntries(), to = historyState.index + delta;
+        if (to < 0 || to >= entries.length) return;
+        if (entries[to].other) { leave(to); return; }
         const from = entries[historyState.index];
         saveHistoryScroll();
+        // (each frame of another site that has another document there loads it again)
+        const had = historyState.frames[historyState.index], traverse = objectEntries(historyState.frames[to])
+          .filter(([slot, doc]) => had[slot] !== undefined && had[slot] !== doc).map(([slot, doc]) => [+slot, doc]);
         historyState.index = to;
+        tellTabHistory();
+        if (traverse.length) bridge("tabHistory", { traverse });
+        if (entries[to] === from) return;
         historyState.made = null;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
         setPageURL(parseURL(entries[to].url));
@@ -12171,12 +12256,11 @@
       });
     },
     pushState(state, u) {
-      const entries = historyEntries();
+      historyEntries();
       const entry = { url: pageURL.href, state: null };
       setEntry(entry, state, u);
       saveHistoryScroll();
-      entries.splice(historyState.index + 1, entries.length, entry);
-      historyState.index = entries.length - 1;
+      addEntry(entry);
     },
     replaceState(state, u) { setEntry(historyEntries()[historyState.index], state, u); },
   };
@@ -12215,7 +12299,9 @@
   // entries come from its image, so the driver's env.navigation history for the restored document is
   // not used. Throws on entries this document could not have made: the current entry must be one of
   // this document's, at `url`, and each of its entries must be of its origin.
-  global.__mrt.historyState = () => [pageURL.href, historyState, staleEntry];
+  // (what frames of other sites added is not saved: the entries are as when the page is left)
+  global.__mrt.historyState = () => [pageURL.href, historyState.entries === null ? historyState :
+    objectAssign({}, historyState, leftHistory(false)), staleEntry];
   global.__mrt.restoreHistory = (url, index, scrollRestoration, entries, made) => {
     const current = parseURL(url);
     if (!numberIsSafeInteger(index) || index < 0 || index >= entries.length || entries[index][3] || entries[index][0] !== current.href ||
@@ -12235,6 +12321,7 @@
     if (pageURL.protocol !== "about:") documentBaseKept = { restoredFrom: pageURL.href };
     setPageURL(current);
     historyState.entries = restored;
+    historyState.frames = restored.map(() => ({}));
     staleEntry = stale;
     historyState.made = made;
     historyState.index = index;
@@ -12851,10 +12938,7 @@
     const entry = { url: url.href, state: null, rewritten: rewrittenEntry(entries[historyState.index]) };
     saveHistoryScroll();
     if (replace) entries[historyState.index] = entry;
-    else {
-      entries.splice(historyState.index + 1, entries.length, entry);
-      historyState.index = entries.length - 1;
-    }
+    else addEntry(entry);
     historyState.made = null;
     setPageURL(url);
     scrollToFragment(url);
@@ -12951,14 +13035,16 @@
     // the copy gets the document as it is now, before this runtime waits for the new one: the
     // page's last changes, and the undoing of the key that submitted (task 464ad)
     mirrorFlush(true);
-    const entries = historyEntries();
+    const left = leftHistory(nav.replace && !nav.reload), { entries } = left;
+    const current = entries[left.index];
+    if (nav.traverse !== undefined) nav.traverse = left.places.indexOf(nav.traverse);
     const items = sessionItems();
     let reply;
     const controls = controlStates(), state = encodedState(), url = pageURL.href;
     const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
-      reply = bridge("navigate", { ...nav, rewritten: rewrittenEntry(entries[historyState.index]), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
-        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other),
+      reply = bridge("navigate", { ...nav, rewritten: rewrittenEntry(current), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
+        metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: left.index, own: entries.map(e => !e.other), was: entries.map(e => e.was ?? null),
           states: own(encodeState), scrolls: own(e => e.scroll) },
         sessionStorage: { origin: pageURL.origin, items }, controls,
         // (a frame's window keeps its name)
@@ -21668,8 +21754,10 @@
       if (navigationWaits()) return false;
       if (!isFrameWindow) {
         const entries = historyEntries();
-        historyState.entries = [entries[historyState.index]];
+        historyState.entries = [objectAssign({}, entries[historyState.index], { was: null })];
+        historyState.frames = [historyState.frames[historyState.index]];
         historyState.index = 0;
+        tellTabHistory();
         documentReferrer = "";
       }
       __mrtSessionStorage("", "clearAll");
@@ -22904,6 +22992,7 @@
     const name = initial ?? readAttribute(el, "name") ?? "";
     // (the expanded ad pilot, task f07c5, and the scripted policy's facts, task 85de4) the ad rule
     // its runtime inherits: the one this frame was identified by, or the one this window inherits
+    if (shared.tellTabHistory) shared.tellTabHistory(true);
     const adFrame = global.__mrt.frameAdProvenance ? global.__mrt.frameAdIdentity(el) || global.__mrt.inheritedAdRule() : null;
     let r;
     try { r = bridge("frameOpen", { url, width, height, dark, ...framePolicy(el), ...sent, origin: global.origin, referrer: document.URL, time, name, adFrame: adFrame || undefined }); } catch (e) { closeRemoteFrame(el); unblock(); return; }
@@ -22961,6 +23050,10 @@
   // sender's WindowProxy; a frame runtime's load fires its frame element's load event
   function deliverFrameMessage(m) {
     // (a frame of another runtime set this window's location: its frame's top, GAPS B443)
+    if (m.kind === "tabHistory") { frameHistoryChanged(m); return; }
+    // (the tab went back or forward to a place where this frame had another document, which only the
+    // driver knows, by this number)
+    if (m.kind === "traverse") { startPageNavigation({ url: pageURL.href, kept: m.doc, method: "GET" }); return; }
     if (m.kind === "navigate") { global.__mrt.navigateFromElsewhere(m.url, m.referrer, m.replace, m.activated); return; }
     const answered = crossFrameAnswers.get(m.from);
     crossFrameAnswers.delete(m.from);
@@ -23008,9 +23101,10 @@
       mrt: root ? root.__mrt : owner ? owner.mrt : global.__mrt,
     };
   }
+  const FRAME_NOTICES = new Set(["load", "gone", "commit", "moved", "tabHistory", "traverse"]);
   const frameMessageArrival = frameMessage => () => {
     const { deliver, mrt } = frameMessageRoute(frameMessage);
-    if (frameMessage.kind === "load" || frameMessage.kind === "gone" || frameMessage.kind === "commit" || frameMessage.kind === "moved") deliver(frameMessage);
+    if (FRAME_NOTICES.has(frameMessage.kind)) deliver(frameMessage);
     else mrt.queueTask(frameMessageDispatch(frameMessage));
   };
   const frameMessageDispatch = frameDispatch => () => frameMessageRoute(frameDispatch).deliver(frameDispatch);

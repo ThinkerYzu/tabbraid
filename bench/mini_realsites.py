@@ -180,7 +180,7 @@ HEAP_SCAN=1         at the report, the runtime's resident anonymous memory split
 Every request the runtime makes through the bridge is listed in realsites-mini/<site>-requests.jsonl
 (method, URL, status or error), to diff against the proxy's log of a Firefox run.
 """
-import contextlib, errno, functools, json, os, queue, resource, shlex, shutil, subprocess, sys, tempfile, threading, time
+import contextlib, errno, functools, json, os, queue, re, resource, shlex, shutil, subprocess, sys, tempfile, threading, time
 
 VIEWER_MCP_STDIO = bool(os.environ.get("VIEWER_HTTP")) and os.environ.get("VIEWER_MCP_STDIO") == "1"
 if VIEWER_MCP_STDIO:
@@ -1446,6 +1446,36 @@ def returned_referrer(kept, entries, index):
     return entry["referrer"] if entry and entry["url"] == entries[index] else ""
 
 
+def moved_entries(was, tables):
+    """The history tables of a page (each: an entry's index -> what is kept of it) as its entries are now.
+    `was`: for each entry the index it had when the page's document started, or None for a new one; the
+    page tells it, so a list that is not in order moves nothing. Entries go when a frame's do (GAPS B616)."""
+    known = [i for i in was if i is not None] if isinstance(was, list) else [None]
+    if not all(type(i) is int for i in known) or known != sorted(set(known)):
+        return [dict(table) for table in tables]
+    return [{i: table[w] for i, w in enumerate(was) if w in table} for table in tables]
+
+
+def data_document(url):
+    """The reply of a fetch of the data: URL `url` (RFC 2397, as Fetch reads it), or why there is none."""
+    import base64, binascii
+    from urllib.parse import unquote_to_bytes
+    head, comma, body = url.partition("#")[0][len("data:"):].partition(",")
+    if not comma:
+        return {"err": "a data: URL without a comma"}
+    raw, kind = unquote_to_bytes(body), head.strip()
+    if (coded := re.search(r"(?i); *base64$", kind)):
+        kind = kind[:coded.start()]
+        try:
+            text = re.sub(rb"[\t\n\f\r ]", b"", raw).rstrip(b"=")
+            raw = base64.b64decode(text + b"=" * (-len(text) % 4), validate=True)
+        except binascii.Error:
+            return {"err": "a data: URL whose base64 is not valid"}
+    if kind.split(";")[0].strip().lower() not in ("text/html", "application/xhtml+xml"):
+        return {"err": f"a data: document of type {kind.split(';')[0] or 'text/plain'}, which the runtime does not show"}
+    return {"ok": {"url": url, "headers": [["content-type", kind]], "body": raw.decode("utf-8", "replace"), "raw": raw, "referrer": ""}}
+
+
 def posted_answer(ok, url):
     """A Runtime's `posted` for the document of the reply `ok`, which has the URL `url`: (the answer's
     id, the URL without its fragment, whether a reload sends the form again: reload_sends_form)."""
@@ -2409,7 +2439,7 @@ def frame_submission(req, headers=()):
             **{k: req[k] for k in ("postedAnswer", "postedForm") if req.get(k)}}
 
 
-FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls")
+FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory")
 
 
 def is_javascript_url(url):
@@ -2518,6 +2548,12 @@ class Runtime:
         self.under_other_site = False
         self.sessions = {}
         self.successor = None
+        # The tab's history and the frames of other sites (GAPS B616). Of a page's runtime: the documents
+        # that each such frame of the page had, by the frame's number (Frames.frame_documents), and the
+        # page's last word on [its current index, the history's length]. Of a frame's: its number, its
+        # document's number, and for a document without a server (about:blank, data:) what it inherited.
+        self.tab_frames, self.tab_at = {}, None
+        self.tab_frame, self.tab_document, self.inherited = None, 0, None
         self.unloading = False      # its document unloads for that navigation
         self.left = None            # what its unload listeners changed (its navigateDone)
 
@@ -3048,6 +3084,7 @@ class Frames:
         could not be written; False when the frame is gone, or its embedder. `replaces`: the frame's
         runtime until now, whose document navigated (navigate_frame)."""
         fid, parent, url = rt.id, rt.parent, rt.url
+        rt.navigation["ofFrame"] = True
         html_file = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.html")
         try:
             doc_args = write_document(html_file, ok)
@@ -3100,6 +3137,8 @@ class Frames:
             # (before anything the frame sends; the old document's runtime ends when the embedder sees it)
             parent.queue.append({"kind": "commit", "from": fid, "time": 0} if replaces is None else
                                 {"kind": "moved", "from": replaces.id, "by": fid, "time": 0})
+            if replaces is None:
+                self.tell_page(rt, "at", doc=rt.tab_document)
             try:
                 rt.proc = start_realsite(args, log, env)
             except OSError as e:
@@ -3140,39 +3179,130 @@ class Frames:
         self.frame_log.append({"t": time.time(), "op": "close", "frame": was})
         old.successor, old.done = new, True
 
+    # ---- the tab's history and the frames of other sites (GAPS B616) ----
+    #
+    # The page's runtime keeps the history (bridge.js historyState), in which a frame's documents are
+    # numbers. What the numbers mean stays here, so that the page never learns a frame's URLs: each frame
+    # of another site has a number for as long as its element keeps it, and so has each of its documents.
+
+    def page_of(self, rt):
+        """The runtime of the page that frame runtime `rt` is in, at any depth."""
+        while rt.parent is not None:
+            rt = rt.parent
+        return rt
+
+    def frame_documents(self, rt):
+        """What is kept of the documents that the frame of runtime `rt` had: {docs: number -> its URL,
+        referrer, history.state, form answer and what it inherited; next: the next one's number; want:
+        the one the tab's history went to, until it is there}."""
+        frames = self.page_of(rt).tab_frames
+        if rt.tab_frame is None:
+            rt.tab_frame = max(frames, default=0) + 1
+        return frames.setdefault(rt.tab_frame, {"docs": {}, "next": 1, "want": None})
+
+    def tell_page(self, rt, do, **fields):
+        """Queue for the page's runtime what the frame of `rt` did to the history (bridge.js
+        frameHistoryChanged), under `serving`."""
+        self.frame_documents(rt)
+        self.page_of(rt).queue.append({"kind": "tabHistory", "do": do, "slot": rt.tab_frame, "time": 0, **fields})
+
+    def not_traversed(self, rt, wanted=None):
+        """The document that the tab's history went to (`wanted`, if it is known) did not load in the frame
+        of `rt`: the history's current entry has the one that stayed. Not when the history has gone on
+        since: the frame has been told where to."""
+        if rt.tab_frame is None:
+            return
+        with self.serving:
+            kept = self.frame_documents(rt)
+            if kept["want"] is not None and wanted in (None, kept["want"]):
+                kept["want"] = None
+                self.tell_page(rt, "at", doc=rt.tab_document)
+        self.viewer.wake()
+
+    def tab_history(self, rt, req):
+        """tabHistory: the page tells where it is in the history (`at`, `length`) or that it went to a
+        place where frames had other documents (`traverse`: [frame, document] pairs); a frame's script
+        called history.go (`go`), or asks for the history's length."""
+        number = lambda n: type(n) is int and abs(n) < 1 << 31
+        with self.serving:
+            page = self.page_of(rt)
+            if rt.id is not None:
+                if number(req.get("go")):
+                    page.queue.append({"kind": "tabHistory", "do": "go", "delta": req["go"], "time": 0})
+                else:
+                    return {"ok": page.tab_at[1] if page.tab_at is not None else 1}
+            else:
+                live = self.frames_of(rt)
+                if number(req.get("at")) and number(req.get("length")):
+                    rt.tab_at = [req["at"], req["length"]]
+                for pair in req["traverse"] if isinstance(req.get("traverse"), list) else ():
+                    for r in live:
+                        if isinstance(pair, list) and len(pair) == 2 and r.tab_frame == pair[0] and r.tab_frame is not None:
+                            self.frame_documents(r)["want"] = pair[1]
+                            r.queue.append({"kind": "traverse", "doc": pair[1], "time": 0})
+        if self.viewer:
+            self.viewer.wake()
+        return {"ok": None}
+
     def navigate_frame(self, rt, req):
+        """_navigate_frame; when a traversal of the tab's history does not load, the history is told."""
+        reply = self._navigate_frame(rt, req)
+        if reply is not None and req.get("kept") is not None:
+            self.not_traversed(rt, req["kept"])
+        return reply
+
+    def _navigate_frame(self, rt, req):
         """A frame runtime's `navigate`, on the frame's own thread: the document is fetched as a navigation
         that the frame started, the old document unloads, and the new one runs in a runtime that serve_frame
         serves next (rt.successor). An answer that shows no document (an error, 204, a download) leaves the
         old one, as for the page.
 
         Returns the refusal, which answers `navigate`, or `navigateDone` if the document has unloaded; None
-        when the runtime was replaced. The tab's history has no entry for it (GAPS B52)."""
+        when the runtime was replaced. The page's runtime then gets the new entry of the tab's history, unless
+        this was a reload or a replace. `kept`: the number of an earlier document of the frame, which the tab's
+        history went to (tab_history)."""
         url, parent = str(req.get("url") or ""), rt.parent
         if rt.unloading or not NO_FIREFOX:
             return {"err": "this frame cannot navigate itself now" if rt.unloading else "a frame of the Firefox bridge does not navigate itself"}
-        if req.get("traverse") is not None:
-            return {"err": "a frame's documents are not in the history (GAPS B52)"}
-        if not url.lower().startswith(("http:", "https:")):
+        documents, kept = self.frame_documents(rt), None
+        if req.get("kept") is not None:
+            kept = documents["docs"].get(req["kept"]) if req["kept"] == documents["want"] else None
+            if kept is None:
+                return {"err": "no such history entry"}
+            req = {**req, "document": None, "method": None, "body": None, "bodyBase64": None, "contentType": None, "replace": False, "reload": False}
+            url = kept["url"]
+        blank, data = re.match(r"(?i)about:blank([?#]|$)", url), url.lower().startswith("data:")
+        if not (blank or data or url.lower().startswith(("http:", "https:"))):
             return {"err": f"{url.split(':', 1)[0]}: URLs are not loaded"}
         before, reload = rt.navigation or {}, bool(req.get("reload"))
         site = self.site(url)
         ancestor = rt.under_other_site and site == (self.page.site or (self.site(self.page_url) if self.page_url else None))
         inherit = req.get("document") is not None
-        if inherit:
+        # what a document without a server has from the one that navigated to it; about:blank its origin too
+        inherited = {k: getattr(rt, k) for k in ("origin", "site", "ancestor", "csp", "doc", "secure", "isolated", "no_store", "ckpt_partition")}
+        if inherit and rt.inherited:
+            inherited = rt.inherited
+        if blank or data:
+            inherited = (kept or {}).get("inherited") or (rt.inherited if reload else None) or (dict(inherited, origin="null") if data else inherited)
+        if (blank or data) and not inherit:
+            doc = data_document(url) if data else {"ok": {"url": url, "headers": [["content-type", "text/html;charset=utf-8"]], "body": "", "raw": b"", "referrer": ""}}
+            if "err" in doc:
+                return doc
+            ok = doc["ok"]
+        elif inherit:
             # (a javascript: URL's string: a document of this one's URL, origin and policies)
             raw = str(req["document"]).encode("utf-8", "surrogatepass").decode("utf-8", "replace").encode("utf-8")
-            url = url if same_origin(url, rt.url) else rt.url
+            url = url if not rt.inherited and same_origin(url, rt.url) else rt.url
             ok = {"url": url, "headers": [["content-type", "text/html;charset=utf-8"]], "body": raw.decode("utf-8"), "raw": raw, "referrer": ""}
         else:
             by = {"origin": req.get("origin") or rt.origin, **{k: str(req.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-            if reload:
+            if reload or kept:
                 # (what is kept has been through the first load's policy already)
-                referrer = before.get("referrer") or ""
+                referrer = (kept or before).get("referrer") or ""
                 by.update(referrer=referrer, referrerPolicy="unsafe-url" if referrer else "no-referrer", metaReferrer="")
             asked = {"url": url, "method": req.get("method"), "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "user": req.get("user"),
                      "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [], "initiator": by,
-                     "cache": "reload" if reload else "default", "postedForm": req.get("postedForm")}
+                     "cache": "reload" if reload else "default", "postedForm": req.get("postedForm"), "postedAnswer": (kept or {}).get("posted")}
             try:
                 doc = self.standalone_doc(rt, asked, site, ancestor)
             except ValueError:
@@ -3188,7 +3318,8 @@ class Frames:
         if rt.done:
             return {"err": "the frame is gone"}
         rt.unloading = True
-        origin = rt.origin if inherit else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
+        inherits = inherit or bool(blank) or data
+        origin = rt.origin if inherit else "null" if inherits else document_global(document_url(ok["url"], url), ok.get("headers"))[0]
         if not self.unload_page(rt, origin == rt.origin != "null" and not ok.get("crossOriginRedirect")):
             return {"err": "the frame was stopped"}
         rt.unloading = False
@@ -3197,34 +3328,74 @@ class Frames:
         stored = left["sessionStorage"] if isinstance(left["sessionStorage"], dict) else {}
         if rt.origin != "null" and stored.get("origin") == rt.origin:
             rt.sessions[rt.origin] = stored.get("items") or []
+        history = req.get("history") if isinstance(req.get("history"), dict) else {}
+        now = int(history.get("index") or 0)
+        entry, state = (((history.get(k) or [])[now:now + 1] or [None])[0] for k in ("entries", "states"))
+        shown = entry if isinstance(entry, str) and not rt.inherited and same_origin(entry, rt.url) else rt.url
         with self.serving:
             fid = self.next_frame
             self.next_frame += 1
+            # what the frame's document is loaded again from when the tab goes back to it
+            documents["docs"][rt.tab_document] = {"url": shown, "referrer": before.get("referrer") or "", "state": left["state"] if "state" in left else state,
+                                                  "posted": answer_at(rt.posted, shown), "inherited": rt.inherited}
+            # (as many as Firefox keeps entries)
+            for old in sorted(documents["docs"])[:-50]:
+                del documents["docs"][old]
         new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), site, ancestor)
-        if inherit:
-            new.origin, new.site, new.ancestor, new.csp, new.doc = rt.origin, rt.site, rt.ancestor, rt.csp, rt.doc
-            new.secure, new.isolated, new.no_store, new.ckpt_partition = rt.secure, rt.isolated, rt.no_store, rt.ckpt_partition
+        if inherits:
+            for k, v in inherited.items():
+                setattr(new, k, v)
+            # (a javascript: URL's document is loaded again from its URL)
+            new.inherited = inherited if blank or data else rt.inherited
+        new.tab_frame, pushes = rt.tab_frame, not (reload or kept or req.get("replace"))
+        if kept:
+            new.tab_document = req["kept"]
+        elif reload:
+            new.tab_document = rt.tab_document
+        else:
+            new.tab_document = documents["next"]
+            documents["next"] += 1
         new.under_other_site, new.sessions = rt.under_other_site, rt.sessions
         new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
                           "referrer": ok.get("referrer") or "",
                           # (performance.navigation.type: Firefox gives 255, TYPE_RESERVED, for a replace)
-                          "type": 1 if reload else 255 if req.get("replace") else 0,
+                          "type": 2 if kept else 1 if reload else 255 if req.get("replace") else 0,
                           "sessionStorage": {"origin": new.origin, "items": new.sessions.get(new.origin, [])},
                           **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
         if rt.left_transition is not None:
             new.navigation["viewTransition"] = rt.left_transition
         if reload and same_origin(url, new.url):
             new.navigation["controls"] = kept_controls(left["controls"], rt.no_store)
-            history = req.get("history") or {}
-            state = (history.get("states") or [])[int(history.get("index") or 0):][:1]
-            if state and state[0] is not None:
-                new.navigation["state"] = state[0]
-        started = self.launch_frame(new, ok, *rt.viewport, replaces=rt)
-        if not started:
-            return {"err": "the frame is gone" if started is False else "its document could not be written"}
-        # the frames in the old document, and its connections
+            if state is not None:
+                new.navigation["state"] = state
+        if kept and kept["state"] is not None and same_origin(url, new.url):
+            new.navigation["state"] = kept["state"]
+        # the frames in the old document, before the new one can ask for the history's length
         for child in [f for f, embedder in list(self.frame_parent.items()) if embedder is rt]:
             self.close_frame(rt, {"to": child})
+        with self.serving:
+            if pushes:
+                self.tell_page(new, "push", was=rt.tab_document, doc=new.tab_document)
+                page = self.page_of(rt)
+                if page.tab_at is not None:
+                    # (until the page has read that, and tells it)
+                    page.tab_at = [page.tab_at[0] + 1, page.tab_at[0] + 2]
+            elif not kept and not reload:
+                self.tell_page(new, "at", doc=new.tab_document)
+        self.viewer.wake()
+        started = self.launch_frame(new, ok, *rt.viewport, replaces=rt)
+        if not started:
+            # (closed meanwhile, perhaps before the page was told of the new document)
+            with self.serving:
+                self.tell_page(new, "drop", slots=[new.tab_frame])
+            return {"err": "the frame is gone" if started is False else "its document could not be written"}
+        with self.serving:
+            # (the tab's history went on to another of the frame's documents meanwhile)
+            if kept and documents["want"] != new.tab_document:
+                new.queue.append({"kind": "traverse", "doc": documents["want"], "time": 0})
+            else:
+                documents["want"] = None
+        self.viewer.wake()
         if self.ws_release:
             self.ws_release(rt)
         return None
@@ -3306,6 +3477,12 @@ class Frames:
                         self.closed_contexts.add(f"mrt-frame-{f}")
                     else:
                         viewer_only.append(f)
+            page = self.page_of(rt)
+            gone = [r.tab_frame for r in ended if r.tab_frame is not None]
+            for number in gone:
+                page.tab_frames.pop(number, None)
+            if gone and not page.done:
+                page.queue.append({"kind": "tabHistory", "do": "drop", "slots": gone, "time": 0})
             for r in ended:
                 r.error = r.error or "closed: its frame element took another document"
                 r.waiting = None
@@ -3779,7 +3956,8 @@ class Frames:
                 if host is None and fid in owner.kept_frames:
                     # (a form's answer that was gone at the Back before, _start_standalone)
                     kept[fid] = owner.kept_frames[fid]
-            if host is None:
+            if host is None or host.inherited:
+                # (about:blank and data: documents: the frame loads its src)
                 continue
             answer = answers.get(fid)
             if answer is None or document_global(str(answer.get("url") or ""), [])[0] != host.origin:
@@ -4191,7 +4369,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "keptFiles", "navigate", "navigateDone",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
@@ -4214,6 +4392,8 @@ class Frames:
             return self.window_op(rt, req)
         if req["op"] == "frameControls":
             return self.frame_controls(rt, req)
+        if req["op"] == "tabHistory":
+            return self.tab_history(rt, req)
         if req["op"] == "keptFiles":
             if self.kept_files is None:
                 return {"err": "no document is loaded again without the HTTP viewer"}
@@ -4363,7 +4543,7 @@ class Frames:
             return self.navigate(rt, req)
         if req["op"] == "navigateDone" and rt.id is not None:
             # (a frame's document: navigate_frame waits for it. It is not the page's)
-            rt.left = {k: req[k] for k in ("sessionStorage", "controls") if k in req}
+            rt.left = {k: req[k] for k in ("sessionStorage", "controls", "state") if k in req}
             return {"ok": None}
         if req["op"] == "navigateDone":
             # the old page has unloaded: drive() switches to the new one once that is ready
@@ -5741,6 +5921,8 @@ def run(name, url, app=None):
                     form = rt.posted[0]
                     req = {"url": req.get("url"), "refused": FORM_NOT_SENT_AGAIN}
             if req.get("refused"):
+                if rt.id is not None:
+                    frames.not_traversed(rt)
                 if len(navigations) < 200:
                     navigations.append({"url": req.get("url"), "refused": req["refused"]})
                 kept = form is not None and api.has_form(form)
@@ -5759,6 +5941,13 @@ def run(name, url, app=None):
                 if kept.get("origin"):
                     tab_session[kept["origin"]] = kept.get("items") or []
             keep_session(req)
+            tables = (entry_controls, entry_states, entry_posted)
+            as_before = [dict(table) for table in tables]
+            def keep_entries(kept):
+                for table, now in zip(tables, kept):
+                    table.clear()
+                    table.update(now)
+            keep_entries(moved_entries(hist.get("was"), tables))
             leaving = int(hist.get("index") or 0)
             entry_controls[leaving] = (current, kept_controls(req.get("controls"), rt.no_store), {})
             # (`own`: which entries are this document's; the others' answers are known from when they were left)
@@ -5796,6 +5985,8 @@ def run(name, url, app=None):
                 new_api.close()
                 frames.unloaded, frames.on_left = False, None
                 record["error"] = why
+                # (the page stays, and with it its places in the history)
+                keep_entries(as_before)
                 navigations.append(record)
                 viewer.navigation_failed(req["url"], why)
                 return {"err": why}
@@ -5926,6 +6117,8 @@ def run(name, url, app=None):
             api.forget_posted(before=page.asked_at)
             for r in list(frames.runtimes):
                 r.kept_frames = {}
+            for frame in page.tab_frames.values():
+                frame.update(docs={}, want=None)
 
         if frames.viewer:
             frames.window_op = window_op

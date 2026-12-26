@@ -16,6 +16,7 @@ import ast
 import base64
 import copy
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -35,7 +36,7 @@ def load(names, **settings):
     nodes = [n for n in tree.body
              if (isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names)
              or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
-    namespace = {"os": os, "sys": sys, "threading": threading, "time": time, "json": __import__("json"), "errno": __import__("errno"),
+    namespace = {"os": os, "re": re, "sys": sys, "threading": threading, "time": time, "json": __import__("json"), "errno": __import__("errno"),
                  "NO_FIREFOX": False, "API_ROUTED": set(), "API_SLOW_MS": 0, "BACKGROUND": False, "CHECKPOINT_PROFILE": "test",
                  "OUT_DIR": tempfile.gettempdir(), **settings}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "mini_realsites.py", "exec"), namespace)
@@ -43,7 +44,7 @@ def load(names, **settings):
 
 
 NS = load(("Frames", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
-           "same_origin", "left_entries", "returned_entries", "returned_referrer",
+           "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
@@ -144,6 +145,57 @@ class Authorization(unittest.TestCase):
     def test_frame_does_not_unload_the_page(self):
         self.frames.handle(self.b, {"op": "navigateDone"})
         self.assertFalse(self.frames.unloaded)
+
+    # -- the tab's history and the frames of other sites (GAPS B616) --------------------------
+
+    def kept(self, rt, **docs):
+        """What is kept of the documents the frame of `rt` had: `docs`, by d<number>"""
+        documents = self.frames.frame_documents(rt)
+        documents["docs"].update({int(k[1:]): {"url": url, "referrer": "", "state": None, "posted": None, "inherited": None} for k, url in docs.items()})
+        return documents
+
+    def test_page_sends_a_frame_to_an_earlier_document(self):
+        documents = self.kept(self.b, d0="http://b.test/first")
+        self.frames.handle(self.page, {"op": "tabHistory", "traverse": [[self.b.tab_frame, 0], [99, 0], ["x"], 3]})
+        self.assertEqual((self.b.queue, documents["want"], self.c.queue), ([{"kind": "traverse", "doc": 0, "time": 0}], 0, []))
+
+    def test_frame_does_not_choose_what_the_history_went_to(self):
+        # a frame sends no other frame anywhere, and does not say where the page is
+        documents = self.kept(self.b, d0="http://b.test/first")
+        self.page.tab_at = [1, 2]
+        self.frames.handle(self.c, {"op": "tabHistory", "traverse": [[self.b.tab_frame, 0]], "at": 7, "length": 9})
+        self.assertEqual((self.b.queue, documents["want"], self.page.tab_at), ([], None, [1, 2]))
+        self.assertEqual(self.frames.handle(self.c, {"op": "tabHistory"}), {"ok": 2})
+        # and it gets an earlier document of its own only when the history went there
+        self.frames.navigate_frame.__globals__["NO_FIREFOX"] = True
+        self.frames.viewer = type("Viewer", (), {"wake": lambda self: None})()
+        self.assertEqual(self.frames.navigate_frame(self.b, {"op": "navigate", "url": "http://b.test/", "kept": 0}), {"err": "no such history entry"})
+
+    def test_frame_goes_in_the_tabs_history(self):
+        for delta in (-1, "x", 1.5, True):
+            self.frames.handle(self.b, {"op": "tabHistory", "go": delta})
+        self.assertEqual(self.page.queue, [{"kind": "tabHistory", "do": "go", "delta": -1, "time": 0}])
+
+    def test_removed_frame_leaves_the_history(self):
+        self.kept(self.b, d0="http://b.test/first")
+        number = self.b.tab_frame
+        self.frames.handle(self.page, {"op": "frameClose", "to": 1})
+        self.assertEqual([m for m in self.page.queue if m["kind"] == "tabHistory"], [{"kind": "tabHistory", "do": "drop", "slots": [number], "time": 0}])
+        self.assertEqual(self.page.tab_frames, {})
+
+    def test_history_entries_that_moved(self):
+        moved = NS["moved_entries"]
+        table = {0: "a", 1: "b", 3: "d"}
+        self.assertEqual(moved([0, None, 3], [table]), [{0: "a", 2: "d"}])
+        for was in (None, "x", [3, 0], [0, 0], [True], ["1"]):
+            self.assertEqual(moved(was, [table]), [table], was)
+
+    def test_data_documents(self):
+        read = lambda url: (lambda out: out["ok"]["raw"] if "ok" in out else None)(NS["data_document"](url))
+        self.assertEqual(read("data:text/html,<p>%C3%A4%23</p>#part"), "<p>\u00e4#</p>".encode())
+        self.assertEqual(read("DATA:Text/HTML;charset=utf-8;base64,PHA%2B YQ"), b"<p>a")
+        for url in ("data:text/html", "data:,x", "data:image/png;base64,AA==", "data:text/html;base64,A"):
+            self.assertIsNone(read(url), url)
 
     # -- refused ------------------------------------------------------------------------------
 

@@ -1,0 +1,215 @@
+<!doctype html>
+<!-- The tab's history when a frame of another site loads other documents in its own window (GAPS B616):
+     history.length, what Back, Forward and go() bring back, from the page and from the frame, and about:blank
+     and data: URLs.
+
+     Each part is a page of its own (?walk, ?blank, ?page, ?ends, ?leave), so that they can run at the same time.
+     test_mcp.py runs them in the viewer, against Firefox's log in remote-frame-history.firefox.txt, which the
+     project's tools/own-window-open-firefox.py makes with remote-history. -->
+<html><head><meta charset="utf-8"><title>remote-frame-history</title></head><body>
+<input id="field"><a id="link">x</a><form id="form" method="post"><input name="n" value="1"></form>
+<script>
+  const query = new URLSearchParams(location.search), child = query.get("child");
+  if (child !== null) runChild(); else runTop([...query.keys()][0]);
+
+  function runChild() {
+    const at = name => `${location.pathname}?child=${name}`;
+    const link = document.getElementById("link"), form = document.getElementById("form"), field = document.getElementById("field");
+    const data = `data:text/html,<script>
+      const hello = () => parent.postMessage({ hello: "data", origin, secure: isSecureContext, referrer: document.referrer, name: window.name, length: history.length }, "*");
+      addEventListener("message", e => { if (e.data === "back") history.back(); else hello(); });
+      addEventListener("load", () => setTimeout(hello));
+    <\/script>`;
+    const DO = {
+      ping() { hello("pong"); },
+      leave() { history.replaceState({ of: child }, ""); field.value = `typed in ${child}`; sessionStorage.setItem("last", child); },
+      reload() { location.reload(); },
+      back() { history.back(); }, forward() { history.forward(); },
+      post() { form.action = "/frame?post"; form.submit(); },
+      "no content"() { location.href = "/frame?status=204"; },
+      push() { history.pushState({ pushed: 1 }, "", at(child) + "&pushed"); hello("pushed"); },
+      fragment() { location.hash = "part"; hello("fragment"); },
+      blank() { location.href = "about:blank"; }, "blank fragment"() { location.href = "about:blank#x"; },
+      "replace blank"() { location.replace("about:blank"); },
+      data() { location.href = data; },
+      // (an inner frame of the page's site)
+      nested() { document.body.append(Object.assign(document.createElement("iframe"), { src: `http://localhost:${location.port}${at("inner")}` })); },
+      inner(to) { document.querySelector("iframe").contentWindow.postMessage(to, "*"); },
+    };
+    addEventListener("message", e => {
+      if (e.data.hello) { parent.postMessage({ ...e.data, inner: true }, "*"); return; }
+      const [what, name] = String(e.data).split(" to ");
+      if (what === "go") history.go(+name);
+      else if (what === "inner") DO.inner(e.data.slice("inner to ".length));
+      else if (what === "location") location.href = at(name);
+      else if (what === "link") { link.href = at(name); link.click(); }
+      else if (what === "replace") location.replace(at(name));
+      else DO[what]();
+    });
+    addEventListener("popstate", e => parent.postMessage({ hello: "popstate", child, state: e.state, length: history.length }, "*"));
+    if (child === "early") { location.href = at("after early"); return; }
+    function hello(kind) {
+      parent.postMessage({ hello: child, ...(typeof kind === "string" ? { kind } : {}), length: history.length, state: history.state, field: field.value,
+        referrer: document.referrer.replace(/^.*\?/, "?"), last: sessionStorage.getItem("last"), name: window.name, type: performance.navigation.type }, "*");
+    }
+    addEventListener("load", () => setTimeout(hello));
+  }
+
+  async function runTop(part) {
+    const saved = JSON.parse(sessionStorage.getItem("state") || "null");
+    const log = window.__log = saved ? saved.log : [], wait = ms => new Promise(r => setTimeout(r, ms));
+    // (read once the page has loaded: before, Firefox counts the entry that it replaces too)
+    let start = saved ? saved.start : null;
+    const src = name => `http://127.0.0.1:${location.port}${location.pathname}?child=${name}`;
+    let loads = 0, pops = [], messages = [], frame, win, heard = () => {};
+    addEventListener("message", e => { messages.push(e); heard(); });
+    addEventListener("popstate", e => pops.push(e.state));
+    const says = e => {
+      const said = { ...e.data };
+      if ("length" in said) said.length -= start;
+      if (said.request) said.request = { method: said.request.method, body: said.request.body };
+      if (said.referrer) said.referrer = said.referrer.replace(/:\d+\//, "/");
+      delete said.source;
+      return JSON.stringify(said) + (e.source === win || said.inner ? "" : ", another source");
+    };
+    // the line of one step: what the frame said (what several said, in the order of the alphabet), and what this page saw of it. Without an answer in `limit` ms: nothing.
+    async function step(name, act, limit = 1800) {
+      loads = 0; pops = []; messages = [];
+      act();
+      await Promise.race([new Promise(r => { heard = r; }), wait(limit)]);
+      await wait(250);
+      log.push(`${name}: ${messages.map(says).sort().join(" + ") || "nothing"}, length ${history.length - start}, loads ${loads}, state ${JSON.stringify(history.state)}` +
+        (pops.length ? `, popstate ${JSON.stringify(pops)}` : ""));
+    }
+    const tell = what => () => win.postMessage(what, "*");
+    const go = delta => () => history.go(delta);
+    const make = (name, windowName = "first name") => {
+      frame = Object.assign(document.createElement("iframe"), { name: windowName, src: src(name) });
+      frame.addEventListener("load", () => loads++);
+      document.body.append(frame);
+      win = frame.contentWindow;
+    };
+    const keep = () => sessionStorage.setItem("state", JSON.stringify({ log, start, at: saved ? saved.at + 1 : 1 }));
+    const PARTS = {
+      async walk() {
+        await step("src", () => make("a"));
+        tell("leave")();
+        await step("location", tell("location to b"));
+        tell("leave")();
+        await step("link", tell("link to c"));
+        await step("page back", go(-1));
+        await step("frame back", tell("back"));
+        await step("frame go 2", tell("go to 2"));
+        await step("frame go -2", tell("go to -2"));
+        await step("page forward", go(1));
+        await step("reload", tell("reload"));
+        await step("page forward again", go(1));
+        await step("frame forward at the end", tell("forward"), 700);
+        await step("page back twice", () => { history.back(); history.back(); });
+        await wait(700);   // (Firefox may load the one between too, or not)
+        await step("ping", tell("ping"));
+        await step("page go 2", go(2));
+        await step("page back once more", go(-1));
+        await step("replace", tell("replace to d"));
+        await step("back after replace", tell("back"));
+        await step("forward after replace", tell("forward"));
+        await step("location drops what follows", tell("location to e"));
+        await step("no content", tell("no content"), 700);
+        await step("back after no content", go(-1));
+        await step("post", tell("post"));
+        // (not measured here: a new src, which is the page's navigation of the frame)
+      },
+      async blank() {
+        await step("src", () => make("a"));
+        tell("leave")();
+        await step("blank", tell("blank"), 700);
+        let seen; try { seen = String(frame.contentDocument) + " " + typeof win.document; } catch (e) { seen = e.name; }
+        log.push(`blank document: ${seen}`);
+        await step("back from blank", go(-1));
+        await step("blank again", go(1), 700);
+        await step("back from blank again", go(-1));
+        await step("blank fragment", tell("blank fragment"), 700);
+        await step("back from blank fragment", go(-1));
+        await step("data", tell("data"));
+        await step("frame back from data", tell("back"));
+        await step("forward to data", tell("forward"));
+        await step("page back from data", go(-1));
+        await step("location", tell("location to b"));
+        await step("replace blank", tell("replace blank"), 700);
+        await step("back from replace blank", go(-1));
+      },
+      async page() {
+        await step("src", () => make("a"));
+        await step("location", tell("location to b"));
+        await step("pushState", () => history.pushState("page 1", ""), 500);
+        await step("location after pushState", tell("location to c"));
+        await step("replaceState", () => history.replaceState("page 2", ""), 500);
+        await step("ping", tell("ping"));
+        await step("back over the frame's", go(-1));
+        await step("back over pushState", go(-1), 700);
+        await step("go -1 and the frame's own", go(-1));
+        await step("go 3 over both", go(3));
+        await step("go -2 over both", go(-2));
+        await step("back twice within the page", () => { history.pushState("p", ""); history.pushState("q", ""); history.back(); history.back(); }, 700);
+        await step("fragment of the page", () => { location.hash = "x"; }, 500);
+        await step("location after the fragment", tell("location to d"));
+        await step("go -2", go(-2));
+        await step("post", tell("post"));
+        await step("back from the answer", go(-1));
+        // (not Forward to the answer: headless Firefox then shows nothing, and gives no load event)
+      },
+      async ends() {
+        await step("early", () => make("early"));
+        await step("location", tell("location to b"));
+        await step("second frame", () => make("a", "second"));
+        const second = frame, secondWin = win;
+        await step("second location", tell("location to c"));
+        frame = document.querySelector("iframe"); win = frame.contentWindow;
+        await step("first location", tell("location to d"));
+        await step("first back", go(-1));
+        win = secondWin;
+        await step("second back", go(-1));
+        await step("both forward", go(2));
+        await step("second removed", () => second.remove(), 500);
+        win = frame.contentWindow;
+        await step("back after removal", go(-1), 900);
+        await step("nested", tell("nested"));
+        await step("inner location", tell("inner to location to e"));
+        await step("inner back", tell("inner to back"));
+        await step("inner forward", go(1));
+        await step("location over inner", tell("location to f"));
+        await step("back to the outer document", go(-1));
+      },
+      // (the frame is made by script, so Firefox forgets its documents when the page is left)
+      async leave() {
+        const steps = [async () => {
+          await step("src", () => make("a"));
+          await step("location", tell("location to b"));
+          await step("location again", tell("location to c"));
+          await step("back", go(-1));
+          history.replaceState("the page's", "");
+          keep();
+          const link = document.getElementById("link");
+          link.href = `${location.pathname}?leave&away`;
+          link.click();
+        }, async () => {
+          log.push(`away: length ${history.length - start}`);
+          keep();
+          history.back();
+        }, async () => {
+          await step("after the page's Back", () => make("a"));
+          await step("location after Back", tell("location to d"));
+          await step("frame back after Back", tell("back"));
+          log.push("done");
+        }];
+        await steps[saved ? saved.at : 0]();
+      },
+    };
+    addEventListener("load", async () => {
+      await wait(50);
+      start ??= history.length;
+      await PARTS[part]();
+      if (part !== "leave") log.push("done");
+    });
+  }
+</script></body></html>

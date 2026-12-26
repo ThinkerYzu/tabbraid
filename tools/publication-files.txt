@@ -2198,6 +2198,8 @@ bench/bridge-cases/reaction-order.html
 bench/bridge-cases/realms.html
 bench/bridge-cases/receiver-checks.html
 bench/bridge-cases/reflected-setters.html
+bench/bridge-cases/remote-frame-history.firefox.txt
+bench/bridge-cases/remote-frame-history.html
 bench/bridge-cases/remote-frame-navigates.firefox.txt
 bench/bridge-cases/remote-frame-navigates.html
 bench/bridge-cases/rejection-frames-child.html
