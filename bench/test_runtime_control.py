@@ -3347,7 +3347,8 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
 
     def test_button_commands(self):
         """A driver's and the owner's click on a button with commandfor or popovertarget act once. The
-        owner's gives showPicker() the user activation it needs, which the call consumes (task 0c418)."""
+        owner's gives showPicker() the user activation it needs, which the call consumes (task 0c418);
+        navigator.userActivation tells so (task 351cff64)."""
         info = self.open("form.html")
         self.value(info, """() => {
             document.body.insertAdjacentHTML('beforeend', `<button id="open" commandfor="d" command="show-modal">open</button><dialog id="d">text</dialog>
@@ -3358,6 +3359,7 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             document.getElementById('d').addEventListener('command', e => seen.push(e.command + ' ' + e.source.id + ' ' + e.isTrusted));
             document.getElementById('pick').addEventListener('click', () => {
                 for (const id of ['gone', 'list', 'date']) try { document.getElementById(id).showPicker(); seen.push(id + ' shown'); } catch (e) { seen.push(id + ' ' + e.name); }
+                seen.push('active ' + navigator.userActivation.isActive + ' ' + navigator.userActivation.hasBeenActive);
             });
             window.state = () => {
                 const p = document.getElementById('p'), d = document.getElementById('d'), open = !p.togglePopover();
@@ -3384,7 +3386,8 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             step(name, act, "pop", ["", False, "v", popover])
             # (a driver's click gives no user activation)
             picked = "gone NotAllowedError,list NotAllowedError" if name == "driver" else "gone NotSupportedError,list shown"
-            step(name, act, "pick", [picked + ",date NotAllowedError", False, "v", popover])
+            active = ",active false " + ("false" if name == "driver" else "true")
+            step(name, act, "pick", [picked + ",date NotAllowedError" + active, False, "v", popover])
 
     def test_file_input_submission(self):
         """The files a page puts in a file input are sent with its form: their bytes in multipart/form-data,

@@ -1,0 +1,88 @@
+<!doctype html>
+<!-- navigator.userActivation against release Firefox: bench/compare_bridge.py user-activation (GAPS B570).
+     The interface, and what the window, a same-origin frame, a frame in it and a data: URL's frame (of
+     an opaque origin) have before input, after a click in the window, once it has expired, after showPicker()
+     used it up, and after a frame took another document. Each click is the mouse's
+     (user-activation.actions.json); each line is WINDOW:isActive/hasBeenActive. Clicks in the frames
+     are test_http_viewer's test_user_activation_frames: the bridge tab does not pass them on. -->
+<html><head><meta charset="utf-8"><title>user-activation</title>
+<style>
+  body { margin: 0; }
+  body > * { position: absolute; left: 20px; width: 160px; height: 60px; margin: 0; box-sizing: border-box; border: 0; }
+  body > [hidden] { display: none; }
+</style></head><body>
+<iframe id="same" style="top: 10px"></iframe>
+<iframe id="opaque" style="top: 80px"></iframe>
+<button id="top" style="top: 150px">top</button>
+<button id="use" style="top: 220px">use</button>
+<button id="renew" style="top: 290px">renew</button>
+<input id="date" type="date" style="top: 360px">
+<script>
+(async function () {
+  const log = window.__log = [];
+  const L = (...a) => log.push(a.join(" "));
+  const E = f => { try { return String(f()); } catch (e) { return e.name + ": " + e.message; } };
+  const $ = id => document.getElementById(id);
+  const show = w => { w = w.navigator ? w : window; const a = w.navigator.userActivation; return (a.isActive ? "A" : "-") + "/" + (a.hasBeenActive ? "H" : "-"); };
+
+  const ua = navigator.userActivation, proto = UserActivation.prototype;
+  L("object", ua === navigator.userActivation, ua instanceof UserActivation, Object.prototype.toString.call(ua), Reflect.ownKeys(ua).length);
+  L("constructor", E(() => new UserActivation()), "|", E(() => UserActivation()), UserActivation.length, UserActivation.name);
+  L("members", Reflect.ownKeys(proto).map(String).sort().join());
+  for (const [o, name] of [[proto, "isActive"], [proto, "hasBeenActive"], [Navigator.prototype, "userActivation"]]) {
+    const d = Object.getOwnPropertyDescriptor(o, name);
+    L(name, typeof d.get, d.set, d.enumerable, d.configurable, d.get.name, d.get.length);
+    L(name, "on a plain object", E(() => d.get.call({})));
+  }
+  L("assigned", E(() => { ua.isActive = true; return ua.isActive; }), E(() => { "use strict"; ua.isActive = true; }));
+  const d = Object.getOwnPropertyDescriptor(window, "UserActivation");
+  L("global", d.enumerable, d.configurable, d.writable);
+
+  // the frames: `same` has a frame `inner` that fills its lower half; `opaque` answers messages
+  const loaded = f => new Promise(done => f.addEventListener("load", done, { once: true }));
+  const ready = [loaded($("same")), loaded($("opaque"))];
+  $("same").srcdoc = "<!doctype html><style>*{margin:0;border:0}iframe{display:block;width:160px;height:20px}</style><p style='height:40px'>same</p><iframe srcdoc='inner'></iframe>";
+  $("opaque").src = "data:text/html,<!doctype html><script>addEventListener('message', e => { const a = navigator.userActivation; e.ports[0].postMessage((a.isActive ? 'A' : '-') + '/' + (a.hasBeenActive ? 'H' : '-')); });<\/script>opaque";
+  await Promise.all(ready);
+  const opaque = () => new Promise(done => { const c = new MessageChannel(); c.port1.onmessage = e => done(e.data); $("opaque").contentWindow.postMessage("", "*", [c.port2]); });
+  const states = async name => L(name, "top:" + show(window), "same:" + show($("same").contentWindow), "inner:" + show($("same").contentWindow[0]), "opaque:" + await opaque());
+  const wait = ms => new Promise(done => setTimeout(done, ms));
+  const nextClick = w => new Promise(done => w.addEventListener("click", () => { L("in the click", show(w)); done(); }, { once: true }));
+  const clickOf = async (name, at) => { await at; await states(name); };
+  await states("before input");
+
+  const steps = document.body.appendChild(document.createElement("i"));
+  steps.id = "ready";
+  steps.hidden = true;
+
+  // in the window: its frames of the same origin
+  await clickOf("click in top", nextClick($("top")));
+  await wait(5300);
+  await states("expired");
+  // used up: everywhere
+  await new Promise(done => $("use").addEventListener("click", () => {
+    const run = () => E(() => { $("date").showPicker(); $("date").blur(); return "shown"; });
+    L("showPicker", run(), show(window), show($("same").contentWindow), run());
+    done();
+  }, { once: true }));
+  await states("used up");
+  // a script's click gives none
+  $("top").click();
+  await states("click()");
+  // a new document in a frame has none
+  await clickOf("click again", nextClick($("renew")));
+  const again = loaded($("same"));
+  $("same").srcdoc = "<!doctype html><iframe srcdoc='inner'></iframe>";
+  await again;
+  await states("new document");
+  const removed = $("same").contentWindow.navigator.userActivation;
+  $("same").remove();
+  L("removed frame", E(() => removed.isActive), E(() => removed.hasBeenActive));
+  L("DONE");
+  const end = document.createElement("i");
+  end.id = "end";
+  end.hidden = true;
+  document.body.appendChild(end);
+})().catch(e => window.__log.push("ERROR " + e + " " + e.stack));
+</script>
+</body></html>

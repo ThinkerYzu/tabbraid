@@ -3243,9 +3243,13 @@
   // Windows of other runtimes (another tab of the site) get none.
   const storageWindows = share("storageWindows", () => []);
   if (!isWorker) storageWindows.push(global);
-  const storageReceivers = () => {
+  // the runtime's windows that are not closed, of any origin
+  const openWindows = () => {
     for (let i = storageWindows.length - 1; i >= 0; i--) if (__mrtWindows(5, storageWindows[i])) storageWindows.splice(i, 1);
-    return storageWindows.filter(w => {
+    return storageWindows;
+  };
+  const storageReceivers = () => {
+    return openWindows().filter(w => {
       if (w === global) return false;
       // (a window of another origin may refuse to be looked at)
       try { return w.origin === global.origin && w.__mrt.foreignAncestor() === foreignAncestor; } catch (e) { return false; }
@@ -4966,7 +4970,7 @@
       if (inert) throw refuse(iface, inert, "InvalidStateError");
       if (!anyOrigin && !sameOriginWithTop()) throw refuse(iface, "Call was blocked because the current origin isn't same-origin with top.", "SecurityError");
       // (not navigation.input: the second call in one click is refused, the first one consumed it)
-      if (!(clockNow() - navigation.activatedAt < 5000)) throw refuse(iface, "Call was blocked due to lack of user activation.", "NotAllowedError");
+      if (!userActive()) throw refuse(iface, "Call was blocked due to lack of user activation.", "NotAllowedError");
     };
     // HTMLInputElement::DoesReadOnlyApply: not these types
     const NO_READONLY = new Set(["hidden", "submit", "image", "reset", "button", "checkbox", "radio", "file", "range", "color"]);
@@ -4974,12 +4978,12 @@
       const type = typeOf(this), inert = isDisabledControl(this) || (hasAttribute(this, "readonly") && !NO_READONLY.has(type));
       checkPicker("HTMLInputElement", inert && "This input is either disabled or readonly.", type === "file" || type === "color");
       if (type === "file") openFilePicker(this);
-      navigation.activatedAt = -Infinity;
+      consumeActivation();
     });
     lazyDefM("HTMLSelectElement", "showPicker", function () {
       checkPicker("HTMLSelectElement", isDisabledControl(this) && "This select is disabled.", false);
       if (!this.isConnected || !hasFrame(this)) throw refuse("HTMLSelectElement", "This select isn't being rendered.", "NotSupportedError");
-      navigation.activatedAt = -Infinity;
+      consumeActivation();
     });
     // @END forms-autocomplete
   };
@@ -9007,7 +9011,7 @@
       if (!byDriver) navigation.input++;
       try {
         if (!files) { fire("cancel", false); return; }
-        if (!byDriver) navigation.activatedAt = clockNow();
+        if (!byDriver) notifyActivation();
         const made = filesOver(files, pieces), whole = hasAttribute(el, "webkitdirectory");
         const chosen = !dropped ? made : made.filter((file, i) => (whole ? !files[i].folder : !files[i].path.includes("/")));
         dropFiles(el);
@@ -12143,9 +12147,53 @@
   // (`input`: the owner's input is being dispatched, Gecko's transient user activation: a navigation
   // the page starts then is the user's, Sec-Fetch-User)
   // (`activatedAt`: when the owner's last activating input was dispatched, Gecko's transient user
-  // activation, which a new window consumes: GAPS B188)
+  // activation, which a new window consumes: GAPS B188; `everActivated`: whether there was one in this
+  // document, its sticky user activation)
   // (`links`, `scripts`: the clicked links and the javascript: URLs whose tasks have not come yet)
-  const navigation = { pending: null, queued: false, links: [], scripts: [], input: 0, activatedAt: -Infinity };
+  const navigation = { pending: null, queued: false, links: [], scripts: [], input: 0, activatedAt: -Infinity, everActivated: false };
+  // Whether the window has transient user activation (WindowContext::HasValidTransientUserGestureActivation).
+  // The time is dom.user_activation.transient.timeout.
+  const userActive = () => clockNow() - navigation.activatedAt <= 5000;
+  // Whether input record `ev` is one of HTML's activation-triggering input events: a keydown but for
+  // Escape and the modifier keys (WidgetKeyboardEvent::CanUserGestureActivateTarget), a mousedown, a
+  // pointerdown or pointerup that is not a touch's, a touchend, or a click.
+  const NO_ACTIVATION_KEYS = new Set(["Escape", "Alt", "AltGraph", "CapsLock", "Control", "Fn", "FnLock", "Hyper", "Meta", "NumLock",
+    "OS", "ScrollLock", "Shift", "Super", "Symbol", "SymbolLock"]);
+  const activatesUser = ({ type, fields }) => (type === "keydown" ? !!fields && !NO_ACTIVATION_KEYS.has(fields.key)
+    : type === "pointerdown" || type === "pointerup" ? !fields || fields.pointerType !== "touch"
+    : type === "mousedown" || type === "touchend" || type === "click");
+  // Gives the window user activation for an input in it, and with it the windows around it and the
+  // frames below it of its origin (Document::NotifyUserGestureActivation).
+  //
+  // Only the windows of this runtime: a frame of another site runs in another one (GAPS B645).
+  // Each window notes the time by its own clock.
+  function notifyActivation() {
+    global.__mrt.activateWindow();
+    const origin = global.origin;
+    for (const win of openWindows()) {
+      if (win === global) continue;
+      if (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global))) win.__mrt.activateWindow();
+    }
+  }
+  // Takes the transient user activation from every window of the tab in this runtime
+  // (WindowContext::ConsumeTransientUserGestureActivation). Without one it does nothing.
+  function consumeActivation() {
+    if (userActive()) for (const win of openWindows()) win.__mrt.deactivateWindow();
+  }
+  // Whether window `win` is a frame, at any depth, of window `outer`
+  function isInside(win, outer) {
+    for (let at = win; ;) {
+      const up = __mrtWindows(11, at, false), parent = up && (viewTargets.get(up) || up);
+      // (the top is its own parent; an embedder in another runtime is none of openWindows)
+      if (!parent || parent === at || crossOriginWindowsHeld.has(parent)) return false;
+      if (parent === outer) return true;
+      at = parent;
+    }
+  }
+  if (!isWorker) {
+    global.__mrt.activateWindow = () => { navigation.activatedAt = clockNow(); navigation.everActivated = true; };
+    global.__mrt.deactivateWindow = () => { navigation.activatedAt = -Infinity; };
+  }
   const navigable = !isWorker && !isFrameWindow;
   // The base URL an about:blank frame document was made with (nsDocShell::CreateAboutBlankDocumentViewer's
   // SetBaseURI, and the base an about:blank URL keeps, nsNestedAboutURI; GAPS B383, B439, B543).
@@ -12389,7 +12437,7 @@
     // NeedsCompletelyLoadedDocument, MaybeConvertToReplaceLoad), a form submitted into this window
     // (GetLoadTypeForFormSubmission); not a hyperlink
     if (!opts.replace && !opts.reload && opts.traverse === undefined && !completelyLoaded()) {
-      const activated = opts.activated ?? (navigation.input > 0 || clockNow() - navigation.activatedAt < 5000);
+      const activated = opts.activated ?? (navigation.input > 0 || userActive());
       const ownWindow = !rawTarget || target === "_self" || (!isFrameWindow && (target === "_top" || target === "_parent"));
       if ((opts.location && !activated) || (opts.form && ownWindow)) opts = objectAssign({}, opts, { replace: true });
     }
@@ -12634,7 +12682,7 @@
       navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated });
     };
     global.__mrt.navigationSource = () => ({ base: documentBase(), spec: documentSpec, referrer: referrerURL(), origin: global.origin,
-      activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
+      activated: navigation.input > 0 || userActive() });
     // (whether this window is its tab's top: not a frame's, here or as the root of a frame runtime)
     global.__mrt.isTopWindow = () => !isFrameWindow && !isFrameRuntime && rootFrameId === null;
     // Firefox 164's console error for a refused top navigation, at this window
@@ -12969,8 +13017,8 @@
   // that the driver brings the answer to this runtime. One picker at a time: a new request takes the
   // place of one that has no answer, whose viewer may be gone.
   function openFilePicker(el) {
-    if (!env.httpViewer || !(clockNow() - navigation.activatedAt < 5000)) return;
-    navigation.activatedAt = -Infinity;
+    if (!env.httpViewer || !userActive()) return;
+    consumeActivation();
     mirror.pick = { id: mirror.next++, el, window: global, sent: false,
       ask: [readAttribute(el, "accept") ?? "", hasAttribute(el, "multiple"), hasAttribute(el, "webkitdirectory")] };
   }
@@ -14820,6 +14868,20 @@
   define(global, "PermissionStatus", PermissionStatus);
   if (!isWorker) getter(navigator, "permissions", () => permissions);
   if (!isWorker) global.__mrt.madeOnce["navigator.permissions"] = [() => permissions, () => {}];
+
+  // ---- navigator.userActivation (Gecko's dom/base/UserActivation.cpp; GAPS B570) ----
+  //
+  // What the window's `navigation` has: notifyActivation and consumeActivation change it.
+  if (!isWorker) {
+    const UserActivation = illegalPermClass("UserActivation");
+    for (const [member, get] of [["hasBeenActive", () => navigation.everActivated], ["isActive", () => userActive()]])
+      defineOwn(UserActivation.prototype, member, { get, configurable: true, enumerable: true });
+    defineOwn(UserActivation.prototype, Symbol.toStringTag, { value: "UserActivation", configurable: true });
+    const userActivation = brand(objectCreate(UserActivation.prototype));
+    define(global, "UserActivation", UserActivation);
+    getter(navigator, "userActivation", () => userActivation);
+    global.__mrt.madeOnce["navigator.userActivation"] = [() => userActivation, () => {}];
+  }
 
   // ---- navigator.geolocation (Gecko's dom/geolocation; task 09c9) ----
   //
@@ -20037,11 +20099,7 @@
     }
     // (the tab made a label's click of its control: clickDispatch makes none)
     replayedInput.add(e);
-    // (the activation-triggering input events of HTML's user activation: keydown but for Escape,
-    // mousedown, pointerdown and pointerup of a mouse, touchend)
-    if ((ev.type === "keydown" && ev.fields && ev.fields.key !== "Escape") || ev.type === "mousedown" || ev.type === "touchend" ||
-        ((ev.type === "pointerdown" || ev.type === "pointerup") && (!ev.fields || ev.fields.pointerType !== "touch")) || ev.type === "click")
-      navigation.activatedAt = clockNow();
+    if (activatesUser(ev)) notifyActivation();
     navigation.input++;
     try {
       if (labelEcho) {
@@ -20279,10 +20337,7 @@
     if (C !== Event) init.view = global;
     const e = new C(ev.type, init);
     events.setFields(e, { ...ev.fields, isTrusted: true, relatedTarget: ev.related || null });
-    // (HTML's activation-triggering input events, as for the owner's input)
-    if ((ev.type === "keydown" && ev.fields.key !== "Escape") || ev.type === "mousedown" || ev.type === "touchend" ||
-        ((ev.type === "pointerdown" || ev.type === "pointerup") && ev.fields.pointerType !== "touch") || ev.type === "click")
-      navigation.activatedAt = clockNow();
+    if (activatesUser(ev)) notifyActivation();
     navigation.input++;
     try { fireInputDefault(target, e, ev); } finally { navigation.input--; }
     if (ev.after) ev.after(e);
@@ -20670,6 +20725,9 @@
     // (`base`: an about:blank document's base URL, null for its parent's now)
     frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null) {
       global.__mrt.pageReplaced();
+      // (a new document has no user activation; the first one keeps the initial about:blank's, whose
+      // window Gecko reuses)
+      if (principalURL !== null) { navigation.activatedAt = -Infinity; navigation.everActivated = false; }
       documentReferrer = referrer;
       documentNoStore = noStore;
       documentSource = source;
@@ -21647,12 +21705,11 @@
   // WindowProxy, or null with noopener and when Firefox's popup blocker would refuse it (no
   // transient user activation; the window consumes it)
   function openAuxiliary(href, rawTarget, opts) {
-    const now = clockNow();
-    if (!(navigation.input > 0 || now - navigation.activatedAt < 5000)) {
+    if (!(navigation.input > 0 || userActive())) {
       refuseNavigation(href, "pop-up blocked");
       return null;
     }
-    navigation.activatedAt = -Infinity;
+    consumeActivation();
     const blank = rawTarget.toLowerCase() === "_blank";
     const noopener = !!opts.noopener || !!opts.noReferrer;
     // (HTML copies the opener's session storage into a new auxiliary window; the driver gives it to
@@ -23222,7 +23279,7 @@
     "IDBOpenDBRequest", "IDBTransaction", "LockManager", "MediaError", "MediaList", "MediaQueryList", "MediaSource", "MessagePort", "MimeType", "MimeTypeArray",
     "PerformanceObserver", "PermissionStatus", "Plugin", "PluginArray", "Request", "Response",
     "SharedWorker", "SourceBuffer", "SourceBufferList", "TextTrack", "TextTrackCue", "VTTCue", "TextTrackCueList",
-    "TextTrackList", "TimeRanges", "URL", "URLSearchParams", "WebSocket", "Worker",
+    "TextTrackList", "TimeRanges", "URL", "URLSearchParams", "UserActivation", "WebSocket", "Worker",
     "XMLHttpRequestEventTarget", "XMLHttpRequest", "XMLHttpRequestUpload",
   ];
   // The operations whose objects belong to their receiver's window (Web IDL's [NewObject] results

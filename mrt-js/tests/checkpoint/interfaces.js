@@ -127,7 +127,7 @@ var interfacesFixture = (() => {
   performance.mark("b", { startTime: 2 });
   performance.measure("ab", "b", "a");
   const made = { subtle: crypto.subtle, sched: scheduler, locks: navigator.locks, tt: trustedTypes, perms: navigator.permissions,
-    storageManager: navigator.storage, fonts: document.fonts, fontsCheck: document.fonts.check };
+    storageManager: navigator.storage, activation: navigator.userActivation, fonts: document.fonts, fontsCheck: document.fonts.check };
   // (task 4881e) faces: one loaded in document.fonts (its `loaded` asked for), one unloaded in the
   // set, one whose descriptor did not parse (its rejection kept, `loaded` never asked for)
   const loadedFace = new FontFace("Kept Face", "url(kept.woff)", { weight: "bold" });

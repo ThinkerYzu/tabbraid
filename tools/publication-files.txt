@@ -2432,3 +2432,6 @@ bench/bridge-cases/popover-input.html
 bench/bridge-cases/popovers.case.json
 bench/bridge-cases/popovers.html
 bench/http-viewer/popovers.html
+bench/bridge-cases/user-activation.actions.json
+bench/bridge-cases/user-activation.case.json
+bench/bridge-cases/user-activation.html

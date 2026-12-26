@@ -222,7 +222,7 @@ function bootstrapTable(dbg, global, seeds, force) {
   // which makes nothing; one not made yet is left out. As the window's attribute objects, primitives
   // are hashed by type. restore.js resolves "%made.<name>%" through the same entry's maker.
   // (prelude.js's MADE_ONCE_NAMES lists the same names)
-  const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage",
+  const MADE_ONCE = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions", "navigator.storage", "navigator.userActivation",
     "cssRuleListHandler", "adoptedHandler"];
   for (const name of MADE_ONCE) {
     const object = madeOnceObject(global, name);

@@ -1,0 +1,1 @@
+[["waitfor","#ready",5000],["pause",300],["click","#top"],["pause",6500],["click","#use"],["pause",700],["click","#renew"],["pause",800]]

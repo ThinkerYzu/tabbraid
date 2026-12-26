@@ -83,7 +83,7 @@
   // (task cdad1) the objects the window makes once, the same objects as the window's
   const m = fx.made;
   if (m.subtle !== crypto.subtle || m.sched !== scheduler || m.locks !== navigator.locks || m.tt !== trustedTypes ||
-      m.perms !== navigator.permissions || m.storageManager !== navigator.storage) fail("objects made once");
+      m.perms !== navigator.permissions || m.storageManager !== navigator.storage || m.activation !== navigator.userActivation) fail("objects made once");
   if (!(m.locks instanceof LockManager) || !(m.tt instanceof TrustedTypePolicyFactory) || !(m.sched instanceof Scheduler) ||
       !(m.perms instanceof Permissions) || !(m.storageManager instanceof StorageManager)) fail("objects made once: interfaces");
   if (m.fonts !== document.fonts) fail("document.fonts identity");

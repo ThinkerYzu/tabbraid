@@ -1629,7 +1629,7 @@
   // Returns the maker, which a caller runs itself when something other than a name needs the group.
   // (task d1db6) the names of __mrt.madeOnce (below), as checkpoint bootstrap.js MADE_ONCE lists them
   const MADE_ONCE_NAMES = ["trustedTypes", "crypto.subtle", "scheduler", "navigator.locks", "navigator.permissions",
-    "navigator.storage", "cssRuleListHandler", "adoptedHandler"];
+    "navigator.storage", "navigator.userActivation", "cssRuleListHandler", "adoptedHandler"];
   // The object the window made once under `key`, or null when it is not made yet. The table is read
   // through __mrt, its only path: a binding of it here would be a second one, which a checkpoint's
   // walk of the runtime's state (runtime.js) would name differently at the baseline and at a save.

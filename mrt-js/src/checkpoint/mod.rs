@@ -839,6 +839,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js navigation.scripts", "timers"),
     ("bridge.js navigationStepData", "timers"),
     ("bridge.js navigation.activatedAt", "save"),
+    ("bridge.js navigation.everActivated", "save"),
     // (task cdad1) the counts of the stub members a page called, for the runtime's report: the restored
     // process reports its own
     ("bridge.js stubbed", "rebuild"),
