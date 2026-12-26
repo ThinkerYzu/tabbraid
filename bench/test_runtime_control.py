@@ -4578,6 +4578,14 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         frame = frame["frame_id"]
         self.value(info, "() => { sessionStorage.setItem('left', 'three'); }", "leave-3", frame=frame)
         self.value(info, "() => { console.error('not collected'); }", "leave-4")
+        # (GAPS B673) a frame of the page's own runtime, which went from one document to another
+        self.value(info, """async () => {
+            const f = window.inner = document.createElement('iframe'), loaded = () => new Promise(r => { f.onload = () => setTimeout(r); });
+            f.srcdoc = '<p>one'; document.body.append(f); await loaded();
+            f.contentWindow.location.href = '/second.html?inner'; await loaded();
+        }""", "leave-5")
+        inner = "() => [inner.contentWindow.navigation.entries().length, inner.contentWindow.history.length]"
+        self.assertEqual(self.value(info, "() => inner.contentWindow.history.length", "inner-before")["value"], 2)
         left = "() => [history.length, sessionStorage.length, document.referrer, history.state, window.name]"
         # (what is there before: history.state and window.name do not come along)
         self.assertEqual(self.value(info, left, "before")["value"], [5, 1, self.base + "second.html?account=8", None, ""])
@@ -4593,6 +4601,7 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         now = self.info(info)
         self.assertEqual([f["document_id"] for f in now["frames"]], [f["document_id"] for f in info["frames"]])
         self.assertEqual(self.value(info, left, "after")["value"], [1, 0, "", None, ""])
+        self.assertEqual(self.value(info, inner, "inner-after")["value"], [1, 1])
         self.assertEqual(self.value(info, "() => sessionStorage.length", "after-frame", frame=frame)["value"], 0)
         # (nor does the driver give it to the frame's next document)
         frame = self.next_frame(info, "() => { document.getElementById('other').src += '?again'; }", "again")

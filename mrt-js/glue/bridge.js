@@ -12762,7 +12762,7 @@
       index++;
       entries.length = index;
       if (index === MAX_FRAME_ENTRIES) { entries.shift(); index--; }
-    } else if (before !== undefined) entry.key = before.key;
+    } else if (before !== undefined && ofThisOrigin(before)) entry.key = before.key;
     entries[index] = entry;
     historyState.entries = entries;
     historyState.frames = entries.map(() => ({}));
@@ -13732,7 +13732,7 @@
       const href = javascriptURLChecked(url.href);
       if (href === null) return;
       const owner = isFrameWindow ? opts.frame || frameOwner() : null;
-      if (owner) return runOwnJavascriptURL(owner, href, !!opts.started);
+      if (owner) return runOwnJavascriptURL(owner, href, !!opts.started, opts.location ? 255 : 0);
       return queueNavigationStep({ javascript: href, link: !!opts.link });
     }
     // a new window (or one this window opened by that name): the driver's, in a runtime and browser
@@ -14062,15 +14062,16 @@
   // starts before (prelude.js's frameTurn); a string is loaded as the frame's new document.
   //
   // `started`: in a link's own task. The script then runs at once, unless another link, a form or a
-  // script of the frame waits for its task: that one comes first, as in Firefox.
-  function runOwnJavascriptURL({ el, mrt }, href, started) {
+  // script of the frame waits for its task: that one comes first, as in Firefox. `type`: performance.navigation.type
+  // for the document.
+  function runOwnJavascriptURL({ el, mrt }, href, started, type) {
     const turn = mrt.frameTurn(el);
     const run = () => {
       if (mrt.frameTurn(el) !== turn) return;
       const html = evaluateJavascriptURL(href);
       // (a navigation its script made, a submitted form's, stands: the string is not loaded)
       if (html === null) return;
-      mrt.loadScriptResult(el, html, document.URL, () => {}, turn);
+      mrt.loadScriptResult(el, html, document.URL, () => {}, turn, type);
     };
     if (started && !mrt.frameTasksWait(el) && !(navigation.pending && navigation.pending.form)) run();
     else mrt.queueFrameScript(el, run);
@@ -23058,16 +23059,21 @@
       return { index: i, length: entries.length, back: kind(entries[i - 1]), forward: kind(entries[i + 1]),
                pending: (navigation.links[navigation.links.length - 1] || navigation.pending || { url: null }).url };
     },
-    // (HTTP viewer control) page.clear_history: forget what this runtime holds of the tab's earlier
-    // documents. The session history keeps only its current entry, sessionStorage is emptied for
-    // every origin of the runtime, and document.referrer, the previous page's URL, becomes "".
-    // False, with nothing changed, while a navigation of this document is about to start.
-    forgetEarlierDocuments() {
-      if (navigationWaits()) return false;
+    // Drops every entry of this window's session history but the current one (forgetEarlierDocuments)
+    keepCurrentEntry() {
       const entries = historyEntries(), { index } = historyState;
       historyState.entries = [objectAssign({}, entries[index], { was: null })];
       historyState.frames = [historyState.frames[index]];
       historyState.index = 0;
+    },
+    // (HTTP viewer control) page.clear_history: forget what this runtime holds of the tab's earlier
+    // documents. The session history of each window keeps only its current entry, sessionStorage is emptied for
+    // every origin of the runtime, and document.referrer, the previous page's URL, becomes "".
+    // False, with nothing changed, while a navigation of this document is about to start.
+    forgetEarlierDocuments() {
+      if (navigationWaits()) return false;
+      // (the frames of this runtime have lists of their own; one of another runtime is asked itself)
+      for (const win of openWindows()) mrtOf(win)?.keepCurrentEntry();
       if (!isFrameWindow) {
         tellTabHistory();
         documentReferrer = "";

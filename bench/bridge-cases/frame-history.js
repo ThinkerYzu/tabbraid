@@ -7,13 +7,13 @@
   const parts = document.currentScript.dataset.parts.split(", ");
   const log = window.__log = [];
   const query = new URLSearchParams(location.search);
-  const origins = { own: location.origin, site: `http://localhost:${query.get("ws2")}`, page: `http://localhost:${query.get("page")}` };
-  const url = (name, to = "own") => `${origins[to]}${to === "page" ? "" : "/doc"}/frame-history-child.html?${name}`;
+  const origins = { own: location.origin, site: `http://localhost:${query.get("ws2")}` };
+  const url = (name, to = "own") => `${origins[to]}/doc/frame-history-child.html?${name}`;
   const wait = ms => new Promise(r => setTimeout(r, ms));
   const show = v => v instanceof Object ? Object.prototype.toString.call(v) : String(v);
   // keys and ids by the names they got in the order they were met
   const names = new Map(), nameOf = (kind, v) => { if (!v) return String(v); if (!names.has(v)) names.set(v, `${kind}${names.size}`); return names.get(v); };
-  const tail = u => (u === null ? null : u.replace(origins.site, "SITE").replace(origins.page, "PAGE").replace(/^.*\/(doc\/)?frame-history(-child|-more)?\.html|^https?:\/\/[^/]*/, m => (/SITE|PAGE/.exec(m) || [""])[0]).replace(/ws2=.*/, "top"));
+  const tail = u => (u === null ? null : u.replace(origins.site, "SITE").replace(/^.*\/(doc\/)?frame-history(-child|-more)?\.html|^https?:\/\/[^/]*/, m => m.startsWith("SITE") ? "SITE" : "").replace(/ws2=.*/, "top"));
   const entry = e => e && `[${e[0]} ${tail(e[1])} ${nameOf("k", e[2])} ${nameOf("i", e[3])} ${e[4]} ${e[5]}]`;
   // what a document says of itself; its text runs in the frame
   const REPORT = `(() => {
@@ -103,6 +103,9 @@
     await step("a new src", () => { frame.src = url("h"); });
     await step("srcdoc", () => { frame.srcdoc = "<p>srcdoc"; });
     await step("no srcdoc", () => { frame.removeAttribute("srcdoc"); });
+    await step("src javascript:", () => { frame.src = "javascript:'<p>text'"; });
+    await step("location javascript:", () => { win().location.href = "javascript:'<p>more'"; });
+    await step("back from the text", () => { win().history.back(); });
   });
 
   await part("traversals", async () => {
@@ -193,6 +196,12 @@
     await step("to the site", () => { win().history.go(2); }, 1, true);
     await step("a new src", () => { frame.src = url("e"); }, 1, false);
     await step("back to the site", () => { win().history.back(); }, 1, true);
+  });
+
+  await part("replaced by another origin", async () => {
+    await make("src", { src: url("a") });
+    // (when an entry of the site comes before, Firefox leaves it out of the new document's entries)
+    await step("the site", () => { win().location.replace(url("s", "site")); }, 1, true);
   });
 
   await part("fields", async () => {

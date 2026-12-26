@@ -1,0 +1,109 @@
+---- each kind of navigation
+src: loads 1 ?a [0 ?a k0 i1 true null] at 0 false,false length 0 state null type 0 referrer ?top
+    activation null
+location: loads 1 ?b [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 true null] at 1 true,false length 1 state null type 0 referrer ?top
+    activation push [0 ?a k0 i1 false "of a"] true
+link: loads 1 ?c [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 true null] at 2 true,false length 2 state null type 0 referrer ?b
+    activation push [1 ?b k2 i3 false null] true
+form: loads 1 ?q=1 [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 true null] at 3 true,false length 3 state null type 0 referrer ?c
+    activation push [2 ?c k4 i5 false null] true
+navigate(): loads 1 ?e [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?e k8 i9 true {"n":1}] at 4 true,false length 4 state null type 0 referrer ?q=1
+    activation push [3 ?q=1 k6 i7 false null] true
+location.replace: loads 1 ?f [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?f k8 i10 true null] at 4 true,false length 4 state null type 255 referrer ?top
+    activation replace [-1 ?e k8 i9 false {"n":1}] true
+reload: loads 1 ?f [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?f k8 i10 true null] at 4 true,false length 4 state null type 1 referrer ?top
+    activation reload [4 ?f k8 i10 true null] true
+navigate() replace: loads 1 ?g [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i11 true 2] at 4 true,false length 4 state null type 255 referrer ?f
+    activation replace [-1 ?f k8 i10 false null] true
+the same URL: loads 1 ?g [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 true null] at 4 true,false length 4 state null type 255 referrer ?top
+    activation replace [-1 ?g k8 i11 false 2] true
+a new src: loads 1 ?h [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 true null] at 5 true,false length 5 state null type 0 referrer ?top
+    activation push [4 ?g k8 i12 false null] true
+srcdoc: loads 1 about:srcdoc [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 false null] [6 about:srcdoc k15 i16 true null] at 6 true,false length 6 state null type 0 referrer 
+    activation push [5 ?h k13 i14 false null] true
+no srcdoc: loads 1 ?h [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 false null] [6 about:srcdoc k15 i16 false null] [7 ?h k17 i18 true null] at 7 true,false length 7 state null type 0 referrer ?top
+    activation push [6 about:srcdoc k15 i16 false null] true
+src javascript:: loads 1 ?h [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 false null] [6 about:srcdoc k15 i16 false null] [7 ?h k17 i19 true null] at 7 true,false length 7 state null type 0 referrer 
+    activation replace [-1 ?h k17 i18 false null] true
+location javascript:: loads 1 ?h [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 false null] [6 about:srcdoc k15 i16 false null] [7 ?h k17 i20 true null] at 7 true,false length 7 state null type 255 referrer 
+    activation replace [-1 ?h k17 i19 false null] true
+back from the text: loads 1 about:srcdoc [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 false null] [6 about:srcdoc k15 i16 true null] [7 ?h k17 i20 false null] at 6 true,true length 7 state null type 2 referrer 
+    activation traverse [7 ?h k17 i20 false null] true
+length after 0
+---- traversals
+src: loads 1 ?a [0 ?a k21 i22 true null] at 0 false,false length 0 state null type 0 referrer ?top
+    activation null
+b: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] at 1 true,false length 1 state null type 0 referrer ?top
+    activation push [0 ?a k21 i23 false null] true
+c: loads 1 ?c [0 ?a k21 i23 false null] [1 ?b k24 i25 false null] [2 ?c k26 i27 true null] at 2 true,false length 2 state null type 0 referrer ?top
+    activation push [1 ?b k24 i25 false null] true
+navigate traverse false,false,false,false to ?b 1,k24,i25,false info undefined
+pageswap traverse,?b,k24,1
+history.back: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] [2 ?c k26 i27 false null] at 1 true,true length 2 state null type 2 referrer ?top
+    activation traverse [2 ?c k26 i27 false null] true
+navigate traverse false,false,false,false to ?a 0,k21,i23,false info 5
+pageswap traverse,?a,k21,0
+navigation.back: loads 1 ?a [0 ?a k21 i23 true null] [1 ?b k24 i25 false null] [2 ?c k26 i27 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [1 ?b k24 i25 false null] true
+back committed rejected InvalidStateError: Current entry index is unexpectedly -1 or 0
+back finished rejected InvalidStateError: Current entry index is unexpectedly -1 or 0
+navigation.back at the start: loads 0 ?a [0 ?a k21 i23 true null] [1 ?b k24 i25 false null] [2 ?c k26 i27 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [1 ?b k24 i25 false null] true
+history.back at the start: loads 0 ?a [0 ?a k21 i23 true null] [1 ?b k24 i25 false null] [2 ?c k26 i27 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [1 ?b k24 i25 false null] true
+navigate traverse false,false,false,false to ?c 2,k26,i27,false info undefined
+pageswap traverse,?c,k26,2
+go(2): loads 1 ?c [0 ?a k21 i23 false null] [1 ?b k24 i25 false null] [2 ?c k26 i27 true null] at 2 true,false length 2 state null type 2 referrer ?top
+    activation traverse [0 ?a k21 i23 false null] true
+navigate traverse false,false,false,false to ?a 0,k21,i23,false info undefined
+pageswap traverse,?a,k21,0
+traverseTo: loads 1 ?a [0 ?a k21 i23 true null] [1 ?b k24 i25 false null] [2 ?c k26 i27 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [2 ?c k26 i27 false null] true
+forward: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] [2 ?c k26 i27 false null] at 1 true,true length 2 state null type 2 referrer ?top
+    activation traverse [0 ?a k21 i23 false null] true
+reload in the middle: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] [2 ?c k26 i27 false null] at 1 true,true length 2 state null type 1 referrer ?top
+    activation reload [1 ?b k24 i25 true null] true
+back after the reload: loads 1 ?a [0 ?a k21 i23 true null] [1 ?b k24 i25 false null] [2 ?c k26 i27 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [1 ?b k24 i25 false null] true
+forward again: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] [2 ?c k26 i27 false null] at 1 true,true length 2 state null type 2 referrer ?top
+    activation traverse [0 ?a k21 i23 false null] true
+a new document drops what follows: loads 1 ?d [0 ?a k21 i23 false null] [1 ?b k24 i25 false null] [2 ?d k28 i29 true null] at 2 true,false length 2 state null type 0 referrer ?top
+    activation push [1 ?b k24 i25 false null] true
+back from it: loads 1 ?b [0 ?a k21 i23 false null] [1 ?b k24 i25 true null] [2 ?d k28 i29 false null] at 1 true,true length 2 state null type 2 referrer ?top
+    activation traverse [2 ?d k28 i29 false null] true
+replace in the middle: loads 1 ?r [0 ?a k21 i23 false null] [1 ?r k24 i30 true null] [2 ?d k28 i29 false null] at 1 true,true length 2 state null type 255 referrer ?top
+    activation replace [-1 ?b k24 i25 false null] true
+back from the replaced: loads 1 ?a [0 ?a k21 i23 true null] [1 ?r k24 i30 false null] [2 ?d k28 i29 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [1 ?r k24 i30 false null] true
+back twice at once: loads 3 ?a [0 ?a k21 i23 true null] [1 ?e k31 i32 false null] [2 ?f k33 i34 false null] at 0 false,true length 2 state {"of":"a"} type 2 referrer ?top
+    activation traverse [2 ?f k33 i34 false null] true
+length after 0
+---- entries within a document
+src: loads 1 ?a [0 ?a k35 i36 true null] at 0 false,false length 0 state null type 0 referrer ?top
+    activation null
+pushed: loads 0 ?pushed#part [0 ?a k35 i36 true null] [1 ?pushed k37 i38 true null] [2 ?pushed#part k39 i40 true null] at 2 true,false length 2 state null type 0 referrer ?top
+    activation null
+b: loads 1 ?frag [0 ?a k35 i36 false null] [1 ?pushed k37 i38 false null] [2 ?pushed#part k39 i40 false null] [3 ?frag k41 i42 true null] at 3 true,false length 3 state null type 0 referrer ?top
+    activation push [2 ?pushed#part k39 i40 false null] true
+a fragment: loads 0 ?frag#part [0 ?a k35 i36 false null] [1 ?pushed k37 i38 false null] [2 ?pushed#part k39 i40 false null] [3 ?frag k41 i42 true null] [4 ?frag#part k43 i44 true null] at 4 true,false length 4 state null type 0 referrer ?top
+    activation push [2 ?pushed#part k39 i40 false null] false
+back within: loads 0 ?frag [0 ?a k35 i36 false null] [1 ?pushed k37 i38 false null] [2 ?pushed#part k39 i40 false null] [3 ?frag k41 i42 true null] [4 ?frag#part k43 i44 true null] at 3 true,true length 4 state null type 0 referrer ?top
+    activation push [2 ?pushed#part k39 i40 false null] true
+back to the fragment of another: loads 1 ?pushed#part [0 ?a k35 i36 true null] [1 ?pushed k37 i38 true null] [2 ?pushed#part k39 i40 true null] [3 ?frag k41 i42 false null] [4 ?frag#part k43 i44 false null] at 2 true,true length 4 state null type 2 referrer ?top
+    activation traverse [3 ?frag k41 i42 false null] true
+navigate traverse false,true,false,true to ?pushed 1,k37,i38,true info undefined
+popstate {"pushed":1}
+hashchange
+back within the document again: loads 0 ?pushed [0 ?a k35 i36 true null] [1 ?pushed k37 i38 true null] [2 ?pushed#part k39 i40 true null] [3 ?frag k41 i42 false null] [4 ?frag#part k43 i44 false null] at 1 true,true length 4 state {"pushed":1} type 2 referrer ?top
+    activation traverse [3 ?frag k41 i42 false null] false
+navigate traverse false,false,false,false to ?frag 3,k41,i42,false info undefined
+pageswap traverse,?frag,k41,3
+forward over the end: loads 1 ?frag [0 ?a k35 i36 false null] [1 ?pushed k37 i38 false null] [2 ?pushed#part k39 i40 false null] [3 ?frag k41 i42 true null] [4 ?frag#part k43 i44 true null] at 3 true,true length 4 state null type 2 referrer ?top
+    activation traverse [1 ?pushed k37 i38 false null] true
+back over an entry: loads 1 ?pushed [0 ?a k35 i36 true null] [1 ?pushed k37 i38 true null] [2 ?pushed#part k39 i40 true null] [3 ?frag k41 i42 false null] [4 ?frag#part k43 i44 false null] at 1 true,true length 4 state {"pushed":1} type 2 referrer ?top
+    activation traverse [3 ?frag k41 i42 false null] true
+navigate push true,true,false,false to ?again -1,,,true info undefined
+pushState drops the later documents: loads 0 ?again [0 ?a k35 i36 true null] [1 ?pushed k37 i38 true null] [2 ?again k45 i46 true null] at 2 true,false length 2 state "p" type 2 referrer ?top
+    activation traverse [-1 ?frag k41 i42 false null] false
+length after 0
+done

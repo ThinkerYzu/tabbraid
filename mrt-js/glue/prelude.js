@@ -3540,13 +3540,13 @@
   }
 
   // Loads the string a javascript: URL gave as the frame's document, unless another navigation takes
-  // the turn after the script's, `turn`, first
-  function loadScriptResult(el, html, url, unblock, turn) {
+  // the turn after the script's, `turn`, first. It takes the current history entry's place.
+  function loadScriptResult(el, html, url, unblock, turn, type = 0) {
     const load = () => {
       if (frameTurn(el) !== turn) { unblock(); return; }
       if (frameLinks.has(el)) { queueFrameScript(el, load); return; }
       takeFrameTurn(el);
-      global.__mrt.loadFrame(el, html, url, unblock);
+      global.__mrt.loadFrame(el, html, url, unblock, undefined, null, type, false, true);
     };
     load();
   }

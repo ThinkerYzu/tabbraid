@@ -1,7 +1,7 @@
 {
   "about": "the history entries of a frame's earlier documents (GAPS B673): navigation.entries(), activation and history.length in a frame after each kind of navigation, back(), forward(), go() and traverseTo() between its documents, and the entries of pushState and fragments in them",
   "doc": true,
-  "url_suffix": "?ws2={ws2}&page={page}",
+  "url_suffix": "?ws2={ws2}",
   "env": {
     "API_PROCESS": "all"
   },

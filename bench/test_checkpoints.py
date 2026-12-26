@@ -239,6 +239,29 @@ onpopstate = e => { console.log("TICK popped " + e.state.n + " " + location.sear
         left = restored.left[0]["history"]
         self.assertEqual((left["index"], left["own"], left["states"]), (0, history["own"], history["states"]))
 
+    def test_frame_with_entries_of_its_earlier_documents(self):
+        """(task b7b43553) A frame that went from one document to another: saved and restored, it still has
+        the first one's entry, and goes back to it, with its history.state and what was typed there."""
+        (self.root / "page.html").write_text("""<!doctype html><iframe id=f srcdoc="<p>first</p><input>"></iframe><script>
+let n = 0; const w = () => f.contentWindow, tick = () => {
+  console.log("TICK " + n++ + " " + [w().document.body.textContent.trim(), w().navigation.entries().length, w().navigation.currentEntry.index, JSON.stringify(w().history.state),
+    w().document.querySelector("input")?.value]);
+  if (n === 45) w().navigation.back(); setTimeout(tick, 20); };
+onload = () => setTimeout(() => {
+  w().history.replaceState({ n: 7 }, ""); w().document.querySelector("input").value = "typed"; w().location.href = "https://example.test/next.html";
+  f.onload = () => setTimeout(tick, 20);
+}, 20);
+</script>""")
+        image = self.root / "page.ckpt"
+        source = Runtime(self.args(), stop_after(45, save=35, path=image)).run()
+        self.assertEqual(source.code, 0, source.stderr[-2000:])
+        self.assertNotIn("error", source.saved[0], source.saved[0])
+        self.assertEqual({t.split(" ", 1)[1] for t in source.ticks()}, {"answer,2,1,null,"})
+        restored = Runtime(self.args() + ["--restore", str(image)], stop_after(80)).run()
+        self.assertEqual(restored.code, 0, restored.stderr[-2000:])
+        lines = [t.split(" ", 1)[1] for t in restored.ticks()]
+        self.assertEqual((lines[0], lines[-1]), ("answer,2,1,null,", 'first,2,0,{"n":7},typed'), restored.stderr[-2000:])
+
     def test_page_with_an_undefined_history_state(self):
         """(task 2c1db8c4) A page whose history.state is undefined, not null: so it is after a restore, for
         the current entry, whose state was read before the save, and for the one before it."""

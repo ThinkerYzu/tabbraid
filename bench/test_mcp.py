@@ -1031,6 +1031,16 @@ class Headless(Service):
         whose log in Firefox is beside it)"""
         self.check_page_log("frame-no-content")
 
+    def test_history_entries_of_a_frame(self):
+        """(GAPS B673) A frame keeps the entries of its earlier documents, and back(), forward(), go() and
+        traverseTo() load them again (bridge-cases/frame-history.html, whose log in Firefox is beside it)"""
+        self.check_page_log("frame-history")
+
+    def test_history_entries_of_a_frame_and_other_navigations(self):
+        """The same, with other navigations, other kinds of documents and frames that still load
+        (bridge-cases/frame-history-more.html)"""
+        self.check_page_log("frame-history-more")
+
     def test_document_open_ends_the_navigation_of_its_frame(self):
         """document.open, write and stop() on a frame's document while the frame loads another one, of the
         page's origin, its site or another site: what was written stays (bridge-cases/frame-open-loading.html,
