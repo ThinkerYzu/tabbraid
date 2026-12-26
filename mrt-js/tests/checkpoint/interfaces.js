@@ -270,6 +270,12 @@ var interfacesFixture = (() => {
     details.addEventListener("toggle", e => runtimeLog.push("toggle " + e.oldState + " " + e.newState + " " + e.constructor.name));
     details.firstChild.click();
     details.firstChild.click();
+    // (task 56a13) a popover's, with the element that opened it
+    const popover = document.createElement("p");
+    popover.popover = "manual";
+    document.body.append(popover);
+    popover.addEventListener("toggle", e => runtimeLog.push("popover toggle " + e.oldState + " " + e.newState + " " + (e.source === details)));
+    popover.showPopover({ source: details });
     const field = document.createElement("input");
     document.body.append(field);
     field.value = "abc";

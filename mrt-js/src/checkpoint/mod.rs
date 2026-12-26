@@ -375,13 +375,13 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js settleTaskValue", "timers"),
     ("bridge.js callTaskCallback", "timers"),
     ("bridge.js callTaskArgs", "timers"),
-    // (task 3c5e4) the scopes of bridge.js's imageEventTask, detailsToggleTask and
+    // (task 3c5e4) the scopes of bridge.js's imageEventTask, toggleTask and
     // selectionChangeTask (kinds image, toggle, selectionchange); a details element's pending toggle
     // and a text control's pending selectionchange, put back by those tasks when they are made again
     ("bridge.js imageTaskElement", "timers"),
     ("bridge.js imageTaskRequest", "timers"),
     ("bridge.js imageTaskType", "timers"),
-    ("bridge.js toggleTaskDetails", "timers"),
+    ("bridge.js toggleTaskElement", "timers"),
     ("bridge.js toggleTaskTracker", "timers"),
     ("bridge.js toggleTaskNewState", "timers"),
     ("bridge.js selectionTaskElement", "timers"),
@@ -393,7 +393,7 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js blobReadMember", "timers"),
     ("bridge.js blobReadResolve", "timers"),
     ("bridge.js blobReadHop", "timers"),
-    ("bridge.js detailsToggles", "timers"),
+    ("bridge.js toggleTrackers", "timers"),
     // (task 9f3f1) the scopes of bridge.js's insertedModuleTask and prelude.js's frameLoadTask (kinds
     // insertedModule, frameLoad: saved once the document's load fired)
     ("bridge.js moduleTaskNode", "timers"),
@@ -568,13 +568,20 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // (task 780bf) a file input's FileList and webkitEntries, and the length of each such list
     ("bridge.js fileLists", "nodes"),
     ("bridge.js shared.fileLists", "nodes"),
-    // (task 0c418) the elements set as popoverTargetElement and commandForElement, and the open popovers
+    // (task 0c418) the elements set as popoverTargetElement and commandForElement
     ("bridge.js popoverTargets", "nodes"),
     ("bridge.js shared.popoverTargets", "nodes"),
     ("bridge.js commandTargets", "nodes"),
     ("bridge.js shared.commandTargets", "nodes"),
-    ("bridge.js openPopovers", "nodes"),
-    ("bridge.js shared.openPopovers", "nodes"),
+    // (task 56a13) the open popovers and modal dialogs in their order, what is known of each, and of
+    // their documents. (The count of close watcher groups follows user activations, which are not saved.)
+    ("bridge.js topLayer", "list"),
+    ("bridge.js shared.topLayer", "list"),
+    ("bridge.js shownElements", "objects"),
+    ("bridge.js shared.shownElements", "objects"),
+    ("bridge.js popoverDocuments", "objects"),
+    ("bridge.js shared.popoverDocuments", "objects"),
+    ("bridge.js closeWatchers", "rebuild"),
     ("bridge.js fileEntries", "nodes"),
     ("bridge.js shared.fileEntries", "nodes"),
     ("bridge.js listLengths", "objects"),
@@ -5518,11 +5525,17 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                 }
             }
             Some("toggle") => {
-                let t = saved["toggle"].as_array().filter(|t| t.len() == 4).ok_or_else(invalid)?;
+                let t = saved["toggle"].as_array().filter(|t| t.len() == 6).ok_or_else(invalid)?;
                 let r = t[0].as_array().filter(|r| r.len() == 2 && r[0] == "r").ok_or_else(invalid)?;
                 reference(&r[1], &|t| t == types::NODE)?;
                 let state = |v: &Value| matches!(v.as_str(), Some("open" | "closed"));
-                if !state(&t[1]) || !state(&t[2]) || !t[3].is_boolean() || !no_callback || saved["every"] != 0 {
+                let source = t[5].as_array().ok_or_else(invalid)?;
+                if source.len() == 2 && source[0] == "r" {
+                    reference(&source[1], &|t| t == types::NODE)?;
+                } else if source.first().and_then(Value::as_str) != Some("z") {
+                    return Err(invalid());
+                }
+                if !state(&t[1]) || !state(&t[2]) || !t[3].is_boolean() || !matches!(t[4].as_str(), Some("details" | "popover" | "dialog")) || !no_callback || saved["every"] != 0 {
                     return Err(invalid());
                 }
             }

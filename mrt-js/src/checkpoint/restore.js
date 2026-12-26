@@ -1150,7 +1150,7 @@
         saved.kind === "call" ? g.__mrt.savedTask("call", value(saved.call[0]), saved.call[1].map(value)) :
         // (task 3c5e4) an image's load or error, a details toggle, a text control's selectionchange
         saved.kind === "image" ? g.__mrt.savedTask("image", value(saved.image[0]), value(saved.image[1]), saved.image[2]) :
-        saved.kind === "toggle" ? g.__mrt.savedTask("toggle", value(saved.toggle[0]), saved.toggle[1], saved.toggle[2], saved.toggle[3]) :
+        saved.kind === "toggle" ? g.__mrt.savedTask("toggle", value(saved.toggle[0]), saved.toggle[1], saved.toggle[2], saved.toggle[3], saved.toggle[4], value(saved.toggle[5])) :
         saved.kind === "selectionchange" ? g.__mrt.savedTask("selectionchange", value(saved.selectionchange[0])) :
         // (task 9f3f1) a storage event, an inserted module script's run, a frame's load, a navigation
         saved.kind === "storage" ? g.__mrt.savedTask("storage", ...saved.storage) :

@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 use crate::flushrec::FrameOp;
 use mrt_layout::driver::{BoundingClientRectInCSSPixels, ClientAreaAndScrollSize, ConstructFramesTrackingMode, DestroyFrameTree, IntersectionMargin, PresShellFrames, ReflowFrames, ResolveIntersectionMargin};
 use mrt_layout::{nsPoint, nsRect, nsSize};
-use mrt_style::mrt_dom::{Dom, Kind, NodeId, NONE};
+use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN, NONE};
 use mrt_style::restyle::{RestyleOp, RestyleRecorder};
 use mrt_style::{element_state_bits, match_selector, query_selector, SheetCache, StyleDom};
 
@@ -3234,6 +3234,16 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.form_state(id) & mask == bits & mask {
         return;
     }
+    // (a popover or dialog shown or hidden: no other element's state follows, and the viewer shows it too)
+    if mask & !(FORM_POPOVER_OPEN | FORM_MODAL | FORM_SHOWN) == 0 {
+        let old = element_state_bits(&h.dom, id);
+        h.restyle(id, |r, _| r.state_will_change(id, old));
+        h.dom.set_form_state(id, mask, bits);
+        h.changed();
+        h.form_state_changes += 1;
+        h.mirror_touch(id);
+        return;
+    }
     form_state_will_change(h, id, h.dom.node(id).parent, Some(("", None)));
     let was_control = h.dom.is_custom_control(id);
     h.dom.set_form_state(id, mask, bits);
@@ -3246,6 +3256,13 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.is_custom_control(id) {
         h.mirror_touch(id);
     }
+}
+
+/// Whether an open popover or a modal dialog is node `root` or below it (`Dom::shown_within`).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_shown_within(h: *mut c_void, root: u32) -> i32 {
+    let h = unsafe { host(h) };
+    h.dom.shown_within(root) as i32
 }
 
 /// Adds `name` to the custom states of element `id` (`ElementInternals.states`, which `:state()`

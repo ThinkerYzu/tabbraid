@@ -1,0 +1,3 @@
+{
+  "about": "open popovers and dialogs driven by script (GAPS B569): :popover-open and :modal, beforetoggle and toggle with their source, the auto and hint stacks, the focus, a removal or a change of the attribute, exceptions"
+}

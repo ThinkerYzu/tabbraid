@@ -68,8 +68,7 @@
   const send = (target, event) => {
     try { acts.push(`-> ${target.dispatchEvent(event)}`); } catch (e) { acts.push(`threw ${e.name}`); }
   };
-  // (the runtime has no :popover-open and no toggle events at a popover yet: B569)
-  const isOpen = p => { const was = !p.togglePopover(); p.togglePopover(); return was; };
+  const isOpen = p => p.matches(":popover-open");
   // runs `act` and returns what it activated
   async function during(act) {
     acts = [];

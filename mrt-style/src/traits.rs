@@ -271,7 +271,10 @@ impl Element for H<'_> {
             | NonTSPseudoClass::Invalid
             | NonTSPseudoClass::Required
             | NonTSPseudoClass::Optional
-            | NonTSPseudoClass::PlaceholderShown => self.state().intersects(pseudo_class.state_flag()),
+            | NonTSPseudoClass::PlaceholderShown
+            // (an open popover, a modal dialog)
+            | NonTSPseudoClass::PopoverOpen
+            | NonTSPseudoClass::Modal => self.state().intersects(pseudo_class.state_flag()),
             NonTSPseudoClass::ActiveViewTransition => self.t().dom.view_transitions.contains_key(&self.id),
             // (as Gecko_HasActiveViewTransitionTypes: one of the names is an active type)
             NonTSPseudoClass::ActiveViewTransitionType(ref types) => {

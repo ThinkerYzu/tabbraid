@@ -74,12 +74,12 @@
   {
    "match": "^/dom/nodes/moveBefore/popover-preserve\\.html$",
    "scope": "other-standard",
-   "reason": "Popover state and :popover-open are HTML (https://html.spec.whatwg.org/#the-popover-attribute: its removing steps hide a popover, its moving steps do not); showPopover is not built in the runtime."
+   "reason": "Popover state and :popover-open are HTML (https://html.spec.whatwg.org/#the-popover-attribute: its removing steps hide a popover, its moving steps do not); the compare case popovers has a move and a removal (task 56a13)."
   },
   {
    "match": "^/dom/nodes/moveBefore/modal-dialog\\.html$",
    "scope": "other-standard",
-   "reason": "A modal dialog (showModal, the top layer) is HTML (https://html.spec.whatwg.org/#the-dialog-element); dialog.showModal is not built in the runtime."
+   "reason": "A modal dialog (showModal, the top layer) is HTML (https://html.spec.whatwg.org/#the-dialog-element); the runtime has showModal and :modal, but not the top layer."
   },
   {
    "match": "^/dom/nodes/moveBefore/fullscreen-preserve\\.html$",

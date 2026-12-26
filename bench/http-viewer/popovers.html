@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>Popovers</title>
+<!-- Task 56a13 (B569): the page's open popovers show in the top layer of the viewer's copy, open and close
+     only as in the page, and show again in a new copy. #cover has the highest z-index. -->
+<style>body{margin:0;font:16px sans-serif} body>button{position:absolute;left:10px;width:120px;height:24px}
+#cover{position:fixed;left:200px;top:0;width:200px;height:300px;z-index:2147483647;background:#ddd}
+[popover]{inset:auto;left:220px;margin:0;border:0;padding:0;width:150px;height:40px}</style>
+<button id="open" style="top:10px" popovertarget="outer">open</button>
+<button id="refused" style="top:40px" popovertarget="never">refused</button>
+<button id="keeps" style="top:70px">keeps</button>
+<button id="outside" style="top:100px">outside</button>
+<button id="remove" style="top:130px">remove</button>
+<div id="cover"></div>
+<div id="outer" popover style="top:20px"><button id="more" popovertarget="inner">more</button></div>
+<div id="inner" popover style="top:80px"><b id="text">inner</b></div>
+<div id="never" popover style="top:140px">never</div>
+<script>
+const $=id=>document.getElementById(id);
+const say=()=>console.log('OPEN '+JSON.stringify([...document.querySelectorAll(':popover-open')].map(e=>e.id)));
+document.addEventListener('toggle',say,true);
+// a popover the page does not let open; a click that keeps the next Escape from the popovers
+$('never').addEventListener('beforetoggle',e=>{e.preventDefault();console.log('REFUSED');});
+let keep=false;
+$('keeps').onclick=()=>{keep=true;$('outer').showPopover();};
+addEventListener('keydown',e=>{if(e.key==='Escape'){if(keep)e.preventDefault();console.log('ESCAPE '+keep);keep=false;}});
+$('remove').onclick=()=>{$('inner').showPopover();const el=$('inner');el.remove();document.body.append(el);say();};
+</script>

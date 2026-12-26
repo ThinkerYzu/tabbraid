@@ -2462,6 +2462,8 @@ class Runtime(unittest.TestCase):
             page = "custom-states.html"
         if self._testMethodName == "test_browser_custom_validity":
             page = "custom-validity.html"
+        if self._testMethodName == "test_browser_popovers":
+            page = "popovers.html"
         if self._testMethodName == "test_browser_controls_restored":
             page = "controls-restore.html"
         if self._testMethodName == "test_browser_canceled_scroll":
@@ -8491,6 +8493,74 @@ onmessage = e => {{
             self.assertEqual(submits(settled), firefox["submits"])
         except Exception:
             print("RUNTIME LOG", logged()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_popovers(self):
+        # Task 56a13 (B569): the page's open popovers are open in the copy too, in its Firefox's top
+        # layer, and only those: the owner's click on a button, a click outside, Escape canceled by the
+        # page or not, a popover the page refuses to open, one removed and put back, and a new copy.
+        from marionette_driver.marionette import Marionette
+        from marionette_driver.keys import Keys
+        import firefox_exit
+
+        def logged():
+            return "".join(p.read_text() for p in sorted((self.root / "logs").glob("demo*.log")))
+
+        # (what is open, and what is on top at the middle of each popover)
+        state = """const shown = [...document.querySelectorAll(":popover-open")].map(e => e.id);
+            return [shown, ["outer", "inner"].map(id => { const top = document.elementFromPoint(360, id === "outer" ? 50 : 110); return top && top.id; })]"""
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+
+        def ready():
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto"')
+
+        def expect(name, *shown):
+            """Waits until the page and the copy have the popovers `shown` open, above all else"""
+            want = [list(shown), [id if id in shown else "cover" for id in ("outer", "inner")]]
+            page = lambda: ([json.loads(m) for m in re.findall(r"OPEN (\[.*?\])", logged())] or [[]])[-1]
+            def seen():
+                return [page(), browser.execute_script(state)]
+            try:
+                self.until(lambda: ready() and seen() == [want[0], want], 15)
+            except AssertionError:
+                self.assertEqual(seen(), [want[0], want], name)
+            time.sleep(0.3)
+            self.assertEqual(seen(), [want[0], want], name + ", a little later")
+
+        click = lambda name: browser.find_element("id", name).click()
+        def escape(canceled):
+            before = logged().count("ESCAPE")
+            browser.actions.sequence("key", "keyboard_id").send_keys(Keys.ESCAPE).perform()
+            self.until(lambda: logged().count("ESCAPE") > before)
+            self.assertIn(f"ESCAPE {canceled}", logged().splitlines()[-1] if canceled == "true" else logged())
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            expect("first")
+            click("open"); expect("opened", "outer")
+            click("more"); expect("the inner one", "outer", "inner")
+            browser.navigate(self.viewer_url); expect("a new copy", "outer", "inner")
+            click("text"); expect("a click inside", "outer", "inner")
+            click("outside"); expect("a click outside")
+            click("refused")
+            self.until(lambda: "REFUSED" in logged())
+            expect("refused by the page")
+            click("keeps"); expect("opened by script", "outer")
+            escape("true"); expect("Escape canceled", "outer")
+            escape("false"); expect("Escape")
+            click("remove"); expect("removed and put back")
+            click("open"); expect("opened again", "outer")
+            click("open"); expect("closed by its button")
+        except Exception:
+            print("RUNTIME LOG", logged()[-3000:]); raise
         finally:
             firefox_exit.close(browser)
 

@@ -2421,3 +2421,9 @@ bench/bridge-cases/computed-url.case.json
 bench/bridge-cases/computed-url.html
 mrt-style/src/base_url.rs
 mrt-dom/src/bases.rs
+bench/bridge-cases/popover-input.actions.json
+bench/bridge-cases/popover-input.case.json
+bench/bridge-cases/popover-input.html
+bench/bridge-cases/popovers.case.json
+bench/bridge-cases/popovers.html
+bench/http-viewer/popovers.html

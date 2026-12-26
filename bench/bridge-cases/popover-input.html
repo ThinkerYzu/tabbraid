@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- What the owner's clicks and Escape close, against release Firefox: bench/compare_bridge.py
+     popover-input (GAPS B569), popover-input.actions.json. Each step's events, then what is open. -->
+<html><head><meta charset="utf-8"><title>popover-input</title>
+<style>body { margin: 0; font: 16px sans-serif } button, p { position: absolute; margin: 0; width: 90px; height: 24px; left: 10px }
+[popover], dialog { inset: auto; left: 200px; margin: 0; width: 120px; height: 40px; padding: 0; border: 0 } </style></head><body>
+<button id="open-a" style="top: 10px" popovertarget="a">a</button>
+<button id="open-hint" style="top: 40px" popovertarget="h">hint</button>
+<button id="open-manual" style="top: 70px" popovertarget="m">manual</button>
+<button id="open-dialog" style="top: 100px" commandfor="d" command="show-modal">dialog</button>
+<button id="open-two" style="top: 130px">two</button>
+<button id="cancels" style="top: 160px">cancels</button>
+<p id="outside" style="top: 190px">outside</p>
+<p id="end" style="top: 220px">end</p>
+<div id="a" popover style="top: 10px"><span id="in-a">in a</span> <button id="open-b" popovertarget="b" style="left: 50px; width: 40px">b</button></div>
+<div id="b" popover style="top: 60px"><span id="in-b">in b</span></div>
+<div id="h" popover="hint" style="top: 110px"><span id="in-h">in h</span></div>
+<div id="m" popover="manual" style="top: 160px"><span id="in-m">in m</span></div>
+<dialog id="d" style="top: 210px"><span id="in-d">in d</span></dialog>
+<script>
+(function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id);
+  const name = v => v === null ? "null" : v.id || v.localName || "document";
+  let step = 0;
+  const open = () => ["a", "b", "h", "m", "d"].filter(id => $(id).matches(":popover-open, :modal")).join("") || "none";
+  for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "keydown"]) addEventListener(type, e => {
+    log.push(`${type} ${name(e.target)}: ${open()}`);
+    if (["pointerup", "mousedown", "mouseup"].includes(e.type) && e.target.id === "cancels") e.preventDefault();
+    if (e.type === "click") setTimeout(() => log.push(`  ${++step}: ${open()}`), 50);
+    if (e.type === "keydown") setTimeout(() => log.push(`  ${++step} ${e.key}: ${open()}`), 50);
+  }, true);
+  for (const type of ["beforetoggle", "toggle"]) addEventListener(type, e => log.push(`${type} ${name(e.target)} ${e.oldState} ${e.newState} ${name(e.source)}`), true);
+  for (const type of ["cancel", "close"]) addEventListener(type, e => log.push(`${type} ${name(e.target)} ${e.cancelable}`), true);
+  // two popovers with one user activation: one Escape closes both
+  $("open-two").onclick = () => { $("a").showPopover(); $("b").showPopover({ source: $("open-b") }); };
+  $("end").addEventListener("click", () => setTimeout(() => log.push("done"), 200));
+  addEventListener("load", () => $("end").setAttribute("data-ready", ""));
+})();
+</script></body></html>

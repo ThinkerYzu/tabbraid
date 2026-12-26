@@ -667,20 +667,21 @@ static bool FillFields(JSContext* cx, int i, const char* what, JS::HandleObject 
         if (!yes.isTrue()) return ThrowTypeError(cx, "%s: '%s' member of %sInit does not implement interface %s.", what, m->name, member, iface);
       }
     }
-    // CommandEventInit's command is a DOMString, its source an Element?
-    if (i == IFACE_CommandEvent) {
-      if (!strcmp(m->name, "command")) {
+    // CommandEventInit's and ToggleEventInit's source is an Element?, their other members a DOMString
+    if (i == IFACE_CommandEvent || i == IFACE_ToggleEvent) {
+      std::string source = std::string(what) + ": 'source' member of " + kEventNames[i - IFACE_Event] + "Init";
+      if (strcmp(m->name, "source")) {
         JSString* s = JS::ToString(cx, v);
         if (!s) return false;
         v.setString(s);
       } else if (v.isNullOrUndefined()) {
         v.setNull();
       } else if (!v.isObject()) {
-        return ThrowTypeError(cx, "CommandEvent constructor: 'source' member of CommandEventInit is not an object.");
+        return ThrowTypeError(cx, "%s is not an object.", source.c_str());
       } else {
         uint32_t id = NodeOf(v);
         if (!id || mrt_dom_kind(tJs->host, id) != KIND_ELEMENT) {
-          return ThrowTypeError(cx, "CommandEvent constructor: 'source' member of CommandEventInit does not implement interface Element.");
+          return ThrowTypeError(cx, "%s does not implement interface Element.", source.c_str());
         }
       }
     }
@@ -803,8 +804,8 @@ static bool EventField_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::RootedString key(cx, js::GetFunctionNativeReserved(callee, 0).toString());
   JS::RootedId id(cx);
   if (!JS_StringToId(cx, key, &id) || !JS_GetPropertyById(cx, record, id, args.rval())) return false;
-  // (CommandEvent::GetSource: what the current target may see of a button in a shadow tree)
-  if (iface.isInt32() && iface.toInt32() == IFACE_CommandEvent && args.rval().isObject()) {
+  // (CommandEvent::GetSource and ToggleEvent::GetSource: what the current target may see of a button in a shadow tree)
+  if (iface.isInt32() && (iface.toInt32() == IFACE_CommandEvent || iface.toInt32() == IFACE_ToggleEvent) && args.rval().isObject()) {
     JS::RootedValue source(cx, args.rval()), current(cx);
     if (!RecordGet(cx, record, "currentTarget", &current) || !Retarget(cx, source, current, args.rval())) return false;
   }
@@ -1610,7 +1611,7 @@ static const EventMember kFormDataEventMembers[] = {EV_FIELD("formData", D_NULL)
 static const EventMember kPromiseRejectionEventMembers[] = {EV_FIELD("promise", D_ZERO), EV_FIELD("reason", D_EMPTY), EV_END};
 static const EventMember kTrackEventMembers[] = {EV_FIELD("track", D_NULL), EV_END};
 static const EventMember kAnimationPlaybackEventMembers[] = {EV_FIELD("currentTime", D_NULL), EV_FIELD("timelineTime", D_NULL), EV_END};
-static const EventMember kToggleEventMembers[] = {EV_FIELD("oldState", D_EMPTY), EV_FIELD("newState", D_EMPTY), EV_END};
+static const EventMember kToggleEventMembers[] = {EV_FIELD("oldState", D_EMPTY), EV_FIELD("newState", D_EMPTY), EV_FIELD("source", D_NULL), EV_END};
 static const EventMember kSecurityPolicyViolationEventMembers[] = {
     EV_FIELD("documentURI", D_EMPTY), EV_FIELD("referrer", D_EMPTY), EV_FIELD("blockedURI", D_EMPTY),
     EV_FIELD("violatedDirective", D_EMPTY), EV_FIELD("effectiveDirective", D_EMPTY), EV_FIELD("originalPolicy", D_EMPTY),

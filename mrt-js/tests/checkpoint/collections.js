@@ -87,6 +87,12 @@ if (lists.bridged) {
   button.popoverTargetElement = pop;
   button.commandForElement = document.getElementById("out");
   pop.showPopover();
+  // (task 56a13: a modal dialog with an open popover in it, whose button opened another one)
+  const dialog = document.getElementById("dialog"), [outer, inner] = dialog.children;
+  dialog.showModal();
+  outer.showPopover();
+  inner.showPopover({ source: outer.firstChild });
+  lists.shown = { dialog, outer, inner };
   // (task 7b792: an input with files from a DataTransfer, whose items then change; and one that is
   // only the page's)
   const picked = document.createElement("input"), transfer = new DataTransfer();

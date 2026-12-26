@@ -120,7 +120,7 @@ pub const FORM_ELEMENT_STATE_BITS: u64 = style_dom::ElementState::VALID.bits()
 /// The `ElementState` bits that selectors read here, from the DOM alone (Gecko: Element::State): a
 /// link is unvisited (there is no history); `:defined` is every element but a custom element not
 /// (yet) upgraded; form controls' validity, required, checked, indeterminate and placeholder-shown
-/// states from the arena's form state (`Dom::form_selector_state`). Shared by the style traits and the restyle recorder, which snapshots it.
+/// states from the arena's form state (`Dom::form_selector_state`); an open popover and a modal dialog. Shared by the style traits and the restyle recorder, which snapshots it.
 pub fn element_state_bits(dom: &Dom, id: NodeId) -> u64 {
     use style_dom::ElementState;
     let n = dom.node(id);
@@ -141,6 +141,12 @@ pub fn element_state_bits(dom: &Dom, id: NodeId) -> u64 {
     }
     if dom.view_transitions.contains_key(&id) {
         state |= ElementState::ACTIVE_VIEW_TRANSITION;
+    }
+    // an open popover, a modal dialog (nsGenericHTMLElement::PopoverPseudoStateUpdate, Document::AddModalDialog)
+    if !dom.shown_elements.is_empty() {
+        let shown = dom.form_state(id);
+        state.set(ElementState::POPOVER_OPEN, shown & mrt_dom::FORM_POPOVER_OPEN != 0);
+        state.set(ElementState::MODAL, shown & mrt_dom::FORM_MODAL != 0);
     }
     // form controls, fieldsets, forms, options and progress bars (mrt_dom's forms.rs)
     if n.kind == Kind::Element && n.ns == mrt_dom::NS_HTML {

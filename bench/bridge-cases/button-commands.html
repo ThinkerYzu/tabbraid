@@ -1,8 +1,7 @@
 <!doctype html>
 <!-- A button's popovertarget and commandfor, against release Firefox: bench/compare_bridge.py
      button-commands (GAPS B522). The properties, a button's type, what a click does, and CommandEvent.
-     The runtime does not show a popover yet, so the page reads whether one is open with togglePopover()
-     and logs none of its events. -->
+     The events of the popovers and the dialogs are in the case popovers. -->
 <html><head><meta charset="utf-8"><title>button-commands</title></head><body><p>button commands</p>
 <div id="here"></div>
 <script>
@@ -16,7 +15,7 @@
   const $ = id => document.getElementById(id);
   const put = html => { here.innerHTML = html; return here.firstElementChild; };
   const show = v => v === null ? null : v === undefined ? "undefined" : v.id !== undefined ? "#" + v.id : String(v);
-  const isOpen = el => { const after = el.togglePopover(); el.togglePopover(); return !after; };
+  const isOpen = el => el.matches(":popover-open");
 
   // CommandEvent
   T("CommandEvent", () => [typeof CommandEvent, CommandEvent.name, CommandEvent.length, Object.getPrototypeOf(CommandEvent) === Event, Object.getOwnPropertyNames(CommandEvent.prototype).sort().join(),

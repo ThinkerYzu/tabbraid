@@ -84,7 +84,7 @@ mod linux {
          <div id='box'><p>scrolled</p></div><a id='twin' name='x'>1</a><img name='twin'><output id='out'>first</output>\
          <form id='shop' onsubmit='return false'><input type='range' id='range' name='r'>\
          <input type='image' id='image' src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' style='width: 30px; height: 20px'><input type='file' id='file'></form>\
-         <button id='button'></button><p id='pop' popover='manual'></p></body></html>";
+         <button id='button'></button><p id='pop' popover='manual'></p><dialog id='dialog'><div popover><button></button></div><div popover></div></dialog></body></html>";
     const QUERIES: &str = include_str!("checkpoint/queries.js");
     /// The queries fixture's document: a list of three items with an attribute.
     const QUERIES_HTML: &str = "<!doctype html><body><ul id='list' title='the list'><li id='a'>alpha</li><li id='b'>beta</li>\
@@ -1483,7 +1483,7 @@ mod linux {
         const ANSWERS: &str = "/^(permission|estimate|persist|notification|position|watch|cleared)/";
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => !{ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
+             toggle closed closed ToggleEvent,popover toggle closed open true,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
              written load written complete,image error true true,locks query 0 0,javascript link,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => {ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
@@ -1859,6 +1859,16 @@ mod linux {
                 const button = document.getElementById("button"), pop = document.getElementById("pop");
                 if (button.popoverTargetElement !== pop || button.commandForElement !== output) fail("button targets");
                 if (pop.togglePopover() !== false || pop.togglePopover() !== true) fail("open popover");
+                // (task 56a13) a modal dialog, and in it an open popover that opened another one, which closes with it
+                const { dialog, outer, inner } = lists.shown, order = [];
+                if (!dialog.matches(":modal") || !outer.matches(":popover-open") || !inner.matches(":popover-open")) fail("shown elements");
+                for (const el of [outer, inner]) el.onbeforetoggle = e => order.push((el === inner ? "inner " : "outer ") + e.newState);
+                outer.hidePopover();
+                if (order.join() !== "inner closed,outer closed" || outer.matches(":popover-open")) fail("nested popovers " + order);
+                for (const el of [outer, inner]) el.onbeforetoggle = null;
+                try { dialog.showPopover(); fail("a modal dialog as a popover"); } catch (e) { if (e.name !== "NotSupportedError") throw e; }
+                outer.showPopover();
+                inner.showPopover({ source: outer.firstChild });
                 // (task 7b792) the files of an input, and a DataTransfer whose lists are still live
                 const { picked, transfer, transferItem } = lists, pickedForm = document.createElement("form");
                 pickedForm.append(picked);
@@ -1908,6 +1918,8 @@ mod linux {
             }"#,
             "checkpoint-collections-verify",
         ));
+        // (the toggle events of the popovers hidden and shown again)
+        run_queued(page);
     }
 
     /// The driver's reply to a bridge request: the environment, a live fetch job that never ends, a
@@ -4082,7 +4094,7 @@ mod linux {
             println!("fresh-process interfaces checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // (task 750b8) the runtime's tasks: events, a promise settled, a callback called
             let kinds: Vec<&str> = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter_map(|t| t[1]["kind"].as_str()).collect();
-            // (task 3c5e4) and two details toggles (the first dropped by the second click), a
+            // (task 3c5e4) and two details toggles (the first dropped by the second click), a popover's (task 56a13), a
             // selectionchange, a select event, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
             // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation (and
@@ -4092,7 +4104,8 @@ mod linux {
             // (task 30f05) and indexedDB.databases()'s answer and a Web Locks query's, each a settle task,
             // a written frame document's load events (and that frame's window's storage event), and seven
             // permission and geolocation answers (a cleared watch's among them)
-            assert_eq!(kinds, ["webTaskDelay", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "selectionchange", "event",
+            // (task 56a13) and before the others the toggles of a dialog that was opened and closed
+            assert_eq!(kinds, ["webTaskDelay", "toggle", "toggle", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "toggle", "selectionchange", "event",
                 "storage", "storage", "navigate", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
                 "writtenLoad", "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry
@@ -4162,6 +4175,9 @@ mod linux {
             assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/2"), json!("half")), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{selection}/1/selectionchange/0"), call_callback.clone()), "invalid graph");
             assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/3"), json!(0)), "invalid graph");
+            // (task 56a13) of another kind of element, or opened by what is no node
+            assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/4"), json!("summary")), "invalid graph");
+            assert_eq!(changed(&format!("/graph/timers/list/{toggle}/1/toggle/5"), call_callback.clone()), "invalid graph");
             // a FileReader step of no read or of another name, a Blob read of another member, of a hop past
             // the second, or settling with a function that is no resolving function
             let (step, read) = (timer("readerStep"), timer("blobRead"));

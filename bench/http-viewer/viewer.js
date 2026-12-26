@@ -313,6 +313,26 @@ function pageFocus() {
   } finally { pageFocusing = false; }
   if (!node || focusedIn(doc) === node) focusWanted = null;
 }
+// The page's open popovers, node -> [its place in the top layer, the id of the element that opened it or 0]
+// ("pop" ops). The copy's are "manual" (attrs) and open and close only here, so what the owner does
+// closes one only when it does in the runtime. A node can come into the document after its op, or move
+// in it, which closes it.
+let popovers = new Map();
+function showPopovers() {
+  pageFocusing = true;
+  try {
+    for (const [node, [, source]] of [...popovers].sort((a, b) => a[1][0] - b[1][0])) {
+      if (!node.isConnected) { if (nodes.get(ids.get(node)) !== node) popovers.delete(node); continue; }
+      try { if (!node.matches(":popover-open")) node.showPopover({source: source ? nodes.get(source) : undefined}); } catch (e) {}
+    }
+  } finally { pageFocusing = false; }
+}
+function popoverChanged(node, order, source) {
+  if (order) { popovers.set(node, [order, source]); return; }
+  popovers.delete(node);
+  pageFocusing = true;
+  try { node.hidePopover(); } catch (e) {} finally { pageFocusing = false; }
+}
 // Whether the copy's offset is the wanted one, but for a part of a pixel: this browser may keep whole
 // pixels only, or have scroll ranges that end at another part of one.
 const offsetReached = (offset, x, y) => Math.abs(offset[0] - x) < 1 && Math.abs(offset[1] - y) < 1;
@@ -824,6 +844,7 @@ function attrs(node, list) {
       const base = documentBase(node.ownerDocument);
       try { value = new URL(raw, base).href; } catch (_) {}
     }
+    if (name === "popover") value = "manual";
     if (name === "src" && value.startsWith("blob:") && ["video", "audio"].includes(node.localName)) continue;
     if (["href", "src", "action", "formaction", "xlink:href"].includes(name.toLowerCase()) && /^\s*(javascript|vbscript):/i.test(value)) continue;
     try {
@@ -1054,6 +1075,7 @@ function apply(batch) {
     holdScroll(0, 0, true);
     nodes = new Map([[0, doc]]); ids = new WeakMap([[doc, 0]]); rules = new Map();
     elementWanted = new Map();
+    popovers = new Map();
     frameStates = new WeakMap(); docStates = new Map(); pendingFrames = new Set();
     remoteEls = new Map(); remoteDocs = new Map();
     customs = new Map();
@@ -1124,6 +1146,7 @@ function apply(batch) {
     else if (kind === "ce") customChanged(id, node, arg);
     // (an <object> is a placeholder here, without the method; it never matches :valid or :invalid)
     else if (kind === "cv") node.setCustomValidity?.(arg);
+    else if (kind === "pop") popoverChanged(node, arg, fourth);
     else if (kind === "r") shadow(node, arg);
     else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
     else if (kind === "v" && node.localName === "input" && node.type === "file") showFileNames(node, fifth ?? []);
@@ -1147,6 +1170,7 @@ function apply(batch) {
   for (const [node, [x, y]] of elementWanted) {
     if (node.isConnected) scrollElement(node, x, y); else elementWanted.delete(node);
   }
+  if (popovers.size) showPopovers();
   if (focusWanted) pageFocus();
   if (doc.head) resourceBase(doc.head);
   attachFrames();
@@ -1174,6 +1198,8 @@ function capture(e) {
   // toggled back here: task 58a97)
   const box = e.type === "click" && path[0].localName === "input" && ["checkbox", "radio"].includes(path[0].type);
   if (e.type === "submit" || (e.type === "click" && !box && path.some(n => ["a", "area"].includes(n.localName) || (n.localName === "button" && n.form)))) e.preventDefault();
+  // (a button's popover or command is the runtime's to open: showPopovers)
+  if (e.type === "click" && !box && path.some(n => ["button", "input"].includes(n.localName) && (n.hasAttribute("popovertarget") || n.hasAttribute("commandfor")))) e.preventDefault();
   // (GAPS B437) with --proxy-resources a link's href is "about:blank#" and its target (bridge.js
   // proxyAttrs): a middle click must not open about:blank in a new tab of this browser
   if (e.type === "auxclick" && path.some(n => n.nodeType === 1 && (n.getAttribute("href") ?? n.getAttribute("xlink:href"))?.startsWith("about:blank#"))) e.preventDefault();

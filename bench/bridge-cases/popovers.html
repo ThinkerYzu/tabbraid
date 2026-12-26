@@ -1,0 +1,151 @@
+<!doctype html>
+<!-- Open popovers and dialogs driven by script, against release Firefox: bench/compare_bridge.py popovers
+     (GAPS B569). :popover-open, :modal, the display, the events with their source, the auto and hint
+     stacks, the focus, what a removal or a change of the attribute does, and the exceptions. What the
+     owner's input closes is in popover-input. -->
+<html><head><meta charset="utf-8"><title>popovers</title>
+<style>body { margin: 8px; font: 16px sans-serif } [popover]:popover-open { outline: 1px solid red } dialog:modal { color: rgb(1, 2, 3) }</style></head><body>
+<p>popovers</p><div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const error = e => e.name + "/" + e.message;
+  const here = document.getElementById("here");
+  const $ = id => document.getElementById(id);
+  const show = v => v === null ? "null" : v === undefined ? "undefined" : v.id ? "#" + v.id : v.localName || String(v);
+  let seen = [], logsFocus = true;
+  const events = e => seen.push([e.type, show(e.target), e.oldState, e.newState, show(e.source), e.cancelable ? "cancelable" : "", e.bubbles ? "bubbles" : "", e.isTrusted ? "" : "untrusted"].filter(Boolean).join(" "));
+  for (const type of ["beforetoggle", "toggle"]) document.addEventListener(type, events, true);
+  for (const type of ["close", "cancel", "command"]) document.addEventListener(type, e => seen.push(e.type + " " + show(e.target)), true);
+  const state = () => [...here.querySelectorAll("[popover], dialog")].map(el => el.id + ":" + (el.matches(":popover-open") ? "open" : "-") + (el.matches(":modal") ? " modal" : "") +
+    " " + getComputedStyle(el).display).join(", ") + (logsFocus ? "; focus " + show(document.activeElement) : "");
+  const settle = () => new Promise(r => setTimeout(() => setTimeout(r, 0), 0));
+  // one case: the markup, what is done, and what is seen at once and later
+  const run = async (title, html, act) => {
+    here.innerHTML = html;
+    seen = [];
+    let result;
+    try { result = act(); } catch (e) { result = "throws " + error(e); }
+    log.push(title + " | " + (result === undefined ? "" : result) + " | " + state());
+    await settle();
+    log.push("  " + seen.join("; ") + " | " + state());
+    for (const el of here.querySelectorAll("[popover]")) try { el.hidePopover(); } catch (e) {}
+    here.textContent = "";
+    await settle();
+  };
+  const AUTO = "<div id=a popover>a</div>", TWO = "<div id=a popover>a</div><div id=b popover>b</div>";
+
+  log.push("ToggleEvent " + ["oldState", "newState", "source"].map(k => { const d = Object.getOwnPropertyDescriptor(ToggleEvent.prototype, k); return d ? [typeof d.get, d.set === undefined, d.enumerable].join() : "none"; }).join(" "));
+  for (const init of [undefined, {}, { oldState: null, newState: 5, source: null }, { source: document.body }, { source: {} }, { source: "x" }, { source: document }]) {
+    try { const e = new ToggleEvent("x", init); log.push("new ToggleEvent " + [e.oldState, e.newState, show(e.source)].join()); } catch (e) { log.push("new ToggleEvent " + error(e)); }
+  }
+  log.push("lengths " + ["showPopover", "hidePopover", "togglePopover"].map(k => HTMLElement.prototype[k].length).join());
+
+  for (const kind of ["auto", "", "manual", "hint", "bad", "AUTO"]) {
+    await run(`show ${kind || "empty"}`, `<div id=a popover="${kind}">a</div>`, () => $("a").showPopover());
+    await run(`hide ${kind || "empty"}`, `<div id=a popover="${kind}">a</div>`, () => { $("a").showPopover(); $("a").hidePopover(); });
+  }
+  await run("the box", "<div id=a popover style='width: 100px; height: 50px'>a</div>", () => { $("a").showPopover(); const r = $("a").getBoundingClientRect(), s = getComputedStyle($("a")); return [r.width, r.height, Math.round(innerWidth / 2 - r.x - r.width / 2), s.position].join(); });
+  await run("show twice", AUTO, () => { $("a").showPopover(); $("a").showPopover(); });
+  await run("hide a closed one", AUTO, () => $("a").hidePopover());
+  await run("no popover", "<div id=a>a</div>", () => $("a").showPopover());
+  await run("no popover, hide", "<div id=a>a</div>", () => $("a").hidePopover());
+  await run("no popover, toggle", "<div id=a>a</div>", () => $("a").togglePopover());
+  await run("no popover, toggle(false)", "<div id=a>a</div>", () => $("a").togglePopover(false));
+  await run("not connected", AUTO, () => { const el = $("a"); el.remove(); el.showPopover(); });
+  await run("not connected, hide", AUTO, () => { const el = $("a"); el.remove(); el.hidePopover(); });
+  await run("another document", AUTO, () => { const doc = document.implementation.createHTMLDocument(""); doc.body.innerHTML = "<p popover>x</p>"; doc.body.firstChild.showPopover(); });
+  for (const [name, args] of [["none", []], ["true", [true]], ["false", [false]], ["null", [null]], ["{}", [{}]], ["force true", [{ force: true }]], ["force false", [{ force: false }]], ["source", [{ source: here }]], ["5", [5]], ["empty string", [""]], ["bad source", [{ source: 1 }]], ["object source", [{ source: {} }]], ["null source", [{ source: null }]]]) {
+    await run(`toggle ${name}, closed`, AUTO, () => $("a").togglePopover(...args));
+    await run(`toggle ${name}, open`, AUTO, () => { $("a").showPopover(); return $("a").togglePopover(...args); });
+    await run(`show ${name}`, AUTO, () => $("a").showPopover(...args));
+  }
+  // events
+  await run("beforetoggle canceled", AUTO, () => { $("a").onbeforetoggle = e => e.preventDefault(); $("a").showPopover(); });
+  await run("hide not canceled", AUTO, () => { $("a").showPopover(); $("a").onbeforetoggle = e => e.preventDefault(); $("a").hidePopover(); });
+  await run("closed when it opens", AUTO, () => { $("a").onbeforetoggle = e => { if (e.newState === "open") $("a").hidePopover(); }; $("a").showPopover(); });
+  await run("removed when it opens", AUTO, () => { $("a").onbeforetoggle = e => $("a").remove(); $("a").showPopover(); });
+  await run("another opened when it opens", TWO, () => { let result = "no error"; $("a").onbeforetoggle = e => { try { $("b").showPopover(); } catch (e) { result = error(e); } }; $("a").showPopover(); return result; });
+  await run("another opened when it closes", TWO, () => { let result = "no error"; $("a").showPopover(); $("a").onbeforetoggle = e => { try { $("b").showPopover(); } catch (e) { result = error(e); } }; $("a").hidePopover(); return result; });
+  await run("the attribute removed when it opens", AUTO, () => { $("a").onbeforetoggle = e => $("a").removeAttribute("popover"); $("a").showPopover(); });
+  await run("the attribute changed when it opens", AUTO, () => { $("a").onbeforetoggle = e => { $("a").popover = "manual"; }; $("a").showPopover(); });
+  await run("the attribute changed when another closes", TWO, () => { $("b").showPopover(); $("b").onbeforetoggle = e => { $("a").popover = "manual"; }; $("a").showPopover(); });
+  await run("open during beforetoggle", AUTO, () => { const at = []; $("a").onbeforetoggle = e => at.push($("a").matches(":popover-open")); $("a").showPopover(); $("a").hidePopover(); return at.join(); });
+  await run("three toggles", AUTO, () => { $("a").showPopover(); $("a").hidePopover(); $("a").showPopover(); });
+  // the stacks
+  for (const [x, y] of [["auto", "auto"], ["auto", "manual"], ["manual", "auto"], ["auto", "hint"], ["hint", "auto"], ["hint", "hint"], ["hint", "manual"]]) {
+    await run(`${x}, then ${y}`, `<div id=a popover=${x}>a</div><div id=b popover=${y}>b</div>`, () => { $("a").showPopover(); $("b").showPopover(); });
+    await run(`${x}, then ${y} inside`, `<div id=a popover=${x}>a<div id=b popover=${y}>b</div></div>`, () => { $("a").showPopover(); $("b").showPopover(); });
+    await run(`${x}, then ${y} from it`, `<div id=a popover=${x}>a<button id=s>s</button></div><div id=b popover=${y}>b</div>`, () => { $("a").showPopover(); $("b").showPopover({ source: $("s") }); });
+    await run(`${x}, then ${y} inside, the outer closed`, `<div id=a popover=${x}>a<div id=b popover=${y}>b</div></div>`, () => { $("a").showPopover(); $("b").showPopover(); $("a").hidePopover(); });
+    await run(`${x}, then ${y} from it, the first closed`, `<div id=a popover=${x}>a<button id=s>s</button></div><div id=b popover=${y}>b</div>`, () => { $("a").showPopover(); $("b").showPopover({ source: $("s") }); $("a").hidePopover(); });
+  }
+  await run("three levels, another opened", "<div id=a popover>a<div id=b popover>b<div id=c popover>c</div></div></div><div id=d popover>d</div>", () => { for (const id of "abcd") $(id).showPopover(); });
+  await run("three levels, a sibling opened", "<div id=a popover>a<div id=b popover>b<div id=c popover>c</div></div><div id=d popover>d</div></div>", () => { for (const id of "abcd") $(id).showPopover(); });
+  // leaving the document, and the attribute
+  await run("removed", AUTO, () => { $("a").showPopover(); $("a").remove(); });
+  await run("removed and put back", AUTO, () => { const el = $("a"); el.showPopover(); el.remove(); here.append(el); });
+  await run("moved with append", AUTO, () => { $("a").showPopover(); here.append($("a")); });
+  await run("moved with moveBefore", AUTO + "<p id=p></p>", () => { $("a").showPopover(); here.moveBefore($("a"), null); });
+  await run("its parent emptied", "<div id=w><div id=a popover>a</div></div>", () => { const el = $("a"); el.showPopover(); $("w").textContent = ""; const now = el.matches(":popover-open"); here.append(el); return now; });
+  await run("innerHTML around it", "<div id=w><div id=a popover>a</div></div>", () => { const el = $("a"); el.showPopover(); $("w").innerHTML = "x"; return el.matches(":popover-open"); });
+  await run("an outer one removed", "<div id=a popover>a<button id=s>s</button></div><div id=b popover>b</div>", () => { $("a").showPopover(); $("b").showPopover({ source: $("s") }); $("a").remove(); });
+  await run("in a shadow tree, the host removed", "<div id=h></div>", () => { const root = $("h").attachShadow({ mode: "open" }); root.innerHTML = AUTO; const el = root.firstChild; el.showPopover(); const was = el.matches(":popover-open"); $("h").remove(); return [was, el.matches(":popover-open")].join(); });
+  for (const v of [null, "auto", "", "manual", "hint", "bad"]) await run(`auto to ${v}`, "<div id=a popover=auto>a</div>", () => { $("a").showPopover(); $("a").popover = v; });
+  for (const v of ["bad", "manual", "auto"]) await run(`manual to ${v}`, "<div id=a popover=manual>a</div>", () => { $("a").showPopover(); $("a").popover = v; });
+  await run("toggleAttribute", AUTO, () => { $("a").showPopover(); $("a").toggleAttribute("popover"); });
+  await run("removeAttributeNode", AUTO, () => { $("a").showPopover(); $("a").removeAttributeNode($("a").getAttributeNode("popover")); });
+  await run("the attribute put back by its listener", AUTO, () => { $("a").showPopover(); $("a").onbeforetoggle = e => { $("a").popover = "auto"; }; $("a").removeAttribute("popover"); });
+  await run("a copy", AUTO, () => { $("a").showPopover(); const copy = $("a").cloneNode(true); copy.id = "b"; here.append(copy); });
+  // the focus
+  const BUTTON = "<button id=o>o</button>";
+  await run("autofocus inside", BUTTON + "<div id=a popover><button id=x>x</button><button id=y autofocus>y</button></div>", () => { $("o").focus(); $("a").showPopover(); });
+  await run("autofocus inside, closed again", BUTTON + "<div id=a popover><button id=y autofocus>y</button></div>", () => { $("o").focus(); $("a").showPopover(); const at = show(document.activeElement); $("a").hidePopover(); return at; });
+  await run("autofocus on it", BUTTON + "<div id=a popover autofocus tabindex=0>a</div>", () => { $("o").focus(); $("a").showPopover(); });
+  await run("no autofocus", BUTTON + "<div id=a popover><button id=x>x</button></div>", () => { $("o").focus(); $("a").showPopover(); const at = show(document.activeElement); $("x").focus(); $("a").hidePopover(); return at; });
+  await run("the focus elsewhere when it closes", BUTTON + "<button id=q>q</button><div id=a popover><button id=y autofocus>y</button></div>", () => { $("o").focus(); $("a").showPopover(); $("q").focus(); $("a").hidePopover(); });
+  await run("manual gives no focus back", BUTTON + "<div id=a popover=manual><button id=y autofocus>y</button></div>", () => { $("o").focus(); $("a").showPopover(); $("a").hidePopover(); const at = show(document.activeElement); $("y").blur(); return at; });
+  await run("nested, the outer closed", BUTTON + "<div id=a popover><button id=x autofocus>x</button><div id=b popover><button id=y autofocus>y</button></div></div>", () => { $("o").focus(); $("a").showPopover(); $("b").showPopover(); const at = show(document.activeElement); $("a").hidePopover(); return at; });
+  await run("the attribute removed when it gives the focus", "<div id=a popover><button id=y autofocus>y</button></div>", () => { $("y").onfocus = () => $("a").removeAttribute("popover"); $("a").showPopover(); $("y").blur(); });
+  await run("the attribute removed after it closed", AUTO, () => { $("a").showPopover(); $("a").hidePopover(); $("a").removeAttribute("popover"); });
+  await run("removed by a listener when its attribute changes", "<div id=a popover=manual>a</div>", () => { const el = $("a"); el.showPopover(); el.onbeforetoggle = e => { if (e.newState === "closed") el.remove(); }; el.popover = "auto"; here.append(el); el.showPopover(); });
+  await run("undefined", AUTO, () => { $("a").popover = undefined; return $("a").getAttribute("popover"); });
+  // buttons
+  for (const action of ["toggle", "show", "hide"]) for (const open of [false, true])
+    await run(`popovertargetaction=${action}, ${open ? "open" : "closed"}`, `<button id=s popovertarget=a popovertargetaction=${action}></button>` + AUTO, () => { if (open) $("a").showPopover(); $("s").click(); });
+  for (const command of ["show-popover", "hide-popover", "toggle-popover"]) for (const open of [false, true])
+    await run(`${command}, ${open ? "open" : "closed"}`, `<button id=s commandfor=a command=${command}></button>` + AUTO, () => { if (open) $("a").showPopover(); $("s").click(); });
+  await run("a source in a shadow tree", "<div id=h></div>" + AUTO, () => { const root = $("h").attachShadow({ mode: "open" }); root.innerHTML = "<button id=s></button>"; root.firstChild.popoverTargetElement = $("a"); $("a").showPopover({ source: root.firstChild }); });
+  // dialogs (show() and showModal() do not move the focus in the runtime yet, so it is not logged)
+  logsFocus = false;
+  const DIALOG = "<dialog id=d>d</dialog>";
+  for (const how of ["show", "showModal"]) {
+    await run(how, DIALOG, () => { $("d")[how](); });
+    await run(`${how}, closed`, DIALOG, () => { $("d")[how](); $("d").close("v"); return $("d").returnValue; });
+    await run(`${how}, canceled`, DIALOG, () => { $("d").onbeforetoggle = e => e.preventDefault(); $("d")[how](); });
+    await run(`${how}, opened by its listener`, DIALOG, () => { $("d").onbeforetoggle = e => { if (e.newState === "open") $("d").setAttribute("open", ""); }; $("d")[how](); });
+    await run(`${how} hides popovers`, "<div id=a popover>a</div><div id=b popover=manual>b</div><div id=c popover=hint>c</div>" + DIALOG, () => { for (const id of "abc") $(id).showPopover(); $("d")[how](); });
+    await run(`${how} in a popover`, "<div id=a popover>a" + DIALOG + "</div><div id=b popover>b</div>", () => { $("a").showPopover(); $("d")[how](); });
+    await run(`${how} of an open popover`, "<dialog id=d popover>d</dialog>", () => { $("d").showPopover(); $("d")[how](); });
+    await run(`${how}, then showPopover`, "<dialog id=d popover>d</dialog>", () => { $("d")[how](); $("d").showPopover(); });
+    await run(`${how}, removed`, DIALOG, () => { const d = $("d"); d[how](); d.remove(); const now = [d.open, d.matches(":modal")].join(); here.append(d); return now; });
+    await run(`${how}, open removed`, DIALOG, () => { $("d")[how](); $("d").removeAttribute("open"); return $("d").matches(":modal"); });
+    await run(`${how}, closed by a listener of its close`, DIALOG, () => { $("d")[how](); $("d").onbeforetoggle = e => { $("d").onbeforetoggle = null; $("d").close("inner"); }; $("d").close("outer"); return $("d").returnValue; });
+    await run(`${how}, requestClose`, DIALOG, () => { $("d")[how](); $("d").requestClose("r"); return $("d").returnValue; });
+    await run(`${how}, two toggles`, DIALOG, () => { $("d")[how](); $("d").close(); $("d")[how](); });
+  }
+  await run("a dialog as a popover", "<dialog id=d popover>d<button id=x>x</button></dialog>", () => { $("d").showPopover(); return $("d").open; });
+  await run("a dialog as a popover, then open", "<dialog id=d popover>d</dialog>", () => { $("d").showPopover(); $("d").hidePopover(); $("d").show(); });
+  await run("showModal, not connected", DIALOG, () => document.createElement("dialog").showModal());
+  await run("showModal, another document", DIALOG, () => { const doc = document.implementation.createHTMLDocument(""); doc.body.innerHTML = DIALOG; doc.body.firstChild.showModal(); });
+  for (const command of ["show-modal", "close", "request-close"]) for (const open of [false, true])
+    await run(`${command}, ${open ? "open" : "closed"}`, `<button id=s commandfor=d command=${command} value=w></button>` + DIALOG, () => { if (open) $("d").showModal(); $("s").click(); return $("d").returnValue; });
+  // a selector that depends on it, after a change
+  await run("a sibling's style", AUTO + "<p id=p>p</p><style>:popover-open + p { color: rgb(9, 8, 7) } :modal + q { color: rgb(4, 5, 6) }</style>" + DIALOG + "<q id=q>q</q>", () => {
+    const color = () => getComputedStyle($("p")).color + getComputedStyle($("q")).color, out = [color()];
+    $("a").showPopover(); out.push(color()); $("a").hidePopover(); out.push(color()); $("d").showModal(); out.push(color()); $("d").close(); out.push(color());
+    return out.join(" ");
+  });
+  log.push("done");
+})();
+</script></body></html>

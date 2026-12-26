@@ -209,3 +209,24 @@ fn the_last_view_transition_rule_in_effect_decides_for_the_document() {
         assert_eq!(types, want.map(|types: Vec<&str>| types.into_iter().map(String::from).collect::<Vec<_>>()), "{css}");
     }
 }
+
+#[test]
+fn an_open_popover_and_a_modal_dialog_match_and_are_shown() {
+    // B569: html.css shows a popover only while it matches :popover-open; the sibling's rule follows too.
+    use mrt_style::mrt_dom::{FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN};
+    let html = "<!DOCTYPE html><style>:popover-open + p { color: rgb(1, 1, 1) } :modal { color: rgb(2, 2, 2) } \
+        dialog:not(:modal) { color: rgb(3, 3, 3) }</style><div popover>x</div><p>y</p><dialog open>z</dialog>";
+    let seen = |shown: bool| {
+        let mut sd = StyleDom::new(Dom::parse(html), (800.0, 600.0));
+        let (popover, p, dialog) = (find(&sd, "div"), find(&sd, "p"), find(&sd, "dialog"));
+        if shown {
+            sd.tree.dom.set_form_state(popover, FORM_SHOWN | FORM_POPOVER_OPEN, FORM_SHOWN | FORM_POPOVER_OPEN);
+            sd.tree.dom.set_form_state(dialog, FORM_SHOWN | FORM_MODAL, FORM_SHOWN | FORM_MODAL);
+        }
+        sd.resolve();
+        let color = |id| sd.computed(id).unwrap().get_inherited_text().clone_color().to_css_string();
+        (sd.computed(popover).unwrap().get_box().clone_display().to_css_string(), color(p), color(dialog))
+    };
+    assert_eq!(seen(false), ("none".into(), "rgb(0, 0, 0)".into(), "rgb(3, 3, 3)".into()));
+    assert_eq!(seen(true), ("block".into(), "rgb(1, 1, 1)".into(), "rgb(2, 2, 2)".into()));
+}

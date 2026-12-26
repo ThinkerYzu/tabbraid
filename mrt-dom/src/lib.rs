@@ -436,6 +436,9 @@ pub struct Dom {
     /// dirty value's emptiness, checkedness, a custom error, option selectedness). Only elements with
     /// a bit set have an entry. Page state, kept through hibernation.
     pub form_state: HashMap<NodeId, u32>,
+    /// The open popovers and modal dialogs: the elements with `FORM_SHOWN`. Made from
+    /// `form_state`; not saved.
+    pub shown_elements: Vec<NodeId>,
     /// The form owners only the parser knows (forms.rs). Page state, kept through hibernation.
     pub parser_forms: ParserForms,
     /// The names in each element's `ElementInternals.states`, which `:state()` matches; none empty.
@@ -641,6 +644,7 @@ impl Dom {
             manual_slot_nodes: HashMap::new(),
             manual_slot_of: HashMap::new(),
             form_state: HashMap::new(),
+            shown_elements: Vec::new(),
             parser_forms: ParserForms::default(),
             custom_states: HashMap::new(),
             view_transitions: HashMap::new(),
@@ -2954,6 +2958,7 @@ impl Dom {
         if r.at != b.len() || names.len() != nnames {
             return None;
         }
+        let shown_elements = form_state.iter().filter(|&(_, &bits)| bits & forms::FORM_SHOWN != 0).map(|(&e, _)| e).collect();
         // every link, name and text range must point inside the arrays
         let in_nodes = |id: u32| (id as usize) < nn;
         for n in &nodes {
@@ -3002,7 +3007,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, shown_elements, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -4108,6 +4113,26 @@ mod tests {
         assert_eq!(d.custom_states(e).len(), 1);
         d.set_custom_state(e, "Größe", false);
         assert!(d.custom_states.is_empty());
+    }
+
+    #[test]
+    fn shown_elements_are_saved_and_not_cloned() {
+        let mut d = Dom::parse("<div><p popover>x</p></div><dialog></dialog>");
+        let find = |d: &Dom, tag: &str| (0..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.tag(n) == tag).unwrap();
+        let (div, p, dialog) = (find(&d, "div"), find(&d, "p"), find(&d, "dialog"));
+        let root = d.attach_shadow(div, 0).unwrap();
+        d.set_form_state(p, FORM_STATE_ALL, FORM_SHOWN | FORM_POPOVER_OPEN);
+        assert!(d.shown_within(p) && d.shown_within(div) && !d.shown_within(dialog) && !d.shown_within(root));
+        d.insert_child(root, p, NONE);
+        assert!(d.shown_within(root) && d.shown_within(div));
+        // (one that no longer matches :popover-open is listed until it is hidden)
+        d.set_form_state(p, FORM_POPOVER_OPEN, 0);
+        assert!(d.shown_within(p));
+        let copy = d.clone_node(p, true);
+        assert!(!d.shown_within(copy));
+        assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").shown_elements, [p]);
+        d.set_form_state(p, FORM_SHOWN, 0);
+        assert!(d.shown_elements.is_empty() && d.form_state.is_empty());
     }
 
     #[test]

@@ -293,6 +293,7 @@ int32_t mrt_dom_attr_index(void* host, uint32_t id, const char* name, size_t nam
 void mrt_dom_set_target(void* host, uint32_t doc, uint32_t element);
 // A form control's state bits (FORM_* in mrt-dom's forms.rs): those of `mask` set to `bits`.
 void mrt_dom_set_form_state(void* host, uint32_t id, uint32_t mask, uint32_t bits);
+int32_t mrt_dom_shown_within(void* host, uint32_t root);
 // Adds a name to an element's custom states (ElementInternals.states, for :state()), or removes it.
 void mrt_dom_set_custom_state(void* host, uint32_t id, const char* name, size_t len, int32_t on);
 int32_t mrt_dom_custom_state_at(void* host, uint32_t id, uint32_t index, const char** out, size_t* len);

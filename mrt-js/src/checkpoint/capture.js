@@ -3351,18 +3351,18 @@
         saved.image = [value(el), value(request), type];
         return true;
       }
-      // (task 3c5e4) a details toggle ("toggle": [details, old state, new state, dropped]: one a newer
-      // toggle dropped does nothing); and a text control's selectionchange ("selectionchange": [element])
-      if (names.includes("toggleTaskDetails")) {
-        const details = get("toggleTaskDetails"), tracker = get("toggleTaskTracker"), state = get("toggleTaskNewState");
+      // (task 3c5e4) a details', popover's or dialog's toggle ("toggle": [element, old state, new state,
+      // dropped, which of the three, source or null]: one a newer toggle dropped does nothing); and a text control's selectionchange ("selectionchange": [element])
+      if (names.includes("toggleTaskElement")) {
+        const details = get("toggleTaskElement"), tracker = get("toggleTaskTracker"), state = get("toggleTaskNewState");
         const old = tracker instanceof Debugger.Object ? own(tracker, "oldState") : undefined;
         if (!(details instanceof Debugger.Object) || !nodeIds.has(details) || !["open", "closed"].includes(state) || !["open", "closed"].includes(old)) {
           throw new Error("details toggle task");
         }
-        const dropped = own(tracker, "dropped");
-        if (typeof dropped !== "boolean") throw new Error("details toggle task");
+        const dropped = own(tracker, "dropped"), of = own(tracker, "kind"), source = own(tracker, "source");
+        if (typeof dropped !== "boolean" || !["details", "popover", "dialog"].includes(of) || (source !== null && !nodeIds.has(source))) throw new Error("details toggle task");
         saved.kind = "toggle";
-        saved.toggle = [value(details), old, state, dropped];
+        saved.toggle = [value(details), old, state, dropped, of, value(source)];
         return true;
       }
       // (task 3c5e4) a FileReader's step ("readerStep": [reader, read number, step]: one of a read an

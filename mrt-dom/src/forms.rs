@@ -43,13 +43,19 @@ pub const FORM_INDETERMINATE: u32 = 1 << 9;
 /// control, with a form owner, a disabled state and a validity of its own (task fddfa). Set by the
 /// C++ layer when its constructor has run.
 pub const FORM_CUSTOM_CONTROL: u32 = 1 << 10;
+/// Any HTML element that is an open popover (`:popover-open`), and a dialog opened by showModal()
+/// (`:modal`); task 56a13. `FORM_SHOWN` is set for both, also while a popover that no longer matches
+/// `:popover-open` is still being hidden: `Dom::shown_elements` lists the elements that have it.
+pub const FORM_POPOVER_OPEN: u32 = 1 << 11;
+pub const FORM_MODAL: u32 = 1 << 12;
+pub const FORM_SHOWN: u32 = 1 << 13;
 /// The validity flags `ElementInternals.setValidity` gave such an element, but customError, which is
 /// `FORM_CUSTOM_ERROR` as for the other controls. (Bits 16 and 17 are `mrt_dom_form_state`'s.)
 pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
 /// typeMismatch, patternMismatch, tooLong, tooShort, rangeUnderflow, rangeOverflow, stepMismatch and
 /// badInput, in this order.
 pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
-pub const FORM_STATE_ALL: u32 = ((1 << 11) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
+pub const FORM_STATE_ALL: u32 = ((1 << 14) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
 
 /// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
 /// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
@@ -375,11 +381,29 @@ impl Dom {
         if (old ^ new) & (FORM_CHECKED_SET | FORM_CHECKED) != 0 && self.is_radio(id) {
             self.radio_groups.trees().clear();
         }
+        if (old ^ new) & FORM_SHOWN != 0 {
+            self.shown_elements.retain(|&e| e != id);
+            if new & FORM_SHOWN != 0 {
+                self.shown_elements.push(id);
+            }
+        }
         if new == 0 {
             self.form_state.remove(&id);
         } else {
             self.form_state.insert(id, new);
         }
+    }
+
+    /// Whether an open popover or a modal dialog is `root` or below it, in its shadow trees too.
+    pub fn shown_within(&self, root: NodeId) -> bool {
+        self.shown_elements.iter().any(|&shown| {
+            let mut n = shown;
+            while n != NONE && n != root {
+                let parent = self.node(n).parent;
+                n = if parent != NONE { parent } else { self.host(n) };
+            }
+            n == root
+        })
     }
 
     /// Whether an element is a custom control (`FORM_CUSTOM_CONTROL`).

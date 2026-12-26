@@ -3620,11 +3620,14 @@ static void FramesInserted(JSContext* cx, uint32_t aRoot);
 static std::vector<size_t> FramesIn(uint32_t aChild);
 static void CloseWindow(size_t aIndex, bool aRemoved = false);
 static void FrameRemoved(uint32_t aFrame);
+static void CallNodeHook(const char* aName, uint32_t aNode);
 
 // nsINode::RemoveChildNode with notification; the frames removed end (nsFrameLoader::Destroy from
 // the frame element's UnbindFromTree): their embedding window's __mrt.frameRemoved ends a
 // cross-origin frame's runtime (B249), then their windows here are closed
 static bool RemoveChildNode(uint32_t aParent, uint32_t aChild) {
+  // (an open popover or a modal dialog closes first, without events: nsGenericHTMLElement::UnbindFromTree)
+  if (mrt_dom_shown_within(tJs->host, aChild)) CallNodeHook("shownElementsRemoved", aChild);
   LiveRangesRemoving(aParent, aChild);
   NotifyContentWillBeRemoved(aParent, aChild);
   std::vector<size_t> frames = tJs->windows.empty() ? std::vector<size_t>() : FramesIn(aChild);
@@ -4619,18 +4622,25 @@ static void EventAttrChanged(JSContext* cx, uint32_t self, const std::string& ns
   if (!CallMrtHook(cx, "eventAttrChanged", args, &rval)) JS_ClearPendingException(cx);
 }
 
-// The popovertarget attribute was set, also to the value it had, or removed: an element set as
-// popoverTargetElement is forgotten (nsGenericHTMLElement::AfterSetAttr and OnAttrSetButNotChanged).
-static void PopoverTargetChanged(uint32_t aElement) {
+// Calls bridge.js's hook `aName` with a node, in the node's realm.
+static void CallNodeHook(const char* aName, uint32_t aNode) {
   JSContext* cx = tJs->cx;
   JS::RootedValueArray<1> args(cx);
   JS::RootedValue rval(cx);
-  if (Wrap(cx, aElement, args[0])) {
+  if (Wrap(cx, aNode, args[0])) {
     JSAutoRealm realm(cx, &args[0].toObject());
-    if (CallMrtHook(cx, "popoverTargetChanged", args, &rval)) return;
+    if (CallMrtHook(cx, aName, args, &rval)) return;
   }
   JS_ClearPendingException(cx);
 }
+
+// The popovertarget attribute was set, also to the value it had, or removed: an element set as
+// popoverTargetElement is forgotten (nsGenericHTMLElement::AfterSetAttr and OnAttrSetButNotChanged).
+static void PopoverTargetChanged(uint32_t aElement) { CallNodeHook("popoverTargetChanged", aElement); }
+
+// The popover attribute was set or removed: an open popover whose kind changes is hidden, with its
+// events (nsGenericHTMLElement::AfterSetPopoverAttr).
+static void PopoverAttrChanged(uint32_t aElement) { CallNodeHook("popoverAttrChanged", aElement); }
 
 // The hooks of a change of an attribute in no namespace: the frame's, image's and media element's loads.
 // `aSameValue`: it was set to the value it had.
@@ -4639,6 +4649,7 @@ static void AttrChangedHooks(uint32_t self, const std::string& name, bool aSameV
   if (name == "src") ImageSrcChanged(self, aSameValue);
   if (name == "src") MediaSrcChanged(self);
   if (name == "popovertarget") PopoverTargetChanged(self);
+  if (name == "popover") PopoverAttrChanged(self);
 }
 
 // HTML's input type change steps (Gecko's HTMLInputElement::HandleTypeChange, from AfterSetAttr) for a
@@ -5269,6 +5280,7 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   typeChange.Finish(cx);
   if (old && ns.empty() && local == "src") ImageSrcChanged(self, false);
   if (old && ns.empty() && local == "popovertarget") PopoverTargetChanged(self);
+  if (old && ns.empty() && local == "popover") PopoverAttrChanged(self);
   // (a removed src loads about:blank, a removed srcdoc the frame's src: LoadSrc from AfterMaybeChangeAttr)
   if (old && ns.empty() && (local == "src" || local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);
