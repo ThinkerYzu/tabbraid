@@ -7,9 +7,10 @@
     python3 tools/run_tests.py -k frame_ad --browser      tests with "frame_ad" in their names
     python3 tools/run_tests.py --list [TEST ...]          only print the names
 
-Each test runs in a process and a temporary folder of its own, --jobs of them at once. Then the
-timing checks (TIMING) run one at a time, as a busy machine can fail them. Then each test that failed
-runs again, alone. A test ends in one of these groups:
+Each test runs in a process and a temporary folder of its own, --jobs of them at once. Then
+the timing checks (TIMING), as a busy machine can fail them: those that mostly wait a few at once
+(WAITING), then most others two at once, then the most sensitive one at a time (ALONE). Then each test
+that failed runs again, alone. A test ends in one of these groups:
 
     passed          passed the first time
     failed twice    failed, and failed again alone
@@ -78,9 +79,27 @@ TIMING = {
     "test_slow_script": ["*"],
 }
 
+# Those of TIMING that mostly wait, and whose limits are seconds: --waiting-jobs of them run at once.
+# The others of TIMING run --timing-jobs at once, except those in ALONE.
+WAITING = {
+    "test_mcp": ["test_flow", "test_slow_written_scripts_do_not_hold_the_page",
+                 "test_slow_written_loads_do_not_hold_the_page"],
+    "test_mcp_service": ["test_page_tools_keep_page_visible"],
+    "test_slow_script": ["*"],
+}
 
-def takes_time(stem, name):
-    return [p for p in TIMING.get(stem, ()) if fnmatch.fnmatch(name if "." in p else name.split(".")[1], p)]
+# Those of TIMING that a delay of a fraction of a second fails, one at a time: most compare what one page.read gives, which stops after 0.3 s.
+ALONE = {
+    "test_mcp_service": ["test_read"],
+    "test_runtime_control": ["Read.test_click_by_reference", "Read.test_default_values_are_sanitized", "Read.test_form_fields",
+                             "Read.test_long_page_and_cursors", "Read.test_no_page_code_runs", "Read.test_shadow_trees",
+                             "Read.test_text_links_and_buttons"],
+}
+
+
+def listed(table, stem, name):
+    """The patterns of `table` (TIMING, WAITING, ALONE) that name this test"""
+    return [p for p in table.get(stem, ()) if fnmatch.fnmatch(name if "." in p else name.split(".")[1], p)]
 
 
 # Every test of these files starts Firefox; elsewhere such a test is skipped without VIEWER_BROWSER=1.
@@ -154,7 +173,9 @@ class Test:
     def __init__(self, path, name, browser):
         self.path, self.name, self.browser = path, name, browser
         self.id = f"{path.stem}.{name}"
-        self.timing = bool(takes_time(path.stem, name))
+        self.timing = bool(listed(TIMING, path.stem, name))
+        self.waiting = self.timing and bool(listed(WAITING, path.stem, name))
+        self.alone = self.timing and bool(listed(ALONE, path.stem, name))
         self.display = browser and fnmatch.fnmatch(name.split(".")[1], NEEDS_DISPLAY)
         self.first = self.second = None  # {"status", "reason", "seconds", "log"}
 
@@ -346,6 +367,14 @@ class Run:
             futures = [pool.submit(lambda q=queue: (worker(q), worker(others))) for count, queue in pools for _ in range(count if queue else 0)]
             self.watch(futures)
 
+    def timed(self, tests, jobs, seconds):
+        """Timing checks, `jobs` at once, the longest first. Those with Firefox run one at a time if
+        they cannot have a network of their own."""
+        if any(t.browser for t in tests) and not self.own_network:
+            jobs = 1
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            self.watch([pool.submit(self.run, t, "first") for t in sorted(tests, key=lambda t: -seconds.get(t.id, 5))])
+
     def watch(self, futures):
         try:
             for f in futures:
@@ -435,6 +464,8 @@ def main():
     p.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 4), help="tests at once, those with Firefox included (%(default)s)")
     p.add_argument("--browser", action="store_true", help="run the tests that drive Firefox too")
     p.add_argument("--browser-jobs", type=int, default=8, help="how many of the jobs may run Firefox (%(default)s)")
+    p.add_argument("--waiting-jobs", type=int, default=min(4, max(1, (os.cpu_count() or 4) // 8)), help="timing checks at once, of those that mostly wait (%(default)s)")
+    p.add_argument("--timing-jobs", type=int, default=min(2, max(1, (os.cpu_count() or 4) // 8)), help="the other timing checks at once, except ALONE (%(default)s)")
     p.add_argument("--timeout", type=int, default=240, help="seconds one test may take (%(default)s)")
     p.add_argument("--work", default=os.environ.get("TABBRAID_TEST_WORK") or os.path.join(tempfile.gettempdir(), "tabbraid-tests"), help="folder for scratch files and logs (%(default)s)")
     p.add_argument("--mcp-python", metavar="PATH", help="a Python with tools/requirements-mcp.txt, for test_mcp*.py and the tests with Firefox")
@@ -442,7 +473,7 @@ def main():
     p.add_argument("--list", action="store_true", help="print the names of the tests, and run none")
     p.add_argument("-v", "--verbose", action="store_true", help="a line for each test, not only for failures")
     args = p.parse_intermixed_args()
-    if args.jobs < 1 or args.browser_jobs < 1:
+    if min(args.jobs, args.browser_jobs, args.waiting_jobs, args.timing_jobs) < 1:
         p.error("at least one job")
     if args.browser and not os.environ.get("FIREFOX_BIN"):
         p.error("--browser needs FIREFOX_BIN")
@@ -456,11 +487,12 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             found = [t for part in pool.map(run.discover, files) for t in part]
         if not args.files:
-            used = {(t.path.stem, p) for t in found for p in takes_time(t.path.stem, t.name)}
-            stale = [f"{stem}: {p}" for stem, patterns in TIMING.items() for p in patterns
-                     if (stem, p) not in used and not any(t.path.stem == stem and t.name == UNLOADED for t in found)]
-            if stale:
-                raise SystemExit("run_tests.py's TIMING names tests that no longer exist: " + ", ".join(stale))
+            for title, table in (("TIMING", TIMING), ("WAITING", WAITING), ("ALONE", ALONE)):
+                used = {(t.path.stem, p) for t in found if t.timing for p in listed(table, t.path.stem, t.name)}
+                stale = [f"{stem}: {p}" for stem, patterns in table.items() for p in patterns
+                         if (stem, p) not in used and not any(t.path.stem == stem and t.name == UNLOADED for t in found)]
+                if stale:
+                    raise SystemExit(f"run_tests.py's {title} names tests that do not exist or are not in TIMING: " + ", ".join(stale))
         chosen = select(found, args.tests, args.keywords)
         if not chosen:
             raise SystemExit("no test selected")
@@ -482,9 +514,12 @@ def main():
             seconds = {}
         say(f"{len(todo) - len(timing)} tests, {args.jobs} at once" + (f", at most {min(args.browser_jobs, args.jobs) if run.own_network else 1} with Firefox" if args.browser else ""))
         run.together([t for t in todo if not t.timing], seconds)
-        say(f"{time.monotonic() - start:.0f} s. {len(timing)} timing checks, one at a time")
-        for t in timing:
-            run.run(t, "first")
+        for kind, checks, jobs in (("that mostly wait", [t for t in timing if t.waiting], args.waiting_jobs),
+                                   ("of short times", [t for t in timing if not t.waiting and not t.alone], args.timing_jobs),
+                                   ("of the shortest times", [t for t in timing if t.alone], 1)):
+            if checks:
+                say(f"{time.monotonic() - start:.0f} s. {len(checks)} timing checks {kind}, {jobs} at once")
+                run.timed(checks, jobs, seconds)
         failed = [t for t in todo if t.first["status"] == "failed"]
         if failed:
             say(f"{time.monotonic() - start:.0f} s. {len(failed)} failed: each again, alone")

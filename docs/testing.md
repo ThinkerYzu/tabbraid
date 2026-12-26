@@ -17,7 +17,7 @@ python3 tools/run_tests.py
 python3 tools/run_tests.py test_view test_http_viewer.Protocol
 ```
 
-`tools/run_tests.py` gives each test a process and a temporary folder of its own, runs the checks that measure time afterwards one at a time, and runs each failed test again alone. It reports tests that failed twice, and apart from them tests that failed and then passed (unreliable, not a pass). `--browser` adds the tests that drive Firefox, `--mcp-python` names the Python for the MCP suite, and `--help` explains the rest. A new test that fails when an answer is slow belongs in its `TIMING` list.
+`tools/run_tests.py` gives each test a process and a temporary folder of its own, runs the checks that measure time afterwards, only a few at once and the most sensitive one at a time, and runs each failed test again alone. It reports tests that failed twice, and apart from them tests that failed and then passed (unreliable, not a pass). `--browser` adds the tests that drive Firefox, `--mcp-python` names the Python for the MCP suite, and `--help` explains the rest. A new test that fails when an answer is slow belongs in its `TIMING` list; the comments there say when it also belongs in `WAITING` or `ALONE`.
 
 Each file also runs by itself:
 

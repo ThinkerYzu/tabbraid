@@ -38,7 +38,7 @@ The viewer runs inside an ordinary browser. The Python process is the service; `
 
 | Path | Responsibility |
 |---|---|
-| `tools/run_tests.py` | Runs the Python tests in parallel, then the timing checks and the failed tests alone. |
+| `tools/run_tests.py` | Runs the Python tests in parallel, then the timing checks a few at a time, then the failed tests alone. |
 | `bench/recorded_tests.py`, `bench/test_recorded_tests.py` | Recorded-data opt-in policy and synthetic policy regressions. |
 | `bench/test_http_viewer.py` | Protocol/runtime tests and optional real-browser viewer tests, on either frontend. |
 | `bench/test_runtime_control.py`, `bench/test_mcp_service.py` | Runtime control, and the MCP endpoint with the SDK's clients. |
