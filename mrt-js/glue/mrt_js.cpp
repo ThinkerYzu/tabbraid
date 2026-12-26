@@ -6039,13 +6039,16 @@ NATIVE(Global_mrtURL) {
   return true;
 }
 
-// __mrtDocumentURL(document, url): the document's URL, or for an about: one the base URL it inherits,
-// for the style of its background attributes
+// __mrtDocumentURL(document, url, inherited): the URL the document's <base href> resolves against, and
+// the base URL it has without a <base> when that is another ("" for none), for the style of its
+// background attributes
 NATIVE(Global_mrtDocumentURL) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  std::string url;
-  if (!ArgDOMString(cx, args.get(1), url)) return false;
-  if (uint32_t doc = NodeOf(args.get(0))) mrt_dom_document_url(tJs->host, doc, url.data(), url.size());
+  std::string url, inherited;
+  if (!ArgDOMString(cx, args.get(1), url) || !ArgDOMString(cx, args.get(2), inherited)) return false;
+  if (uint32_t doc = NodeOf(args.get(0))) {
+    mrt_dom_document_url(tJs->host, doc, url.data(), url.size(), inherited.data(), inherited.size());
+  }
   args.rval().setUndefined();
   return true;
 }
@@ -9687,7 +9690,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtAtob", Global_mrtAtob, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncodeUTF8", Global_mrtEncodeUTF8, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
-      !JS_DefineFunction(cx, global, "__mrtDocumentURL", Global_mrtDocumentURL, 2, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtDocumentURL", Global_mrtDocumentURL, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtFunctionName", Global_mrtFunctionName, 1, 0) ||

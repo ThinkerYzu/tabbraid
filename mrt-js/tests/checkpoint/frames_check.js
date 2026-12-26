@@ -12,6 +12,9 @@
   assert(frames[0].frameElement === inner && frames[1].frameElement === blank && frames[0].parent === window && frames[0].top === window,
     "frame element, parent, top");
   assert(frames[0].document.URL === "about:srcdoc" && frames[1].document.URL === "about:blank", "document URLs");
+  // (task d85058a3) the srcdoc frame's base URL is the page's; the blank frame lost it with its <base>
+  assert(frames[0].document.baseURI === document.baseURI && fx.blankBases.join() === "about:blank,about:blank" &&
+    frames[1].document.baseURI === "about:blank", "base URLs: " + frames[0].document.baseURI + ", " + frames[1].document.baseURI);
   assert(inner.contentDocument === frames[0].document && frames[0].document.getElementById("p").textContent === "in frame",
     "frame document");
   // (task 65c24) each frame's load state: the srcdoc frame's document has loaded, the blank frame has

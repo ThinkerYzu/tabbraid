@@ -278,8 +278,10 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
     case RK_URL: {
       bool documentURL = spec->documentURL && (!v || v->empty());
       if (!v && !documentURL) return ReflectedString(cx, v, args.rval());
-      // (the page's URL is bridge.js's: the adapter of the member's window)
-      JSAutoRealm ar(cx, &args.callee());
+      // (the page's URL is bridge.js's: the adapter of the window of the element's document, which is
+      // another than the member's for an element moved into a frame; without one, the member's)
+      JS::RootedObject window(cx, WindowOfDocument(mrt_dom_node_document(tJs->host, el)));
+      JSAutoRealm ar(cx, window ? window.get() : &args.callee());
       JS::RootedValueArray<2> argv(cx);
       if (documentURL) {
         argv[0].setNull();

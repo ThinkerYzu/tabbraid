@@ -3469,7 +3469,7 @@
       // (the script may have submitted a form into the frame: that navigation stands)
       if (frameTurn(el) !== turn) { unblock(); return; }
       if (html !== null && el.contentDocument === doc) {
-        loadScriptResult(el, html, doc.URL, win.origin === global.origin, unblock, turn);
+        loadScriptResult(el, html, doc.URL, unblock, turn);
         return;
       }
       if (initial) el.dispatchEvent(trustEvent(new Event("load")));
@@ -3479,12 +3479,12 @@
 
   // Loads the string a javascript: URL gave as the frame's document, unless another navigation takes
   // the turn after the script's, `turn`, first
-  function loadScriptResult(el, html, url, sameOrigin, unblock, turn) {
+  function loadScriptResult(el, html, url, unblock, turn) {
     const load = () => {
       if (frameTurn(el) !== turn) { unblock(); return; }
       if (frameLinks.has(el)) { queueFrameScript(el, load); return; }
       takeFrameTurn(el);
-      global.__mrt.loadFrame(el, html, url, unblock, "", sameOrigin);
+      global.__mrt.loadFrame(el, html, url, unblock);
     };
     load();
   }
@@ -3929,7 +3929,10 @@
     startFrameNavigation(el, nav, trigger);
   }
   // the C++ layer's hooks (FramesInserted and FrameAttributeChanged)
-  const frameInserted = el => scheduleFrameNavigation(el, "insert");
+  const frameInserted = el => {
+    if (global.__mrt.frameMade) global.__mrt.frameMade(el);
+    scheduleFrameNavigation(el, "insert");
+  };
   const frameSrcChanged = el => scheduleFrameNavigation(el, "attribute");
   // An iframe's loading attribute changed while it has a window. Leaving lazy releases its pending
   // navigation now (HTMLIFrameElement::AfterSetAttr's StopLazyLoading(TriggerLoad::Yes)), unless
@@ -4004,12 +4007,13 @@
   // `noStore`: the response had Cache-Control: no-store.
   // `answer`: the id of a form's kept answer, when the document is one (bridge.js's documentAnswer).
   // `language`: the response's Content-Language.
-  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false, answer = null, language = "") {
+  // `base`: an about:blank document's base URL (bridge.js's blankBase), null for this document's.
+  function loadFrame(el, html, url, unblock = () => {}, type = "", sameOrigin = false, referrer = "", noStore = false, answer = null, language = "", base = null) {
     if (html === null) { unblock(); return; }
     const doc = __mrtWindows(WINDOWS.navigate, el, html, type, url, sameOrigin, language);
     const win = el.contentWindow;
     if (!doc || !win) { unblock(); return; }
-    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer);
+    win.__mrt.frameNavigated(url, referrer, noStore, global.__mrt.frameSource(el, html, url), answer, base);
     // (`stopped`: another navigation cancelled this load, bridge.js cancelLoads)
     win.__mrt.runDocument(stopped => {
       if (!stopped) {

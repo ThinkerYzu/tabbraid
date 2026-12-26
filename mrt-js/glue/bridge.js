@@ -629,11 +629,15 @@
   let pageURL = parseURL("about:blank");
   const documentURLNative = global.__mrtDocumentURL;
   delete global.__mrtDocumentURL;
-  // The page's URL is `url` from now on. The style of the document's background attributes needs it
-  // too, as the base URL without a <base> (GAPS B511).
+  // The page's URL is `url` from now on.
   function setPageURL(url) {
     pageURL = url;
-    if (!isWorker && global.document) documentURLNative(global.document, fallbackBase());
+    tellDocumentBase();
+  }
+  // The style of the document's background attributes needs what its URLs resolve against without a
+  // <base>, and what a <base href> does (GAPS B511, B543). Call it when either changes.
+  function tellDocumentBase() {
+    if (!isWorker && global.document) documentURLNative(global.document, fallbackBase(), inheritedBase() ?? "");
   }
   // (the pieces' view of it as it is now)
   const currentPageURL = () => pageURL;
@@ -3705,9 +3709,9 @@
   const URL_ATTRS = ["src", "href", "action", "poster", "data"];
   // the native URL attributes' resolution (native_html.h's adapter): `v` against the document's base
   // URL (its first <base href>: Gecko's nsGenericHTMLElement::GetURIAttr uses the element's base URI),
-  // `v` itself when it does not resolve. (The adapter is not
-  // given the element: one in another document, createHTMLDocument's or DOMParser's, resolves
-  // against the window's document's base too, where Firefox uses that document's URL: GAPS B404.)
+  // `v` itself when it does not resolve. Called in the window of the element's document. (One in a
+  // document without a window, createHTMLDocument's or DOMParser's, resolves
+  // against the document's base of the member's window, where Firefox uses that document's URL: GAPS B404.)
   // Null is the document's own URL (a form's action, a button's formAction: HTMLFormElement::GetAction).
   global.__mrt.reflectURL = v => {
     if (v === null) return pageURL.href;
@@ -6096,7 +6100,7 @@
     if (!env.fetchAsync) return;
     // the document's base URL at each load: the first <base href>'s once the scan has passed it
     // (nsHtml5SpeculativeLoad's SetSpeculationBase; B440)
-    const fallback = fallbackBase();
+    const fallback = fallbackBase(), first = inheritedBase() ?? fallback;
     let base = null;
     for (const { tag, attrs } of list) {
       let request = null;
@@ -6109,12 +6113,12 @@
         const type = (readScanned(attrs, "type") || "").trim().toLowerCase();
         if (type === "module" || !CLASSIC.has(type) || readScanned(attrs, "nomodule") !== null) continue;
         let name;
-        try { name = resolveInDocument(readScanned(attrs, "src"), base ?? fallback); } catch (e) { continue; }
+        try { name = resolveInDocument(readScanned(attrs, "src"), base ?? first); } catch (e) { continue; }
         request = scriptRequest(attrs, name, readScanned);
       } else {
         // (one whose media does not match starts only when the parser reaches it, or later: startSheet)
         if (!linkLoadsSheet(attrs, readScanned) || sheetDefers(attrs, readScanned)) continue;
-        request = linkSheetRequest(attrs, base ?? fallback, readScanned).request;
+        request = linkSheetRequest(attrs, base ?? first, readScanned).request;
       }
       if (request !== null) startParsedPrefetch(request, tag !== "script");
     }
@@ -11647,22 +11651,57 @@
   // (`links`, `scripts`: the clicked links and the javascript: URLs whose tasks have not come yet)
   const navigation = { pending: null, queued: false, links: [], scripts: [], input: 0, activatedAt: -Infinity };
   const navigable = !isWorker && !isFrameWindow;
-  // The URL a document's <base href> and URLs resolve against when it has no <base>: its own URL,
-  // except in a frame whose document is about:blank or about:srcdoc, which has none to resolve
-  // against and takes its parent document's base URL (HTML's fallback base URL; Gecko's initial
-  // about:blank inherits it, Document::GetFallbackBaseURI gives it to srcdoc; GAPS B383, B439).
-  // Its parent's when this runtime has that window, else the URL of the runtime's first window.
-  function fallbackBase() {
-    if (!isFrameWindow || pageURL.protocol !== "about:") return pageURL.href;
+  // The base URL an about:blank frame document was made with (nsDocShell::CreateAboutBlankDocumentViewer's
+  // SetBaseURI, and the base an about:blank URL keeps, nsNestedAboutURI; GAPS B383, B439, B543).
+  //
+  // It is the base of the document that resolved the frame's URL, at that time: the embedder's for an
+  // initial about:blank and a src, the caller's for a location, the link's for a link. A later change of
+  // that document's <base> does not move it, and a reload keeps it. `blankBase` is null until it is known:
+  // then it is the parent's now.
+  // The document loses it for good with its first <base href> (`blankBaseDropped`), as SetBaseURI
+  // replaces the only copy: relative URLs then resolve against about:blank, so they do not resolve.
+  let blankBase = null;
+  let blankBaseDropped = false;
+  // the URL of the document whose script opened this about:blank document with document.open or
+  // document.write, which the document has from then on (Document::Open; here only its base URL
+  // follows it, GAPS B342), or null
+  let openedURL = null;
+  const isBlankFrame = () => isFrameWindow && pageURL.protocol === "about:" && !isSrcdocURL(pageURL.href);
+  // The base URL of the parent's document when this runtime has that window, else the URL of the
+  // runtime's first window; null without either (a removed frame's window)
+  function parentBase() {
     try {
       const parent = global.parent;
       if (parent && parent !== global && parent.__mrt && typeof parent.__mrt.documentBase === "function") return parent.__mrt.documentBase();
     } catch (e) {}
-    // (a removed frame's: nothing resolves against its about:blank)
-    return shared.rootURL || pageURL.href;
+    return shared.rootURL || null;
   }
-  // The document's base URL: its first <base href>, else its fallback base URL above
-  // (Document::GetDocBaseURI).
+  // the base URL this document has only as long as it never had a <base href>, or null
+  const inheritedBase = () => (isBlankFrame() && !blankBaseDropped ? blankBase ?? parentBase() : null);
+  // The base URL of `el`'s frame at its insertion, for its initial about:blank (prelude.js's frameInserted)
+  if (!isWorker) {
+    global.__mrt.setBlankBase = base => {
+      if (!isBlankFrame()) return;
+      blankBase = base;
+      tellDocumentBase();
+    };
+    global.__mrt.frameMade = el => {
+      try {
+        const win = frameWindowOf(el);
+        if (win && win.__mrt && win.__mrt.setBlankBase) win.__mrt.setBlankBase(documentBase());
+      } catch (e) {}
+    };
+    global.__mrt.openerURL = () => openedURL ?? pageURL.href;
+  }
+  // The URL a document's <base href> resolves against, and its URLs when it has no <base> and inherits
+  // no base URL (Document::GetFallbackBaseURI): its own URL, about:blank too; for an about:srcdoc
+  // frame's document its parent document's base URL, as it is now.
+  function fallbackBase() {
+    if (!isFrameWindow || pageURL.protocol !== "about:") return pageURL.href;
+    return isBlankFrame() ? openedURL ?? pageURL.href : parentBase() ?? pageURL.href;
+  }
+  // The document's base URL: its first <base href>, else the one it inherits, else its fallback base URL
+  // above (Document::GetDocBaseURI).
   //
   // A <base href> is resolved once, when it is set, and a later pushState does not move it
   // (SetBaseURIUsingFirstBaseWithHref; GAPS B512). Here that is when it is first read, so whatever
@@ -11676,7 +11715,8 @@
   let documentBaseKept = null;
   function documentBase() {
     const generation = domGeneration(1), page = fallbackBase(), kept = documentBaseKept;
-    if (kept && kept.generation === generation && kept.page === page) return kept.href;
+    let inherited = inheritedBase();
+    if (kept && kept.generation === generation && kept.page === page && kept.inherited === inherited) return kept.href;
     const element = (global.document && global.document.querySelector("base[href]")) || null;
     const value = element && readAttribute(element, "href");
     let set = null;
@@ -11687,16 +11727,24 @@
         set = set && set.protocol !== "data:" && set.protocol !== "javascript:" ? set.href : null;
       }
     }
-    const href = set ?? page;
-    documentBaseKept = { generation, page, href, element, value, set };
+    if (element && inherited !== null) {
+      inherited = null;
+      blankBaseDropped = true;
+      tellDocumentBase();
+    }
+    const href = set ?? inherited ?? page;
+    documentBaseKept = { generation, page, inherited, href, element, value, set };
     return href;
   }
-  // A node's base URL (nsINode::GetBaseURI): the window's document's base URL for a node of that
-  // document, else its document's URL (documentURL above: about:blank for createHTMLDocument's, the
+  // A node's base URL (nsINode::GetBaseURI): its document's base URL when that is the document of this or
+  // another window (a node this window made, moved into a frame), else its document's URL (documentURL above: about:blank for createHTMLDocument's, the
   // page's URL for DOMParser's, as Firefox gives them; a <base> inside such a document is not looked at)
   const nodeBase = node => {
     const doc = node.nodeType === 9 ? node : node.ownerDocument;
-    return !doc || doc === global.document ? documentBase() : documentURL(doc);
+    if (!doc || doc === global.document) return documentBase();
+    const win = doc.defaultView;
+    try { if (win && win.__mrt) return win.__mrt.documentBase(); } catch (e) {}
+    return documentURL(doc);
   };
   // (prelude.js resolves a frame's src against it)
   global.__mrt.documentBase = documentBase;
@@ -11772,7 +11820,8 @@
   // ignored, not thrown; location: a Location member's, whose caller had user activation if
   // `activated`, this window's own when it is not given; form: a form's submission; started: a link's,
   // in its own task; source: the navigationSource() of the window whose document `u` is resolved for,
-  // when it is not this one; page: pageNavigation, of a link or form whose methods are the page's window's)
+  // when it is not this one; blankBase: the base URL `u` was resolved against, when it is resolved already
+  // (null: not known); page: pageNavigation, of a link or form whose methods are the page's window's)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, and those of a frame its target names (B462); no
@@ -11780,6 +11829,8 @@
     const refuse = () => { report("console", "warn", ["navigation is not supported:", u]); };
     if (isWorker) return refuse();
     let url;
+    // (what an about:blank document gets as its base URL; a reload keeps the document's)
+    const base = opts.blankBase !== undefined ? opts.blankBase : opts.reload ? blankBase : opts.source ? opts.source.base : opts.base ?? documentBase();
     try { url = parseURL(opts.source ? resolve(opts.source.spec(u), opts.source.base) : resolveInDocument(u, opts.base)); }
     catch (e) {
       // (nor does a removed frame's window go anywhere)
@@ -11805,7 +11856,7 @@
     // a link in a frame's window starts in a task of its own (OnLinkClickEvent; GAPS B507), with the
     // referrer and activation of the click; one within the document at once
     if (isFrameWindow && opts.link && !opts.started && !inDocument) {
-      const link = objectAssign({}, opts, { source: undefined, started: true, user: !!opts.user || navigation.input > 0, initiator: navigationInitiator(opts) });
+      const link = objectAssign({}, opts, { source: undefined, blankBase: base, started: true, user: !!opts.user || navigation.input > 0, initiator: navigationInitiator(opts) });
       const owner = frameOwner(), start = () => navigateTo(url.href, link);
       if (owner) owner.mrt.queueFrameLink(owner.el, start); else global.__mrt.queueTask(start);
       return;
@@ -11862,7 +11913,7 @@
       // (the window's Location ends a submission that loads here at once, a link or form when its load starts)
       if (opts.location || opts.replace || opts.reload) endOwnSubmission();
       const submission = opts.submission && opts.submission();
-      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form,
+      navigation.pending = { frame: url.href, target: opts.frame, reload: !!opts.reload, resend: opts.resend, turn, form: !!opts.form, base,
         request: opts.initiator || opts.link || opts.form ? frameRequest(opts, opts.initiator || navigationInitiator(opts), submission) : undefined };
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -11999,6 +12050,7 @@
     // the parent's load waits from now on, as for the docshell's load (the load itself starts in a task)
     const unblock = el ? mrt.blockOnload("frame " + url.href) : null;
     opts = objectAssign({}, opts, { user: !!opts.user || navigation.input > 0 });
+    if (opts.blankBase === undefined) opts.blankBase = opts.source ? opts.source.base : opts.base ?? documentBase();
     const start = () => startFrameTarget({ el, mrt, window }, url, opts, initiator, unblock);
     if (!opts.link && (window || !opts.form)) { start(); return; }
     // (the form's record is of the moment it was submitted)
@@ -12011,7 +12063,7 @@
     if (el) mrt.frameWindowNavigates(el);
     if (window) {
       window.__mrt.navigateByName(url.href, { method: opts.method, body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, user: opts.user, form: !!opts.form, started: !!opts.link,
-        submission: opts.submission, initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
+        blankBase: opts.blankBase, submission: opts.submission, initiator, frame: el ? { el, mrt } : undefined, referrer: initiator.referrer, noReferrer: !!opts.noReferrer });
       if (unblock) global.__mrt.queueTask(unblock);
     } else {
       const turn = mrt.takeFrameTurn(el);
@@ -12068,7 +12120,7 @@
       const html = evaluateJavascriptURL(href);
       // (a navigation its script made, a submitted form's, stands: the string is not loaded)
       if (html === null) return;
-      mrt.loadScriptResult(el, html, document.URL, el.ownerDocument.defaultView.origin === global.origin, () => {}, turn);
+      mrt.loadScriptResult(el, html, document.URL, () => {}, turn);
     };
     if (started && !mrt.frameTasksWait(el) && !(navigation.pending && navigation.pending.form)) run();
     else mrt.queueFrameScript(el, run);
@@ -12083,7 +12135,7 @@
     global.__mrt.navigateFromElsewhere = (url, referrer, replace, activated) => {
       url = String(url);
       if (/^\s*javascript:/i.test(url)) return;
-      navigateTo(url, { referrer: String(referrer ?? ""), replace: !!replace, location: true, activated: !!activated });
+      navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated });
     };
     global.__mrt.navigationSource = () => ({ base: documentBase(), spec: documentSpec, referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || clockNow() - navigation.activatedAt < 5000 });
@@ -12235,10 +12287,10 @@
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
         parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
-          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend });
+          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend }, nav.base);
         return;
       }
-      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request);
+      parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base);
       return;
     }
     // the copy gets the document as it is now, before this runtime waits for the new one: the
@@ -19958,10 +20010,14 @@
     // (about:srcdoc, or the src resolved against the parent's), and readyState back to loading
     // (`noStore`: its response had Cache-Control: no-store; `source`: an about:srcdoc document's text
     // that is not its element's attribute, else null; `answer`: a form's answer, as answerOf gives it)
-    frameNavigated(url, referrer = "", noStore = false, source = null, answer = null) {
+    // (`base`: an about:blank document's base URL, null for its parent's now)
+    frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null) {
       documentReferrer = referrer;
       documentNoStore = noStore;
       documentSource = source;
+      blankBase = base ?? (/^about:blank([?#]|$)/i.test(url) ? parentBase() : null);
+      blankBaseDropped = false;
+      openedURL = null;
       // (an absolute URL needs no base: a frame of another origin cannot read its parent's location)
       setPageURL(parseURL(url === "about:srcdoc" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : resolve(url, global.parent.location.href)));
       principalURL = pageURL.protocol === "about:" ? inheritedPrincipal() : pageURL.href;
@@ -20093,8 +20149,13 @@
     runBlockedScript,
     // document.open made a script-created parser: what the parser before it left is dropped
     // (Document::Open, which fires no readystatechange)
-    documentOpened(doc) {
+    // (`caller`: the window whose script opened it)
+    documentOpened(doc, caller) {
       if (doc !== document) return;
+      if (isBlankFrame()) {
+        try { openedURL = caller.__mrt.openerURL().replace(caller === global ? "" : /#.*$/s, ""); } catch (e) {}
+        tellDocumentBase();
+      }
       // Document::Open's Stop also ends the window's navigation, or its answer would replace what is
       // written (B581, B600). A form or a reload that has not started yet is none, and loads afterwards; so
       // does a clicked link, whose navigation starts in a task of its own.
@@ -20518,7 +20579,8 @@
   // `request`: what a link's or form's navigation of the frame sends (navigateTo's frameRequest):
   // method, body, headers, the window it comes from, and a form's record of it; none for the frame
   // element's own src
-  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request) => {
+  // `base`: an about:blank document's base URL, null for this document's
+  global.__mrt.loadFrame = (el, html, url, loaded = () => {}, request, base = null) => {
     // (first of all the document the frame has stops loading, whose error events may navigate or remove
     // the frame)
     const turn = global.__mrt.frameTurn(el), done = loaded, before = crossFrameOf.has(el) ? null : frameWindowOf(el);
@@ -20584,8 +20646,8 @@
       });
       return;
     }
-    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock);
-    else loadFrameDocument(el, html, url, unblock);
+    if (holdsOtherOrigin(el) || (request && request.reload)) openFrameWindow(el, html, global.origin, "", url, "", unblock, false, null, "", base);
+    else loadFrameDocument(el, html, url, unblock, "", false, "", false, null, "", base);
   };
   // Asks for the document of frame element `el` with `request` of kind `op`, and calls `use` with the
   // answer and a function that runs its argument when that answer has arrived.
@@ -20686,12 +20748,12 @@
   }
   // A frame's document in a new window of `origin` in this runtime, which takes the place of the
   // window the frame had; the browsing context keeps its name
-  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "") {
+  function openFrameWindow(el, body, origin, type, url, referrer, unblock, noStore = false, answer = null, language = "", base = null) {
     const before = frameWindowOf(el);
     const win = __mrtWindows(10, el, body, origin, global.isSecureContext, global.crossOriginIsolated, type, url, language);
     if (!win) { unblock(); return; }
     if (before) setContextName(win, contextNames.byWindow.get(before) ?? "");
-    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer);
+    win.__mrt.frameNavigated(url, referrer, noStore, frameSource(el, body, url), answer, base);
     win.__mrt.runDocument(stopped => {
       if (!stopped) el.dispatchEvent(trustEvent(new Event("load")));
       unblock();

@@ -879,6 +879,11 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js documentNoStore", "save"),
     // (task 06cc7) an about:srcdoc document's text when its element's attribute has another
     ("bridge.js documentSource", "save"),
+    // (task d85058a3) an about:blank document's base URL, whether a <base> replaced it, and the URL of
+    // the document that opened it
+    ("bridge.js blankBase", "save"),
+    ("bridge.js blankBaseDropped", "save"),
+    ("bridge.js openedURL", "save"),
     // (task b2333) the id and URL of a form's answer, when the document is one
     ("bridge.js documentAnswer", "save"),
     // (task d9459) whether that answer came after a redirect; the document's referrer

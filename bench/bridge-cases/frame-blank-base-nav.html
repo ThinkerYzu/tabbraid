@@ -1,0 +1,72 @@
+<!doctype html>
+<!-- The base URL of an about:blank document a frame navigated to, against release Firefox:
+     bench/compare_bridge.py frame-blank-base-nav (GAPS B543). -->
+<html><head><meta charset="utf-8"><title>frame-blank-base-nav</title></head><body><p>frame blank base nav</p>
+<script>
+const log = window.__log = [];
+const L = (...a) => log.push(a.join(" "));
+const here = new URL(".", location.href).href;
+const rel = v => String(v).split(here).join("~/").split(location.origin).join("~");
+const background = d => {
+  const t = d.createElement("table"); t.setAttribute("background", "b.png"); d.body.appendChild(t);
+  const image = d.defaultView ? d.defaultView.getComputedStyle(t).backgroundImage : "no window"; t.remove(); return image;
+};
+// a frame document's base, and what a link and an image the page made resolve to in it
+const report = (name, d) => {
+  const a = d.createElement("a"); a.setAttribute("href", "z"); d.body.appendChild(a);
+  const i = d.createElement("img"); i.setAttribute("src", "i.png");
+  const own = document.createElement("a"); own.setAttribute("href", "z"); d.body.appendChild(own);
+  L(name, "| base", rel(d.baseURI), "| a", rel(a.href), "| page's a", rel(own.href), "| img", rel(i.src), "| background", rel(background(d)));
+  a.remove(); own.remove();
+};
+const addBase = (d, href) => { const b = d.createElement("base"); b.setAttribute("href", href); d.head.appendChild(b); return b; };
+const bases = (name, d) => {
+  report(name, d);
+  const b = addBase(d, "/x/y/"); report(name + " +base", d); L(name, "base.href", rel(b.href));
+  b.setAttribute("href", location.origin + "/abs/"); report(name + " base absolute", d);
+  b.remove(); report(name + " -base", d);
+};
+</script>
+<script>
+const frame = (src, set) => { const f = document.createElement("iframe"); if (src !== undefined) f.src = src; if (set) set(f); document.body.appendChild(f); return f; };
+const loaded = f => new Promise(r => { f.addEventListener("load", () => r(f), { once: true }); setTimeout(() => r(f), 1500); });
+const pb = document.createElement("base"); pb.href = "/pb/";
+addEventListener("load", () => setTimeout(async () => {
+  // a loaded about:blank: from a document, by src, location, and a reload
+  const f = frame("style.css"); await loaded(f);
+  let l = loaded(f); f.src = "about:blank"; await l; bases("src to blank", f.contentDocument);
+  const g = frame(); l = loaded(g); g.src = "about:blank"; await l; report("blank to blank", g.contentDocument);
+  const h = frame(); l = loaded(h); h.contentWindow.location.href = "about:blank?x"; await l; report("location to blank", h.contentDocument);
+  const h2 = frame(); l = loaded(h2); h2.src = "about:blank?x"; await l; report("src to blank?x", h2.contentDocument);
+  const h3 = frame(); h3.contentWindow.location.hash = "frag"; report("blank#frag", h3.contentDocument);
+  const j = frame(); l = loaded(j); j.contentWindow.location.reload(); await l; report("reloaded", j.contentDocument);
+  // to about:blank from a document with a base of its own, by the page, by itself, by links, and under the
+  // page's own <base>: the base is that of the document the URL was resolved in
+  const deep = "<base href='deep/'><a id=l href='about:blank'>l</a><script>onmessage = e => { if (e.data === 'go') location.href = 'about:blank'; else l.click(); }<\/script>";
+  const fresh = async () => { const f = frame(undefined, f => { f.srcdoc = deep; }); await loaded(f); return f; };
+  const pageLink = document.createElement("a"); pageLink.href = "about:blank"; pageLink.target = "named"; document.body.appendChild(pageLink);
+  const ways = {
+    "src": f => { f.src = "about:blank"; f.removeAttribute("srcdoc"); },
+    "page's location": f => { f.contentWindow.location.href = "about:blank"; },
+    "page's replace": f => { f.contentWindow.location.replace("about:blank"); },
+    "own location": f => { f.contentWindow.postMessage("go", "*"); },
+    "own link": f => { f.contentWindow.postMessage("link", "*"); },
+    "page's link": f => { f.contentWindow.name = "named"; pageLink.click(); },
+  };
+  for (const under of ["", " under <base>"]) {
+    if (under) document.head.appendChild(pb);
+    for (const way in ways) {
+      const f = await fresh(); l = loaded(f); ways[way](f); await l;
+      report(way + under, f.contentDocument);
+      if (way === "src" || way === "own location") { l = loaded(f); f.contentWindow.location.reload(); await l; report(way + under + ", reloaded", f.contentDocument); }
+      f.remove();
+    }
+    pb.remove();
+  }
+  { const d = f.contentDocument; d.open(); d.write("<!doctype html><head></head><body>"); d.close(); bases("written, loaded blank", d); }
+  // the document a javascript: URL's string makes
+  const js = frame(undefined, f => { f.src = "javascript:'<head></head><body>js'"; }); await loaded(js); report("javascript:", js.contentDocument);
+  const jsBase = frame(undefined, f => { f.src = "javascript:'<head><base href=\\'js/\\'></head><body>js'"; }); await loaded(jsBase); report("javascript: with base", jsBase.contentDocument);
+  L("done");
+}, 100));
+</script></body></html>

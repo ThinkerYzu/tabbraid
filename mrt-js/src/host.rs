@@ -67,10 +67,10 @@ pub struct Host {
     /// The sheet of each stylesheet `<link>` whose load succeeded, by element: an entry of
     /// `LINKED_SHEETS`. Node-id state outside the arena (DESIGN, "Page state outside the arena").
     pub link_sheets: HashMap<NodeId, Arc<str>>,
-    /// The URL of each document with a window, or for an about: one the base URL it inherits, by
-    /// document, as bridge.js gives it (`mrt_dom_document_url`): what a `background` attribute is
-    /// resolved against (GAPS B511). A restored window gives it again.
-    document_urls: HashMap<NodeId, String>,
+    /// The URL of each document with a window and the base URL it inherits ("" for none), by
+    /// document, as bridge.js gives them (`mrt_dom_document_url`): what a `background` attribute is
+    /// resolved against (GAPS B511, B543). A restored window gives them again.
+    document_urls: HashMap<NodeId, (String, String)>,
     /// The parsed rules of the sheets a script changed through the CSSOM (insertRule, deleteRule), by
     /// sheet (`SheetKey`): Gecko keeps a StyleSheet's parsed rules, and so insertRule parses one rule.
     /// Computed from the page state (the owner's text or linked sheet, the rules in the arena, a
@@ -1029,8 +1029,8 @@ impl Host {
 
     /// The `background` attributes set in `doc` since the last call, resolved against its base URL now.
     fn resolve_backgrounds(&mut self, doc: NodeId) {
-        let url = self.document_urls.get(&doc).map_or("about:blank", |u| u);
-        mrt_style::background::resolve_backgrounds(&mut self.dom, doc, url);
+        let (url, inherited) = self.document_urls.get(&doc).map_or(("about:blank", ""), |(u, i)| (u, i));
+        mrt_style::background::resolve_backgrounds(&mut self.dom, doc, url, inherited);
     }
 
     /// After a flush of `parent`: each frame document whose frame element is in it gets the size the
@@ -5054,24 +5054,24 @@ extern "C" fn mrt_dom_window_document_changed(h: *mut c_void, old_doc: u32, doc:
     h.window_document_changed(old_doc, doc);
 }
 
-/// The URL of document `doc` is `url` from now on (`Host::document_urls`): the background attributes
-/// set before keep the old one.
+/// The URL of document `doc` is `url` and the base URL it inherits `inherited` from now on
+/// (`Host::document_urls`): the background attributes set before keep the old ones.
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char, url_len: usize) {
+extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char, url_len: usize, inherited: *const c_char, inherited_len: usize) {
     let h = unsafe { host(h) };
     if !valid(h, doc) || h.dom.node(doc).kind != Kind::Document {
         return;
     }
-    let url = unsafe { text(url, url_len) };
-    if h.document_urls.get(&doc).is_some_and(|u| u == url) {
+    let urls = unsafe { (text(url, url_len).to_string(), text(inherited, inherited_len).to_string()) };
+    if h.document_urls.get(&doc) == Some(&urls) {
         return;
     }
-    if let Some(old) = h.document_urls.get(&doc) {
+    if let Some((url, inherited)) = h.document_urls.get(&doc) {
         // (its <base href> too, which keeps the URL it resolved to)
-        mrt_style::background::document_base(&mut h.dom, doc, old);
+        mrt_style::background::document_base(&mut h.dom, doc, url, inherited);
         h.resolve_backgrounds(doc);
     }
-    h.document_urls.insert(doc, url.to_string());
+    h.document_urls.insert(doc, urls);
 }
 
 /// A frame window closed: its document's layout goes.

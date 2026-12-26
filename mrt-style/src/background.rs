@@ -12,13 +12,12 @@ pub(crate) fn maps_background(dom: &Dom, id: NodeId) -> bool {
 }
 
 /// Resolve the `background` attributes of `doc`'s elements that were set since the last call, into
-/// `Dom::background_urls`. `document_url` is the document's URL, or for an about: document the base URL it
-/// inherits.
+/// `Dom::background_urls`. `document_url` and `inherited` are `document_base`'s.
 ///
 /// Call it before the document is styled, and before its URL changes: Gecko resolves the URL when the
 /// attribute is set (nsGenericHTMLElement::ParseBackgroundAttribute), and a base URL that changes later
 /// does not move it. A document with no such attribute costs one lookup of the name.
-pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str) {
+pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str, inherited: &str) {
     let Some(name) = dom.names.find("background") else { return };
     let value_of = |dom: &Dom, id: NodeId| dom.attrs_of(id).iter().find(|a| a.ns == 0 && a.name == name).map(|a| dom.attr_value(a).to_string());
     let mut urls = std::mem::take(&mut dom.background_urls);
@@ -32,7 +31,7 @@ pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str) {
         if urls.get(&id).is_some_and(|(written, _)| *written == value) {
             continue;
         }
-        let base = base.get_or_insert_with(|| document_base(dom, doc, document_url));
+        let base = base.get_or_insert_with(|| document_base(dom, doc, document_url, inherited));
         // (Gecko maps an empty attribute to nothing)
         let url = if value.is_empty() { None } else { resolve(dom, doc, &value, base.as_ref()) };
         urls.insert(id, (value, url.map(String::from)));
@@ -41,16 +40,23 @@ pub fn resolve_backgrounds(dom: &mut Dom, doc: NodeId, document_url: &str) {
 }
 
 // Gecko: Document::GetDocBaseURI
-/// The document's base URL: its first `<base href>`, else its own URL.
+/// The document's base URL: its first `<base href>`, else `inherited`, else its own URL, `document_url`.
+///
+/// `inherited` is the base URL an about:blank frame was made with, "" for none. The document loses it with
+/// its first `<base href>`, also when that one goes again (GAPS B543).
 ///
 /// Call it too before the document's URL changes: a `<base href>` is resolved once, when it is set
 /// (SetBaseURIUsingFirstBaseWithHref), as `documentBase` of bridge.js does (GAPS B512). One that does
 /// not resolve, or is a data: or javascript: URL, gives the document's URL.
-pub fn document_base(dom: &mut Dom, doc: NodeId, document_url: &str) -> Option<Url> {
+pub fn document_base(dom: &mut Dom, doc: NodeId, document_url: &str, inherited: &str) -> Option<Url> {
     let own = Url::parse(document_url).ok();
     let Some((element, href)) = first_base(dom, doc) else {
-        dom.base_urls.remove(&doc);
-        return own;
+        if inherited.is_empty() {
+            dom.base_urls.remove(&doc);
+            return own;
+        }
+        // (an entry says that the document had a <base href>)
+        return if dom.base_urls.contains_key(&doc) { own } else { Url::parse(inherited).ok().or(own) };
     };
     let kept = dom.base_urls.get(&doc).filter(|(e, h, _)| *e == element && *h == href).map(|(_, _, url)| url.clone());
     let set = kept.unwrap_or_else(|| {
@@ -105,14 +111,14 @@ mod tests {
         let find = |dom: &Dom, tag: &str| (0..dom.nodes.len() as NodeId).find(|&i| i != NONE && dom.node(i).kind == Kind::Element && dom.tag(i) == tag).unwrap();
         let url = |dom: &Dom, id: NodeId| dom.background_urls.get(&id).and_then(|(_, url)| url.clone());
         dom.set_encoding_label(DOCUMENT, "windows-1252");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/x/page");
+        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/x/page", "");
         let body = find(&dom, "body");
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/x/a.png?%E9"));
         assert_eq!(url(&dom, find(&dom, "table")), None);
         assert_eq!(url(&dom, find(&dom, "td")), None);
         // another document URL moves only what is set after it
         dom.set_attribute(find(&dom, "td"), "background", "b.png");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page");
+        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page", "");
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/x/a.png?%E9"));
         assert_eq!(url(&dom, find(&dom, "td")).as_deref(), Some("http://h.example/y/b.png"));
         // a clone has the original's
@@ -122,12 +128,29 @@ mod tests {
         let base = dom.create_element("base");
         dom.set_attribute(base, "href", "in/");
         dom.insert_child(find(&dom, "head"), base, NONE);
-        document_base(&mut dom, DOCUMENT, "http://h.example/y/page");
+        document_base(&mut dom, DOCUMENT, "http://h.example/y/page", "");
         dom.set_attribute(body, "background", "c.png");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/z/page");
+        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/z/page", "");
         assert_eq!(url(&dom, body).as_deref(), Some("http://h.example/y/in/c.png"));
         dom.remove_attribute(body, "background");
-        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page");
+        resolve_backgrounds(&mut dom, DOCUMENT, "http://h.example/y/page", "");
         assert_eq!(url(&dom, body), None);
+    }
+
+    #[test]
+    fn a_base_element_ends_the_inherited_base() {
+        let mut dom = Dom::parse("<!DOCTYPE html><body>");
+        let find = |dom: &Dom, tag: &str| (0..dom.nodes.len() as NodeId).find(|&i| i != NONE && dom.node(i).kind == Kind::Element && dom.tag(i) == tag).unwrap();
+        let mut base_of = |dom: &mut Dom| document_base(dom, DOCUMENT, "about:blank", "http://h.example/x/page").map(String::from);
+        assert_eq!(base_of(&mut dom).as_deref(), Some("http://h.example/x/page"));
+        let base = dom.create_element("base");
+        dom.set_attribute(base, "href", "/in/");
+        let head = find(&dom, "head");
+        dom.insert_child(head, base, NONE);
+        assert_eq!(base_of(&mut dom).as_deref(), Some("about:blank"));
+        dom.set_attribute(base, "href", "http://h.example/in/");
+        assert_eq!(base_of(&mut dom).as_deref(), Some("http://h.example/in/"));
+        dom.remove_attribute(base, "href");
+        assert_eq!(base_of(&mut dom).as_deref(), Some("about:blank"));
     }
 }

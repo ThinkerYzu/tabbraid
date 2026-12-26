@@ -1774,6 +1774,10 @@ bench/bridge-cases/form-target.case.json
 bench/bridge-cases/form-values.case.json
 bench/bridge-cases/fragment-context.case.json
 bench/bridge-cases/frame-blank.case.json
+bench/bridge-cases/frame-blank-base-nav.case.json
+bench/bridge-cases/frame-blank-base-nav.html
+bench/bridge-cases/frame-blank-base.case.json
+bench/bridge-cases/frame-blank-base.html
 bench/bridge-cases/frame-changes.case.json
 bench/bridge-cases/frame-fallback-base.case.json
 bench/bridge-cases/frame-first-close.case.json

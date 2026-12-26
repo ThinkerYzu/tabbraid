@@ -1,0 +1,86 @@
+<!doctype html>
+<!-- The base URL of a frame's about:blank document, against release Firefox:
+     bench/compare_bridge.py frame-blank-base (GAPS B543). -->
+<html><head><meta charset="utf-8"><title>frame-blank-base</title></head><body><p>frame blank base</p>
+<script>
+const log = window.__log = [];
+const L = (...a) => log.push(a.join(" "));
+const here = new URL(".", location.href).href;
+const rel = v => String(v).split(here).join("~/").split(location.origin).join("~");
+const background = d => {
+  const t = d.createElement("table"); t.setAttribute("background", "b.png"); d.body.appendChild(t);
+  const image = d.defaultView ? d.defaultView.getComputedStyle(t).backgroundImage : "no window"; t.remove(); return image;
+};
+// a frame document's base, and what a link and an image the page made resolve to in it
+const report = (name, d, styled = true) => {
+  const a = d.createElement("a"); a.setAttribute("href", "z"); d.body.appendChild(a);
+  const i = d.createElement("img"); i.setAttribute("src", "i.png");
+  const own = document.createElement("a"); own.setAttribute("href", "z"); d.body.appendChild(own);
+  L(name, "| base", rel(d.baseURI), "| a", rel(a.href), "| page's a", rel(own.href), "| img", rel(i.src), ...(styled ? ["| background", rel(background(d))] : []));
+  a.remove(); own.remove();
+};
+const addBase = (d, href) => { const b = d.createElement("base"); b.setAttribute("href", href); d.head.appendChild(b); return b; };
+const bases = (name, d) => {
+  report(name, d);
+  const b = addBase(d, "/x/y/"); report(name + " +base", d); L(name, "base.href", rel(b.href));
+  b.setAttribute("href", location.origin + "/abs/"); report(name + " base absolute", d);
+  b.remove(); report(name + " -base", d);
+};
+</script>
+<iframe id="p1"></iframe><script>bases("parsed", p1.contentDocument);</script>
+<iframe id="p2" src="about:blank"></iframe><script>bases("parsed src", p2.contentDocument);</script>
+<iframe id="p3" src="about:blank?q#f"></iframe><script>report("parsed src?q#f", p3.contentDocument);</script>
+<iframe id="p4"></iframe><script>report("kept, parsing", p4.contentDocument);</script>
+<iframe id="p5" src=""></iframe><script>report("parsed empty src", p5.contentDocument);</script>
+<iframe id="p6" src="javascript:void 0"></iframe><script>report("parsed javascript:", p6.contentDocument);</script>
+<iframe id="p7" src="style.css"></iframe><script>report("parsed loading", p7.contentDocument);</script>
+<iframe id="p8" src="about:blank" loading="lazy"></iframe><script>report("parsed lazy", p8.contentDocument);</script>
+<script>
+const frame = (src, set) => { const f = document.createElement("iframe"); if (src !== undefined) f.src = src; if (set) set(f); document.body.appendChild(f); return f; };
+const loaded = f => new Promise(r => { f.addEventListener("load", () => r(f), { once: true }); setTimeout(() => r(f), 3000); });
+bases("made", frame().contentDocument);
+bases("made src", frame("about:blank").contentDocument);
+const early = frame(); report("made, parsing", early.contentDocument);
+// a <base> that says nothing of the URL, and one put in the body
+{ const d = frame().contentDocument; const b = d.createElement("base"); b.target = "t"; d.head.appendChild(b); report("made base target", d); b.remove(); report("made -base target", d); }
+{ const d = frame().contentDocument; d.head.innerHTML = '<base href="sub/">'; report("made innerHTML base", d); d.head.innerHTML = ""; report("made innerHTML -base", d); }
+{ const d = frame().contentDocument; addBase(d, "data:text/plain,x"); report("made data: base", d); }
+{ const d = frame().contentDocument; addBase(d, "http://["); report("made bad base", d); }
+{ const d = frame().contentDocument; d.head.remove(); report("made -head", d); }
+addEventListener("load", () => setTimeout(async () => {
+  report("kept, loaded", p4.contentDocument);
+  report("made, loaded", early.contentDocument);
+  bases("made after load", frame().contentDocument);
+  // the parent's base changes: before and after the frame is made
+  const before = frame(); report("before parent base", before.contentDocument);
+  const pb = document.createElement("base"); pb.href = "/pb/"; document.head.appendChild(pb);
+  report("after parent base", before.contentDocument);
+  const during = frame(); report("made under parent base", during.contentDocument);
+  bases("made under parent base", frame().contentDocument);
+  const src = during.contentDocument.createElement("iframe"); during.contentDocument.body.appendChild(src);
+  report("nested under parent base", src.contentDocument);
+  const sd = frame(undefined, f => { f.srcdoc = "<p>s"; }); await loaded(sd); report("srcdoc under parent base", sd.contentDocument);
+  pb.remove();
+  report("parent base gone", during.contentDocument); report("nested, parent base gone", src.contentDocument);
+  report("srcdoc, parent base gone", sd.contentDocument, false);
+  { const d = sd.contentDocument, b = addBase(d, "q/"); report("srcdoc +base", d, false); b.remove(); report("srcdoc -base", d, false); }
+  // moved in the tree: a new window
+  document.body.appendChild(p4); report("moved", p4.contentDocument);
+  // document.open and write
+  const write = (name, d, text) => { d.open(); d.write(text); d.close(); report(name, d); return d; };
+  const doc = "<!doctype html><head></head><body>";
+  { const d = write("written", frame().contentDocument, doc); const b = addBase(d, "w/"); report("written +base", d); b.remove(); report("written -base", d); }
+  { const d = frame().contentDocument, b = addBase(d, "w/"); report("base before open", d); write("written over base", d, doc); }
+  // under the page's <base>: the base it had stays, and is the page's URL once a <base> is gone
+  document.head.appendChild(pb);
+  { const d = write("written under <base>", frame().contentDocument, doc); pb.remove(); report("written, <base> gone", d); const b = addBase(d, "w/"); report("written, <base> gone, +base", d); b.remove(); report("written, <base> gone, -base", d); }
+  // opened by a nested frame's own script: the caller's URL
+  { const outer = frame().contentDocument; write("outer", outer, doc + "<iframe></iframe><script>{ const d = frames[0].document; d.open(); d.write('<head></head><body>'); d.close(); }<\/script>"); const d = outer.defaultView.frames[0].document; report("written by frame", d); const b = addBase(d, "w/"); report("written by frame +base", d); }
+  // a window with a document fragment navigation and history
+  { const w = frame().contentWindow; try { w.history.pushState(1, "", "#s"); L("pushState ok"); } catch (e) { L("pushState", e.name); } report("after pushState", w.document); }
+  // what a link's click, fetch and Request use
+  { const w = frame().contentWindow, d = w.document; const R = () => { try { return rel(new w.Request("r").url); } catch (e) { return e.name; } };
+    L("Request", R()); const b = addBase(d, "/x/y/"); L("Request +base", R()); b.setAttribute("href", location.origin + "/abs/"); L("Request absolute", R()); b.remove(); L("Request -base", R()); }
+  L("done");
+}, 100));
+</script></body></html>

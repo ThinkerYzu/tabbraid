@@ -34,6 +34,12 @@ globalThis.framesFixture = (() => {
     // (task 15e1b) a built-in of the blank frame's realm changed by a function of that realm
     blank.contentWindow.eval("Array.prototype.frameLast = function frameLast() { return this[this.length - 1]; }");
     blank.contentWindow.data = fixture.data;
+    // (task d85058a3) a <base> that came and went, which leaves the document without the page's base URL
+    const base = blank.contentDocument.head.appendChild(blank.contentDocument.createElement("base"));
+    base.href = "/gone/";
+    fixture.blankBases = [blank.contentDocument.baseURI];
+    base.remove();
+    fixture.blankBases.push(blank.contentDocument.baseURI);
     win.document.getElementById("p").addEventListener("click", () => log.push("top listener"));
     // a channel whose second port goes to the frame (a window message, delivered by the next task),
     // and one whose first port is not started, so its messages wait

@@ -2047,7 +2047,13 @@ static bool OpenDocument(JSContext* cx, uint32_t doc) {
   while (uint32_t first = FirstChild(doc)) RemoveChildInternal(cx, doc, first);
   WriteParser(WP_BEGIN, doc);
   JS::RootedObject window(cx, WindowOfDocument(doc));
-  if (window) CallNodeHook(cx, window, "documentOpened", doc);
+  if (window) {
+    JS::RootedValueArray<2> hookArgs(cx);
+    JSObject* caller = JS::GetScriptedCallerGlobal(cx);
+    hookArgs[1].setObjectOrNull(caller ? js::ToWindowProxyIfWindow(caller) : nullptr);
+    if (Wrap(cx, doc, hookArgs[0])) CallWindowHook(cx, window, "documentOpened", hookArgs);
+    else JS_ClearPendingException(cx);
+  }
   return true;
 }
 NATIVE(Document_open) {

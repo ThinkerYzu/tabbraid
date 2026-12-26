@@ -1,0 +1,4 @@
+{
+  "about": "the base URL of an about:blank document that a frame navigated to (GAPS B543): by src, location, links, window.open and a reload, from a document with its own <base> and under the page's",
+  "probe_every": 10
+}
