@@ -493,6 +493,7 @@ mrt-js/.cargo/config.toml
 mrt-js/Cargo.lock
 mrt-js/Cargo.toml
 mrt-js/build.rs
+mrt-js/glue/Makefile
 mrt-js/glue/bridge.js
 mrt-js/glue/canvas2d.js
 mrt-js/glue/clone_codec.js

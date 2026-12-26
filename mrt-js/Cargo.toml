@@ -5,7 +5,7 @@ edition = "2024"
 build = "build.rs"
 
 # Stage 3: SpiderMonkey from the Firefox tree (obj-js) through a thin C++ layer (glue/), DOM bindings
-# over the arena DOM. build.rs calls the C++ compiler directly.
+# over the arena DOM. build.rs compiles the C++ with glue/Makefile.
 # See README.md.
 [dependencies]
 mrt-layout = { path = "../mrt-layout" }

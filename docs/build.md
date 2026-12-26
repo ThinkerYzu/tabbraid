@@ -39,7 +39,7 @@ After the engine build, the command selects the existing `MRT_ENGINE_SOURCE=1` i
 
 ## Native prerequisites
 
-- Rust 1.93.0 (tested), Cargo, a current Clang C++20 compiler with GNU libstdc++ ABI for the engine build, Git, make, ar, pkg-config and Python 3 with venv support. SDK-only consumer compilation also works with GCC 15.2. Mozilla may require additional compiler/linker development tools; missing prerequisites fail explicitly.
+- Rust 1.93.0 (tested), Cargo, a current Clang C++20 compiler with GNU libstdc++ ABI for the engine build, Git, make (GNU make 3.81 or newer), ar, pkg-config and Python 3 with venv support. SDK-only consumer compilation also works with GCC 15.2. Mozilla may require additional compiler/linker development tools; missing prerequisites fail explicitly.
 - Brotli development headers/libraries (`brotlienc`, `brotlidec`), EGL/OpenGL ES development libraries (`libEGL`, `libGLESv2`), Fontconfig and fonts. Mesa llvmpipe is the tested software renderer.
 - Engine runtime requirements are recorded in `sdk.json`: glibc >= 2.18, GLIBCXX >= 3.4.21, CXXABI >= 1.3, and the listed system SONAMEs. The application and other system libraries may require newer versions. Clean consumer acceptance was run on Ubuntu 26.04; the manual CI job targets Ubuntu 24.04.
 - Optional for comparison recordings and automated browser tests: an installed Firefox executable, the pinned Python automation dependencies and Xvfb without a display. The standalone viewer needs none of these.
@@ -77,11 +77,13 @@ Compression uses exact public libz-rs-sys/zlib-rs 0.6.8 crates with the existing
 
 Both modes produce `mrt-js/target/release/realsite` and `mrt-api/target/release/mrt-api`. Source builds load the engine from the cached object directory, which must be retained. SDK builds also stage `mrt-js/target/release/lib/libmozjs-154a1.so`; their JS binaries and tests load that engine via `$ORIGIN/lib:$ORIGIN/../lib`, without an SDK/producer absolute loader path. For SDK builds, keep `realsite` and its `lib/` directory together when moving them; `mrt-api` does not link libmozjs. The runtime does not need the SDK headers after compilation. An ordinary browser displays the viewer, with its own codecs and playback policies.
 
+Cargo compiles the C++ of `mrt-js` with [a makefile](../mrt-js/glue/Makefile), which `mrt-js/build.rs` calls. A build compiles only the files whose source, headers (the engine's and the system's too), options or compiler changed, in parallel within Cargo's job limit (`-j` or `CARGO_BUILD_JOBS`). The objects are in `glue/` in Cargo's output directory for `mrt-js`.
+
 Parser and HarfBuzz objects are built automatically. Parser compiler failures stop the build; its objects live in Cargo's output directory. The build script uses Clang by default for source builds; `CC`/`CXX` can override the compilers. SDK builds use `CXX` or `c++`. A rebuilt executable does not replace a running service; restart a service when you want it to use new code.
 
 ## Build and test on Apple Silicon
 
-Use Xcode 26.5 with the macOS 26.5 SDK, a native arm64 Rust toolchain, Python 3.13, and Homebrew. Xcode 26.5 requires macOS Tahoe 26.2 or later. The executable deployment target is macOS 15.0. Install the build tools and the Fontconfig CLI used for font lookup.
+Use Xcode 26.5 (it includes make) with the macOS 26.5 SDK, a native arm64 Rust toolchain, Python 3.13, and Homebrew. Xcode 26.5 requires macOS Tahoe 26.2 or later. The executable deployment target is macOS 15.0. Install the build tools and the Fontconfig CLI used for font lookup.
 
 ```sh
 brew install brotli fontconfig nasm cbindgen llvm lld

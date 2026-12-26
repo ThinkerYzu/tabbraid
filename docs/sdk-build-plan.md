@@ -17,6 +17,7 @@ Version 1 supports native Linux x86_64, glibc and GNU libstdc++ ABI. Android, cr
 | Compression | Exact public libz-rs-sys/zlib-rs 0.6.8 dependencies, retaining the upstream Raptor Lake workaround. Vendored zlib/zconf/mozzconf headers preserve MOZ_Z_ symbol names. See [provenance and upstream checksums](../vendor/zlib-PROVENANCE.md). |
 | Other Rust inputs | Locked registry crates and mrt-api's exact public mp4parse Git revision, including its submodules. No Firefox-tree Cargo paths remain. |
 | C++ compiler | Explicit CXX or system c++; no .mozbuild fallback. C++20 GNU C++ ABI, GCC 15.2 tested. |
+| make | GNU make 3.81 or newer, for the JS glue. |
 | Optional comparison recording | Ordinary Python, complete pinned [automation dependencies](../tools/sdk/requirements-browser.txt), an installed Firefox, and synthetic local context pages. No mach required. |
 
 The tokenizer/tree builder, Stylo and HarfBuzz remain vendored as before.

@@ -1,5 +1,5 @@
-// Compiles glue/mrt_js.cpp against the pinned SDK (or explicit maintainer source build)
-// and links its matching shared libmozjs. The shared library, not libjs_static.a: the static archive
+// Compiles glue/mrt_js.cpp against the pinned SDK (or explicit maintainer source build), and Gecko's
+// XPath engine, with glue/Makefile, and links the matching shared libmozjs. The shared library, not libjs_static.a: the static archive
 // carries SpiderMonkey's own Rust code with its own copy of the Rust standard library, which clashes
 // with ours in one binary. See docs/build.md for SDK selection.
 use std::path::{Path, PathBuf};
@@ -8,8 +8,93 @@ use std::process::Command;
 #[path = "../tools/sdk/build.rs"]
 mod sdk;
 
-fn compiler() -> String {
-    std::env::var("CXX").unwrap_or_else(|_| "c++".to_string())
+/// Variables that change what the compiler makes of the same options.
+const COMPILER_ENV: [&str; 5] =
+    ["CPATH", "CPLUS_INCLUDE_PATH", "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR"];
+
+const OPTIONS: [&str; 7] =
+    ["-std=gnu++20", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wno-unused-parameter"];
+
+/// The C++ compiler: a name to find on PATH, or an absolute path, because make runs in another folder.
+fn compiler() -> PathBuf {
+    let cxx = PathBuf::from(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
+    if cxx.components().count() > 1 { absolute(&cxx) } else { cxx }
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Writes `text` to `path` unless the file has it already: make compiles again what is older than it.
+fn write_if_changed(path: &Path, text: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return;
+    }
+    let new = path.with_extension("new");
+    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path))
+        .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+/// `args` as a response file, which GCC and Clang read for `@file`: one argument per line, with a
+/// backslash before each character that would end or quote it.
+fn response_file(args: &[String]) -> String {
+    let mut text = String::new();
+    for arg in args {
+        for c in arg.chars() {
+            if c.is_whitespace() || matches!(c, '\\' | '"' | '\'') {
+                text.push('\\');
+            }
+            text.push(c);
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// What the compiler's path does not say: its version, and the variables it reads.
+fn compiler_identity(cxx: &Path) -> String {
+    let version = Command::new(cxx).arg("--version").output()
+        .unwrap_or_else(|e| panic!("run the C++ compiler {}: {e}", cxx.display()));
+    let mut text = format!("{}\n{}", cxx.display(), String::from_utf8_lossy(&version.stdout));
+    for key in COMPILER_ENV {
+        println!("cargo:rerun-if-env-changed={key}");
+        text += &format!("{key}={:?}\n", std::env::var_os(key));
+    }
+    text
+}
+
+/// Runs glue/Makefile in `out`, within Cargo's limit on parallel jobs.
+fn make(glue: &Path, out: &Path, cxx: &Path) {
+    let mut make = Command::new("make");
+    make.arg("-f").arg(glue.join("Makefile")).current_dir(out).env("GLUE", glue).env("CXX", cxx);
+    // A make that runs Cargo must not pass its own options on to this one.
+    for key in ["MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEFILES"] {
+        make.env_remove(key);
+    }
+    // Cargo's jobserver: make takes a token from it for each compile beyond the first.
+    match std::env::var_os("CARGO_MAKEFLAGS") {
+        Some(flags) => { make.env("MAKEFLAGS", flags); }
+        None => { make.arg(format!("-j{}", std::env::var("NUM_JOBS").unwrap_or_else(|_| "1".into()))); }
+    }
+    let status = make.status().expect("run make, which compiles mrt-js/glue");
+    assert!(status.success(), "compiling mrt-js/glue failed");
+}
+
+/// Tells Cargo to run this script again when a header changes that the objects in `out` were compiled
+/// with, the engine's and the system's too. `-MP` gives each header a line of its own, `path:`.
+fn watch_headers(out: &Path) {
+    let mut headers = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(out).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|x| x == "d") {
+            let rules = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            headers.extend(rules.lines().filter_map(|line| line.strip_suffix(':'))
+                .map(|name| name.replace("\\ ", " ").replace("\\#", "#").replace("$$", "$")));
+        }
+    }
+    for header in headers {
+        println!("cargo:rerun-if-changed={header}");
+    }
 }
 
 fn main() {
@@ -28,83 +113,54 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=glue/mrt_js.cpp");
-    println!("cargo:rerun-if-changed=glue/mrt_js.h");
-    println!("cargo:rerun-if-changed=glue/native_interfaces.h");
-    println!("cargo:rerun-if-changed=glue/native_abort.h");
-    println!("cargo:rerun-if-changed=glue/native_events.h");
-    println!("cargo:rerun-if-changed=glue/native_listeners.h");
-    println!("cargo:rerun-if-changed=glue/native_dispatch.h");
-    println!("cargo:rerun-if-changed=glue/native_nodes.h");
-    println!("cargo:rerun-if-changed=glue/native_lists.h");
-    println!("cargo:rerun-if-changed=glue/native_attrs.h");
-    println!("cargo:rerun-if-changed=glue/native_style.h");
-    println!("cargo:rerun-if-changed=glue/native_html.h");
-    println!("cargo:rerun-if-changed=glue/native_ranges.h");
-    println!("cargo:rerun-if-changed=glue/native_traversal.h");
-    println!("cargo:rerun-if-changed=glue/native_xpath.h");
-    println!("cargo:rerun-if-changed=glue/native_xslt.h");
-    println!("cargo:rerun-if-changed=glue/native_selection.h");
-    println!("cargo:rerun-if-changed=glue/native_checkpoint.h");
-    println!("cargo:rerun-if-changed=glue/css_properties.h");
+    println!("cargo:rerun-if-changed=glue/Makefile");
+    println!("cargo:rerun-if-changed=glue/xpath");
     println!("cargo:rerun-if-env-changed=MRT_JS_OBJDIR");
     println!("cargo:rerun-if-env-changed=CXX");
 
-    let obj = out.join("mrt_js.o");
     let android = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
     // brotli's headers: the system's on the host, the tree's own copy (built by build-android.sh) on Android
     let brotli_include: Vec<String> = if android {
-        vec!["-isystem".into(), Path::new(&objdir).join("../modules/brotli/include").display().to_string()]
+        vec!["-isystem".into(), absolute(&Path::new(&objdir).join("../modules/brotli/include")).display().to_string()]
     } else if macos {
         println!("cargo:rerun-if-env-changed=MRT_BROTLI_PREFIX");
         let prefix = PathBuf::from(std::env::var_os("MRT_BROTLI_PREFIX").expect("MRT_BROTLI_PREFIX"));
         println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
-        vec!["-isystem".into(), prefix.join("include").display().to_string()]
+        vec!["-isystem".into(), absolute(&prefix.join("include")).display().to_string()]
     } else {
         vec![]
     };
-    let status = Command::new(compiler())
-        .args(["-std=gnu++20", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wno-unused-parameter"])
-        .args(&brotli_include)
-        .arg("-isystem").arg(&include)
-        // the defines the tree's own js build compiles with (XP_UNIX, XP_LINUX, ...)
-        .arg("-include").arg(&engine.confdefs)
-        .args(if heap_image { &["-DMRT_HEAP_IMAGE"][..] } else { &[][..] })
-        .arg(format!("-I{}", dir.join("glue").display()))
-        // the tree's zlib.h, whose zconf.h includes mozzconf.h: zlib's functions as libz-rs-sys's
-        // MOZ_Z_ symbols, as Gecko's C++ calls them
-        .arg("-iquote").arg(dir.join("../vendor/zlib-headers"))
-        .arg("-c").arg(dir.join("glue/mrt_js.cpp")).arg("-o").arg(&obj)
-        .status()
-        .expect("run the C++ compiler");
-    assert!(status.success(), "compiling glue/mrt_js.cpp failed");
+    let glue = dir.join("glue");
+    let options = || OPTIONS.map(String::from).to_vec();
+    let mut args = options();
+    args.extend(brotli_include);
+    args.extend(["-isystem".into(), absolute(include).display().to_string()]);
+    // the defines the tree's own js build compiles with (XP_UNIX, XP_LINUX, ...)
+    args.extend(["-include".into(), absolute(&engine.confdefs).display().to_string()]);
+    if heap_image {
+        args.push("-DMRT_HEAP_IMAGE".into());
+    }
+    args.push(format!("-I{}", glue.display()));
+    // the tree's zlib.h, whose zconf.h includes mozzconf.h: zlib's functions as libz-rs-sys's
+    // MOZ_Z_ symbols, as Gecko's C++ calls them
+    args.extend(["-iquote".into(), dir.join("../vendor/zlib-headers").display().to_string()]);
     // Gecko's XPath engine (glue/xpath, PROVENANCE.md): its own files, with the shim's headers in
     // place of Gecko's; nothing of SpiderMonkey's
-    let xpath = dir.join("glue/xpath");
-    println!("cargo:rerun-if-changed=glue/xpath");
-    let mut objects = vec![obj.clone()];
-    let mut sources: Vec<PathBuf> = std::fs::read_dir(&xpath)
-        .expect("glue/xpath")
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "cpp"))
-        .collect();
-    sources.sort();
-    for src in sources {
-        let o = out.join(format!("xpath_{}.o", src.file_stem().unwrap().to_string_lossy()));
-        let status = Command::new(compiler())
-            .args(["-std=gnu++20", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wno-unused-parameter"])
-            .arg(format!("-I{}", xpath.display()))
-            .arg(format!("-I{}", xpath.join("shim").display()))
-            .arg("-c").arg(&src).arg("-o").arg(&o)
-            .status()
-            .expect("run the C++ compiler");
-        assert!(status.success(), "compiling {} failed", src.display());
-        objects.push(o);
-    }
-    let archive = out.join("libmrt_js_glue.a");
-    let _ = std::fs::remove_file(&archive);
-    assert!(Command::new("ar").arg("crs").arg(&archive).args(&objects).status().expect("ar").success());
+    let xpath = glue.join("xpath");
+    let mut xpath_args = options();
+    xpath_args.extend([format!("-I{}", xpath.display()), format!("-I{}", xpath.join("shim").display())]);
 
-    println!("cargo:rustc-link-search=native={}", out.display());
+    // A folder of its own: only the makefile puts objects there.
+    let out_glue = out.join("glue");
+    std::fs::create_dir_all(&out_glue).unwrap();
+    let cxx = compiler();
+    write_if_changed(&out_glue.join("mrt_js.args"), &response_file(&args));
+    write_if_changed(&out_glue.join("xpath.args"), &response_file(&xpath_args));
+    write_if_changed(&out_glue.join("compiler.txt"), &compiler_identity(&cxx));
+    make(&glue, &out_glue, &cxx);
+    watch_headers(&out_glue);
+
+    println!("cargo:rustc-link-search=native={}", out_glue.display());
     println!("cargo:rustc-link-lib=static=mrt_js_glue");
     println!("cargo:rustc-link-search=native={}", bin.display());
     println!("cargo:rustc-link-lib=dylib={libname}");
