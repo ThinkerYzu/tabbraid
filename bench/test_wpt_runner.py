@@ -7,9 +7,11 @@ list follows WPT's manifest rules, wptserve runs the Python handlers and pipes, 
 run, the second origin's frames load, a long test reports, and the runtime performs testdriver.js's
 WebDriver actions (clicks, focus, wheel and touch).
 """
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sys
 import tempfile
 import unittest
@@ -48,6 +50,32 @@ class WptRunner(unittest.TestCase):
         self.assertIn("/dom/abort/AbortSignal.any.worker.html", tests)
         self.assertIn("/dom/events/event-global.worker.html", tests)
         self.assertIn("/dom/nodes/insertion-removing-steps/Node-append-meta-referrer-and-script-from-fragment.html", tests)
+
+    def test_server_ports(self):
+        """Every port of wptserve answers once start_server returned, and a reserved port is refused
+        to others but not to wptserve (task 84e8f)."""
+        ports = json.loads((self.work / "wptserve.json").read_text())["ports"]
+        for port in sum(ports.values(), []):
+            self.assertTrue(wpt_run.accepts(port), (port, ports))
+        reserved = wpt_run.reserve_ports(1)[0]
+        with reserved, socket.socket() as other, socket.socket() as server:
+            with self.assertRaises(OSError):
+                other.bind(reserved.getsockname())
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # as wptserve's
+            server.bind(reserved.getsockname())
+            server.listen()
+            self.assertTrue(wpt_run.accepts(reserved.getsockname()[1]))
+
+    def test_unreachable_page_names_the_cause(self):
+        """A page that cannot be fetched has the reason in its message, also when the same page ran
+        before and left its log (task 84e8f)."""
+        url = "/dom/nodes/Document-URL.html"
+        self.assertEqual(self.run_test(url)["status"], "OK")
+        with wpt_run.reserve_ports(1)[0] as closed:
+            port = closed.getsockname()[1]
+            r = wpt_run.run_one(url, (port, port), self.work)
+        self.assertEqual(r["status"], "CRASH", r)
+        self.assertIn("Connection refused", r["message"], r)
 
     def test_python_handler(self):
         """/common/redirect.py (wptserve's Python handler) redirects, so document.URL is the target."""

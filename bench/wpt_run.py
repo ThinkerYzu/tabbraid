@@ -70,26 +70,42 @@ HOST = "localhost.localdomain"
 ALT_HOST = "localhost"
 
 
-def free_ports(n):
-    """n TCP ports free on the loopback now (wptserve binds them a moment later)."""
+def reserve_ports(n):
+    """n sockets on free TCP ports of the loopback, which keep the ports for wptserve while they are open.
+
+    They are bound but do not listen, with SO_REUSEADDR as wptserve's own sockets: so wptserve can bind
+    the ports, and the kernel gives them to nobody who asks for any free port."""
     socks = []
     for _ in range(n):
         s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", 0))
         socks.append(s)
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
+    return socks
 
 
-def start_server(work):
+def accepts(port):
+    """Whether a server listens on the loopback's `port`."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def start_server(work, tries=3):
     """wptserve over WPT_ROOT; returns (process, its HTTP port, its HTTPS port). Its config: the
     hosts above, two ports per scheme that tests name (`ports[http][1]`, get-host-info.sub.js's
     https ports), the reporter and testdriver aliases, and certificates for the hosts that wptserve
     makes with openssl (its `openssl` mode: a CA of its own in the work dir, which the runtime's
-    API process trusts through API_CA)."""
-    p = free_ports(10)
+    API process trusts through API_CA).
+
+    It returns once every port answers. The ports stay reserved until stop_server: when one of
+    wptserve's servers cannot bind its port, wptserve ends the others too, some seconds later. wptserve
+    chooses one more port itself (its stash) and ends at once when another program takes that one first:
+    then it is started again, `tries` times in all."""
+    reserved = reserve_ports(10)
+    p = [s.getsockname()[1] for s in reserved]
     config = {
         "browser_host": HOST, "alternate_hosts": {"alt": ALT_HOST}, "server_host": "127.0.0.1",
         "check_subdomains": False,
@@ -110,17 +126,24 @@ def start_server(work):
     log = open(work / "wptserve.log", "w")
     proc = subprocess.Popen([SERVE_PYTHON, str(HERE / "wpt_serve.py"), "serve", str(WPT_ROOT), str(cfg)],
                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc.reserved_ports = reserved
     url = f"http://{HOST}:{p[0]}/resources/testharnessreport.js"
     for _ in range(300):
         if proc.poll() is not None:
+            stop_server(proc)
+            if tries > 1:
+                return start_server(work, tries - 1)
             raise SystemExit(f"wptserve ended (exit {proc.returncode}); see {work / 'wptserve.log'}")
         try:
             urllib.request.urlopen(url, timeout=1).read()
-            return proc, p[0], p[2]
+            if all(accepts(port) for port in p):
+                return proc, p[0], p[2]
         except OSError:
-            time.sleep(0.1)
+            pass
+        time.sleep(0.1)
+    silent = [port for port in p if not accepts(port)]
     stop_server(proc)
-    raise SystemExit(f"wptserve did not answer {url}; see {work / 'wptserve.log'}")
+    raise SystemExit(f"wptserve did not answer {url} or its ports {silent}; see {work / 'wptserve.log'}")
 
 
 def stop_server(proc):
@@ -133,6 +156,8 @@ def stop_server(proc):
         except ProcessLookupError:
             pass
         proc.wait()
+    for s in proc.reserved_ports:
+        s.close()
 
 
 # Firefox's WPT preferences that change what the page sees (testing/profiles/unittest-features/user.js
@@ -197,10 +222,17 @@ def run_one(test, ports, work, timeout=None):
     if CHECKPOINT:
         (work / "images").mkdir(exist_ok=True)
         env.update(CHECKPOINT_PROFILE="wpt-checkpoint", MRT_CHECKPOINT_AT="0", MRT_CHECKPOINT_IMAGE=str(work / "images" / (case + ".ckpt")))
+    logs.mkdir(exist_ok=True)
+    logfile = logs / (case + ".log")
+    driver_log = logs / (case + ".driver.log")
+    # An earlier run of the same page must not answer for this one.
+    logfile.unlink(missing_ok=True)
+    out.unlink(missing_ok=True)
     t0 = time.time()
     # Its own process group, so a timeout also ends the realsite and mrt-api it started.
-    proc = subprocess.Popen([sys.executable, "-S", str(HERE / "mini_realsites.py")], env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    with open(driver_log, "w") as driver_err:
+        proc = subprocess.Popen([sys.executable, "-S", str(HERE / "mini_realsites.py")], env=env,
+                                stdout=subprocess.DEVNULL, stderr=driver_err, start_new_session=True)
     try:
         rc = proc.wait(timeout=TIMEOUT + 30)
     except subprocess.TimeoutExpired:
@@ -213,7 +245,6 @@ def run_one(test, ports, work, timeout=None):
         proc.wait()
     entry = {"test": test, "subtests": [], "status": "TIMEOUT" if rc == "timeout" else "CRASH", "message": None,
              "duration": round(time.time() - t0, 2)}
-    logfile = logs / (case + ".log")
     log = logfile.read_text(errors="replace") if logfile.exists() else ""
     if HIBERNATE:
         # (a page with no task after its load never hibernates: its whole test ran during the load)
@@ -237,8 +268,21 @@ def run_one(test, ports, work, timeout=None):
             entry["message"] = f"unparsable result: {e}"
     else:
         tail = [l for l in log.splitlines() if "rror" in l][-3:]
-        entry["message"] = f"no result (exit {rc}); " + " | ".join(tail)[:600]
+        entry["message"] = f"no result (exit {rc}); " + " | ".join(driver_error(out, case, driver_log) + tail)[:600]
     return entry
+
+
+def driver_error(out, case, driver_log):
+    """Why mini_realsites.py ended without a page, as a list of at most one line: the error in its
+    result file (such as a document that could not be fetched, when no runtime was started and the
+    page has no log), else the last line it wrote on stderr."""
+    try:
+        error = json.loads(out.read_text())[case].get("error")
+    except (OSError, ValueError, KeyError):
+        error = None
+    if error:
+        return [error]
+    return driver_log.read_text(errors="replace").strip().splitlines()[-1:]
 
 
 def main():
