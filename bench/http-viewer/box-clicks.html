@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Box clicks</title>
 <style>body{margin:8px;font:14px sans-serif} p{margin:4px 0} label{margin-right:16px}</style>
 <p><input type="checkbox" id="c1"><label id="c1l" for="c1">box</label><label id="c2l"><input type="checkbox" id="c2" checked><span id="c2s">inside</span></label></p>
-<p><input type="checkbox" id="mixed"><input type="checkbox" id="held"></p>
+<p><input type="checkbox" id="mixed"><input type="checkbox" id="held"><button id="mix">mix</button></p>
 <p><input type="checkbox" id="no"><label id="nol" for="no">cancelled</label><input type="checkbox" id="nomixed"><input type="checkbox" id="once"></p>
 <p><label id="stopl" for="stop">label cancelled</label><input type="checkbox" id="stop"></p>
 <form><input type="radio" name="g" id="r1" checked><input type="radio" name="g" id="r2"><input type="radio" name="g" id="r3"><label id="r3l" for="r3">third</label></form>
@@ -28,6 +28,10 @@ $("once").addEventListener("click", e => e.preventDefault(), { once: true });
 $("stopl").addEventListener("click", e => e.preventDefault());
 // (a listener that sets the box itself: Firefox keeps what it set)
 $("held").addEventListener("click", e => { e.target.checked = false; });
+// (the page's script alone sets and clears indeterminate, in the frame's document too)
+$("mix").addEventListener("click", () => {
+  for (const box of [$("c1"), $("c2"), $("no"), $("frame").contentDocument.getElementById("framed")]) box.indeterminate = !box.indeterminate;
+});
 $("frame").addEventListener("load", () => {
   const box = $("frame").contentDocument.getElementById("framed");
   for (const type of ["click", "input", "change"]) box.addEventListener(type, e => say(`${e.type} framed ${box.checked}`));

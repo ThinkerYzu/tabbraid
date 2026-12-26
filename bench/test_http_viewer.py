@@ -49,6 +49,16 @@ def page_url(url):
     return url + "&transport=" + TRANSPORT if TRANSPORT else url
 
 
+def bridge_tab_apply():
+    """The script that applies the runtime's ops to the bridge tab's copy: mini_realsites.py's
+    MIRROR_APPLY, read without importing the driver (which launches a session)."""
+    import ast
+    tree = ast.parse((HERE / "mini_realsites.py").read_text())
+    value = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "MIRROR_APPLY" for t in n.targets))
+    return (HERE / "http-viewer" / "adopted.js").read_text() + ast.literal_eval(value.right)
+
+
 class Socket:
     """A WebSocket client of the viewer service, for the protocol checks: `status` is the
     handshake's HTTP status; frames are masked unless told otherwise."""
@@ -6228,12 +6238,7 @@ onmessage = e => {{
             self.assertTrue(browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
             browser.switch_to_frame(browser.find_element("id", "page"))
             # Exercise the driver's exact privileged consumer in its persistent Xray sandbox.
-            # Extract its constant without importing the driver (which launches a session).
-            import ast
-            tree = ast.parse((HERE / "mini_realsites.py").read_text())
-            value = next(n.value for n in tree.body if isinstance(n, ast.Assign)
-                         and any(isinstance(t, ast.Name) and t.id == "MIRROR_APPLY" for t in n.targets))
-            apply = (HERE / "http-viewer" / "adopted.js").read_text() + ast.literal_eval(value.right)
+            apply = bridge_tab_apply()
             browser.switch_to_frame()
             browser.navigate("about:blank")
             sheet = {"text": "p{color:rgb(20,30,40)}", "media": "", "disabled": False}
@@ -8114,7 +8119,8 @@ onmessage = e => {{
         # Task 58a97: the owner clicks checkboxes and radios with the mouse, their labels and the
         # keyboard. The page sees the new state during click, a cancelled click restores the old one in
         # the page and in the copy, and input and change fire once: the log is the one the page gives
-        # when it is opened in this Firefox.
+        # when it is opened in this Firefox. The copy also shows which boxes are indeterminate (task
+        # 85d17a69), as the page loads, after a click and after the page's script set or cleared it.
         from marionette_driver.by import By
         from marionette_driver.keys import Keys
         from marionette_driver.marionette import ActionSequence, Marionette
@@ -8124,9 +8130,10 @@ onmessage = e => {{
         browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
             "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
         browser.start_session()
-        checked = """const all = [...document.querySelectorAll("input")];
+        shown = """const all = [...document.querySelectorAll("input")];
             const framed = document.getElementById("frame").contentDocument.getElementById("framed");
-            return [...all, framed].filter(b => b?.checked).map(b => b.id).join()"""
+            const ids = test => [...all, framed].filter(b => b && test(b)).map(b => b.id).join();
+            return [ids(b => b.checked), ids(b => b.indeterminate), ids(b => b.matches("[type=checkbox]:indeterminate"))]"""
         find = lambda name: browser.find_element(By.ID, name)
 
         def key(name, value):
@@ -8146,12 +8153,15 @@ onmessage = e => {{
             find("framed").click()
             browser.switch_to_parent_frame()
 
-        steps = [(name, lambda name=name: find(name).click()) for name in
+        steps = [("load", lambda: None)]
+        steps += [(name, lambda name=name: find(name).click()) for name in
                  ("c1", "c1", "c1l", "c2s", "mixed", "held", "no", "nol", "nomixed", "once", "once", "stopl",
                   "r2", "r2", "r3l", "n2", "n2l", "e1", "linked", "linked")]
         steps += [("c1 Space", lambda: key("c1", " ")), ("no Space", lambda: key("no", " ")), ("r1 Space", lambda: key("r1", " ")),
                   ("r1 Right", lambda: key("r1", Keys.ARROW_RIGHT)), ("n1 Right", lambda: key("n1", Keys.ARROW_RIGHT)),
-                  ("c1 twice", lambda: quick("c1", 2)), ("no twice", lambda: quick("no", 2)), ("framed", framed)]
+                  ("c1 twice", lambda: quick("c1", 2)), ("no twice", lambda: quick("no", 2)), ("framed", framed),
+                  ("mix", lambda: find("mix").click()), ("no mixed", lambda: find("no").click()), ("c1 mixed", lambda: find("c1").click()),
+                  ("framed mixed", framed), ("mix again", lambda: find("mix").click())]
         marks = lambda: re.findall(r"BOX (.*)", log.read_text())
 
         try:
@@ -8163,7 +8173,7 @@ onmessage = e => {{
                 act()
                 time.sleep(0.1)
                 seen = browser.execute_script("return window.wrappedJSObject.seen")
-                firefox.append((name, seen[last:], browser.execute_script(checked)))
+                firefox.append((name, seen[last:], browser.execute_script(shown)))
                 last = len(seen)
 
             browser.navigate(self.viewer_url)
@@ -8176,15 +8186,23 @@ onmessage = e => {{
                 expected = firefox[len(viewer)]
                 act()
                 try:
-                    self.until(lambda: len(marks()) - last >= len(expected[1]) and browser.execute_script(checked) == expected[2], 1.5)
+                    self.until(lambda: len(marks()) - last >= len(expected[1]) and browser.execute_script(shown) == expected[2], 1.5)
                 except AssertionError:
                     pass
                 # (nothing comes late: no second input or change, and the copy keeps its state)
                 time.sleep(0.3)
                 seen = marks()
-                viewer.append((name, seen[last:], browser.execute_script(checked)))
+                viewer.append((name, seen[last:], browser.execute_script(shown)))
                 last = len(seen)
             self.assertEqual(viewer, firefox)
+
+            # the bridge tab's copy takes the same op
+            browser.switch_to_frame()
+            browser.navigate("about:blank")
+            box = {"i": 1, "n": "input", "a": [["type", "checkbox"], ["id", "box"]], "c": []}
+            for ops, state in (([["c", 0, [box]], ["v", 1, "on", True, True]], [True, True]), ([["v", 1, "on", False]], [False, False])):
+                browser.execute_script(bridge_tab_apply(), script_args=(ops,), sandbox="mirror", new_sandbox=False)
+                self.assertEqual(browser.execute_script('const b = document.getElementById("box"); return [b.checked, b.matches(":indeterminate")]'), state)
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

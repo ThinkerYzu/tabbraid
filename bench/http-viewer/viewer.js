@@ -1134,7 +1134,7 @@ function apply(batch) {
           try { node.setSelectionRange(keyStart.start, keyStart.end, keyStart.direction); } catch (e) {}
         }
       }
-      if (node.localName === "input") node.checked = fourth;
+      if (node.localName === "input") { node.checked = fourth; node.indeterminate = fifth === true; }
       lastValues.set(node, node.value);
     }
     else if (kind === "s") { rules.set(id, arg); setRules(node, arg); }

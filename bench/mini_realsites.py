@@ -823,6 +823,7 @@ for (const op of ops) {
     // (a file input takes no name: it keeps showing what the tab's own picker gave it)
     if (node.value !== arg && (node.type !== "file" || !arg)) node.value = arg;
     if (node.localName === "input" && node.checked !== op[3]) node.checked = op[3];
+    if (node.localName === "input") node.indeterminate = op[4] === true;
   }
   else if (kind === "s") {
     rules.set(id, arg);

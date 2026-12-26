@@ -17214,7 +17214,7 @@
   //   ["focus", id, seq]            the element the page focused, or 0 for none (focus)
   //   ["v", id, value, checked]     a form control's value and checkedness, once they are not what
   //                                 its attributes and text give; for a file input with files, their
-  //                                 names follow
+  //                                 names follow, for an indeterminate checkbox true
   //   ["pick", id, accept, multiple, folder] (HTTP viewer) open a file picker (openFilePicker)
   //   ["ce", id, data]              (HTTP viewer) a custom element's state, for the pseudo-classes that
   //                                 follow it (mirrorCustom), also in a new element's spec
@@ -17690,12 +17690,13 @@
     if (e !== rec.e) { rec.e = e; ops.push(["s", rec.i, sheetRules(el)]); }
   };
   // a form control's value and checkedness as JSON (null for other elements), read with the DOM's
-  // own getters (React puts a value property of its own on each input); and what the tab gives a new
-  // one from its attributes and text
+  // own getters (React puts a value property of its own on each input), and true for an indeterminate
+  // checkbox (task 85d17a69); and what the tab gives a new one from its attributes and text
   const isControl = el => el.namespaceURI === XHTML && (el.localName === "input" || el.localName === "textarea");
   const controlState = el => (!isControl(el) ? null : el.localName === "input"
     ? jsonStringify([domCall(DOM_OWN.inputValue, el), domCall(DOM_OWN.inputChecked, el),
-      ...(inputFiles.has(el) ? [arrayFrom(inputFiles.get(el), f => blobImpl(f).name)] : [])])
+      ...(inputFiles.has(el) ? [arrayFrom(inputFiles.get(el), f => blobImpl(f).name)]
+        : typeOf(el) === "checkbox" && (formStateOf(el) & FORM_INDETERMINATE) !== 0 ? [true] : [])])
     : jsonStringify([domCall(DOM_OWN.textareaValue, el), false]));
   const controlDefault = el => {
     if (el.localName === "textarea") return jsonStringify([childText(el).replace(/\r\n?/g, "\n"), false]);
@@ -19136,7 +19137,8 @@
   //
   // The runtime toggles its own box (clickDispatch), and a page that cancels the click has it toggled
   // back. Recorded as what the tab has, the tab's state is compared with the runtime's at the next
-  // flush, which sends a "v" op when they differ. A radio the tab checked unchecked its group there.
+  // flush, which sends a "v" op when they differ. A radio the tab checked unchecked its group there,
+  // and a checkbox it toggled is no longer indeterminate there.
   function boxInTab(box, value) {
     const rec = mirror.sent.get(box);
     if (rec) rec.v = jsonStringify(value);
