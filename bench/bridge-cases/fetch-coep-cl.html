@@ -14,7 +14,7 @@
     .map(e => e.method + " " + JSON.stringify((e.h.cookie || "").split("; ").filter(c => c.startsWith("fp")).sort()));
   const F = async (what, url, init) => {
     try { const r = await fetch(url, init); L(what, r.type, r.status); }
-    catch (e) { L(what, "throws", e.name); }
+    catch (e) { L(what, "throws", String(e)); }
   };
   const S = async (what, id) => L(what, JSON.stringify(await seen(id)));
   const include = { credentials: "include" };

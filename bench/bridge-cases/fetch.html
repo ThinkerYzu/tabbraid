@@ -34,7 +34,7 @@
       const names = [...r.headers].map(([k]) => k).filter(k => !["date", "server", "last-modified"].includes(k));
       L(what, r.type, r.status, reason ? JSON.stringify(r.statusText) : "-", r.ok, r.redirected, JSON.stringify(short(r.url)), JSON.stringify(names), body);
       return r;
-    } catch (e) { L(what, "throws", e.name); }
+    } catch (e) { L(what, "throws", String(e)); }
   };
   const S = async (what, id) => L(what, JSON.stringify(await seen(id)));
   await fetch(`${E}/log?clear`);

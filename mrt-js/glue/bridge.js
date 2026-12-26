@@ -2245,6 +2245,10 @@
     };
     global.__mrt.queueNetworkPoll(poll, clockNow());
   }
+  // What fetch rejects with for every network error, as Firefox does. The API process's error names the
+  // reason (a missing CORS header, a refused connection), which the page must not learn: that stays in
+  // the driver's records (request_failed).
+  const networkError = () => new TypeError("NetworkError when attempting to fetch resource.");
   function fetch(input, init = {}) {
     try {
       // (undefined or null is the global, as a [Global] interface's operation takes it)
@@ -2266,17 +2270,16 @@
   // The body is sent once all of it is there, over HTTP/1.1: a page sees no answer before its stream
   // ends, and a server that has no HTTP/2 is not refused as Gecko refuses it.
   function fetchStreaming(req) {
-    const failed = () => new TypeError("NetworkError when attempting to fetch resource.");
     const scheme = req.url.slice(0, req.url.indexOf(":"));
     const reading = req.fromStream && scheme === "https" ? global.__mrt.readAllBytes(req.stream, "bytes", null) : null;
-    if (reading) return reading.then(bytes => { req.body = bytes; return startFetch(req); }, () => { throw failed(); });
+    if (reading) return reading.then(bytes => { req.body = bytes; return startFetch(req); }, () => { throw networkError(); });
     if (scheme !== "http") {
       if (req.stream) global.__mrt.lockStream(req.stream);
       return startFetch(req);
     }
     if (!isWorker || !req.fromStream) {
       if (req.stream) global.__mrt.lockStream(req.stream);
-      return new Promise((resolve, reject) => afterNetwork(null, () => reject(failed())));
+      return new Promise((resolve, reject) => afterNetwork(null, () => reject(networkError())));
     }
     // A worker, unlike a window, has begun to read the page's stream by the time its request fails,
     // and cancels it afterwards.
@@ -2284,7 +2287,7 @@
     return new Promise((resolve, reject) => afterNetwork(null, () => {
       readChunk();
       afterNetwork(null, () => {
-        reject(failed());
+        reject(networkError());
         afterNetwork(null, () => cancel(new DOMException("The operation was aborted. ", "AbortError")));
       });
     }));
@@ -2307,7 +2310,7 @@
   // A window's keepalive requests under way share the limit; in a worker each has it alone.
   function startFetch(req) {
     const length = req.keepalive ? keepaliveLength(req) : 0;
-    if ((isWorker ? 0 : keepaliveBytes) + length > KEEPALIVE_LIMIT) return promiseReject(new TypeError("NetworkError when attempting to fetch resource."));
+    if ((isWorker ? 0 : keepaliveBytes) + length > KEEPALIVE_LIMIT) return promiseReject(networkError());
     if (isWorker || length === 0) return sendFetch(req);
     keepaliveBytes += length;
     const giveBack = () => { keepaliveBytes -= length; };
@@ -2318,30 +2321,33 @@
     try {
       if (isBlobURL(req.url)) {
         const r = blobResponse(req.url, req.method, req.blobLive);
-        if (!r) throw new TypeError("NetworkError when attempting to fetch resource.");
+        if (!r) throw networkError();
         const matches = req.integrity === "" || integrityMatches(req.integrity, r.bytes);
         return new Promise((resolve, reject) => afterNetwork(r, () => {
-          if (!matches) { reject(new TypeError("NetworkError when attempting to fetch resource.")); return; }
+          if (!matches) { reject(networkError()); return; }
           const response = new Response(r.bytes, r);
           response._bodyBlob = r.blob;
           resolve(response);
         }));
       }
-      const r = forward(req.url, req.method, req.headers, req.body, req.credentials,
-        { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive,
-          ...(req.integrity === "" ? {} : { integrity: req.integrity.toWellFormed() }),
-          ...(req.streaming ? { streamingBody: true } : {}),
-          ...(req.referrer === CLIENT_REFERRER ? {} : { requestReferrer: req.referrer }) });
+      let r;
+      try {
+        r = forward(req.url, req.method, req.headers, req.body, req.credentials,
+          { bytes: true, async: true, mode: req.mode, cache: req.cache, redirect: req.redirect, referrerPolicy: req.referrerPolicy, keepalive: req.keepalive,
+            ...(req.integrity === "" ? {} : { integrity: req.integrity.toWellFormed() }),
+            ...(req.streaming ? { streamingBody: true } : {}),
+            ...(req.referrer === CLIENT_REFERRER ? {} : { requestReferrer: req.referrer }) });
+      } catch (e) { throw networkError(); }
       if (r.pending && !r.job) return new Promise(() => {});
       if (isFrameWindow) return new Promise((resolve, reject) => {
         // (a navigation of the frame ends it: FetchDriver's OnStopRequest, B562)
-        const load = trackOtherLoad(() => reject(new TypeError("NetworkError when attempting to fetch resource.")));
+        const load = trackOtherLoad(() => reject(networkError()));
         receiveResponse(r, load.dropped).then(response => {
           load();
           if (!load.dropped()) resolve(new Response(response.body, response));
-        }).catch(reject);
+        }, () => { throw networkError(); }).catch(reject);
       });
-      if (r.job) return receiveResponse(r).then(response => new Response(response.body, response));
+      if (r.job) return receiveResponse(r).then(response => new Response(response.body, response), () => { throw networkError(); });
       return new Promise(resolve => afterNetwork(r, () => resolve(new Response(r.body, r))));
     } catch (e) {
       return promiseReject(e);

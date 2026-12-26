@@ -22,7 +22,7 @@
   });
   const F = async (what, url, init) => {
     try { const r = await fetch(url, init); L(what, r.type, r.status, JSON.stringify(short(r.url))); }
-    catch (e) { L(what, "throws", e.name); }
+    catch (e) { L(what, "throws", String(e)); }
   };
   const S = async (what, id) => L(what, JSON.stringify(await seen(id)));
   const meta = (where, name, content) => {

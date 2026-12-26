@@ -9,7 +9,7 @@
   const out = [];
   const F = async (what, o) => {
     try { const r = await fetch(h(Object.assign({ acao: "echo", acac: "true" }, o)), include); out.push(what + " " + r.status); }
-    catch (e) { out.push(what + " " + e.name); }
+    catch (e) { out.push(what + " " + e); }
   };
   await F("clear", { setcookie: "fp2=; max-age=0; path=/\nfp3=; max-age=0; path=/" });
   await F("first", { id: "c1" });

@@ -4350,12 +4350,15 @@ class Diagnostics(Evaluate):
 
     def test_failed_requests(self):
         info = self.open()
-        self.value(info, """async () => {
+        thrown = self.value(info, """async () => {
             const ok = await fetch('/second.html'); await ok.text();
             const missing = await fetch('/missing.json', {method: 'POST', body: 'x'});
-            try { await fetch('http://127.0.0.1:1/refused'); } catch (e) {}
+            let error = null;
+            try { await fetch('http://127.0.0.1:1/refused'); } catch (e) { error = String(e); }
             await new Promise(r => { const img = new Image(); img.onerror = img.onload = r; img.src = '/missing.png'; document.body.append(img); });
-            return missing.status; }""", "requests")
+            return error; }""", "requests")
+        # the page gets Firefox's message, the record the reason too
+        self.assertEqual(thrown["value"], "TypeError: NetworkError when attempting to fetch resource.")
         records = [r for r in self.read_all(info)[0] if r["kind"] == "request_failed"]
         got = [(r["resource"], r["method"], r["url"]) for r in records]
         port = self.server.server_port
@@ -4363,7 +4366,7 @@ class Diagnostics(Evaluate):
                                ("image", "GET", f"http://localhost:{port}/missing.png")], records)
         # (SimpleHTTPRequestHandler answers POST with 501)
         self.assertGreaterEqual(records[0]["status"], 400)
-        self.assertIn("NetworkError", records[1]["error"])
+        self.assertRegex(records[1]["error"], r"NetworkError when attempting to fetch resource\. \(.+\)")
         self.assertTrue(all(r["frame_id"] == "main" and r["document_id"] == info["frames"][0]["document_id"] for r in records))
 
     def test_failed_websockets(self):

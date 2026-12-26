@@ -11,7 +11,7 @@ self.fetchIntegrityCases = async (log, [other, own]) => {
     try {
       const r = await fetch(url, { ...init, integrity });
       line = `${r.type} ${r.status} ${r.redirected} ${(await r.arrayBuffer()).byteLength}`;
-    } catch (e) { line = `rejects ${e.name}`; }
+    } catch (e) { line = `rejects ${e}`; }
     log.push(`${name}: ${line}`);
   };
   const h = (query, server = other) => `${server}/h?${new URLSearchParams({ acao: "*", type: "text/plain", ...query })}`;
@@ -52,7 +52,7 @@ self.fetchIntegrityCases = async (log, [other, own]) => {
 
   // a given Request's integrity, and init's instead of it
   const given = integrity => new Request(url, { integrity });
-  const plain = async (name, input, init) => { try { log.push(`${name}: ${(await fetch(input, init)).status}`); } catch (e) { log.push(`${name}: rejects ${e.name}`); } };
+  const plain = async (name, input, init) => { try { log.push(`${name}: ${(await fetch(input, init)).status}`); } catch (e) { log.push(`${name}: rejects ${e}`); } };
   await plain("a Request", given(good[256]));
   await plain("a bad Request", given(bad[256]));
   await plain("a bad Request cloned", given(bad[256]).clone());
