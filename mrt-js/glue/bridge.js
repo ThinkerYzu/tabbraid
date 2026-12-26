@@ -3217,8 +3217,24 @@
   // fetched by the bridge tab's page as Firefox fetches a module script (CORS mode, credentials
   // same-origin; the content type must be the module type's). {url, text} or null.
   const fetchDataModule = global.__mrt.fetchModule;
-  const moduleRequest = (url, moduleType) => ({ url, method: "GET",
-    headers: [["accept", moduleType === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null, credentials: "same-origin" });
+  // (`integrity`: that of the script element whose own module this is, as integrityOf gives it)
+  const moduleRequest = (url, moduleType, integrity = {}) => ({ url, method: "GET",
+    headers: [["accept", moduleType === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null, credentials: "same-origin", ...integrity });
+  // The integrity attribute of a script or link as a member of its request; nothing for one without a
+  // hash or anything else in it, which asks for no check (SRIMetadata::IsEmpty). fetch's differs: there
+  // a space alone already refuses an opaque response.
+  const integrityOf = (el, read = readAttribute) => {
+    const integrity = read(el, "integrity");
+    return integrity !== null && /[^ \t\r\n]/.test(integrity) ? { integrity: integrity.toWellFormed() } : {};
+  };
+  // While a module script's own module may be fetched by the C++ layer: { url, integrity }. Its imports
+  // are not checked, and a module that is in the map already is not fetched again, so neither is it.
+  let checkedModule = null;
+  const withModuleIntegrity = (url, integrity, load) => {
+    const outer = checkedModule;
+    checkedModule = { url, integrity };
+    try { return load(); } finally { checkedModule = outer; }
+  };
   // The fetches of the imports one module asked for, started together as live fetch jobs of the API
   // process (mrt_js.cpp LoadImportGroup, task 79471): "<type> <url>" -> job id. Gecko fetches a
   // module's imports in parallel; one after another, Yahoo Finance's quote route waited 2-3 s for
@@ -3265,16 +3281,20 @@
     return waitForJob(id);
   };
   global.__mrt.fetchModule = (url, moduleType) => {
-    if (url.startsWith("data:")) return fetchDataModule(url, moduleType);
+    const checked = checkedModule !== null && moduleType === "javascript" && checkedModule.url === url ? checkedModule.integrity : {};
+    const { integrity } = checked;
+    // (one with an integrity is fetched, for its bytes)
+    if (url.startsWith("data:") && integrity === undefined) return fetchDataModule(url, moduleType);
     if (isBlobURL(url)) {
       const entry = __mrtBlobURL(2, url, global.origin, blobModuleParsedLive(url), clockNow());
       if (!entry || !global.__mrt.mimeTypeMatches(entry[1], moduleType)) return null;
+      if (integrity !== undefined && !integrityMatches(integrity, entry[0])) return null;
       return { url, text: new TextDecoder().decode(entry[0]) };
     }
     let r;
     try {
       r = takeModulePrefetch(url, moduleType);
-      if (r === undefined) r = bridge("fetch", moduleRequest(url, moduleType));
+      if (r === undefined) r = bridge("fetch", moduleRequest(url, moduleType, checked));
     } catch (e) { report("console", "error", ["module fetch:", url, e]); return null; }
     if (!r || !(r.status >= 200 && r.status < 300) || r.body == null) return null;
     const type = (r.headers.find(([k]) => k.toLowerCase() === "content-type") || [, ""])[1];
@@ -3286,24 +3306,26 @@
   // the script afterwards fetches nothing. False when the graph needed no waiting; otherwise true, and
   // `done` is called in the task that saw the last answer.
   //
-  // `url`: the script's, or an inline script's base URL with its `text`; `type`: the module's. A module
+  // `url`: the script's, or an inline script's base URL with its `text`; `type`: the module's;
+  // `integrity`: the script element's (integrityOf), for the module at `url` only. A module
   // that does not load is a failed entry in the map; the script's run finds it and reports the failure.
-  function loadModuleGraph(url, text, done, type = "javascript") {
+  function loadModuleGraph(url, text, done, type = "javascript", integrity = {}) {
     const asked = new Set();
     let waiting = 0;
-    const need = (url, type) => {
+    const need = (url, type, integrity = {}) => {
       const key = type + " " + url;
       if (asked.has(key)) return;
       asked.add(key);
       let load = moduleLoads.get(key);
       if (load === undefined) {
         // (data: and blob: URLs are read at once)
-        let imports = __mrtModuleImports(url, type, null, url.startsWith("data:") || isBlobURL(url));
+        const read = fetch => withModuleIntegrity(url, integrity, () => __mrtModuleImports(url, type, null, fetch));
+        let imports = read(url.startsWith("data:") || isBlobURL(url));
         if (imports === null) {
           let job = null;
-          try { job = bridge("fetch", { ...moduleRequest(url, type), call: "start" }); } catch (e) { job = null; }
+          try { job = bridge("fetch", { ...moduleRequest(url, type, integrity), call: "start" }); } catch (e) { job = null; }
           if (job && job.job) load = startModuleLoad(key, job.job);
-          else imports = __mrtModuleImports(url, type, null, true);
+          else imports = read(true);
         }
         if (imports !== null) { needAll(imports); return; }
       }
@@ -3315,7 +3337,7 @@
       });
     };
     const needAll = imports => { for (const [url, type] of imports) need(url, type); };
-    if (text === null) need(url, type);
+    if (text === null) need(url, type, integrity);
     else needAll(__mrtModuleImports(url, "javascript", text, true));
     return waiting > 0;
   }
@@ -3365,9 +3387,13 @@
   const CLASSIC = new Set(["", "text/javascript", "application/javascript", "text/ecmascript", "application/x-javascript", "module"]);
   // A script element's source fetched ahead of running it (an inserted script: SPEC decision 20)
   const prefetched = new WeakMap();
-  // (with the element's referrerpolicy: ScriptLoader takes an invalid one as the document's)
-  const scriptRequest = (el, name, read = readAttribute) =>
-    ({ url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "" });
+  // (with the element's referrerpolicy: ScriptLoader takes an invalid one as the document's; and its
+  // crossorigin, which makes it a CORS request)
+  const scriptRequest = (el, name, read = readAttribute) => {
+    const crossOrigin = read(el, "crossorigin");
+    return { url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "",
+      ...(crossOrigin === null ? {} : { crossOrigin }), ...integrityOf(el, read) };
+  };
   // (SVGScriptElement::FreezeExecutionAttrs gives no encoding)
   // (an invalid URL stays as written: its fetch fails)
   const scriptURLOf = (el, src) => {
@@ -3433,7 +3459,8 @@
     // ProcessScriptElement asks IsScriptEnabled first; GAPS B460)
     if (__mrtScriptsBlocked()) return;
     if (type === "module") {
-      const r = global.__mrt.runModuleScript(el, moduleScriptURLs.get(el));
+      const url = moduleScriptURLs.get(el) ?? (hasAttribute(el, "src") ? global.__mrt.moduleScriptURL(el) : null);
+      const r = withModuleIntegrity(url, integrityOf(el), () => global.__mrt.runModuleScript(el, moduleScriptURLs.get(el)));
       if (r === 1) scripts.module_fetch_failed++;
       else if (r === 2) scripts.module_failed++;
       else scripts.module++;
@@ -3543,7 +3570,7 @@
     const url = global.__mrt.moduleScriptURL(el);
     if (url === null) return false;
     moduleScriptURLs.set(el, url);
-    return loadModuleGraph(url, null, done);
+    return loadModuleGraph(url, null, done, "javascript", integrityOf(el));
   };
   // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
   // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does
@@ -5170,9 +5197,9 @@
     // crossorigin, through the page's fetch in CORS mode
     const cors = read(el, "crossorigin") !== null;
     const credentials = cors && (read(el, "crossorigin") || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
-    return { url, request: cors ? { url, method: "GET", headers: [["accept", "text/css,*/*;q=0.1"]], body: null, mode: "cors", credentials,
-      referrerPolicy: read(el, "referrerpolicy") || "" }
-      : { url, script: true, dest: "style", referrerPolicy: read(el, "referrerpolicy") || "" } };
+    const checked = { referrerPolicy: read(el, "referrerpolicy") || "", ...integrityOf(el, read) };
+    return { url, request: cors ? { url, method: "GET", headers: [["accept", "text/css,*/*;q=0.1"]], body: null, mode: "cors", credentials, ...checked }
+      : { url, script: true, dest: "style", ...checked } };
   };
   // The link's sheet: fetched, then kept or removed; the event type its load ends with.
   // (`parsed`: a link the parser inserted, whose fetch the preload scan may have started)
@@ -5224,16 +5251,25 @@
     const crossOrigin = readAttribute(el, "crossorigin");
     const referrerPolicy = readAttribute(el, "referrerpolicy") || "";
     if (as === "image") return ["image", { url, crossOrigin, referrerPolicy }];
+    // (only the loaders of scripts and sheets look at a preload's integrity)
+    if (as === "script") return ["fetch", scriptRequest(el, url)];
+    const integrity = as === "style" ? integrityOf(el) : {};
     // a font is always fetched with CORS (FontPreloader); the others only with crossorigin
     if (as === "font" || crossOrigin !== null) {
       const credentials = (crossOrigin || "").toLowerCase() === "use-credentials" ? "include" : "same-origin";
-      return ["fetch", { url, method: "GET", headers: [], body: null, mode: "cors", credentials, referrerPolicy }];
+      return ["fetch", { url, method: "GET", headers: [], body: null, mode: "cors", credentials, referrerPolicy, ...integrity }];
     }
     if (as === "fetch") return ["fetch", { url, method: "GET", headers: [], body: null, mode: "no-cors", credentials: "include", referrerPolicy }];
-    return ["fetch", { url, method: "GET", headers: [], body: null, script: true, dest: as, referrerPolicy }];
+    return ["fetch", { url, method: "GET", headers: [], body: null, script: true, dest: as, referrerPolicy, ...integrity }];
   };
-  // Whether the preload failed, given its answer (null for a network error)
-  const preloadFailed = (as, url, r) => {
+  // Whether the page is told that the preload failed, given its answer or, `r` null, its network error
+  const preloadFailed = (el, as, url, r, error) => {
+    // Not what became of another origin's resource that the page may not read: one loaded without CORS,
+    // or refused by it (PreloaderBase::NotifyStart). A CORS response without the right hash it is told of.
+    if (as !== "image" && /^https?:/i.test(url) && parseURL(url).origin !== global.origin) {
+      const cors = as === "font" || readAttribute(el, "crossorigin") !== null;
+      if (!cors || (!r && !/request's integrity/.test(error))) return false;
+    }
     if (!r) return true;
     if (as === "image") {
       // (a later <img> of the same URL gets it from the cache, as Firefox's preload serves it)
@@ -5254,18 +5290,18 @@
     // does (B562).
     const load = trackOtherLoad(() => tell(as !== "image" && parseURL(url).origin === global.origin));
     load.last = true;
-    const finish = r => {
+    const finish = (r, error) => {
       load();
-      if (!load.dropped()) tell(preloadFailed(as, url, r));
+      if (!load.dropped()) tell(preloadFailed(el, as, url, r, String(error)));
     };
     const [op, request] = preloadRequest(el, as, url);
     // With live jobs (the HTTP viewer) the page goes on while it loads (B553)
     if (op === "image" ? env.imageAsync : env.fetchAsync) request.call = "start";
-    let r = null;
-    try { r = bridge(op, request); } catch (e) { r = null; }
-    if (r && r.job) pollJob(op, r.job, {}, () => load.dropped() || !el.isConnected, finish, () => finish(null));
+    let r = null, error;
+    try { r = bridge(op, request); } catch (e) { error = e; }
+    if (r && r.job) pollJob(op, r.job, {}, () => load.dropped() || !el.isConnected, finish, e => finish(null, e));
     // (one still pending: Firefox would still be loading it)
-    else if (!(r && r.pending)) afterNetwork(r, () => finish(r));
+    else if (!(r && r.pending)) afterNetwork(r, () => finish(r, error));
   };
   // Whether the sheet's media does not match, so that nothing waits for it (SheetLoadData::ShouldDefer)
   // (`read`: the preload scan's, as for linkSheetRequest)

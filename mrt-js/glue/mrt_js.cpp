@@ -7966,7 +7966,8 @@ static const JSFunctionSpec kConsoleFns[] = {
 // that hook first loads the graph beside the page's other work (bridge.js). The script element's side
 // (when a module script runs, its load and error events) is in prelude.js; fetching and URL parsing
 // are __mrt.fetchModule and __mrt.resolveURL there, the bridge's versions in bridge.js.
-// No import maps, no module preloading, no SRI; JavaScript and JSON modules only.
+// No import maps, no module preloading; JavaScript and JSON modules only. A script element's integrity
+// is checked where its module is fetched (__mrt.fetchModule).
 
 static std::string ModuleMapKey(const std::string& aURI, JS::ModuleType aType) {
   return std::to_string(uint32_t(aType)) + " " + aURI;

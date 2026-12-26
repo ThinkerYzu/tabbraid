@@ -1,0 +1,147 @@
+<!doctype html>
+<!-- The integrity and crossorigin attributes of scripts, style sheets and their preloads, against release Firefox:
+     bench/compare_bridge.py script-integrity. The elements in the markup are the parser's; the script at the end
+     inserts the others. ws_echo.py's /h gives the resources. Each hash in the markup is of the file's body, of "x"
+     (bad), or has an algorithm that Firefox does not know. -->
+<html><head><meta charset="utf-8"><title>script-integrity</title>
+<script>
+const parsed = {};
+const note = (name, what) => { (parsed[name] ??= []).push(what); };
+const ran = name => note(name, "ran"), ev = (name, event) => note(name, event.type);
+</script>
+<script crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20good%22%29" integrity="sha256-X7z4xKmkjjsOa+UARidcYk2gkLqELXDSitZfyC/Fez4=" onload="ev('parser good', event)" onerror="ev('parser good', event)"></script>
+<script crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20bad%22%29" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('parser bad', event)" onerror="ev('parser bad', event)"></script>
+<script crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20unknown%22%29" integrity="sha1-AAAA" onload="ev('parser unknown', event)" onerror="ev('parser unknown', event)"></script>
+<script async crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22async%20good%22%29" integrity="sha256-4HDMR7TQ89hJ0JvXbE/VwZZ8a5Z8nSj33vYP06EMC0M=" onload="ev('async good', event)" onerror="ev('async good', event)"></script>
+<script async crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22async%20bad%22%29" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('async bad', event)" onerror="ev('async bad', event)"></script>
+<script async crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22async%20unknown%22%29" integrity="sha1-AAAA" onload="ev('async unknown', event)" onerror="ev('async unknown', event)"></script>
+<script defer crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22defer%20good%22%29" integrity="sha256-1YbOcaUjz0avn5fD4+O6CKWCGXwFj2ovLvlPl7gPsiE=" onload="ev('defer good', event)" onerror="ev('defer good', event)"></script>
+<script defer crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22defer%20bad%22%29" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('defer bad', event)" onerror="ev('defer bad', event)"></script>
+<script defer crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22defer%20unknown%22%29" integrity="sha1-AAAA" onload="ev('defer unknown', event)" onerror="ev('defer unknown', event)"></script>
+<script type="module" crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22module%20good%22%29" integrity="sha256-ZmGoW/9YAav3Kb386781n9FpcM/+MhEx2FLAtG6dJ3A=" onload="ev('module good', event)" onerror="ev('module good', event)"></script>
+<script type="module" crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22module%20bad%22%29" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('module bad', event)" onerror="ev('module bad', event)"></script>
+<script type="module" crossorigin src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22module%20unknown%22%29" integrity="sha1-AAAA" onload="ev('module unknown', event)" onerror="ev('module unknown', event)"></script>
+<script src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20no-cors%20good%22%29" integrity="sha256-iH9Kt3DNwDnAW0b/oqual3VkzHBuqt4q1zUNLKCdsLo=" onload="ev('parser no-cors good', event)" onerror="ev('parser no-cors good', event)"></script>
+<script src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20no-cors%20unknown%22%29" integrity="sha1-AAAA" onload="ev('parser no-cors unknown', event)" onerror="ev('parser no-cors unknown', event)"></script>
+<script src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20no-cors%20space%22%29" integrity=" " onload="ev('parser no-cors space', event)" onerror="ev('parser no-cors space', event)"></script>
+<script src="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/javascript&amp;body=ran%28%22parser%20no-cors%20none%22%29" onload="ev('parser no-cors none', event)" onerror="ev('parser no-cors none', event)"></script>
+<script crossorigin src="http://localhost:@WS_PORT@/h?type=text/javascript&amp;body=ran%28%22parser%20cors%20refused%22%29" integrity="sha256-EL53eMueQu2hByMxW1kSLIv2E7fK1SVSjxmzW/mabZM=" onload="ev('parser cors refused', event)" onerror="ev('parser cors refused', event)"></script>
+<script crossorigin src="http://localhost:@WS_PORT@/h?type=text/javascript&amp;body=ran%28%22parser%20cors%20refused%2C%20no%20integrity%22%29" onload="ev('parser cors refused, no integrity', event)" onerror="ev('parser cors refused, no integrity', event)"></script>
+<link rel="stylesheet" crossorigin href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-good%7Bcolor%3Ared%7D" integrity="sha256-LLCpwXYGXqAlYLYaLrHs3Dq2nUI5TPWaCakj5QDzyCI=" onload="ev('sheet good', event)" onerror="ev('sheet good', event)">
+<link rel="stylesheet" crossorigin href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-bad%7Bcolor%3Ared%7D" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('sheet bad', event)" onerror="ev('sheet bad', event)">
+<link rel="stylesheet" crossorigin href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-unknown%7Bcolor%3Ared%7D" integrity="sha1-AAAA" onload="ev('sheet unknown', event)" onerror="ev('sheet unknown', event)">
+<link rel="stylesheet" href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-no-cors-good%7Bcolor%3Ared%7D" integrity="sha256-w4q8DrP+1ykjNV82nSI12Q3ebzjBggEgReQu6ZwXtZo=" onload="ev('sheet no-cors good', event)" onerror="ev('sheet no-cors good', event)">
+<link rel="stylesheet" href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-no-cors-unknown%7Bcolor%3Ared%7D" integrity="sha1-AAAA" onload="ev('sheet no-cors unknown', event)" onerror="ev('sheet no-cors unknown', event)">
+<link rel="stylesheet" href="http://localhost:@WS_PORT@/h?acao=%2A&amp;type=text/css&amp;body=.sheet-no-cors-space%7Bcolor%3Ared%7D" integrity=" " onload="ev('sheet no-cors space', event)" onerror="ev('sheet no-cors space', event)">
+</head><body><p>script integrity</p>
+<script>
+addEventListener("load", async () => {
+  const log = [], own = location.origin, other = "http://localhost:@WS_PORT@";
+  const sri = async (n, text) => {
+    const bytes = new Uint8Array(await crypto.subtle.digest(`SHA-${n}`, typeof text === "string" ? new TextEncoder().encode(text) : text));
+    return `sha${n}-${btoa(String.fromCharCode(...bytes))}`;
+  };
+  try {
+    for (const name of Object.keys(parsed).sort()) log.push(`${name}: ${parsed[name]}`);
+    // (each sheet of the markup colors an element of its class)
+    for (const name of Object.keys(parsed).filter(n => n.startsWith("sheet")).sort()) {
+      const p = document.createElement("p");
+      p.className = name.replaceAll(" ", "-");
+      document.body.append(p);
+      log.push(`${name} applies: ${getComputedStyle(p).color === "rgb(255, 0, 0)"}`);
+      p.remove();
+    }
+
+    const h = query => `${other}/h?${new URLSearchParams({ acao: "*", ...query })}`;
+    // inserts an element and gives what happened; the code of a script calls ran("now")
+    const insert = (tag, attributes, before = () => {}) => new Promise(resolve => {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(attributes)) if (v !== null) el.setAttribute(k, v);
+      delete parsed.now;
+      el.onload = el.onerror = event => setTimeout(() => {
+        resolve(`${event.type} ${parsed.now ?? "-"}${tag === "link" ? " " + (getComputedStyle(document.body).getPropertyValue("--serial") === String(serial)) : ""}`);
+        el.remove();
+      }, 0);
+      before(el);
+      document.head.append(el);
+    });
+    let serial = 0;
+    const kinds = {
+      script: (src, more) => ["script", { src, ...more }, "text/javascript", n => `ran("now") // ${n}`],
+      module: (src, more) => ["script", { type: "module", src, ...more }, "text/javascript", n => `ran("now") // ${n}`],
+      sheet: (href, more) => ["link", { rel: "stylesheet", href, ...more }, "text/css", n => `body { --serial:${n} }`],
+      "preload script": (href, more) => ["link", { rel: "preload", as: "script", href, ...more }, "text/javascript", n => `// ${n}`],
+      "preload style": (href, more) => ["link", { rel: "preload", as: "style", href, ...more }, "text/css", n => `body { --serial:${n} }`],
+    };
+    for (const [kind, make] of Object.entries(kinds)) {
+      const [, , type, text] = make("");
+      // (each resource has a body, so a URL, of its own: nothing comes from a cache or the module map)
+      const run = async (name, attributes, query = {}, change = url => url) => {
+        const body = text(++serial), hashes = { good: await sri(256, body), good384: await sri(384, body), bad: await sri(256, "x"), bad512: await sri(512, "x") };
+        const filled = Object.fromEntries(Object.entries(attributes).map(([k, v]) => [k, v && v.replace(/@(\w+)/g, (_, n) => hashes[n])]));
+        const [tag, all] = make(change(h({ type, body, ...query }), body), filled);
+        log.push(`${kind}, ${name}: ${await insert(tag, all)}`);
+      };
+      const anonymous = { crossorigin: "" };
+      for (const [name, integrity] of Object.entries({ "none": null, "empty": "", "whitespace": " \t\n", "a form feed": "\f", "good": "@good", "bad": "@bad",
+        "bad good": "@bad @good", "good384 bad": "@good384 @bad", "good bad512": "@good @bad512", "unknown": "sha1-AAAA", "malformed": "sha256-!", "a lone surrogate": "\ud800" })) {
+        await run(`cors, ${name}`, { integrity, ...anonymous });
+        await run(`no crossorigin, ${name}`, { integrity });
+      }
+      for (const integrity of [null, "@good", "@bad"]) {
+        await run(`no CORS header, ${integrity}`, { integrity, ...anonymous }, { acao: "" });
+        if (kind !== "module") await run(`use-credentials without the header, ${integrity}`, { integrity, crossorigin: "use-credentials" }, { acao: "echo" });
+        await run(`use-credentials, ${integrity}`, { integrity, crossorigin: "Use-Credentials" }, { acao: "echo", acac: "true" });
+        await run(`an unknown crossorigin, ${integrity}`, { integrity, crossorigin: "foo" });
+        await run(`gzip, ${integrity}`, { integrity, ...anonymous }, { enc: "gzip" });
+        await run(`404, ${integrity}`, { integrity, ...anonymous }, { status: 404 });
+        await run(`redirect, ${integrity}`, { integrity, ...anonymous }, {}, url => h({ status: 302, loc: url, body: "moved" }));
+        await run(`data:, ${integrity}`, { integrity }, {}, (url, body) => `data:${type},${encodeURIComponent(body)}`);
+        await run(`data:, crossorigin, ${integrity}`, { integrity, ...anonymous }, {}, (url, body) => `data:${type},${encodeURIComponent(body)}`);
+        await run(`404 without crossorigin, ${integrity}`, { integrity }, { status: 404 });
+        // (blob: URLs of the others, and a module's use-credentials, are gaps of their own)
+        if (kind === "module") await run(`blob:, ${integrity}`, { integrity }, {}, (url, body) => URL.createObjectURL(new Blob([body], { type })));
+      }
+      // a file of the page's own origin
+      const file = type === "text/css" ? "script-integrity.css" : "script-integrity.js";
+      const bytes = await (await fetch(file)).arrayBuffer();
+      for (const [name, integrity] of [["none", null], ["good", await sri(384, bytes)], ["bad", await sri(384, "x")], ["unknown", "sha1-AAAA"]]) {
+        const [tag, all] = make(`${own}/${file}?${++serial}`, { integrity });
+        log.push(`${kind}, same origin, ${name}: ${await insert(tag, all)}`);
+      }
+    }
+    // the attribute counts as it was when the script was inserted
+    const late = async (name, first, then) => {
+      const body = `ran("now") // ${++serial}`;
+      const p = insert("script", { src: h({ type: "text/javascript", body }), crossorigin: "", integrity: first === "good" ? await sri(256, body) : await sri(256, "x") });
+      document.head.lastElementChild.integrity = then;
+      log.push(`${name}: ${await p}`);
+    };
+    await late("good, then bad", "good", await sri(256, "x"));
+    await late("bad, then empty", "bad", "");
+    // two module scripts of one URL share its entry in the module map
+    for (const [a, b] of [["good", "bad"], ["good", null]]) {
+      const body = `ran("now") // ${++serial}`, src = h({ type: "text/javascript", body });
+      const of = async v => (v === null ? null : sri(256, v === "good" ? body : "x"));
+      for (const v of [a, b]) log.push(`module, ${a} and ${b}: ${await insert("script", { type: "module", src, integrity: await of(v) })}`);
+    }
+    // a module's own imports are not checked against the script's integrity
+    {
+      const dep = h({ type: "text/javascript", body: `ran("now")` }), body = `import "${dep}"; // ${++serial}`;
+      const src = h({ type: "text/javascript", body });
+      log.push(`module with an import: ${await insert("script", { type: "module", src, integrity: await sri(256, body) })}`);
+    }
+    // what the requests said
+    const sent = async (name, tag, attributes) => {
+      const id = `sent${++serial}-${Math.random()}`, body = tag === "script" ? "1" : "a {}", url = h({ id, body, acao: "echo", acac: "true", type: tag === "script" ? "text/javascript" : "text/css" });
+      await insert(tag, { [tag === "script" ? "src" : "href"]: url, ...attributes });
+      const seen = (await (await fetch(`${other}/log`)).json()).filter(r => r.id === id);
+      log.push(`${name} sent: ${JSON.stringify(seen.map(r => [r.method, r.h.origin?.replace(/\d+$/, "PORT"), r.h["sec-fetch-mode"], r.h["sec-fetch-dest"], r.h["sec-fetch-site"]]))}`);
+    };
+    await sent("script", "script", {});
+    await sent("script crossorigin", "script", { crossorigin: "" });
+    await sent("script use-credentials", "script", { crossorigin: "use-credentials" });
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+});
+</script></body></html>

@@ -2157,7 +2157,7 @@ class Runtime(unittest.TestCase):
                 super().end_headers()
 
             def do_GET(self):
-                if "base_href" in runtime._testMethodName:
+                if "base_href" in runtime._testMethodName or runtime._testMethodName == "test_script_integrity":
                     # (task c6e96) every request, with who asked
                     viewer = self.headers.get("Referer", "").startswith("http://127.0.0.1:")
                     runtime.base_requests.append(("viewer" if viewer else "runtime", self.path))
@@ -2363,6 +2363,8 @@ class Runtime(unittest.TestCase):
         page = "media-types.html" if media_case else ("webgl-demo.html" if self._testMethodName == "test_browser_webgl" else "demo.html")
         if base_case:
             page = "base-href-loads.html"
+        if self._testMethodName == "test_script_integrity":
+            page = "script-integrity.html"
         if self._testMethodName == "test_browser_color_scheme_meta":
             source, page = HERE / "bridge-cases", "color-scheme-meta-child.html"
         if self._testMethodName == "test_browser_canvas2d":
@@ -4647,6 +4649,22 @@ onmessage = e => {{
                "inserted.js", "inserted.css", "inserted.png", "data.txt"]
         want = ["/base-href-loads.html", "/base-href-loads/before.js", "/base-href-loads/next/next.js"] + ["/base-href-loads/app/" + n for n in app]
         self.assertEqual(sorted(path for _, path in self.base_requests if path != "/favicon.ico"), sorted(want))
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
+
+    def test_script_integrity(self):
+        """Task 5da7b588: with live fetch jobs, a script or style sheet that does not have the hash its
+        integrity asks for is refused with an error event, whether the parser met it, its fetch started by the
+        preload scan, or a script inserted it. Each is requested once."""
+        done = lambda e: e.get("state", {}).get("text", "") != ""
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done)
+        scripts, others = ["parser", "async", "defer", "inserted"], ["module", "inserted-module", "sheet", "inserted-sheet", "preload"]
+        want = [f"{k}-good load ran" for k in scripts] + [f"{k}-good load" for k in others] + [f"{k}-bad error" for k in scripts + others]
+        self.assertEqual(elements["state"]["text"].split("; "), sorted(want))
+        asked = [path.split("?")[1] for who, path in self.base_requests if who == "runtime" and "?" in path]
+        self.assertEqual(sorted(asked), sorted(f"{k}-{v}" for k in scripts + others for v in ("good", "bad")))
         self.call("stop", {})
         self.proc.wait(timeout=15)
         self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)

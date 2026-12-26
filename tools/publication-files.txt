@@ -2366,3 +2366,10 @@ tools/test_browser_origins.py
 bench/bridge-cases/base64-text-worker.js
 bench/bridge-cases/base64-text.case.json
 bench/bridge-cases/base64-text.html
+bench/bridge-cases/script-integrity.case.json
+bench/bridge-cases/script-integrity.css
+bench/bridge-cases/script-integrity.html.in
+bench/bridge-cases/script-integrity.js
+bench/http-viewer/script-integrity.css
+bench/http-viewer/script-integrity.html
+bench/http-viewer/script-integrity.js

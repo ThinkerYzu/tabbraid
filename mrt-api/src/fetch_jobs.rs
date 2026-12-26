@@ -608,6 +608,24 @@ mod tests {
         // (an opaque response is refused, whatever its hash)
         assert_eq!(run(&url, "").unwrap()["type"], "opaque");
         assert!(run(&url, good).unwrap_err().contains("integrity"));
+        // a script's or a sheet's too, which without an integrity is given to its loader
+        let mut load = |url: &str, dest: &str, more: Value| {
+            let mut start = live_start(url);
+            start["script"] = json!(true);
+            start["dest"] = json!(dest);
+            for (k, v) in more.as_object().unwrap() { start[k] = v.clone(); }
+            let id = jobs.handle(&start, &stores).unwrap()["job"].clone();
+            poll_until_done(&mut jobs, &stores, &id)
+        };
+        for dest in ["script", "style"] {
+            assert_eq!(load(&url, dest, json!({})).unwrap()["body"], "ok");
+            assert!(load(&url, dest, json!({ "integrity": good })).unwrap_err().contains("integrity"));
+        }
+        assert_eq!(load("data:text/css,ok", "style", json!({ "integrity": good })).unwrap()["body"], "ok");
+        assert!(load("data:text/css,ok", "style", json!({ "integrity": bad })).unwrap_err().contains("integrity"));
+        assert!(load("data:text/javascript,ok", "script", json!({ "integrity": good })).unwrap_err().contains("integrity"));
+        // (the server sends no Access-Control-Allow-Origin)
+        assert!(load(&url, "script", json!({ "crossOrigin": "" })).is_err());
     }
     #[test]
     fn real_job_delivers_bytes_and_errors() {

@@ -517,8 +517,8 @@ struct Request {
     /// A top-level navigation's (destination "document"): the initiator's site, and whether the
     /// owner's input started it (Sec-Fetch-User)
     navigation: Option<Navigation>,
-    /// The hashes that fetch() asked for, one of which the response's body must have
-    /// (integrity.rs), or ""
+    /// The hashes that fetch() or the element of a script or sheet asked for, one of which the
+    /// response's body must have (integrity.rs), or ""
     integrity: String,
 }
 
@@ -795,11 +795,12 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
     url.set_fragment(None);
     let script = req.get("script").and_then(Value::as_bool).unwrap_or(false);
     let method = if script { "GET".to_string() } else { Some(s("method")).filter(|m| !m.is_empty()).unwrap_or_else(|| "GET".into()) };
-    // a classic script or a sheet: no-cors (ScriptLoader, css::Loader); a worker's own script:
-    // same-origin (WorkerScriptLoader)
+    // a classic script or a sheet: no-cors (ScriptLoader, css::Loader), or CORS for a script element
+    // with crossorigin; a worker's own script: same-origin (WorkerScriptLoader)
+    let cross_origin = req.get("crossOrigin").and_then(Value::as_str).filter(|_| script && destination == "script");
     let navigate = matches!(destination, "document" | "iframe");
     let mode = if script {
-        if destination == "worker" { "same-origin".to_string() } else { "no-cors".to_string() }
+        if destination == "worker" { "same-origin" } else if cross_origin.is_some() { "cors" } else { "no-cors" }.to_string()
     } else if navigate {
         "navigate".to_string()
     } else {
@@ -871,7 +872,8 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         streaming: req["streamingBody"] == true,
         mode,
         credentials: if script {
-            if destination == "worker" { "same-origin".into() } else { "include".into() }
+            let anonymous = cross_origin.is_some_and(|c| !c.eq_ignore_ascii_case("use-credentials"));
+            if destination == "worker" || anonymous { "same-origin".into() } else { "include".into() }
         } else if navigate {
             "include".into()
         } else {
@@ -979,7 +981,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             if bytes.len() as u64 > r.body_limit { return Err(network("response body limit exceeded")); }
             let headers = vec![("content-type".to_string(), mime.clone()), ("content-length".to_string(), bytes.len().to_string())];
             let type_ = if tainting == "basic" { "basic" } else { tainting };
-            if !r.accepts(tainting, &bytes) {
+            // (to ScriptLoader's no-cors channel a data: URL is of another origin, to css::Loader's not)
+            let checked = if r.script && r.destination == "script" && r.mode == "no-cors" { "opaque" } else { tainting };
+            if !r.accepts(checked, &bytes) {
                 return Err(network(INTEGRITY));
             }
             if tainting == "opaque" {

@@ -485,6 +485,8 @@ const PENDING_MS = """ + str(PENDING_MS) + """;
       const init = {method: req.method || "GET", credentials: req.credentials || "same-origin", headers: req.headers || [], redirect: req.redirect || "follow"};
       // the page's mode (an opaque answer for no-cors), cache, referrer policy, keepalive and integrity
       for (const k of ["mode", "cache", "referrerPolicy", "keepalive", "integrity"]) if (req[k] !== undefined && req[k] !== "") init[k] = req[k];
+      // a script element with crossorigin
+      if (req.script) { init.mode = "cors"; init.credentials = /^use-credentials$/i.test(req.crossOrigin) ? "include" : "same-origin"; }
       if (req.requestReferrer !== undefined) init.referrer = req.requestReferrer;
       // a binary request body (YouTube's protobuf POSTs) comes as base64
       if (init.method !== "GET" && init.method !== "HEAD") {
@@ -535,9 +537,9 @@ const PENDING_MS = """ + str(PENDING_MS) + """;
       const late = new Promise(done => window.setTimeout(() => done(LATE), Math.max(0, t0 + PENDING_MS - Date.now())));
       const unfinished = await Promise.race([late, (async () => {
         if (!req.noBody) {
-          if (type === "" || /^text\\/|json|xml|javascript|ecmascript|html|x-www-form-urlencoded|mpegurl/i.test(type)) {
+          if (type === "" || req.script || /^text\\/|json|xml|javascript|ecmascript|html|x-www-form-urlencoded|mpegurl/i.test(type)) {
             if (req.bytes) bodyBase64 = await base64Of(await r.blob());
-            else if (utf8) body = await r.text();
+            else if (utf8 || req.script) body = await r.text();
             else {
               const blob = await r.blob();
               body = await blob.text();
@@ -1191,10 +1193,14 @@ def bridge_memory(m, name, bridge_url):
 
 
 # A script's source: browsers load <script src> without CORS, so it is fetched from the chrome side
-# (system principal), with the cookies of its own site.
+# (system principal), with the cookies of its own site. (One with crossorigin is the page's own fetch, in
+# CORS mode: chrome_fetched.) To the system principal no response is opaque, so one that is to the page
+# is refused here when it has an integrity; so is a script's data: URL (mrt-api's fetch.rs).
 SCRIPT_FETCH = """const [req] = arguments; const done = arguments[arguments.length - 1];
 const t0 = Date.now();
-fetch(req.url, {credentials: "include"}).then(async r => {
+fetch(req.url, {credentials: "include", integrity: req.integrity || ""}).then(async r => {
+  const readable = url => new URL(url).origin === req.origin || (req.dest === "style" && url.startsWith("data:"));
+  if (req.integrity && !(readable(req.url) && readable(r.url))) throw new TypeError("an opaque response does not match the request's integrity");
   const headers = [];
   r.headers.forEach((v, k) => headers.push([k, v]));
   const body = await r.text();
@@ -2275,9 +2281,14 @@ OP_ENTRY = "try { globalThis.__mrtEntry = [Date.now(), window.document.hidden]; 
 OP_SANDBOX = {"ws": "ws", "crypto": "crypto", "webgl": "webgl", "idb": "idb"}
 
 
+def chrome_fetched(req):
+    """Whether a request is a script's or a sheet's that the chrome side fetches (SCRIPT_FETCH)."""
+    return req["op"] == "fetch" and bool(req.get("script")) and req.get("crossOrigin") is None
+
+
 def op_entry(m, req):
     """[epoch ms the slow op's script began in the tab, hidden then], or None (see OP_ENTRY)."""
-    if req["op"] == "fetch" and req.get("script"):
+    if chrome_fetched(req):
         return None
     try:
         return m.execute_script("return globalThis.__mrtEntry || null;", sandbox=OP_SANDBOX.get(req["op"], "bridge"), new_sandbox=False)
@@ -2322,7 +2333,7 @@ def op_at_bound(m, req, reply):
 
 def run_op(m, req):
     try:
-        if req["op"] == "fetch" and req.get("script"):
+        if chrome_fetched(req):
             m.set_context("chrome")
             try:
                 return m.execute_async_script(SCRIPT_FETCH_PHONE if PHONE else SCRIPT_FETCH, script_args=(req,), sandbox="system")
@@ -5244,7 +5255,7 @@ def run(name, url, app=None):
                     return {"err": repr(e)[:300]}
             # a hidden (or hiding) bridge tab's op under the short script timeout (task 3ed91)
             suspendable = bool(frames.hidden or frames.leaving or frames.hidden_override)
-            if not (req["op"] == "fetch" and req.get("script")):
+            if not chrome_fetched(req):
                 set_script_timeout(m, OP_HIDDEN_TIMEOUT_S if suspendable else SCRIPT_TIMEOUT_S)
             if req["op"] == "ws" and req.get("call") == "open":
                 frames.ws_tok += 1

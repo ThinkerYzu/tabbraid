@@ -1,0 +1,7 @@
+{
+  "about": "the integrity and crossorigin attributes of classic, async, deferred, module and inserted scripts, of style sheet links and of script and style preloads: which hashes count, opaque and CORS responses, redirected, compressed, data:, blob: and same-origin ones",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 4
+}

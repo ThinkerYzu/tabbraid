@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- test_http_viewer.py's test_script_integrity: scripts and style sheets with an integrity, loaded by live fetch jobs,
+     the parser's by those that the preload scan started. The hashes are of script-integrity.js, script-integrity.css
+     and "x" (bad). -->
+<html><head><meta charset="utf-8"><title>script-integrity</title>
+<script>
+const seen = [];
+const note = (el, event) => seen.push(`${el.id} ${event.type}${el.dataset.ran === undefined ? "" : " ran"}`);
+</script>
+<script id="parser-good" src="script-integrity.js?parser-good" integrity="sha256-KFKtvSW/sjfqjBq9p7yrGkSwxjIKF3Ugtub973jYa08=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script id="parser-bad" src="script-integrity.js?parser-bad" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script async id="async-good" src="script-integrity.js?async-good" integrity="sha256-KFKtvSW/sjfqjBq9p7yrGkSwxjIKF3Ugtub973jYa08=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script async id="async-bad" src="script-integrity.js?async-bad" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script defer id="defer-good" src="script-integrity.js?defer-good" integrity="sha256-KFKtvSW/sjfqjBq9p7yrGkSwxjIKF3Ugtub973jYa08=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script defer id="defer-bad" src="script-integrity.js?defer-bad" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script type="module" id="module-good" src="script-integrity.js?module-good" integrity="sha256-KFKtvSW/sjfqjBq9p7yrGkSwxjIKF3Ugtub973jYa08=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<script type="module" id="module-bad" src="script-integrity.js?module-bad" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" crossorigin onload="note(this, event)" onerror="note(this, event)"></script>
+<link rel="stylesheet" id="sheet-bad" href="script-integrity.css?sheet-bad" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="note(this, event)" onerror="note(this, event)">
+<link rel="stylesheet" id="sheet-good" href="script-integrity.css?sheet-good" integrity="sha256-gSFRiuRVl1FO6pKkDA/qogbuchhumHAGNYdoSwDI4zQ=" onload="note(this, event)" onerror="note(this, event)">
+</head><body><p id="state"></p>
+<script>
+addEventListener("load", async () => {
+  const good = { js: "sha256-KFKtvSW/sjfqjBq9p7yrGkSwxjIKF3Ugtub973jYa08=", css: "sha256-gSFRiuRVl1FO6pKkDA/qogbuchhumHAGNYdoSwDI4zQ=" }, bad = "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=";
+  const insert = (id, tag, attributes) => new Promise(resolve => {
+    const el = Object.assign(document.createElement(tag), { id, ...attributes });
+    el.onload = el.onerror = event => { note(el, event); resolve(); };
+    document.head.append(el);
+  });
+  for (const v of ["good", "bad"]) {
+    const integrity = type => (v === "good" ? good[type] : bad);
+    await insert(`inserted-${v}`, "script", { src: `script-integrity.js?inserted-${v}`, integrity: integrity("js") });
+    await insert(`inserted-module-${v}`, "script", { type: "module", src: `script-integrity.js?inserted-module-${v}`, integrity: integrity("js") });
+    await insert(`inserted-sheet-${v}`, "link", { rel: "stylesheet", href: `script-integrity.css?inserted-sheet-${v}`, integrity: integrity("css") });
+    await insert(`preload-${v}`, "link", { rel: "preload", as: "script", href: `script-integrity.js?preload-${v}`, integrity: integrity("js") });
+  }
+  document.getElementById("state").textContent = seen.sort().join("; ");
+});
+</script></body></html>
