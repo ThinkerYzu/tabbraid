@@ -2478,3 +2478,5 @@ bench/bridge-cases/user-activation.case.json
 bench/bridge-cases/user-activation.html
 bench/bridge-cases/module-load-failures.case.json
 bench/bridge-cases/module-load-failures.html.in
+bench/bridge-cases/animation-order.case.json
+bench/bridge-cases/animation-order.html

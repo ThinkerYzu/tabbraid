@@ -2251,6 +2251,42 @@ fn css_keyframe_checks() -> usize {
     usize::from(!ok)
 }
 
+/// An element's CSS animations when its animation-name changes (B622, 81920e92): their order, and with it
+/// which one wins; one added after a running one starts; a finished one does not start again, and one that
+/// goes away then reports no cancel event and leaves no value. And the keyframes of a transition.
+fn css_animation_order_checks() -> usize {
+    let html = r#"<!doctype html><style>
+    div { position: relative; left: 1px }
+    @keyframes a { from, to { left: 10px } }
+    @keyframes b { from, to { left: 20px } }
+    </style><div id=d></div><div id=e></div>
+    <script>
+    var log = [];
+    const d = document.getElementById("d"), e = document.getElementById("e"), names = e => e.getAnimations().map(x => x.animationName).join("") || "-";
+    for (const type of ["animationstart", "animationend", "animationcancel"]) e.addEventListener(type, x => log.push(type.slice(9) + " " + x.animationName));
+    const set = (value, on = e) => { on.style.animation = value; log.push(names(on) + " " + getComputedStyle(on).left); };
+    set("a 10s", d); set("b 10s, a 10s", d); set("a 10s, b 10s", d); set("a 100ms");
+    setTimeout(() => { set("a 100ms, b 100ms forwards"); }, 300);
+    setTimeout(() => { set("a 100ms, b 100ms forwards paused"); set(""); }, 600);
+    setTimeout(() => {
+      e.style.transition = "left 100ms"; e.getAnimations(); e.style.left = "5px";
+      const t = e.getAnimations()[0], frames = () => t.effect.getKeyframes().map(f => `${f.offset} ${f.easing} ${f.composite} ${f.left}`).join(", ");
+      log.push(frames());
+      setTimeout(() => { e.style.left = "9px"; log.push(e.getAnimations()[0] !== t, frames()); console.log(log.join(" ; ")); }, 300);
+    }, 900);
+    </script>"#;
+    let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
+    page.run_scripts("css animation order");
+    run_timers_on_set_clock(&mut page, 2_000);
+    let frames = "0 linear auto 1px, 1 linear auto 5px";
+    let want = format!("a 10px ; ba 10px ; ab 20px ; a 10px ; start a ; end a ; b 20px ; start b ; end b ; b 20px ; - 1px ; {frames} ; true ; {frames}");
+    let ok = page.errors() == 0 && page.console() == [want.as_str()];
+    println!("{} the order of an element's CSS animations", if ok { "ok  " } else { "FAIL" });
+    if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }
+    usize::from(!ok)
+}
+
 /// Refresh ticks leave animations of compositor-animatable properties unstyled (task 10302,
 /// Gecko's throttled animations): over 800 ms of ticks such a page is flushed only at its events'
 /// ticks and its own reads, not at each of the 50 ticks, while its reads and events still see the
@@ -2293,7 +2329,7 @@ fn main() {
     let failures = std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(|| {
-            let mut failures = global_checks() + real_clock_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + throttled_animation_checks();
+            let mut failures = global_checks() + real_clock_checks() + hibernation_checks() + wake_checks() + input_order_checks() + kept_boxes_checks() + transition_completion_checks() + css_animation_checks() + css_keyframe_checks() + css_animation_order_checks() + throttled_animation_checks();
             for (name, body, want) in CASES {
                 let (got, errors) = run_case(body);
                 let ok = errors == 0 && got.iter().map(String::as_str).eq(want.iter().copied());

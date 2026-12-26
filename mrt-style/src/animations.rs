@@ -19,6 +19,7 @@ use crate::StyleDom;
 use mrt_dom::NodeId;
 use style::animation::{AnimationSetKey, AnimationState, ElementAnimationSet, KeyframesIterationState};
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::animated_properties::AnimationValue;
 use style::selector_parser::PseudoElement;
 
 /// An animation or transition event for the runtime to dispatch.
@@ -50,6 +51,15 @@ pub struct AnimationInfo {
     pub play_state: &'static str,
     /// The longhands it animates.
     pub properties: Vec<String>,
+    /// A transition's start and end value, as its two keyframes have them.
+    pub transition_values: Option<[String; 2]>,
+}
+
+/// `value` as `getKeyframes()` gives it (Gecko's Servo_AnimationValue_Uncompute).
+fn keyframe_text(value: &AnimationValue) -> String {
+    let mut out = String::new();
+    let _ = value.uncompute().to_css(&mut out);
+    out
 }
 
 fn pseudo_name(key: &AnimationSetKey) -> &'static str {
@@ -289,8 +299,8 @@ impl StyleDom {
     }
 
     /// The document's animations and transitions, for `getAnimations()`: by element in node
-    /// order, its transitions first, then its animations, the element's own before its
-    /// pseudo-elements'.
+    /// order, its transitions first, then its animations in the order of `animation-name`, the
+    /// element's own before its pseudo-elements'. Finished ones without an effect are left out.
     pub fn animation_list(&self) -> Vec<AnimationInfo> {
         let now = self.sheet_cache.animation_time;
         let sets = self.sheet_cache.animations.sets.read();
@@ -311,10 +321,11 @@ impl StyleDom {
                 let start = (t.start_time - t.delay) * 1000.0;
                 out.push(AnimationInfo { node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: false,
                     name: t.property_animation.property_id().name().to_string(), start_time: start, current_time: now * 1000.0 - start,
-                    play_state: state_name(&t.state), properties: vec![t.property_animation.property_id().name().to_string()] });
+                    play_state: state_name(&t.state), properties: vec![t.property_animation.property_id().name().to_string()],
+                    transition_values: Some([&t.property_animation.from, &t.property_animation.to].map(keyframe_text)) });
             }
             for a in &set.animations {
-                if a.state == AnimationState::Canceled {
+                if a.state == AnimationState::Canceled || a.is_finished_without_fill() {
                     continue;
                 }
                 let start = (a.started_at - a.delay - iteration_of(&a.iteration_state) * a.duration) * 1000.0;
@@ -324,7 +335,7 @@ impl StyleDom {
                 };
                 out.push(AnimationInfo { node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: true,
                     name: a.name.to_string(), start_time: start, current_time: current, play_state: state_name(&a.state),
-                    properties: a.properties_changed.iter().map(|p| p.name().to_string()).collect() });
+                    properties: a.properties_changed.iter().map(|p| p.name().to_string()).collect(), transition_values: None });
             }
         }
         out
@@ -344,9 +355,7 @@ impl StyleDom {
             }
             set.dirty = true;
             if info.css_animation {
-                if let Some(a) = set.animations.iter_mut().find(|a| a.state != AnimationState::Canceled && *a.name.to_string() == info.name) {
-                    a.state = AnimationState::Canceled;
-                }
+                set.cancel_animations(|a| *a.name.to_string() == info.name);
             } else if let Some(t) = set.transitions.iter_mut().find(|t| t.state != AnimationState::Canceled && t.property_animation.property_id().name() == info.name) {
                 t.state = AnimationState::Canceled;
             }

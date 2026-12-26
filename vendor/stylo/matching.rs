@@ -770,16 +770,14 @@ trait PrivateMatchMethods: TElement {
             .transitions
             .retain(|transition| transition.state != AnimationState::Finished);
 
-        // mrt: a finished animation that fills forwards keeps its last keyframe's values until
-        // its style changes, as Gecko's does (tab-hibernation B81, ca52c)
-        animation_set.animations.retain(|animation| {
-            animation.state != AnimationState::Finished
-                || matches!(
-                    animation.fill_mode,
-                    crate::values::computed::AnimationFillMode::Forwards
-                        | crate::values::computed::AnimationFillMode::Both
-                )
-        });
+        // mrt: a finished animation stays as long as the style names it, as Gecko's does: one that
+        // fills forwards keeps its last keyframe's values (tab-hibernation B81, ca52c), and any
+        // other must not start again when the style changes (B622, 81920e92)
+        for animation in animation_set.animations.iter_mut() {
+            if animation.is_finished_without_fill() {
+                animation.drop_values();
+            }
+        }
 
         // If the ElementAnimationSet is empty, and don't store it in order to
         // save memory and to avoid extra processing later.

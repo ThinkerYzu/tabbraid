@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>animation-order</title>
+<!-- B622 (task 81920e92): the order of an element's CSS animations after animation-name changes, and getKeyframes()
+     of CSS transitions. Logged lines are compared with Firefox. The animations whose values are read are paused at
+     a time that a negative delay sets, so that no line depends on the clock. -->
+<style>
+body { margin: 8px; font: 16px/20px monospace }
+.box { height: 20px; width: 100px; opacity: 0.5; left: 0px }
+.b::before { content: "x" }
+.one::before { animation: over 10s }
+.two::before { animation: fade 10s, over 10s }
+@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+@keyframes over { from { left: 0px } to { left: 10px } }
+@keyframes first { from, to { left: 11px; top: 1px } }
+@keyframes second { from, to { left: 22px } }
+@keyframes third { from, to { left: 33px } }
+</style>
+<div id="place"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s), place = document.getElementById("place");
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const names = e => e.getAnimations().map(a => a.animationName).join(" ") || "none";
+const make = () => { place.textContent = ""; const e = document.createElement("div"); e.className = "box"; place.append(e); return e; };
+const events = [];
+for (const type of ["animationstart", "animationend", "animationcancel"]) document.addEventListener(type, e => events.push(`${type} ${e.animationName}`));
+const seen = () => events.splice(0).sort().join(", ") || "none";
+const frames = a => a.effect.getKeyframes().map(f => `{${Object.entries(f).map(([k, v]) => `${k}: ${v}`).join("; ")}}`).join(" ");
+addEventListener("load", async () => {
+  // The order in getAnimations()
+  for (const list of [["over", "fade over"], ["over", "over fade"], ["fade over", "over fade"], ["first second third", "third first second"], ["first third", "first second third"],
+      ["first second", "third second"], ["first second third", "third first"], ["first", "missing second first"], ["first second", "none"], ["first", "none", "second first"]]) {
+    const e = make(), got = [];
+    for (const step of list) { e.style.animation = step.split(" ").map(n => n === "none" ? n : `${n} 10s`).join(", "); got.push(names(e)); }
+    log(`${list.join(" -> ")}: ${got.join(" -> ")}`);
+  }
+  // The same objects in the new order
+  let e = make(); e.style.animation = "over 10s"; const over = e.getAnimations()[0]; e.style.animation = "fade 10s, over 10s";
+  log(`same object: ${e.getAnimations().indexOf(over)}`);
+  // Which one wins
+  e = make(); const s = getComputedStyle(e), paused = l => l.split(" ").map(n => `${n} 10s -5s paused`).join(", ");
+  for (const list of ["first", "second first", "first second", "third first second", "second third first", "second"]) {
+    e.style.animation = paused(list); log(`wins in ${list}: ${s.left} ${s.top}`);
+  }
+  e.style.animation = ""; log(`without: ${s.left} ${s.top} ${names(e)}`);
+  // Only the timing of one changes
+  e.style.animation = "first 10s, second 10s"; names(e); e.style.animation = "first 10s, second 20s -5s paused";
+  log(`second changes: ${names(e)}, ${e.getAnimations().map(a => a.playState)}`);
+  // A pseudo-element
+  e = make(); e.className = "box b one"; const before = () => document.getAnimations().map(a => a.animationName + a.effect.pseudoElement).join(" ");
+  log(`::before: ${before()}`); e.className = "box b two"; log(`::before: ${before()}`);
+  // A finished one does not start again, and reports no cancel event
+  e = make(); await wait(100); seen();
+  e.style.animation = "fade 50ms"; await wait(150); log(`finished: ${names(e)}, ${seen()}`);
+  e.style.animation = "fade 50ms, over 10s"; log(`one more: ${names(e)}`); await wait(150); log(`one more: ${names(e)}, ${seen()}`);
+  e.style.animation = "over 10s, fade 50ms"; log(`turned: ${names(e)}`); await wait(150); log(`turned: ${names(e)}, ${seen()}`);
+  e.style.animation = "over 10s, fade 10s"; log(`longer: ${names(e)}`); await wait(150); log(`longer: ${names(e)}, ${seen()}`);
+  e.style.animation = "over 10s"; log(`one less: ${names(e)}`); await wait(150); log(`one less: ${names(e)}, ${seen()}`);
+  e.style.animation = "fade 50ms, first 50ms forwards"; await wait(150); log(`filling: ${names(e)}, ${getComputedStyle(e).left}, ${seen()}`);
+  e.style.animation = ""; log(`gone: ${names(e)}, ${getComputedStyle(e).left}`); await wait(150); log(`gone: ${seen()}`);
+  e.style.animation = "fade 50ms"; await wait(150); log(`again: ${seen()}`);
+  e.style.display = "none"; await wait(150); log(`hidden: ${seen()}`);
+  e.style.display = ""; await wait(150); log(`shown: ${seen()}`);
+  e.remove(); await wait(150); log(`removed: ${seen()}`);
+  // The keyframes of transitions
+  e = make(); e.style.cssText = "left: 1px; top: 2px; color: rgb(1, 2, 3); transform: none; transition: all 10s ease-in -5s"; e.getAnimations();
+  e.style.left = "11px"; e.style.top = "50%"; e.style.color = "rgb(4, 5, 6)"; e.style.transform = "translate(10px, 20px) rotate(90deg)"; e.style.backgroundColor = "red"; e.style.marginInlineStart = "3em";
+  for (const a of e.getAnimations().sort((a, b) => a.transitionProperty < b.transitionProperty ? -1 : 1)) log(`transition of ${a.transitionProperty}: ${frames(a)}`);
+  e = make(); e.style.cssText = "left: 1px; transition: left 100ms"; e.getAnimations(); e.style.left = "5px"; const t = e.getAnimations()[0];
+  await wait(200); log(`over: ${e.getAnimations().length} ${frames(t)}`);
+  e.style.transition = "left 10s"; e.style.left = "9px"; const u = e.getAnimations()[0]; e.style.left = "7px"; log(`before a cancel: ${u.effect.getKeyframes().length}`);
+  t.effect.setKeyframes([{ left: "1px" }, { left: "2px" }]); log(`set: ${t.effect.getKeyframes().map(f => f.left)}`);
+  e = make(); e.style.cssText = "transition: left 10s, top 10s, height 10s"; e.style.left = e.style.top = "0px"; e.getAnimations(); e.style.top = e.style.left = e.style.height = "44px";
+  log(`order of transitions: ${e.getAnimations().map(a => a.transitionProperty)}`);
+  log("end");
+});
+</script>

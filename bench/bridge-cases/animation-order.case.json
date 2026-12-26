@@ -1,0 +1,3 @@
+{
+  "about": "the order of an element's CSS animations after animation-name changes, in getAnimations() and in which one wins for a property (GAPS B622); animations added after a running or a finished one; which removed animations report animationcancel; getKeyframes() of CSS transitions"
+}

@@ -2614,7 +2614,8 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
 }
 
 /// The document's animations and transitions as JSON rows `[node, pseudo, isCSSAnimation, name,
-/// startTime, currentTime, playState, [properties], index]` (mrt_style::animations::AnimationInfo), after
+/// startTime, currentTime, playState, [properties], index, [from, to]]` (mrt_style::animations::AnimationInfo;
+/// the values are a transition's, null for an animation), after
 /// canceling one if asked (the next flush restyles its element and reports the cancel event).
 fn animation_list(state: &mut LayoutState, dom: Dom, cancel: Option<usize>) -> (Dom, String) {
     let Some(sd) = state.style.as_mut() else {
@@ -2624,9 +2625,10 @@ fn animation_list(state: &mut LayoutState, dom: Dom, cancel: Option<usize>) -> (
     if let Some(index) = cancel {
         sd.cancel_animation(index);
     }
-    let rows = sd.animation_list().iter().enumerate().map(|(i, a)| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {i}]", a.node, crate::js_string(a.pseudo), a.css_animation,
+    let rows = sd.animation_list().iter().enumerate().map(|(i, a)| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {i}, {}]", a.node, crate::js_string(a.pseudo), a.css_animation,
         crate::js_string(&a.name), a.start_time, a.current_time, crate::js_string(a.play_state),
-        a.properties.iter().map(|p| crate::js_string(p)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",");
+        a.properties.iter().map(|p| crate::js_string(p)).collect::<Vec<_>>().join(","),
+        a.transition_values.as_ref().map_or("null".to_string(), |[from, to]| format!("[{}, {}]", crate::js_string(from), crate::js_string(to))))).collect::<Vec<_>>().join(",");
     (state.style.as_mut().unwrap().detach_dom(), format!("[{rows}]"))
 }
 

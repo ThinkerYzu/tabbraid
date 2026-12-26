@@ -40,11 +40,11 @@ use std::fmt;
 /// Represents an animation for a given property.
 #[derive(Clone, Debug, MallocSizeOf)]
 pub struct PropertyAnimation {
-    /// The value we are animating from.
-    from: AnimationValue,
+    /// The value we are animating from (mrt: public, for getKeyframes()).
+    pub from: AnimationValue,
 
-    /// The value we are animating to.
-    to: AnimationValue,
+    /// The value we are animating to (mrt: public, for getKeyframes()).
+    pub to: AnimationValue,
 
     /// The timing function of this `PropertyAnimation`.
     timing_function: TimingFunction,
@@ -769,16 +769,8 @@ impl Animation {
                     progress -= self.iterate_by(progress);
                     self.state = Paused(progress);
                 },
-                Finished => {
-                    if self.has_ended(now) {
-                        self.state = Finished;
-                    } else if self.started_at <= now {
-                        self.state = Running;
-                    } else {
-                        self.state = Pending;
-                    }
-                },
-                Canceled | Pending | Running => {
+                // mrt: a finished one too (tab-hibernation B622, 81920e92)
+                Finished | Canceled | Pending | Running => {
                     // Re-advance iterations from a fresh iteration state.
                     let new_starting_progress = (now - self.started_at) / self.duration;
                     match self.iteration_state {
@@ -789,12 +781,19 @@ impl Animation {
                     if let AnimationState::Paused(starting_progress) = &mut self.state {
                         *starting_progress = new_starting_progress;
                     }
+                    if old_state == Finished {
+                        self.current_direction = other.initial_direction();
+                    }
                     self.iterate_by(new_starting_progress);
+                    if old_state == Finished {
+                        self.stay_finished_if_ended(now);
+                    }
                 },
             }
 
             // Don't check old_state when delay changed.
-            if self.state == Pending && self.started_at <= now {
+            // mrt: but one that had finished starts again, with its event, as in Gecko
+            if self.state == Pending && self.started_at <= now && old_state != Finished {
                 self.state = Running;
             }
         } else {
@@ -812,12 +811,8 @@ impl Animation {
             }
 
             // Don't pause or restart animations that should remain finished.
-            // We call mem::replace because `has_ended(...)` looks at `Animation::state`.
-            let new_state = std::mem::replace(&mut self.state, Running);
-            if old_state == Finished && self.has_ended(now) {
-                self.state = Finished;
-            } else {
-                self.state = new_state;
+            if old_state == Finished {
+                self.stay_finished_if_ended(now);
             }
 
             // If we're unpausing the animation, fake the start time so we seem to
@@ -834,15 +829,63 @@ impl Animation {
                 (&mut Paused(ref mut progress), &Running) => {
                     *progress = (now - old_started_at) / old_duration
                 },
+                // mrt: one that had finished and is longer now
+                (&mut Paused(ref mut progress), &Finished) => {
+                    *progress = (now - old_started_at) / self.duration
+                },
                 _ => {},
             }
 
             // Try to detect when we should skip straight to the running phase to
             // avoid sending multiple animationstart events.
-            if self.state == Pending && self.started_at <= now && old_state != Pending {
+            // mrt: one that had finished starts again, with its event, as in Gecko
+            if self.state == Pending
+                && self.started_at <= now
+                && old_state != Pending
+                && old_state != Finished
+            {
                 self.state = Running;
             }
         }
+    }
+
+    /// mrt: the direction of the first iteration.
+    fn initial_direction(&self) -> AnimationDirection {
+        match self.direction {
+            AnimationDirection::Normal | AnimationDirection::Alternate => {
+                AnimationDirection::Normal
+            },
+            AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
+                AnimationDirection::Reverse
+            },
+        }
+    }
+
+    /// mrt: makes an animation that had finished before an update finished again, unless its new
+    /// timing goes on after `now`.
+    fn stay_finished_if_ended(&mut self, now: f64) {
+        // We call mem::replace because `has_ended(...)` looks at `Animation::state`.
+        let new_state = std::mem::replace(&mut self.state, AnimationState::Running);
+        self.state = if self.has_ended(now) {
+            AnimationState::Finished
+        } else {
+            new_state
+        };
+    }
+
+    /// mrt: whether this animation is over and has no effect any more.
+    pub fn is_finished_without_fill(&self) -> bool {
+        self.state == AnimationState::Finished
+            && !matches!(
+                self.fill_mode,
+                AnimationFillMode::Forwards | AnimationFillMode::Both
+            )
+    }
+
+    /// mrt: frees the values of an animation that has no effect any more. An update brings them
+    /// back.
+    pub fn drop_values(&mut self) {
+        self.computed_steps = Default::default();
     }
 
     /// Fill in an `AnimationValueMap` with values calculated from this animation at
@@ -1200,11 +1243,25 @@ impl ElementAnimationSet {
     /// Cancel all animations in this `ElementAnimationSet`. This is typically called
     /// when the element has been removed from the DOM.
     pub fn cancel_all_animations(&mut self) {
-        self.dirty = !self.animations.is_empty();
-        for animation in self.animations.iter_mut() {
-            animation.state = AnimationState::Canceled;
-        }
+        self.cancel_animations(|_| true);
         self.cancel_active_transitions();
+    }
+
+    /// mrt: cancels the animations that `is_canceled` picks. A finished one is dropped at once,
+    /// because only a canceled one is reported (`animationcancel`), as in Gecko's
+    /// CSSAnimation::QueueEvents.
+    pub fn cancel_animations(&mut self, is_canceled: impl Fn(&Animation) -> bool) {
+        let mut changed = false;
+        self.animations.retain_mut(|animation| {
+            if animation.state == AnimationState::Canceled || !is_canceled(animation) {
+                return true;
+            }
+            changed = true;
+            let had_finished = animation.state == AnimationState::Finished;
+            animation.state = AnimationState::Canceled;
+            !had_finished
+        });
+        self.dirty |= changed;
     }
 
     fn cancel_active_transitions(&mut self) {
@@ -1301,13 +1358,20 @@ impl ElementAnimationSet {
     ) where
         E: TElement,
     {
-        for animation in self.animations.iter_mut() {
-            if animation.is_cancelled_in_new_style(new_style) {
-                animation.state = AnimationState::Canceled;
-            }
-        }
+        self.cancel_animations(|animation| animation.is_cancelled_in_new_style(new_style));
 
         maybe_start_animations(element, &context, &new_style, self, resolver);
+
+        // mrt: in the order of animation-name, which is the composite order: a later one wins, and
+        // getAnimations() gives them so (Gecko's BuildAnimations; tab-hibernation B622, 81920e92)
+        let ui = new_style.get_ui();
+        self.animations.sort_by_cached_key(|animation| {
+            ui.animation_name_iter()
+                .enumerate()
+                .filter(|(_, name)| name.as_atom() == Some(&animation.name))
+                .last()
+                .map(|(index, _)| index)
+        });
     }
 
     /// Update our transitions given a new style, canceling or starting new animations
@@ -1341,12 +1405,18 @@ impl ElementAnimationSet {
             self.apply_active_animations(context, &mut before_change_style);
         }
 
+        let already_there = self.transitions.len();
         let transitioning_properties = start_transitions_if_applicable(
             context,
             &before_change_style,
             after_change_style,
             self,
         );
+        // mrt: those that start together are in the order of their properties' names
+        // (Gecko's CSSTransition::CompareCompositeOrder)
+        self.transitions[already_there..].sort_by_cached_key(|transition| {
+            transition.property_animation.property_id().name().to_string()
+        });
 
         // Cancel any non-finished transitions that have properties which no
         // longer transition.
@@ -1614,7 +1684,8 @@ impl ElementAnimationSet {
             animation.get_property_declaration_at_time(now, &mut map);
         }
 
-        Some(map)
+        // mrt: no rule for animations without an effect
+        Some(map).filter(|map: &AnimationValueMap| !map.is_empty())
     }
 }
 
@@ -1912,18 +1983,15 @@ pub fn maybe_start_animations<E>(
         animation_state.dirty = true;
 
         // If the animation was already present in the list for the node, just update its state.
-        for existing_animation in animation_state.animations.iter_mut() {
-            if existing_animation.state == AnimationState::Canceled {
-                continue;
-            }
-
-            if new_animation.name == existing_animation.name {
-                existing_animation
-                    .update_from_other(&new_animation, context.current_time_for_animations);
-                return;
-            }
+        // mrt: and go on with the next name (Servo returned here, so an animation after one that
+        // the element had was neither started nor updated)
+        let existing_animation = animation_state.animations.iter_mut().find(|existing| {
+            existing.state != AnimationState::Canceled && existing.name == new_animation.name
+        });
+        match existing_animation {
+            Some(existing_animation) => existing_animation
+                .update_from_other(&new_animation, context.current_time_for_animations),
+            None => animation_state.animations.push(new_animation),
         }
-
-        animation_state.animations.push(new_animation);
     }
 }

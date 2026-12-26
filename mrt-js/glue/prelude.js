@@ -2707,11 +2707,11 @@
       }
       setKeyframes(k) { const s = effectOf(this); s.keyframes = k; s.css = null; }
     }
-    // The keyframes of a CSS animation, whose effect state has {name, rows} as `css` until a page sets
-    // others: the rows the style engine gives now, or the last ones once the element's style has the
-    // animation no more
+    // The keyframes of a CSS animation or transition, whose effect state has {name, rows} as `css` until a
+    // page sets others. An animation's are the rows the style engine gives now, or the last ones once the
+    // element's style has the animation no more. A transition's never change, and it has no name.
     const cssKeyframes = ({ target, pseudoElement, css }) => {
-      const text = target ? nativeComputed(18, target, pseudoElement ?? "", css.name) : "";
+      const text = target && css.name !== null ? nativeComputed(18, target, pseudoElement ?? "", css.name) : "";
       if (text !== "") css.rows = jsonParse(text);
       return css.rows.map(([offset, easing, composite, ...values]) => {
         const frame = { composite, easing, offset, computedOffset: offset };
@@ -2971,12 +2971,15 @@
         if (!objects) cssAnimationObjects.set(node, (objects = new Map()));
         const key = `${pseudo}|${isAnimation}|${name}`;
         let a = objects.get(key);
-        if (!a || cssAnimationRows.get(a).canceled) {
+        // (a transition with another start or other values is another one)
+        const last = a ? cssAnimationRows.get(a) : null, values = row[9];
+        if (!last || last.canceled || (!isAnimation && !(last.row[4] === row[4] && last.row[9][0] === values[0] && last.row[9][1] === values[1]))) {
           const C = cssAnimationClasses[isAnimation ? "CSSAnimation" : "CSSTransition"];
           // (an object of the class without running its constructor, which pages cannot call)
           a = reflectConstruct(nativeAnimationClasses.Animation, [new nativeAnimationClasses.KeyframeEffect(node, [], {})], C);
           effectStates.get(a.effect).pseudoElement = pseudo || null;
-          if (isAnimation) effectStates.get(a.effect).css = { name, rows: [] };
+          effectStates.get(a.effect).css = isAnimation ? { name, rows: [] }
+            : { name: null, rows: [[0, "linear", "auto", [name, values[0]]], [1, "linear", "auto", [name, values[1]]]] };
           objects.set(key, a);
           cssAnimationRows.set(a, { row, canceled: false });
         }
