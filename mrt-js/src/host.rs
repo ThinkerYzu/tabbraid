@@ -171,6 +171,7 @@ impl mrt_style::mrt_dom::ParserObserver for ParserNotifier {
         form_state_changed(h, node, parent);
         h.restyle(node, |r, d| r.content_inserted(d, node));
         h.frame_op(node, FrameOp::Inserted(node));
+        h.slots_inserted(node);
         h.mirror_touch(parent);
         h.changed();
         unsafe { mrt_js_parser_inserted(parent, node) };
@@ -828,6 +829,22 @@ impl Host {
         if let Some(i) = MEMBER_ATTRIBUTES.iter().position(|&a| a == name) {
             self.member_attribute_changes[i] += 1;
         }
+    }
+
+    /// `child` was inserted: the host whose shadow tree it is in is restyled and reframed if a slot in
+    /// `child`'s subtree took the nodes of another slot.
+    ///
+    /// The insertion alone reframes only what is new, and the other slot now shows its fallback
+    /// content, which had no style and no frames (GAPS B582). The nodes' own style data is cleared too:
+    /// clearing the host's subtree stops at the new slot, which has none yet.
+    fn slots_inserted(&mut self, child: NodeId) {
+        let nodes = self.dom.nodes_taken_by_slots(child);
+        if nodes.is_empty() {
+            return;
+        }
+        let host_el = self.dom.host(self.dom.containing_shadow(child));
+        self.restyle(host_el, |r, _| r.nodes_change_slot(host_el, &nodes));
+        self.frame_op(host_el, FrameOp::Reframe(host_el));
     }
 
     /// A connected node is about to leave its parent: what the frames need to know of the DOM then
@@ -3086,6 +3103,7 @@ extern "C" fn mrt_dom_insert(h: *mut c_void, parent: u32, child: u32, before: u3
             // (a fragment's children were inserted one by one: each is its own op)
             if h.dom.node(child).kind != Kind::Fragment {
                 h.frame_op(child, FrameOp::Inserted(child));
+                h.slots_inserted(child);
             }
             h.changed();
             0

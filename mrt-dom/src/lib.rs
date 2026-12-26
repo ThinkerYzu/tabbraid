@@ -1773,6 +1773,37 @@ impl Dom {
         children.filter(|&c| taker.get(self.slot_name(c)).is_some_and(|s| leaving.contains(s))).collect()
     }
 
+    /// The nodes that the slots in `node`'s subtree (`node` included), just inserted into a shadow
+    /// tree, took from another slot of that tree: one of the same name that comes later and had them
+    /// until then. None with manual assignment, where a slot's place does not matter (Gecko:
+    /// `ShadowRoot::AddSlot`).
+    pub fn nodes_taken_by_slots(&self, node: NodeId) -> Vec<NodeId> {
+        let root = self.containing_shadow(node);
+        if root == NONE || self.node(root).flags & SR_MANUAL_SLOTS != 0 || self.node(self.host(root)).first_child == NONE {
+            return Vec::new();
+        }
+        let mut inserted: HashSet<NodeId> = self.slots(node).into_iter().collect();
+        if self.is_slot(node) {
+            inserted.insert(node);
+        }
+        if inserted.is_empty() {
+            return Vec::new();
+        }
+        // (for each name, whether its first slot is an inserted one, and whether another slot has it too)
+        let mut names: HashMap<&str, (bool, bool)> = HashMap::new();
+        for s in self.slots(root) {
+            let is_inserted = inserted.contains(&s);
+            names.entry(self.slot_element_name(s)).or_insert((is_inserted, false)).1 |= !is_inserted;
+        }
+        names.retain(|_, &mut (first, other)| first && other);
+        if names.is_empty() {
+            return Vec::new();
+        }
+        self.children(self.host(root))
+            .filter(|&c| matches!(self.node(c).kind, Kind::Element | Kind::Text) && names.contains_key(self.slot_name(c)))
+            .collect()
+    }
+
     /// `slot.assign(...nodes)` (HTML #dom-slot-assign, translated from Gecko's
     /// `HTMLSlotElement::Assign`); `nodes` are elements and text. The slot's manually assigned nodes
     /// become `nodes` without repeats (the first one wins), each taken from the slot that had it.
@@ -3717,6 +3748,48 @@ mod tests {
         assert_eq!(d.nodes_slotted_under(slot), vec![]);
         d.assign_slot(slot, &[c2]);
         assert_eq!(d.nodes_slotted_under(slot), vec![c2]);
+    }
+
+    // task 49be5 (B582): the nodes that inserted slots take from a later slot of their name
+    #[test]
+    fn nodes_taken_from_a_later_slot() {
+        let mut d = Dom::parse(
+            "<!doctype html><body><div id=h><template shadowrootmode=open><slot id=s1></slot><slot id=s2 name=a></slot><slot id=s3 name=none></slot></template><b slot=a></b>t</div></body>",
+        );
+        let by_id = |d: &Dom, id: &str| (0..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some(id)).unwrap();
+        let [h, s1] = ["h", "s1"].map(|id| by_id(&d, id));
+        let (root, b) = (d.shadow_root(h), d.node(h).first_child);
+        let t = d.node(b).next_sibling;
+        let new_slot = |d: &mut Dom, name: &str| {
+            let s = d.create_element("slot");
+            d.set_attribute(s, "name", name);
+            s
+        };
+        // after the slot that has them, of a name without nodes or without another slot, no slot
+        let (last, none, other, div) = (new_slot(&mut d, ""), new_slot(&mut d, "none"), new_slot(&mut d, "x"), d.create_element("div"));
+        d.insert_child(root, last, NONE);
+        for n in [none, other, div] {
+            d.insert_child(root, n, s1);
+        }
+        assert_eq!([last, none, other, div, h].map(|n| d.nodes_taken_by_slots(n)), [const { Vec::new() }; 5]);
+        // before it, itself or in an element
+        let first = new_slot(&mut d, "");
+        d.insert_child(root, first, s1);
+        assert_eq!(d.nodes_taken_by_slots(first), vec![t]);
+        let (p, inner) = (d.create_element("p"), new_slot(&mut d, "a"));
+        d.insert_child(p, inner, NONE);
+        assert_eq!(d.nodes_taken_by_slots(p), vec![]);
+        d.insert_child(root, p, s1);
+        assert_eq!(d.nodes_taken_by_slots(p), vec![b]);
+        // manual assignment does not go by the order
+        let m = d.create_element("div");
+        let root = d.attach_shadow(m, SR_MANUAL_SLOTS).unwrap();
+        let (s, before, c) = (d.create_element("slot"), d.create_element("slot"), d.create_element("b"));
+        d.insert_child(root, s, NONE);
+        d.insert_child(m, c, NONE);
+        d.assign_slot(s, &[c]);
+        d.insert_child(root, before, s);
+        assert_eq!(d.nodes_taken_by_slots(before), vec![]);
     }
 
     // task d5d70 (B25): manual slot assignment (`slot.assign()`): order, moves between slots, first

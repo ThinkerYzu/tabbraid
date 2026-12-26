@@ -2,7 +2,9 @@
 <meta charset="utf-8">
 <title>slot-removed</title>
 <!-- B530 (task b7c78): when a slot leaves its shadow tree, the nodes it held have no boxes, and what follows
-     moves up; with another slot of that name, they are there instead (Gecko's ShadowRoot::RemoveSlot). -->
+     moves up; with another slot of that name, they are there instead (Gecko's ShadowRoot::RemoveSlot).
+     B582 (task 49be5): a slot put before another of its name takes the nodes, and the other shows its
+     fallback content (ShadowRoot::AddSlot). -->
 <style>
   body { margin: 0; font: 16px/20px monospace; }
   .host { width: 200px; }
@@ -84,9 +86,79 @@ for (const style of ["", "display:contents"]) {
   const first = make("slot");
   show("one slot with fallback content", h);
   r.prepend(first);
-  h.offsetHeight; // (a layout with both)
+  show("a slot before it", h);
   first.remove();
   show("and gone", h);
+}
+
+// ---- a slot put before another of that name takes its nodes; the other shows its fallback content (B582) ----
+{
+  const FB = '<div id=mid style="height:7px"></div><slot id=old><u id=fb style="display:block;height:9px"></u></slot><slot name=n><u id=fn style="display:block;height:4px"></u></slot>';
+  const PUTS = {
+    "prepend": (r, s) => r.prepend(s),
+    "insertBefore": (r, s) => r.insertBefore(s, r.getElementById("old")),
+    "in an element": (r, s) => { const d = make("div", { id: "in" }); d.append(s); r.prepend(d); },
+    "in a display: contents element": (r, s) => { const d = make("div", { id: "in", style: "display:contents" }); d.append(s); r.prepend(d); },
+    "in a fragment, one for each name": (r, s) => { const f = document.createDocumentFragment(); f.append(s, make("slot", { name: "n" })); r.prepend(f); },
+    "innerHTML": r => { r.getElementById("mid").style.height = "auto"; r.getElementById("mid").innerHTML = "<slot></slot><slot name=n></slot>"; },
+    "insertAdjacentHTML": r => r.getElementById("mid").insertAdjacentHTML("beforebegin", "<slot></slot>"),
+    "with fallback content of its own": (r, s) => { s.innerHTML = '<u id=own style="display:block;height:2px"></u>'; r.prepend(s); },
+    "after the old one": (r, s) => { s.innerHTML = '<u id=own style="display:block;height:2px"></u>'; r.append(s); },
+    "of a name without nodes": (r, s) => { s.name = "x"; r.prepend(s); },
+    "display: none": (r, s) => { s.style.display = "none"; r.prepend(s); },
+    "inside the old one": (r, s) => r.getElementById("old").prepend(s),
+    "around the old one": (r, s) => { const o = r.getElementById("old"); o.before(s); s.append(o); },
+    "the old one moved first": r => r.prepend(r.getElementById("old")),
+    "the named one renamed": r => { const n = r.lastChild; r.prepend(n); n.name = ""; },
+  };
+  for (const [way, put] of Object.entries(PUTS)) {
+    const { h, r } = setup(FB);
+    show(`old slots, ${way}`, h);
+    put(r, make("slot"));
+    show(`new slot, ${way}`, h);
+    log(`${way}: ${[...r.querySelectorAll("slot")].map(s => `${s.id}/${s.name}: ${s.assignedNodes().map(n => n.id)}`)}`);
+  }
+}
+{
+  // the nodes and the fallback content inherit from their new parents
+  const { h, r } = setup('<style>.a { color: rgb(1, 2, 3) } .b { color: rgb(4, 5, 6) } .b::slotted(b) { height: 30px !important }</style><slot class=a><u id=fb style="display:block;height:9px">u</u></slot>', {}, "<b id=k>k</b>");
+  show("colors", h);
+  r.prepend(make("slot", { className: "b" }));
+  show("colors, new slot", h);
+  log(`fallback color ${getComputedStyle(r.getElementById("fb")).color}`);
+  r.prepend(make("slot"));
+  show("colors, a third", h);
+}
+{
+  const { h, r, slot } = setup('<slot><u id=fb style="display:block;height:9px"></u></slot>', { slotAssignment: "manual" });
+  const [k, n] = h.children, first = make("slot");
+  slot.assign(k); first.assign(n);
+  show("manual, one slot", h);
+  r.prepend(first);
+  show("manual, a slot before it", h);
+}
+{
+  const { h, r } = setup('<div id=inner><slot></slot></div>');
+  const inner = r.getElementById("inner"), ir = inner.attachShadow({ mode: "open" });
+  ir.innerHTML = '<slot><u id=fb style="display:block;height:9px"></u></slot>';
+  const boxes = what => { show(what, h); log(`${what}, inner: ${box(ir.querySelector("u"))}`); };
+  boxes("nested, one slot each");
+  ir.prepend(make("slot"));
+  boxes("nested, a slot before the inner one");
+  r.prepend(make("slot"));
+  boxes("nested, a slot before the outer one");
+}
+{
+  // put before, and gone again or moved, before one layout
+  const { h, r, slot } = setup('<slot><u id=fb style="display:block;height:9px"></u></slot>');
+  const first = make("slot");
+  show("one layout", h);
+  r.prepend(first); first.remove();
+  show("put and gone", h);
+  r.prepend(first); r.append(first);
+  show("put and moved last", h);
+  r.prepend(first); slot.remove(); r.append(slot);
+  show("put, the old one out and back", h);
 }
 
 // ---- moves inside the shadow tree ----
