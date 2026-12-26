@@ -8118,9 +8118,10 @@ onmessage = e => {{
     def test_browser_box_clicks(self):
         # Task 58a97: the owner clicks checkboxes and radios with the mouse, their labels and the
         # keyboard. The page sees the new state during click, a cancelled click restores the old one in
-        # the page and in the copy, and input and change fire once: the log is the one the page gives
-        # when it is opened in this Firefox. The copy also shows which boxes are indeterminate (task
-        # 85d17a69), as the page loads, after a click and after the page's script set or cleared it.
+        # the page and in the copy, and input and change fire once. A key the page cancels makes no
+        # click (task b065b). The log is the one the page gives when it is opened in this Firefox. The
+        # copy also shows which boxes are indeterminate (task 85d17a69), as the page loads, after a
+        # click and after the page's script set or cleared it.
         from marionette_driver.by import By
         from marionette_driver.keys import Keys
         from marionette_driver.marionette import ActionSequence, Marionette
@@ -8148,6 +8149,11 @@ onmessage = e => {{
                 mouse.pointer_down(0).pointer_up(0)
             mouse.perform()
 
+        def held(name):
+            """Space held down until its keydown repeats"""
+            browser.execute_script("document.getElementById(arguments[0]).focus()", script_args=(name,))
+            ActionSequence(browser, "key", "keyboard").key_down(" ").key_down(" ").key_up(" ").perform()
+
         def framed():
             browser.switch_to_frame(find("frame"))
             find("framed").click()
@@ -8162,6 +8168,14 @@ onmessage = e => {{
                   ("c1 twice", lambda: quick("c1", 2)), ("no twice", lambda: quick("no", 2)), ("framed", framed),
                   ("mix", lambda: find("mix").click()), ("no mixed", lambda: find("no").click()), ("c1 mixed", lambda: find("c1").click()),
                   ("framed mixed", framed), ("mix again", lambda: find("mix").click())]
+        # (task b065b) keys the page cancels, each followed by input that it does not cancel
+        steps += [(name + " Space", lambda name=name: key(name, " ")) for name in ("kdown", "kup", "kpress", "s1", "bdown", "bup", "bpress")]
+        steps += [(name + " Enter", lambda name=name: key(name, Keys.ENTER)) for name in ("bdown", "bup", "bpress")]
+        steps += [("k1 Right", lambda: key("k1", Keys.ARROW_RIGHT)), ("k2 Right", lambda: key("k2", Keys.ARROW_RIGHT)),
+                  ("kfirst held", lambda: held("kfirst")), ("klater held", lambda: held("klater")), ("kdown held", lambda: held("kdown"))]
+        steps += [(name, lambda name=name: find(name).click()) for name in ("kdown", "kup", "s1", "bdown")]
+        steps += [("kup Space again", lambda: key("kup", " ")), ("c1 Space again", lambda: key("c1", " "))]
+        steps += [("mix third", lambda: find("mix").click()), ("kdown mixed Space", lambda: key("kdown", " "))]
         marks = lambda: re.findall(r"BOX (.*)", log.read_text())
 
         try:

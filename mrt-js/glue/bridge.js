@@ -18938,7 +18938,7 @@
     }
     if (tabHasFocus(ev)) focus.element = node(ev.active);
     if (env.httpViewer && implicitEcho(ev, target)) return;
-    if (droppedEdit(ev, target)) return;
+    if (droppedEdit(ev, target) || droppedKeyClick(ev, target)) return;
     if (isBox(target)) {
       if (ev.type === "click" && ev.value) boxInTab(target, ev.value);
       // (clickDispatch fires these itself, after the click it toggled the box for)
@@ -19065,6 +19065,7 @@
       else fireInputDefault(target, e, ev);
     } finally { navigation.input--; }
     editCanceled(ev, e);
+    keyClickCanceled(ev, e);
   }
   // The value of a control after the edit the tab made from `base` to `edited`, made on the runtime's
   // value `current` instead (task 464ad): `base` is what the tab had, which differs from the
@@ -19106,6 +19107,42 @@
     if (ev.fields && (ev.fields.isComposing || ev.fields.keyCode === 229)) return;
     canceledEdit = true;
     if (env.httpViewer && ev.type !== "beforeinput" && keydownTask) mirror.keyCanceled = keydownTask;
+  }
+  // The click a key makes in the tab, when the page cancels the key here (task b065b, B548).
+  //
+  // Firefox clicks a focused button or box for Space's keyup, a button or link for Enter's keypress,
+  // and the next radio for an arrow's keydown, none of them once the page canceled the key
+  // (nsGenericHTMLElement::HandleKeyboardActivation, HTMLInputElement::MaybeHandleRadioButtonNavigation).
+  // The tab, which runs no page script, clicks all the same. For Space one uncanceled keydown is
+  // enough, however many the held key repeats, and its keypress does not count.
+  // spaceCanceled: every keydown of the Space held down was canceled. keyClickDropped: the keyboard
+  // click that comes next is one Firefox would not have made.
+  let spaceCanceled = false, keyClickDropped = false;
+  // Notes what the owner's key event `e`, now dispatched, means for the click its key makes
+  function keyClickCanceled(ev, e) {
+    if (!ev.fields || !["keydown", "keypress", "keyup"].includes(ev.type)) return;
+    const { keyCode, code, repeat, isComposing } = ev.fields;
+    const canceled = e.defaultPrevented && !isComposing && keyCode !== 229;
+    if (keyCode === 32 || code === "Space") {
+      if (ev.type === "keydown") {
+        spaceCanceled = canceled && (!repeat || spaceCanceled);
+        keyClickDropped = false;
+      } else if (ev.type === "keyup") {
+        keyClickDropped = canceled || spaceCanceled;
+        spaceCanceled = false;
+      }
+    } else if (ev.type === "keypress") keyClickDropped ||= canceled;
+    else keyClickDropped = canceled && ev.type === "keydown";
+  }
+  // Whether `ev` is the click of a canceled key, which the page does not get. A box the tab toggled
+  // for it is toggled back there (boxInTab).
+  function droppedKeyClick(ev, target) {
+    // (pointerId -1: Firefox's click for a key)
+    if (!keyClickDropped || ev.type !== "click" || !ev.fields || ev.fields.pointerId !== -1) return false;
+    keyClickDropped = false;
+    input.dropped++;
+    if (isBox(target) && ev.value) boxInTab(target, ev.value);
+    return true;
   }
   // The copy's echo of Enter's implicit submission (task 1309b, B357). On an uncancelled Enter
   // keypress in a single-line field the copy's Firefox fires change, then a click at the form's
