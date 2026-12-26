@@ -1690,6 +1690,8 @@ bench/bridge-cases/form-owner.html
 bench/bridge-cases/form-states.html
 bench/bridge-cases/form-target.html
 bench/bridge-cases/form-values.html
+bench/bridge-cases/fragment-after-scroll.case.json
+bench/bridge-cases/fragment-after-scroll.html
 mrt-dom/src/dimension.rs
 mrt-dom/src/forms.rs
 bench/wpt/tests/dom-final-fixes.html

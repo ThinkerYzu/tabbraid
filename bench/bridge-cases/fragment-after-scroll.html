@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- The page scrolls away and back, then jumps to a fragment for the first time, against release
+     Firefox: bench/compare_bridge.py fragment-after-scroll (GAPS B613). The page must be opened without
+     a fragment (START_AT_URL): setting the fragment the URL has does nothing, as the step after the
+     jumps shows. Then other scrolls right after a change of the DOM, where scroll anchoring must not
+     undo them, for the page and a scroll container. Logged: the offset at once, after a change, and two
+     frames later, with the events. -->
+<html><head><meta charset="utf-8"><title>fragment-after-scroll</title>
+<style>
+  body { margin: 0; height: 9000px; position: relative; }
+  #f, #g { position: absolute; left: 0; width: 50px; height: 20px; }
+  #f { top: 4000.5px; }
+  #g { top: 6000px; }
+  .s { position: absolute; left: 100px; top: 0; width: 100px; height: 100px; overflow: auto; }
+  .s i { display: block; height: 50px; }
+</style></head><body><div id="f">f</div><div id="g">g</div><p id="p">text</p>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const $ = id => document.getElementById(id);
+const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+let events = [];
+for (const type of ["scroll", "scrollend"]) document.addEventListener(type, () => events.push(type));
+const page = document.documentElement;
+let count = 0;
+const touch = () => { $("p").textContent = `text ${++count}`; };
+async function step(name, el, run) {
+  events = [];
+  run();
+  const now = el.scrollTop;
+  touch();
+  const changed = el.scrollTop;
+  await frames();
+  log(`${name}: ${now}, changed ${changed}, later ${el.scrollTop} [${events}]`);
+}
+addEventListener("load", async () => {
+  log(`opened at "${location.hash}"`);
+  await frames();
+  await step("first jump", page, () => { scrollTo(0, 100); scrollTo(0, 0); location.hash = "#f"; });
+  await step("to the top", page, () => { location.hash = ""; });
+  await step("second jump", page, () => { location.hash = "#f"; });
+  await step("another fragment", page, () => { location.hash = "#g"; });
+  await step("the same fragment", page, () => { scrollTo(0, 100); scrollTo(0, 0); location.hash = "#g"; });
+  // away and back, in each way, then a scroll with a change of the DOM before, between or after
+  const away = {
+    "at once": async el => { el.scrollTop = 100; el.scrollTop = 0; },
+    "read between": async el => { el.scrollTop = 100; el.scrollTop; el.scrollTop = 0; el.scrollTop; },
+    "laid out between": async el => { el.scrollTop = 100; touch(); el.scrollTop; el.scrollTop = 0; touch(); el.scrollTop; },
+    "frames between": async el => { el.scrollTop = 100; await frames(); el.scrollTop = 0; await frames(); },
+    "not to the start": async el => { el.scrollTop = 100; el.scrollTop = 30; },
+  };
+  const then = {
+    "scrolled": el => { el.scrollTop = 700; },
+    "changed, scrolled": el => { touch(); el.scrollTop = 700; },
+    "changed, laid out, scrolled": el => { touch(); el.getBoundingClientRect(); el.scrollTop = 700; },
+    "scrolled, changed, scrolled": el => { el.scrollTop = 300; touch(); el.scrollTop = 700; },
+    "scrolled by": el => { touch(); el.scrollBy(0, 700); },
+  };
+  for (const [a, go] of Object.entries(away)) for (const [t, run] of Object.entries(then)) {
+    page.scrollTop = 0; touch(); await frames();
+    await go(page);
+    await step(`page ${a}, ${t}`, page, () => run(page));
+    const s = document.createElement("div");
+    s.className = "s";
+    s.innerHTML = "<i>row</i>".repeat(40);
+    page.scrollTop = 0;
+    document.body.append(s);
+    await frames();
+    await go(s);
+    await step(`box ${a}, ${t}`, s, () => run(s));
+    s.remove();
+  }
+  // the page's fragment with each way
+  for (const [a, go] of Object.entries(away)) {
+    history.replaceState(null, "", location.pathname + location.search);
+    location.hash = "#none";
+    page.scrollTop = 0; touch(); await frames();
+    await go(page);
+    await step(`jump ${a}`, page, () => { location.hash = "#f"; });
+  }
+  log("done");
+});
+</script></body></html>

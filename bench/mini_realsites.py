@@ -22,6 +22,8 @@ usage (from a Firefox source tree, under Xvfb):
                       and take screenshots of it and of the real page: realsites-mini/<site>-*.png
   REPLAY=fill|replay  through mitmproxy, from the site's recording (bench/replay.py; DESIGN "Replay");
                       results go to mini_realsites_replay.json unless MINI_OUT is set
+START_AT_URL=1      the runtime opens the site's URL as given, not the one where the first visit, with JS on, ended:
+                    for a test page that changes its own URL (compare_bridge.py)
 RESUME=1            sites already in MINI_OUT without an error are kept, not run again
 REALSITE_WRAP="heaptrack -o FILE" MRT_EXIT_AFTER_REPORT=1   realsite under a heap profiler (GAPS A16)
 BRIDGE_LEAN=1       the bridge tab never loads the page: it opens a small document of the page's origin (a 404
@@ -311,6 +313,7 @@ VIEW_W, VIEW_H = 1489, 844
 WALL_LIMIT = int(os.environ.get("WALL_LIMIT", "1200"))  # seconds per site
 FRAME_WAIT = 10  # seconds a cross-origin frame's <iframe> in the bridge tab has to start its navigation
 RENDER = os.environ.get("RENDER") == "1"
+START_AT_URL = os.environ.get("START_AT_URL") == "1"
 # INTERACTIVE=1: the page runs on the real clock until its bridge tab is closed (Ctrl-C would end
 # Firefox and the replay proxy too) or INTERACTIVE_S seconds after it loaded, then is measured (SPEC decision 25); no WALL_LIMIT
 INTERACTIVE = os.environ.get("INTERACTIVE") == "1"
@@ -4801,7 +4804,8 @@ def run(name, url, app=None):
         if not NO_FIREFOX and replay.MODE != "replay":
             m.navigate(url)
             time.sleep(10)
-            page_url = m.get_url()
+            if not START_AT_URL:
+                page_url = m.get_url()
         elif replay.MODE == "replay":
             recorded = os.path.join(HERE, "firefox_realsites_replay.json")
             if os.path.exists(recorded):

@@ -75,8 +75,7 @@
     "box.scrollTop += 1": inner(() => { box.scrollTop += 1; }),
     "box.scrollTop += 0.3": inner(() => { box.scrollTop += 0.3; }),
     "box.scrollBy(1, 1)": inner(() => box.scrollBy(1, 1)),
-    // (from another fragment: the first jump of a scrolled page is another matter)
-    "a fragment": () => { location.hash = "#none"; location.hash = "#page"; },
+    "a fragment": () => { location.hash = "#page"; },
     "mouse events": page(mouse),
   };
   for (const how of ["start", "center", "end", "nearest"]) steps[`the big box, ${how}`] = () => $("big").scrollIntoView({ block: how, inline: how });

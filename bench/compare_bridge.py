@@ -190,7 +190,7 @@ def run(case, tmp, ports):
     open(after, "w").write('(function(){ console.log("CASELOG " + JSON.stringify(window.__log || null)); })();')
     with open(os.path.join(tmp, "mini.log"), "w") as log:
         subprocess.run([*run_tests.NO_FSYNC, sys.executable, os.path.join(HERE, "mini_realsites.py")], cwd=tmp, stdout=log, stderr=log,
-                       env=dict(env, **mini_profile, EXTRA_SITES=json.dumps({case: url}), ONLY=case, MINI_OUT=os.path.join(tmp, "mini.json"),
+                       env=dict(env, **mini_profile, EXTRA_SITES=json.dumps({case: url}), START_AT_URL="1", ONLY=case, MINI_OUT=os.path.join(tmp, "mini.json"),
                                 MINI_DIR=logs, MRT_CONSOLE_DIR=os.path.join(tmp, "console"), MRT_EVAL_AFTER=after, REALSITE_ARGS=f"--console --timer-limit {timer_limit(of)}", WALL_LIMIT="300", **of.get("env", {}),
                                 **(dict(with_input, INTERACTIVE="1", INTERACTIVE_S=str(of.get("interactive_seconds", 8))) if with_input else {})))
     try:
