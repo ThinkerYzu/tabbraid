@@ -3818,6 +3818,47 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         step("driver", False, driver("#press"), ["driver", None, False, False, False, True])
         step("press", False, lambda name: self.click_element("press"), ["press", None, False, False, False, True, True])
 
+    def test_submit_event_in_formdata(self):
+        """A submit event the page dispatches in a formdata listener reaches no submit listener while a
+        driver's click, the owner's click or the owner's submit event submits the form; after
+        form.submit() it does (GAPS B540). The form is submitted once."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            document.body.insertAdjacentHTML('beforeend', `<iframe name="a"></iframe><iframe name="b"></iframe>
+                <form id="sent" action="/second.html"><input name="n"><button id="press">go</button></form>`);
+            const f = document.getElementById('sent');
+            window.start = step => { window.events = []; f.target = 'a'; f.elements.n.value = step; };
+            f.addEventListener('submit', e => events.push(e.isTrusted));
+            // (a second submission would load in b)
+            f.addEventListener('formdata', () => {
+                events.push('formdata');
+                f.target = 'b';
+                if (events.length < 5) events.push('returned ' + f.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+                f.target = 'a';
+            });
+            window.shown = () => ['a', 'b'].map(n => new URLSearchParams(frames[n].location.search).get('n')).concat(events);
+        }""", "form")
+        def owner_submit(name):
+            session, batches = self.snapshot()
+            form, seq = self.element(batches, "sent"), batches[-1]["seq"]
+            self.api("input", {"session": session, "ack": seq, "events": [
+                {"type": "submit", "iface": "SubmitEvent", "target": form, "task": 1, "bubbles": True, "cancelable": True, "fields": {}}]})
+        fired = [True, "formdata", "returned true"]
+        for name, act, events in (("driver", lambda name: self.done(info, "page.click", name, target={"selector": "#press"}), fired),
+                                  ("owner", lambda name: self.click_element("press"), fired),
+                                  ("owner-submit", owner_submit, fired),
+                                  ("method", lambda name: self.value(info, "() => document.getElementById('sent').submit()", name),
+                                   ["formdata", False, "returned true"])):
+            self.value(info, "name => start(name)", "start-" + name, name)
+            act(name)
+            expected = [name, None, *events]
+            for i in range(100):
+                if self.value(info, "() => shown()", f"shown-{name}-{i}")["value"] == expected:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.5)     # (a second submission would come now)
+            self.assertEqual(self.value(info, "() => shown()", f"end-{name}")["value"], expected, name)
+
     def test_dispatched_reset_event(self):
         """A reset event the page dispatches at a form resets it unless it is canceled; reset(), a driver's
         click, and the owner's click and reset event, which are trusted, still reset it, with one event

@@ -12727,12 +12727,13 @@
     if (!activatesForm(activation)) endSubmitClick(event);
     return result;
   }
-  // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit)
+  // The forms a submit event is being dispatched at (Gecko's mGeneratingSubmit), until the submission
+  // it makes is built: one the page dispatches in a formdata listener reaches no listener (GAPS B540)
   const submitEvents = share("submitEvents", () => new WeakSet());
   // The forms being submitted with events (Gecko's mIsFiringSubmissionEvents): from before the validity
-  // check until the trusted submit event is over. requestSubmit() or a click on a submit button does
-  // nothing meanwhile. A submit event the page dispatches in an invalid listener is still dispatched
-  // (GAPS B506)
+  // check until the submission after the trusted submit event is built. requestSubmit() or a click on a
+  // submit button does nothing meanwhile. A submit event the page dispatches in an invalid listener is
+  // still dispatched (GAPS B506)
   const firingForms = share("firingForms", () => new WeakSet());
   // Whether Gecko takes `event` for a form's event of `type`, submit or reset (eFormSubmit, eFormReset):
   // by its type, but not when its class has an event struct of its own, as a UIEvent's
@@ -12974,19 +12975,28 @@
   }
   // Form submission (HTMLFormElement::SubmitSubmission): `request` is requestSubmit's path (validity,
   // then the submit event, trusted however the submission started: HTMLFormElement::MaybeSubmit),
-  // else form.submit()'s or a submit event that was not canceled
-  function submitForm(form, submitter, { request, user }) {
+  // else form.submit()'s or a submit event that was not canceled. `fired`: that event was a trusted
+  // one, which the caller dispatched
+  function submitForm(form, submitter, { request, user, fired = false }) {
     // (a form in no document submits nothing and fires no submit event: MaybeSubmit's and DoSubmit's
     // GetComposedDoc check), nor one submitted by a listener of its own formdata event
     if (isWorker || !form.isConnected || constructingForms.has(form)) return;
-    if (request) {
-      // (requestSubmit() or a click in a listener of an invalid or submit event it fired: nothing, not even invalid events)
-      if (firingForms.has(form)) return;
-      firingForms.add(form);
-      try { if (!realmMember(form, "HTMLFormElement.fireSubmit")(form, submitter)) return; } finally { firingForms.delete(form); }
-      // (its listeners may have taken the form out of the document)
-      if (!form.isConnected) return;
-    }
+    if (!request && !fired) return buildSubmission(form, submitter, user);
+    // (requestSubmit() or a click in a listener of an invalid or submit event it fired: nothing, not even invalid events)
+    if (firingForms.has(form)) return;
+    firingForms.add(form);
+    try {
+      if (request && !realmMember(form, "HTMLFormElement.fireSubmit")(form, submitter)) return;
+      // (Gecko builds the submission in the event's PostHandleEvent, with the form still marked)
+      submitEvents.add(form);
+      try { buildSubmission(form, submitter, user); } finally { submitEvents.delete(form); }
+    } finally { firingForms.delete(form); }
+  }
+  // The submission itself, after the events (HTMLFormElement::DoSubmit): the form's entries, with its
+  // formdata event, then the navigation
+  function buildSubmission(form, submitter, user) {
+    // (the submit event's listeners may have taken the form out of the document)
+    if (!form.isConnected) return;
     // (a frame's window submits too: navigateTo has its frame element load the result, B427)
     if (isSubmitting(form)) return;
     // (before the action is looked at, whatever its scheme and the method: BuildSubmission)
@@ -19449,7 +19459,7 @@
     // and in the HTTP viewer (whose frame has no forms) submits; Enter there submits implicitly.
     // The WPT runner's input (ev.driver) has no tab at all: both are made here (B520), and so is what
     // a key does at the focused element (B568)
-    if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true });
+    if (ev.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: true, fired: true });
     else if (ev.type === "reset" && target.localName === "form") resetFormControls(target);
     else if (ev.type === "click") {
       // (the bridge tab has no custom elements, so its Firefox made no click of one a label is for;
@@ -20211,7 +20221,7 @@
       // (task ded77) a click on a frame the ad pilot holds asks for it, whatever the page did
       if (e.type === "click") frameLoadByInput(target);
       if (e.defaultPrevented) return;
-      if (e.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: false });
+      if (e.type === "submit" && target.localName === "form") submitForm(target, e.submitter || null, { request: false, user: false, fired: true });
       else if (e.type === "click") activate(target, e, false, true);
       else if (e.type === "keypress") implicitSubmit(target, e, false);
     },

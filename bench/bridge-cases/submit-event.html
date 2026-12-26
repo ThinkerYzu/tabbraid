@@ -154,6 +154,26 @@
   turn("the second moved before the first", TWO, (c, q) => { c.form.prepend(q); });
   turn("a third added", TWO, c => { c.form.insertAdjacentHTML("beforeend", '<input name="t" required>'); });
 
+  // in a listener of the formdata event of a submission (GAPS B540): `f(c, n)` runs at the n-th, up to the 4th
+  const formdata = (c, f) => { let n = 0; on(c.form, "submit", e => c.note("submit " + e.isTrusted)); on(c.form, "formdata", () => { c.note("formdata"); if (++n < 5) f(c, n); }); };
+  add("an event in formdata of requestSubmit()", "", c => { formdata(c, () => send(c)); c.form.requestSubmit(); });
+  add("an event in formdata of requestSubmit(), not valid", '<input name="r" required>', c => { c.form.noValidate = true; formdata(c, () => send(c)); c.form.requestSubmit(); });
+  add("an event in formdata of a click", BUTTON, c => { formdata(c, () => send(c)); c.first.click(); });
+  add("an event in formdata of an event", "", c => { formdata(c, () => send(c)); send(c); });
+  add("an event in formdata of submit()", "", c => { formdata(c, () => send(c)); c.form.submit(); });
+  add("an event in formdata of submit() in a submit listener", "", c => { formdata(c, () => send(c)); let n = 0; on(c.form, "submit", () => { if (!n++) c.submit("b", "1"); c.to("a", "2"); }); c.form.requestSubmit(); });
+  add("a canceled event in formdata", "", c => { formdata(c, () => { const e = event(); e.preventDefault(); send(c, e); }); c.form.requestSubmit(); });
+  add("an event a listener would cancel in formdata", "", c => { formdata(c, () => send(c)); on(c.form, "submit", e => { if (!e.isTrusted) e.preventDefault(); }); c.form.requestSubmit(); });
+  add("an event at a control in formdata", BUTTON, c => { formdata(c, () => send(c, event(), c.first)); c.form.requestSubmit(); });
+  add("an event at another form in formdata", "", c => { const f = c.form.cloneNode(true); c.box.appendChild(f); f.target = f.target.slice(0, -1) + "b"; on(f, "submit", () => c.note("other")); formdata(c, () => send(c, event(), f)); c.form.requestSubmit(); });
+  add("requestSubmit() in formdata", "", c => { formdata(c, () => c.form.requestSubmit()); c.form.requestSubmit(); });
+  add("submit() and a click in formdata", BUTTON, c => { formdata(c, () => { c.form.submit(); c.first.click(); }); c.form.requestSubmit(); });
+  add("formdata listener throws, an event after", "", c => { addEventListener("error", e => e.preventDefault(), { once: true }); formdata(c, (c, n) => { if (n === 1) throw new Error("x"); }); c.form.requestSubmit(); c.to("b", "2"); send(c); });
+  add("an event after requestSubmit()", "", c => { formdata(c, () => {}); c.form.requestSubmit(); c.to("b", "2"); send(c); });
+  add("requestSubmit() twice, an event in formdata", "", c => { formdata(c, () => send(c)); c.form.requestSubmit(); c.to("b", "2"); c.form.requestSubmit(); });
+  add("an event in formdata, a bad action", "", c => { c.form.action = "http://["; formdata(c, () => send(c)); c.form.requestSubmit(); c.form.action = "/frame"; send(c); });
+  add("taken out in formdata, then an event", "", c => { formdata(c, (c, n) => { if (n === 1) c.form.remove(); }); c.form.requestSubmit(); c.box.appendChild(c.form); send(c); });
+
   // a script's way: Event at a form whose own listener cancels it and submits later
   add("ajax", "", c => { on(c.form, "submit", e => { e.preventDefault(); setTimeout(() => c.submit("b", "later")); }); send(c); });
   add("javascript: action", "", c => { window.ran = 0; c.form.removeAttribute("target"); c.form.action = "javascript:void(top.ran++)"; send(c); setTimeout(() => c.note("ran " + window.ran), 500); });
