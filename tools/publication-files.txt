@@ -1878,6 +1878,9 @@ bench/bridge-cases/websocket-policy.case.json
 bench/bridge-cases/websocket.case.json
 bench/bridge-cases/window-event.case.json
 bench/bridge-cases/window-external.case.json
+bench/bridge-cases/window-named-child.svg
+bench/bridge-cases/window-named-child.xhtml
+bench/bridge-cases/window-named-child.xml
 bench/bridge-cases/window-named.case.json
 bench/bridge-cases/window-screen-xy.case.json
 bench/bridge-cases/worker-apis.case.json

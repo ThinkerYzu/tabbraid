@@ -21605,7 +21605,8 @@
   // is HTML's named access on Window (#named-access-on-the-window-object). Its names are the child
   // frames' names (a frame wins), then the `name` of embed, form, img and object elements and the
   // `id` of any HTML element in the document tree (not in shadow trees): one element is itself,
-  // several a live HTMLCollection. A name is visible only when neither the window, Window.prototype
+  // several a live HTMLCollection. A name that gives none of these is the first element of another
+  // namespace (SVG, MathML) with that `id`, as in Gecko, which HTML does not ask for. A name is visible only when neither the window, Window.prototype
   // nor anything above has it (the named property visibility algorithm), so window.addEventListener
   // never looks at the DOM. The object cannot get other properties, lose its own, change prototype
   // or stop being extensible.
@@ -21620,7 +21621,15 @@
     const NAMED_TAGS = ["embed", "form", "img", "object"];
     const isNamedElement = (el, name) => isHTMLNamespace(el) && (readAttribute(el, "id") === name ||
       (NAMED_TAGS.indexOf(el.localName) >= 0 && readAttribute(el, "name") === name));
-    // the document tree's named elements of `name`, in tree order (an array)
+    const contentTypeOwn = objectGetOwnPropertyDescriptor(Document.prototype, "contentType").get;
+    // whether the window's document is an HTML or XHTML one (Gecko's IsHTMLOrXHTML): the others, such
+    // as an SVG document, are XML
+    const isHTMLOrXHTML = doc => {
+      const type = reflectApply(contentTypeOwn, doc, []);
+      return type === "application/xhtml+xml" || !(type.endsWith("/xml") || type.endsWith("+xml"));
+    };
+    // The document tree's named elements of `name`, in tree order (an array); without any, the first
+    // element of another namespace with that id, in an HTML or XHTML document.
     const namedElements = name => {
       const doc = global.document;
       // (CSS turns U+0000 into U+FFFD: such a name is looked for over every element)
@@ -21628,7 +21637,12 @@
       const found = itemsOf(name.includes("\0") ? reflectApply(qsaOwn, doc, ["*"])
         : reflectApply(qsaOwn, doc, [`[id=${cssString(name)}],${NAMED_TAGS.map(t => `${t}[name=${cssString(name)}]`).join(",")}`]));
       const out = [];
-      for (let i = 0; i < found.length; i++) if (isNamedElement(found[i], name)) out[out.length] = found[i];
+      let foreign = null;
+      for (let i = 0; i < found.length; i++) {
+        if (isNamedElement(found[i], name)) out[out.length] = found[i];
+        else if (foreign === null && readAttribute(found[i], "id") === name) foreign = found[i];
+      }
+      if (out.length === 0 && foreign !== null && isHTMLOrXHTML(doc)) out[0] = foreign;
       return out;
     };
     const namedElementsNow = name => {

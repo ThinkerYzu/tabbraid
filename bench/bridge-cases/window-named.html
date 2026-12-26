@@ -3,8 +3,8 @@
      bench/compare_bridge.py window-named. Elements by id and by name as window properties, the
      named properties object (WindowProperties) between Window.prototype and EventTarget.prototype,
      and its internal methods. Left out: where Gecko differs from HTML (an id element plus another
-     named element give Gecko the id element, HTML a collection; Gecko also exposes SVG ids), which
-     the WPT files html/browsers/the-window-object/named-access-on-the-window-object cover; and a
+     named element, or an SVG one of that id, give Gecko the first id element, HTML its own elements,
+     several as a collection), which the WPT files html/browsers/the-window-object/named-access-on-the-window-object cover; and a
      name the window itself has, which Web IDL's named property visibility algorithm hides on the
      named properties object too (Gecko only looks above it). -->
 <html><head><title>window-named</title><meta charset="utf-8"></head>
@@ -19,6 +19,8 @@
 <div id="aFrame"></div>
 <div id="addEventListener"></div>
 <div id="shadowed"></div>
+<svg id="svgRoot" name="svgName"><g id="svgInner"></g><g id="svgTwice" class="first"></g><g id="svgTwice"></g><a id="addEventListener"></a></svg>
+<math id="mathRoot"><mi id="mathInner"></mi></math>
 <script>
   window.__log = [];
   const log = (...a) => window.__log.push(a.join(" "));
@@ -26,7 +28,7 @@
   const desc = d => d && [d.value === document.forms[0], d.writable, d.enumerable, d.configurable];
   const wp = Object.getPrototypeOf(Window.prototype);
   const shadowRoot = document.getElementById("host").attachShadow({ mode: "open" });
-  shadowRoot.innerHTML = `<div id="inShadow"></div><form name="formInShadow"></form>`;
+  shadowRoot.innerHTML = `<div id="inShadow"></div><form name="formInShadow"></form><svg id="svgInShadow"></svg>`;
   var shadowed = 5;
 
   T("chain", () => [Object.prototype.toString.call(wp), Object.getPrototypeOf(wp) === EventTarget.prototype]);
@@ -50,5 +52,39 @@
   T("wp prototype", () => [Reflect.setPrototypeOf(wp, EventTarget.prototype), Reflect.setPrototypeOf(wp, {}), Reflect.setPrototypeOf(wp, null)]);
   T("wp set", () => { "use strict"; wp.aForm = 1; });
   T("unqualified", () => { const el = document.createElement("div"); el.id = "freeName"; document.body.append(el); return [eval("freeName") === el, typeof freeName2]; });
-  log("done");
+  // elements of other namespaces, by id only (B571, task 33298)
+  const $ = id => document.getElementById(id);
+  T("svg id", () => [window.svgRoot === $("svgRoot"), svgRoot.localName, "svgRoot" in window, window.svgInner === $("svgInner")]);
+  T("mathml id", () => [window.mathRoot === $("mathRoot"), window.mathInner === $("mathInner")]);
+  T("svg name", () => [typeof window.svgName, "svgName" in window]);
+  T("svg twice", () => [window.svgTwice === $("svgTwice"), window.svgTwice.getAttribute("class")]);
+  T("svg in a shadow tree", () => typeof window.svgInShadow);
+  T("svg hidden by prototype", () => window.addEventListener === EventTarget.prototype.addEventListener);
+  T("svg descriptor", () => { const d = Object.getOwnPropertyDescriptor(wp, "svgRoot"); return [d.value === $("svgRoot"), d.writable, d.enumerable, d.configurable]; });
+  T("other namespaces", () => ["urn:x", null].map((ns, i) => {
+    const el = document.createElementNS(ns, "thing");
+    el.setAttribute("id", `other${i}`);
+    const before = typeof window[`other${i}`];
+    document.body.append(el);
+    return [before, window[`other${i}`] === el];
+  }));
+  T("svg id changed", () => { const el = $("svgInner"); el.id = "svgRenamed"; return [typeof window.svgInner, window.svgRenamed === el]; });
+  T("svg removed", () => { $("svgRoot").remove(); return [typeof window.svgRoot, typeof window.svgTwice]; });
+  // only an HTML or XHTML document names them
+  const inFrame = file => new Promise(done => {
+    const frame = document.createElement("iframe");
+    frame.onload = () => {
+      const w = frame.contentWindow, inner = w.document.getElementById("inner");
+      T(file, () => [w.document.contentType, inner !== null, w.inner === inner, typeof w.inner]);
+      done();
+    };
+    frame.src = file;
+    document.body.append(frame);
+  });
+  (async () => {
+    await inFrame("window-named-child.xhtml");
+    await inFrame("window-named-child.svg");
+    await inFrame("window-named-child.xml");
+    log("done");
+  })();
 </script></body></html>
