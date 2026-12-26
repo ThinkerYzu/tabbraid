@@ -2066,6 +2066,30 @@ fn transition_completion_checks() -> usize {
     usize::from(!ok)
 }
 
+/// Stop the page's clock: from now on only `run_timers_on_set_clock` moves it, so a busy machine
+/// neither delays a refresh tick nor drops one (task 0076f).
+///
+/// The page's time leaves out the time spent waiting for the bridge, and never goes back. A wait
+/// longer than any test therefore holds it where it is, and `__mrt.setClock` still moves it on.
+fn stop_clock(page: &mut Page) {
+    page.eval("__mrt.bridgeTime(1e12)", "driver");
+}
+
+/// `Page::run_timers_stepwise` for a page whose clock is stopped: instead of sleeping until a timer
+/// is due, set the clock to its time. Ends with the clock at the last timer run.
+fn run_timers_on_set_clock(page: &mut Page, limit_ms: u32) {
+    for _ in 0..50_000 {
+        let next = page.eval_number("__mrt.nextTimerTime()", "driver");
+        if next < 0.0 || next > limit_ms as f64 {
+            return;
+        }
+        page.eval(&format!("__mrt.setClock({next})"), "driver");
+        if page.eval_number(&format!("__mrt.runNextTimer({limit_ms})"), "driver") != 1.0 {
+            return;
+        }
+    }
+}
+
 /// CSS transitions and animations on the refresh ticks' timeline (B81, ca52c): a box read in the
 /// middle of a transition has its value then, an animation that fills forwards keeps its last
 /// keyframe, the events fire with their elapsed times, getAnimations() lists CSSTransition and
@@ -2092,20 +2116,20 @@ fn css_animation_checks() -> usize {
     setTimeout(() => log.push(`after ${w('t')} ${w('a')} ${document.getAnimations().length}`), 1500);
     </script>"#;
     let mut page = Page::new(Dom::parse(html));
+    stop_clock(&mut page);
     page.run_scripts("css animations");
-    page.run_timers_stepwise(1_000, 50_000);
+    run_timers_on_set_clock(&mut page, 1_000);
     page.hibernate();
-    page.run_timers_stepwise(1_400, 50_000);
+    run_timers_on_set_clock(&mut page, 1_400);
     page.wake();
-    page.run_timers_stepwise(3_000, 50_000);
+    run_timers_on_set_clock(&mut page, 3_000);
     page.eval("log.push(`woken ${w('h')}`); console.log(log.join(' ; '))", "check");
     // (the transitions start at the first tick's flush, at 16 ms; the hibernated page's timeline
     // stands at its last tick, 992 ms, until the wake's first tick)
     let want = "animationstart a 0 ; transitionrun t 0 ; transitionrun h 0 ; transitionstart t 0 ; transitionstart h 0 ; \
                 anims CSSTransition:width,CSSTransition:width,CSSAnimation:grow ; animationend a 200 ; mid 58 50 ; \
                 after 108 50 3 ; transitionend t 1000 ; transitionend h 2000 ; woken 210";
-    // (the real clock moves the ticks by a few ms: widths within 3 px)
-    let ok = page.errors() == 0 && page.console().len() == 1 && close_line(&page.console()[0], want, 3.0);
+    let ok = page.errors() == 0 && page.console() == [want];
     println!("{} CSS transitions and animations on the timeline", if ok { "ok  " } else { "FAIL" });
     if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }
     usize::from(!ok)
@@ -2113,7 +2137,7 @@ fn css_animation_checks() -> usize {
 
 /// Refresh ticks leave animations of compositor-animatable properties unstyled (task 10302,
 /// Gecko's throttled animations): over 800 ms of ticks such a page is flushed only at its events'
-/// ticks and its own reads, not at each of the ~50 ticks, while its reads and events still see the
+/// ticks and its own reads, not at each of the 50 ticks, while its reads and events still see the
 /// timeline's time; an animation of `width` is still restyled and laid out at every tick.
 fn throttled_animation_checks() -> usize {
     let page_with = |css: &str, script: &str| {
@@ -2121,10 +2145,11 @@ fn throttled_animation_checks() -> usize {
         <div id=c></div><div id=p></div><script>var log = []; const el = id => document.getElementById(id);
         el('c').getBoundingClientRect(); {script}</script>"#);
         let mut page = Page::new(Dom::parse(&html));
+        stop_clock(&mut page);
         page.run_scripts("throttled animations");
-        page.run_timers_stepwise(200, 50_000);
+        run_timers_on_set_clock(&mut page, 200);
         let before = page.flushes();
-        page.run_timers_stepwise(1_000, 50_000);
+        run_timers_on_set_clock(&mut page, 1_000);
         let flushes = page.flushes() - before;
         page.eval("console.log(log.join(' ; '))", "check");
         (page, flushes)
@@ -2142,9 +2167,9 @@ fn throttled_animation_checks() -> usize {
     if !ok { println!("  want: {want:?} with at most 6 flushes\n  got: {:?} with {compositor} flushes, errors {}", page.console(), page.errors()); failures += 1; }
     drop(page); // (one page at a time on this thread)
     let (page, layout) = page_with("@keyframes grow { from { width: 10px } to { width: 50px } } #c { animation: grow 2000ms linear; }", "");
-    let ok = page.errors() == 0 && layout >= 40;
+    let ok = page.errors() == 0 && layout == 50;
     println!("{} a width animation is laid out at every refresh tick", if ok { "ok  " } else { "FAIL" });
-    if !ok { println!("  want: at least 40 flushes\n  got: {layout} flushes, errors {}", page.errors()); failures += 1; }
+    if !ok { println!("  want: 50 flushes, one for each tick\n  got: {layout} flushes, errors {}", page.errors()); failures += 1; }
     failures
 }
 
