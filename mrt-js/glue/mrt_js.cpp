@@ -9470,6 +9470,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtResizeBoxes", Global_mrtResizeBoxes, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtIntersections", Global_mrtIntersections, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtNodesFromPoint", Global_mrtNodesFromPoint, 4, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtRangeRects", Global_mrtRangeRects, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtInnerText", Global_mrtInnerText, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtLinkSheet", Global_mrtLinkSheet, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCssom", Global_mrtCssom, 4, 0) ||

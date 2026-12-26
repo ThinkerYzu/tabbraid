@@ -872,35 +872,50 @@ NATIVE(Range_createContextualFragment) {
   EnqueueUpgradesForNewSubtree(fragment);
   return Wrap(cx, fragment, args.rval());
 }
-// CSSOM View's geometry: not laid out here (the stub is counted, __mrt.stub)
-static void RangeGeometryStub(JSContext* cx, const JS::CallArgs& args) {
-  JS::RootedObject global(cx, MemberGlobal(args));
-  JS::RootedValue name(cx);
-  if (!NewString(cx, "Range.getClientRects", 20, &name)) {
-    JS_ClearPendingException(cx);
-    return;
-  }
-  CallWindowHook(cx, global, "stub", JS::HandleValueArray(name));
+// CSSOM View's geometry, from layout after a flush (mrt-layout's GetRangeClientRects): the numbers of
+// the range's rectangles in a string, or with `one` those of the one around them. An Attr has no box.
+static JSString* RangeRectNumbers(JSContext* cx, const RBounds& b, bool one) {
+  const char* out = "";
+  size_t len = 0;
+  if (!b.s.attr && !b.e.attr) mrt_dom_range_rects(tJs->host, b.s.id, b.so, b.e.id, b.eo, one, &out, &len);
+  return JS_NewStringCopyN(cx, out, len);
 }
-NATIVE(Range_getClientRects) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  JSAutoRealm ar(cx, &args.callee());
-  RangeGeometryStub(cx, args);
-  JSObject* arr = JS::NewArrayObject(cx, 0);
-  if (!arr) return false;
-  args.rval().setObject(*arr);
-  return true;
-}
-NATIVE(Range_getBoundingClientRect) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  JSAutoRealm ar(cx, &args.callee());
-  RangeGeometryStub(cx, args);
-  JS::RootedObject rect(cx, JS_NewPlainObject(cx));
-  if (!rect) return false;
-  for (const char* key : {"x", "y", "width", "height", "top", "left", "right", "bottom"}) {
-    if (!JS_DefineProperty(cx, rect, key, 0, JSPROP_ENUMERATE)) return false;
+// getClientRects() and getBoundingClientRect(): bridge.js makes the objects, in the range's window
+template <bool one>
+static bool Range_clientRects(JSContext* cx, unsigned argc, JS::Value* vp) {
+  RANGE_MEMBER;
+  {
+    JSAutoRealm own(cx, range);
+    JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
+    JS::RootedString numbers(cx, RangeRectNumbers(cx, b, one));
+    JS::RootedValue mrt(cx), rects(cx);
+    if (!numbers || !JS_GetProperty(cx, global, "__mrt", &mrt) || !mrt.isObject()) return false;
+    JS::RootedObject hooks(cx, &mrt.toObject());
+    rects.setString(numbers);
+    if (!JS_CallFunctionName(cx, hooks, one ? "rangeRect" : "rangeRectList", JS::HandleValueArray(rects), args.rval())) return false;
   }
-  args.rval().setObject(*rect);
+  return JS_WrapValue(cx, args.rval());
+}
+// __mrtRangeRects(range): the numbers of getClientRects() for a live or static range, "" for a static
+// one that is not valid any more (Gecko's StaticRange::IsValid)
+NATIVE(Global_mrtRangeRects) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject range(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
+  if (!range || (JS::GetClass(range) != &kRangeClass && !IsStaticRange(range))) {
+    args.rval().setString(JS_GetEmptyString(cx));
+    return true;
+  }
+  RangeAttrs attrs(cx);
+  RBounds b;
+  if (!ReadBounds(cx, range, attrs, &b)) return false;
+  if (IsStaticRange(range) && (b.s.null() || b.e.null() || b.so > RLength(b.s) || b.eo > RLength(b.e) || RRoot(b.s) != RRoot(b.e) ||
+                               RPosition(b.s, b.so, b.e, b.eo) == 1)) {
+    args.rval().setString(JS_GetEmptyString(cx));
+    return true;
+  }
+  JSString* numbers = RangeRectNumbers(cx, b, false);
+  if (!numbers) return false;
+  args.rval().setString(numbers);
   return true;
 }
 NATIVE(Range_commonAncestorContainer) {
@@ -942,8 +957,8 @@ static bool DefineRangeMembers(JSContext* cx, JS::HandleObject proto, int i) {
                             {"intersectsNode", Range_intersectsNode, 1},
                             {"toString", Range_toString, 0},
                             {"createContextualFragment", Range_createContextualFragment, 1},
-                            {"getClientRects", Range_getClientRects, 0},
-                            {"getBoundingClientRect", Range_getBoundingClientRect, 0}};
+                            {"getClientRects", Range_clientRects<false>, 0},
+                            {"getBoundingClientRect", Range_clientRects<true>, 0}};
   JS::RootedObject f(cx);
   for (const Fn& fn : kFns) {
     if (!(f = NewTrampoline(cx, fn.fn, fn.nargs, fn.name, slot, fn.nargs)) || !JS_DefineProperty(cx, proto, fn.name, f, JSPROP_ENUMERATE)) {

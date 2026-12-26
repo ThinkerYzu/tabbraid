@@ -1123,6 +1123,204 @@ pub fn GetClientRects(aStyleDom: &StyleDom, aElement: NodeId) -> Option<Vec<(f64
     Some(rects)
 }
 
+/// A range's boundary points: (container, offset), offsets in children or UTF-16 units.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RangeBoundaries {
+    pub mStart: (NodeId, u32),
+    pub mEnd: (NodeId, u32),
+}
+
+/// What `Range.getClientRects` gives, in CSS px: the boxes of each element that is wholly in the range,
+/// and those of its text, a part of one where the range starts or ends inside. A collapsed range in a
+/// text has one of no width. Empty for a range outside the document.
+pub fn GetRangeClientRects(aStyleDom: &StyleDom, aRange: RangeBoundaries) -> Vec<(f64, f64, f64, f64)> {
+    let mut rects = Vec::new();
+    CollectClientRects(aStyleDom, aRange, &mut |r| rects.push(LayoutRectInCSSPixels(r)));
+    rects
+}
+
+/// What `Range.getBoundingClientRect` gives, in CSS px: the union of the rectangles that are not empty,
+/// or else the first; zeros without any.
+///
+/// Gecko: dom/base/AbstractRange.cpp AbstractRange::GetBoundingClientRect, with RectAccumulator::AddRect.
+pub fn GetRangeBoundingClientRect(aStyleDom: &StyleDom, aRange: RangeBoundaries) -> (f64, f64, f64, f64) {
+    let mut mResultRect = nsRect::default();
+    let mut mFirstRect: Option<nsRect> = None;
+    CollectClientRects(aStyleDom, aRange, &mut |r| {
+        mResultRect.UnionRect(mResultRect, r);
+        mFirstRect.get_or_insert(r);
+    });
+    LayoutRectInCSSPixels(if mResultRect.IsEmpty() { mFirstRect.unwrap_or_default() } else { mResultRect })
+}
+
+// Gecko: dom/base/AbstractRange.cpp ExtractRectFromOffset
+// NOT PORTED: vertical writing modes.
+fn ExtractRectFromOffset(aFrame: nsTextFrame, aOffset: i32, aR: &mut nsRect, aFlushToOriginEdge: bool) {
+    // (aClampToEdge is true)
+    let point = aR.ClampPoint(aFrame.GetPointFromOffset(aOffset));
+
+    // point is within aR, and now we'll modify aR to output a rect that has point
+    // on one edge. But which edge?
+    if aFlushToOriginEdge {
+        // The output rect should be flush to the edge of aR that contains the
+        // origin.
+        aR.SetWidth(point.x - aR.x);
+    } else {
+        // The output rect should be flush to the edge of aR opposite the origin.
+        aR.SetWidth(aR.XMost() - point.x);
+        aR.x = point.x;
+    }
+}
+
+// Gecko: dom/base/AbstractRange.cpp GetTextFrameForContent
+fn GetTextFrameForContent(aContent: NodeId) -> Option<nsTextFrame> {
+    nsIContent::FromNodeId(aContent).GetPrimaryFrame().and_then(nsTextFrame::do_QueryFrame)
+}
+
+// Gecko: dom/base/AbstractRange.cpp GetPartialTextRect
+fn GetPartialTextRect(aCallback: &mut dyn FnMut(nsRect), aContent: NodeId, aStartOffset: i32, aEndOffset: i32) {
+    let Some(textFrame) = GetTextFrameForContent(aContent) else { return };
+    let relativeTo = GetContainingBlockForClientRect(textFrame.0);
+    let mut next = textFrame.FindContinuationForOffset(aStartOffset);
+    while let Some(f) = next {
+        next = f.GetNextContinuation().map(nsTextFrame::from_frame);
+        let (fstart, fend) = (f.GetContentOffset(), f.GetContentEnd());
+        if fend <= aStartOffset {
+            continue;
+        }
+        if fstart >= aEndOffset {
+            break;
+        }
+
+        // overlapping with the offset we want
+        f.EnsureTextRun(nsTextFrame_TextRunType::eInflated, None, None, None);
+        let Some(run) = f.GetTextRun(nsTextFrame_TextRunType::eInflated) else { continue };
+        let topLeftToBottomRight = !run.borrow().IsInlineReversed();
+        let mut r = f.GetRectRelativeToSelf();
+        if fstart < aStartOffset {
+            // aStartOffset is within this frame
+            ExtractRectFromOffset(f, aStartOffset, &mut r, !topLeftToBottomRight);
+        }
+        if fend > aEndOffset {
+            // aEndOffset is in the middle of this frame
+            ExtractRectFromOffset(f, aEndOffset, &mut r, topLeftToBottomRight);
+        }
+        aCallback(nsLayoutUtils::TransformFrameRectToAncestor(f.0, r, relativeTo));
+    }
+}
+
+// Gecko: dom/base/AbstractRange.cpp CollectClientRectsForSubtree
+// ADAPTER: what is in an <svg> has no frame: an element that has one in Gecko, drawn or not, has a
+// rectangle of zeros, its text none.
+fn CollectClientRectsForSubtree(aStyleDom: &StyleDom, aNode: NodeId, aCollector: &mut dyn FnMut(nsRect), aRange: RangeBoundaries, aTextOnly: bool) {
+    let dom = &aStyleDom.tree.dom;
+    let isText = dom.node(aNode).kind == Kind::Text;
+    let mut textOnly = aTextOnly;
+    if isText && (aNode == aRange.mStart.0 || aNode == aRange.mEnd.0) {
+        let start = if aNode == aRange.mStart.0 { aRange.mStart.1 as i32 } else { 0 };
+        let end = if aNode == aRange.mEnd.0 { aRange.mEnd.1 as i32 } else { i32::MAX };
+        GetPartialTextRect(aCollector, aNode, start, end);
+        return;
+    }
+
+    if let Some(frame) = nsIContent::FromNodeId(aNode).GetPrimaryFrame() {
+        if !textOnly || isText {
+            GetAllInFlowRects(frame, GetContainingBlockForClientRect(frame), true, aCollector);
+            if isText {
+                return;
+            }
+            textOnly = true;
+        }
+    } else if dom.node(aNode).kind != Kind::Element {
+        return;
+    } else if !aStyleDom.style_for_query(aNode).is_some_and(|s| s.clone_display().is_contents()) {
+        if !textOnly && FrameInsideSVG(aStyleDom, aNode) != SVGFrameKind::None {
+            aCollector(nsRect::default());
+        }
+        return;
+    }
+
+    for child in dom.flattened_children(aNode) {
+        CollectClientRectsForSubtree(aStyleDom, child, aCollector, aRange, textOnly);
+    }
+}
+
+// Gecko: dom/base/AbstractRange.cpp AbstractRange::CollectClientRectsAndText, after the layout flush,
+// without the text; dom/base/ContentIterator.cpp RangeSubtreeIterator gives the subtrees.
+fn CollectClientRects(aStyleDom: &StyleDom, aRange: RangeBoundaries, aCollector: &mut dyn FnMut(nsRect)) {
+    let dom = &aStyleDom.tree.dom;
+    let ((startContainer, startOffset), (endContainer, endOffset)) = (aRange.mStart, aRange.mEnd);
+    if !aStyleDom.tree.is_connected(startContainer) {
+        return;
+    }
+    if aRange.mStart == aRange.mEnd {
+        // the range is collapsed, only continue if the cursor is in a text node
+        if dom.node(startContainer).kind != Kind::Text {
+            return;
+        }
+        let Some(textFrame) = GetTextFrameForContent(startContainer) else { return };
+        let outFrame = textFrame.GetChildFrameContainingOffset(startOffset as i32);
+        let mut r = outFrame.GetRectRelativeToSelf();
+        ExtractRectFromOffset(outFrame, startOffset as i32, &mut r, false);
+        r.SetWidth(0);
+        aCollector(nsLayoutUtils::TransformFrameRectToAncestor(outFrame.0, r, GetContainingBlockForClientRect(outFrame.0)));
+        return;
+    }
+
+    let isCharacterData = |n: NodeId| matches!(dom.node(n).kind, Kind::Text | Kind::Comment);
+    let isElement = |n: NodeId| dom.node(n).kind == Kind::Element;
+    // As Gecko does, a boundary's container counts itself when it is a text, and also when it is an
+    // element that the range only touches: one that it starts at the end of, or ends at the start of.
+    let startsWithContainer = isCharacterData(startContainer) || (isElement(startContainer) && dom.children(startContainer).count() == startOffset as usize);
+    let endsWithContainer = isCharacterData(endContainer) || (isElement(endContainer) && endOffset == 0);
+    if startsWithContainer {
+        CollectClientRectsForSubtree(aStyleDom, startContainer, aCollector, aRange, false);
+        if startContainer == endContainer {
+            return;
+        }
+    }
+    for node in SubtreesInRange(dom, aRange) {
+        CollectClientRectsForSubtree(aStyleDom, node, aCollector, aRange, false);
+    }
+    if endsWithContainer {
+        CollectClientRectsForSubtree(aStyleDom, endContainer, aCollector, aRange, false);
+    }
+}
+
+/// The nodes that are wholly in a range that is not collapsed and whose parents are not, in tree order.
+///
+/// Gecko: dom/base/ContentIterator.cpp ContentSubtreeIterator. ADAPTER: one walk from the range's start,
+/// which goes into the ancestors of its end and over every other subtree.
+fn SubtreesInRange(aDom: &mrt_style::mrt_dom::Dom, aRange: RangeBoundaries) -> Vec<NodeId> {
+    let next_after = |aNode: NodeId| {
+        let mut n = aNode;
+        while n != NONE && aDom.node(n).next_sibling == NONE {
+            n = aDom.node(n).parent;
+        }
+        if n == NONE { NONE } else { aDom.node(n).next_sibling }
+    };
+    // the node a boundary point is before
+    let node_at = |(container, offset): (NodeId, u32)| aDom.children(container).nth(offset as usize).unwrap_or_else(|| next_after(container));
+    let endContainer = aRange.mEnd.0;
+    let mut endAncestors = vec![endContainer];
+    while let parent @ 1.. = aDom.node(*endAncestors.last().unwrap()).parent {
+        endAncestors.push(parent);
+    }
+    // (an end container without children is not in the range itself: the walk ends at it)
+    let end = if aDom.node(endContainer).first_child == NONE { endContainer } else { node_at(aRange.mEnd) };
+    let mut subtrees = Vec::new();
+    let mut n = node_at(aRange.mStart);
+    while n != NONE && n != end {
+        if endAncestors.contains(&n) {
+            n = aDom.node(n).first_child;
+        } else {
+            subtrees.push(n);
+            n = next_after(n);
+        }
+    }
+    subtrees
+}
+
 /// Where a mouse event is from its target's padding box (`GetOffsetCoords`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum OffsetCoords {

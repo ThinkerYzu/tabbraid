@@ -1,0 +1,146 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>range-rects</title>
+<!-- B602 (task a8032): a range's rectangles are those of the elements wholly in it and of its text, a part
+     of one at its ends (Gecko's AbstractRange::CollectClientRectsAndText). -->
+<style>
+  body { margin: 8px; width: 500px; font: 16px/20px monospace; }
+  .none { display: none } .contents { display: contents } .w { width: 100px }
+  svg { display: block }
+</style>
+<div id="one">hello world</div>
+<div class="w" id="lines">aaaa bbbb cccc dddd eeee ffff</div>
+<div class="w" id="long">aaaaaaaaaaaaaaa bbb</div>
+<div id="nested">ab<b id="bold">cd<i id="italic">ef</i>gh</b>ij</div>
+<div id="spaces">  a   b  <span>  c </span>  </div>
+<pre id="pre" style="margin:0">a	b  
+  c
+
+d</pre>
+<div class="w" id="breaks">a<br id="br">b<br><br>c</div>
+<div id="blocks"><p id="p1" style="margin:0 0 5px">one</p> <p id="p2" style="margin:0;padding:3px">two <u>three</u></p></div>
+<div class="w"><span id="split">aa<div id="splitter" style="height:10px">bb</div>cc</span></div>
+<div id="rtl" dir="rtl">אבגד הוז</div>
+<div id="mixed">abc אבג def</div>
+<div id="rtl-lines" dir="rtl" class="w">אבגד הוזח טיכל מנסע</div>
+<div id="clusters">ae&#x301;ob&#xad;c</div><div id="pair">a&#x1F600;b</div>
+<div id="spacing" style="word-spacing:7px">ab cd ef</div>
+<div id="center" style="text-align:center">center me</div>
+<div id="transformed" style="transform:translate(10px,20px) scale(2);transform-origin:0 0;width:100px;height:40px;margin-bottom:60px">aaaa bbbb cccc</div>
+<div style="height:30px;width:100px;overflow:auto" id="scroller"><div id="scrolled">aaaa bbbb cccc dddd eeee ffff</div></div>
+<div id="relative"><span style="position:relative;top:3px;left:2px">rel</span>ative</div>
+<div id="none" class="none">hidden</div><div id="contents" class="contents">x<b>y</b></div><div id="invisible" style="visibility:hidden">x</div>
+<div id="empty"></div><div id="empties"><span></span><span></span></div>
+<div id="comment">a<!--note-->b</div>
+<div id="host"><b id="taken" slot="s">slotted</b><b id="untaken">x</b></div>
+<table id="table" style="border-spacing:0"><caption style="height:20px">c</caption><tr><td style="padding:0;width:50px;height:20px">d</td></tr></table>
+<div style="height:20px" id="replaced"><img id="img" width="20" height="10" alt=""><img width="30" height="10" alt=""></div>
+<textarea id="textarea" style="width:50px;height:30px">text</textarea>
+<svg id="svg" width="100" height="20"><rect id="rect" width="5" height="5"/><defs id="defs"><path id="in-defs" d="M1 1L9 9"/></defs></svg>
+<iframe id="frame" width="200" height="40" style="border:0" srcdoc="<body style='margin:3px;font:16px/20px monospace'>in frame"></iframe>
+<div id="last">last</div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s), $ = id => document.getElementById(id);
+const n = v => Math.round(v * 100) / 100 + 0, r = b => [b.x, b.y, b.width, b.height].map(n).join(",");
+const show = range => `${Array.from(range.getClientRects(), r).join(" ")} | ${r(range.getBoundingClientRect())}`;
+const attempt = (what, f) => { try { log(`${what}: ${f()}`); } catch (e) { log(`${what}: ${e.name} ${e.message}`); } };
+const range = (a, ao, b, bo) => { const x = document.createRange(); x.setStart(a, ao); x.setEnd(b, bo); return x; };
+const rects = (what, ...points) => attempt(what, () => show(range(...points)));
+const contents = el => { const x = document.createRange(); x.selectNodeContents(el); return x; };
+const node = el => { const x = document.createRange(); x.selectNode(el); return x; };
+const text = id => $(id).firstChild;
+$("host").attachShadow({ mode: "open" }).innerHTML = 'before <slot name="s">f</slot> after<p id="shadow" style="margin:0">p</p>';
+
+for (const id of ["one", "lines", "long", "nested", "bold", "italic", "spaces", "pre", "breaks", "br", "blocks", "p1", "p2", "split", "splitter", "rtl", "mixed", "rtl-lines",
+  "clusters", "spacing", "center", "transformed", "scroller", "scrolled", "relative", "none", "contents", "invisible", "empty", "empties", "comment", "host", "taken", "untaken",
+  "table", "replaced", "img", "svg"]) {
+  attempt(`${id} node`, () => show(node($(id))));
+  if (id !== "svg") attempt(`${id} contents`, () => show(contents($(id))));
+}
+attempt("textarea node", () => node($("textarea")).getClientRects().length);
+attempt("textarea contents", () => show(contents($("textarea"))));
+attempt("textarea text", () => show(contents(text("textarea"))));
+// every part of a text, and the caret at every offset
+for (const id of ["one", "lines", "long", "rtl", "mixed", "rtl-lines", "clusters", "spacing", "center", "transformed", "spaces", "pre", "scrolled"]) {
+  const t = text(id);
+  for (let i = 0; i <= t.length; i++) {
+    rects(`${id} at ${i}`, t, i, t, i);
+    rects(`${id} ${i} to end`, t, i, t, t.length);
+    rects(`${id} start to ${i}`, t, 0, t, i);
+    if (i + 2 <= t.length) rects(`${id} ${i} to ${i + 2}`, t, i, t, i + 2);
+  }
+}
+// across nodes
+const nested = $("nested"), bold = $("bold"), italic = $("italic");
+rects("text to text", nested.firstChild, 1, nested.lastChild, 1);
+rects("text to inner text", nested.firstChild, 1, italic.firstChild, 1);
+rects("inner text to text", italic.firstChild, 1, nested.lastChild, 1);
+rects("text to element", nested.firstChild, 1, bold, 1);
+rects("text end to text start", nested.firstChild, 2, nested.lastChild, 0);
+rects("element to text", bold, 1, nested.lastChild, 1);
+rects("element end to text", bold, 3, nested.lastChild, 1);
+rects("text to element start", nested.firstChild, 1, bold, 0);
+rects("element start to its text", nested, 0, nested.firstChild, 1);
+rects("children", nested, 1, nested, 2);
+rects("collapsed in element", nested, 1, nested, 1);
+rects("collapsed in empty", $("empty"), 0, $("empty"), 0);
+rects("empty to text", $("empty"), 0, text("comment"), 1);
+rects("blocks", $("p1").firstChild, 1, $("p2").lastChild.firstChild, 2);
+rects("lines to rtl", text("lines"), 12, text("rtl"), 3);
+rects("comment", $("comment").childNodes[1], 1, $("comment").childNodes[1], 3);
+rects("comment to text", $("comment").childNodes[1], 1, $("comment").lastChild, 1);
+rects("collapsed in comment", $("comment").childNodes[1], 1, $("comment").childNodes[1], 1);
+rects("br to text", $("breaks"), 1, $("breaks"), 3);
+// (what is in an <svg> has a box, not its place and size, in the runtime: C10)
+for (const [what, x] of [["svg contents", contents($("svg"))], ["rect node", node($("rect"))], ["rect contents", contents($("rect"))], ["defs node", node($("defs"))], ["in defs node", node($("in-defs"))]]) attempt(what, () => x.getClientRects().length);
+// (the font of the emoji is the platform's: only that both halves of its pair are at its start)
+attempt("surrogate pair", () => { const t = text("pair"), at = i => range(t, i, t, i).getBoundingClientRect().x; return [at(1) === at(2), at(2) < at(3), range(t, 1, t, 2).getBoundingClientRect().width].join(); });
+rects("hidden text", text("none"), 1, text("none"), 3);
+rects("hidden to shown", text("none"), 1, $("contents").lastChild.firstChild, 1);
+rects("document to first", document, 0, text("one"), 2);
+rects("last to body", text("last"), 1, document.body, document.body.childNodes.length);
+// shadow trees
+const root = $("host").shadowRoot;
+attempt("shadow root", () => show(contents(root)));
+attempt("slot", () => show(node(root.querySelector("slot"))));
+attempt("slot's own content", () => show(contents(root.querySelector("slot"))));
+rects("shadow text", root.firstChild, 2, root.getElementById("shadow").firstChild, 1);
+rects("across hosts", $("taken").firstChild, 1, text("last"), 2);
+// scrolled
+$("scroller").scrollTop = 20;
+rects("scrolled", text("scrolled"), 3, text("scrolled"), 12);
+// without a box
+const loose = document.createElement("div");
+loose.textContent = "loose";
+attempt("detached", () => show(contents(loose)));
+attempt("fragment", () => show(contents(document.createDocumentFragment())));
+attempt("attribute", () => show(contents($("one").getAttributeNode("id"))));
+attempt("new Range", () => show(new Range()));
+attempt("other document", () => { const d = document.implementation.createHTMLDocument(""); d.body.textContent = "x"; const x = d.createRange(); x.selectNodeContents(d.body); return show(x); });
+// the objects
+const list = contents($("lines")).getClientRects(), box = contents($("one")).getBoundingClientRect();
+attempt("list", () => [list instanceof DOMRectList, list.length, list.item(0) === list[0], list.item(9), list[0] instanceof DOMRect, Object.keys(list)].join());
+attempt("rect", () => [box instanceof DOMRect, Object.prototype.toString.call(box), n(box.right), n(box.bottom), Object.keys(box).length, JSON.stringify(new Range().getBoundingClientRect())].join());
+attempt("new each time", () => contents($("one")).getClientRects() === contents($("one")).getClientRects());
+attempt("writable", () => { box.x = 5; return box.x; });
+attempt("static range", () => ["getClientRects", "getBoundingClientRect"].map(k => typeof StaticRange.prototype[k]).join());
+for (const m of ["getClientRects", "getBoundingClientRect"]) {
+  attempt(`${m} on {}`, () => Range.prototype[m].call({}));
+  attempt(`${m} length`, () => Range.prototype[m].length + Range.prototype[m].name);
+}
+// after changes, with no flush between
+const change = contents($("one"));
+attempt("longer", () => { text("one").data = "hello wide world"; return show(contents($("one"))); });
+attempt("padded", () => { $("one").style.paddingLeft = "10px"; return show(change); });
+attempt("inserted text", () => { text("one").insertData(0, "xx"); return show(change); });
+attempt("split", () => { text("one").splitText(4); $("one").normalize(); return show(change); });
+attempt("frame", () => { const d = $("frame").contentDocument; return d.body.firstChild ? "" : show(d.createRange()); });
+addEventListener("load", () => {
+  const d = $("frame").contentDocument, x = d.createRange();
+  x.selectNodeContents(d.body);
+  attempt("frame", () => show(x));
+  attempt("frame's objects", () => { const l = x.getClientRects(), w = $("frame").contentWindow; return [l instanceof w.DOMRectList, l[0] instanceof w.DOMRect, x.getBoundingClientRect() instanceof w.DOMRect]; });
+  attempt("borrowed", () => { const l = Range.prototype.getClientRects.call(x); return [l.length, l instanceof DOMRectList, l instanceof $("frame").contentWindow.DOMRectList]; });
+});
+</script>

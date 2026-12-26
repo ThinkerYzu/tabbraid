@@ -1264,6 +1264,19 @@ impl Host {
         rects
     }
 
+    /// The client rectangles of a range (`range_rects` below), or with `union` the one around them,
+    /// style and layout flushed first; "" when its document has no layout.
+    fn range_rects(&mut self, range: mrt_layout::driver::RangeBoundaries, union: bool) -> String {
+        let Some(doc) = self.layout_document(range.mStart.0) else { return String::new() };
+        if !self.flush_document(doc) {
+            return String::new();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return String::new() };
+        let (dom, rects) = thread.range_rects(std::mem::take(&mut self.dom), range, union);
+        self.dom = dom;
+        rects
+    }
+
     /// A mouse event's offset from its target (`offset_coords` below), style and layout flushed first;
     /// "none" when the document has no layout, "" when its last flush failed. Without `flush`, from the
     /// frames as the last flush left them, whatever the DOM did since, unless something scrolled.
@@ -1638,6 +1651,9 @@ enum LayoutMessage {
     /// An element's client rectangles right after a flush (`client_rects`), with the DOM as for
     /// ComputedValue.
     ClientRects { dom: Dom, node: NodeId },
+    /// A range's client rectangles right after a flush (`range_rects`), with the DOM as for
+    /// ComputedValue.
+    RangeRects { dom: Dom, range: mrt_layout::driver::RangeBoundaries, union: bool },
     /// A mouse event's offset from its target right after a flush (`offset_coords`), with the DOM as
     /// for ComputedValue.
     OffsetCoords { dom: Dom, node: NodeId, client: (f64, f64) },
@@ -1725,6 +1741,10 @@ impl LayoutThread {
                         }
                         LayoutMessage::ClientRects { dom, node } => {
                             let (dom, computed) = client_rects(&mut state, dom, node);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::RangeRects { dom, range, union } => {
+                            let (dom, computed) = range_rects(&mut state, dom, range, union);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::OffsetCoords { dom, node, client } => {
@@ -1819,6 +1839,11 @@ impl LayoutThread {
 
     fn client_rects(&self, dom: Dom, node: NodeId) -> (Dom, String) {
         let reply = self.ask(LayoutMessage::ClientRects { dom, node });
+        (reply.dom, reply.computed)
+    }
+
+    fn range_rects(&self, dom: Dom, range: mrt_layout::driver::RangeBoundaries, union: bool) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::RangeRects { dom, range, union });
         (reply.dom, reply.computed)
     }
 
@@ -2340,6 +2365,26 @@ fn svg_geometry(state: &mut LayoutState, dom: Dom, node: NodeId, text: Option<(u
     (state.style.as_mut().unwrap().detach_dom(), value)
 }
 
+/// The numbers of client rectangles, four each, all separated by spaces.
+fn rect_numbers(rects: Vec<(f64, f64, f64, f64)>) -> String {
+    rects.into_iter().flat_map(|(x, y, w, h)| [x, y, w, h]).map(|v| v.to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// A range's client rectangles on the layout thread (mrt_layout::GetRangeClientRects), or with `union`
+/// the one around them, as `rect_numbers`; "" after a panic.
+fn range_rects(state: &mut LayoutState, dom: Dom, range: mrt_layout::driver::RangeBoundaries, union: bool) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else {
+        return (dom, String::new());
+    };
+    sd.attach_dom_unchanged(dom);
+    let sd = &**sd;
+    let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rect_numbers(if union { vec![mrt_layout::driver::GetRangeBoundingClientRect(sd, range)] } else { mrt_layout::driver::GetRangeClientRects(sd, range) })
+    }))
+    .unwrap_or_default();
+    (state.style.as_mut().unwrap().detach_dom(), rects)
+}
+
 /// An element's client rectangles on the layout thread (mrt_layout::GetClientRects), four numbers each,
 /// all separated by spaces: "" for an empty list, "none" for an element without a box and after a panic.
 fn client_rects(state: &mut LayoutState, dom: Dom, node: NodeId) -> (Dom, String) {
@@ -2349,8 +2394,7 @@ fn client_rects(state: &mut LayoutState, dom: Dom, node: NodeId) -> (Dom, String
     sd.attach_dom_unchanged(dom);
     let sd = &**sd;
     let rects = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let rects = mrt_layout::driver::GetClientRects(sd, node)?;
-        Some(rects.into_iter().flat_map(|(x, y, w, h)| [x, y, w, h]).map(|v| v.to_string()).collect::<Vec<_>>().join(" "))
+        mrt_layout::driver::GetClientRects(sd, node).map(rect_numbers)
     }))
     .unwrap_or_default()
     .unwrap_or_else(|| "none".to_string());
@@ -4410,6 +4454,19 @@ fn computed_style_pseudo(argument: &str) -> Result<Option<mrt_style::style::sele
         None if argument.starts_with(':') => Err(()),
         None => Ok(None),
     }
+}
+
+/// The client rectangles of the range from (`start`, `start_offset`) to (`end`, `end_offset`), four
+/// numbers each, or with `union` the one around them; "" for none.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_range_rects(h: *mut c_void, start: u32, start_offset: u32, end: u32, end_offset: u32, union: bool, out: *mut *const c_char, out_len: *mut usize) {
+    let h = unsafe { host(h) };
+    let rects = if valid(h, start) && valid(h, end) {
+        h.range_rects(mrt_layout::driver::RangeBoundaries { mStart: (start, start_offset), mEnd: (end, end_offset) }, union)
+    } else {
+        String::new()
+    };
+    h.give(rects, out, out_len);
 }
 
 /// `getComputedStyle`'s declaration (prelude.js): op 0 the value of the property `name` of element

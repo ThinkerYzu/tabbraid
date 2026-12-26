@@ -200,6 +200,9 @@ void mrt_dom_intersections(void* host, uint32_t owner, uint32_t root, const doub
 // elementFromPoint (multiple 0) and elementsFromPoint of root (a document or a shadow root) at (x, y) in
 // CSS px: the number of elements, the first cap of them into out (src/host.rs mrt_dom_nodes_from_point)
 size_t mrt_dom_nodes_from_point(void* host, uint32_t root, float x, float y, int multiple, uint32_t* out, size_t cap);
+// The client rectangles of a range, x y width height each, separated by spaces, or with `one` the one
+// around them; "" for none (src/host.rs mrt_dom_range_rects)
+void mrt_dom_range_rects(void* host, uint32_t start, uint32_t start_offset, uint32_t end, uint32_t end_offset, bool one, const char** out, size_t* out_len);
 // innerText of an element: its rendered text, or its textContent when it is not rendered (src/host.rs
 // mrt_dom_inner_text)
 void mrt_dom_inner_text(void* host, uint32_t id, const char** out, size_t* len);

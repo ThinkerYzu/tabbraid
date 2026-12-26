@@ -169,6 +169,8 @@ bench/bridge-cases/permissions-profile.html
 bench/bridge-cases/permissions-storage-worker.js
 bench/bridge-cases/permissions-storage.html
 bench/bridge-cases/plugins.html
+bench/bridge-cases/range-rects.case.json
+bench/bridge-cases/range-rects.html
 bench/bridge-cases/ranges-traversal.html
 bench/bridge-cases/report-error-worker.js
 bench/bridge-cases/report-error.html

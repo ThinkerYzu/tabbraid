@@ -1,0 +1,3 @@
+{
+  "about": "Range.getClientRects and getBoundingClientRect (GAPS B602): parts of a text, several lines, elements, collapsed ranges, right-to-left text, clusters, trimmed and preserved spaces, transforms, scrolling, shadow trees, and ranges without a box"
+}

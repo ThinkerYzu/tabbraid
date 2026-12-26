@@ -27,8 +27,7 @@
 //
 // NOT PORTED (each stays in place as a stub with the Gecko code or a pointer to it): painting
 // (BuildDisplayList, PaintText, DrawText, selection and decoration painting, PaintShadows), selection
-// and the caret (GetSelectionDetails, PeekOffset*, GetPointFromOffset, CalcContentOffsetsFromFramePoint,
-// GetChildFrameContainingOffset), find, ruby, text-combine-upright, SVG text, MathML text, font size inflation (always 1), hyphenation
+// and the caret (GetSelectionDetails, PeekOffset*, CalcContentOffsetsFromFramePoint), find, ruby, text-combine-upright, SVG text, MathML text, font size inflation (always 1), hyphenation
 // (soft hyphens still break through the line breaker's flags but there is no hyphen glyph measuring),
 // text-overflow ellipsis, justification (ComputeJustification, SetupJustificationSpacing: the line gets
 // no justification opportunities, so `text-align: justify` lays out as `start`), vertical text,
@@ -3986,8 +3985,70 @@ impl nsTextFrame_PropertyProvider {
 
 // Gecko: layout/generic/nsTextFrame.cpp the selection, caret and find section (IsEntirelyWhitespace
 // .. HasVisibleText): nsTextFrame.cpp lines 8207-9420 at GECKO_REV.
-// NOT PORTED: selection, caret, offsets from points.
+// NOT PORTED: selection, caret, offsets from points; the points of offsets are, for Range's rectangles.
 impl nsTextFrame {
+    // Gecko: layout/generic/nsTextFrame.cpp nsTextFrame::UpdateIteratorFromOffset
+    fn UpdateIteratorFromOffset(&self, aProperties: &nsTextFrame_PropertyProvider, aInOffset: i32, aIter: &mut gfxSkipCharsIterator) {
+        let trimmedOffset = aProperties.GetStart().GetOriginalOffset();
+        let trimmedEnd = trimmedOffset + aProperties.GetOriginalLength() as i32;
+        let inOffset = aInOffset.clamp(self.GetContentOffset(), self.GetContentEnd()).max(trimmedOffset).min(trimmedEnd);
+
+        aIter.SetOriginalOffset(inOffset);
+
+        if inOffset < trimmedEnd && !aIter.IsOriginalCharSkipped(None) && !aProperties.mTextRun.IsClusterStart(aIter.GetSkippedOffset()) {
+            // Called for non-cluster boundary
+            FindClusterStart(&aProperties.mTextRun, trimmedOffset, aIter);
+        }
+    }
+
+    /// Where the character at `aOffset` of the content starts, relative to this frame.
+    // Gecko: layout/generic/nsTextFrame.cpp nsTextFrame::GetPointFromOffset, with GetPointFromIterator
+    // ADAPTER: 0, 0 where Gecko returns an error and its caller keeps that. NOT PORTED: vertical text
+    // and text-combine-upright.
+    pub fn GetPointFromOffset(&self, aOffset: i32) -> nsPoint {
+        if self.GetContentLength() <= 0 {
+            return nsPoint::new(0, 0);
+        }
+        let mut iter = self.EnsureTextRun(nsTextFrame_TextRunType::eInflated, None, None, None);
+        let Some(mTextRun) = self.GetTextRun(nsTextFrame_TextRunType::eInflated) else {
+            return nsPoint::new(0, 0);
+        };
+        let mut properties = nsTextFrame_PropertyProvider::new__nsTextFrame_gfxSkipCharsIterator(*self, iter);
+        // Don't trim trailing whitespace, we want the caret to appear in the right
+        // place if it's positioned there
+        properties.InitializeForDisplay(false);
+
+        self.UpdateIteratorFromOffset(&properties, aOffset, &mut iter);
+
+        let range = gfxTextRun_Range::new(properties.GetStart().GetSkippedOffset(), iter.GetSkippedOffset());
+        let iSize = NSToCoordCeilClamped(mTextRun.GetAdvanceWidth(range, Some(&properties)));
+        nsPoint::new(if mTextRun.borrow().IsInlineReversed() { self.GetSize().width - iSize } else { iSize }, 0)
+    }
+
+    // Gecko: layout/generic/nsTextFrame.cpp nsTextFrame::FindContinuationForOffset
+    // ADAPTER: without the continuations array. Called on the primary frame.
+    pub fn FindContinuationForOffset(&self, aOffset: i32) -> Option<nsTextFrame> {
+        let mut f = Some(*self);
+        while let Some(frame) = f.filter(|f| f.GetContentEnd() <= aOffset) {
+            f = frame.GetNextContinuation().map(nsTextFrame::from_frame);
+        }
+        f
+    }
+
+    /// The frame with the caret at `aContentOffset`: of two that meet there, the first.
+    // Gecko: layout/generic/nsTextFrame.cpp nsTextFrame::GetChildFrameContainingOffset, aHint false
+    // ADAPTER: without the offset-to-frame cache, so always forward from the primary frame.
+    pub fn GetChildFrameContainingOffset(&self, aContentOffset: i32) -> nsTextFrame {
+        let mut f = *self;
+        while let Some(next) = f.GetNextContinuation().map(nsTextFrame::from_frame) {
+            if aContentOffset <= next.GetContentOffset() {
+                break;
+            }
+            f = next;
+        }
+        f
+    }
+
     // Gecko: layout/generic/nsTextFrame.cpp nsTextFrame::IsEntirelyWhitespace
     /**
      * Check that the text in this frame is entirely whitespace. Importantly,

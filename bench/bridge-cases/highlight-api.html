@@ -106,9 +106,35 @@ attempt("size on {}", () => Object.getOwnPropertyDescriptor(HighlightRegistry.pr
 attempt("own keys", () => `${Object.keys(h).length} ${Object.keys(reg).length}`);
 for (const [name, v] of [["Highlight", h], ["HighlightRegistry", reg]]) attempt(`clone ${name}`, () => structuredClone(v));
 
-// ---- highlightsFromPoint, less the ranges it finds: Range.getClientRects has no boxes in the runtime ----
+// ---- highlightsFromPoint: its arguments ----
 reg.set("a", a);
 for (const [label, args] of [["no arguments", []], ["one argument", [1]], ["NaN", [NaN, 1]], ["Infinity", [1, Infinity]], ["strings", ["1", "2"]], ["options 1", [1, 1, 1]], ["options null", [1, 1, null]],
   ["shadowRoots null", [1, 1, { shadowRoots: null }]], ["shadowRoots [1]", [1, 1, { shadowRoots: [1] }]], ["shadowRoots [{}]", [1, 1, { shadowRoots: [{}] }]], ["shadowRoots [root]", [1, 1, { shadowRoots: [$("host").attachShadow({ mode: "open" })] }]],
   ["negative", [-1, 10]], ["outside", [10, 100000]]]) attempt(`highlightsFromPoint ${label}`, () => { const hits = reg.highlightsFromPoint(...args); return `${Array.isArray(hits)} ${hits.length}`; });
+
+// ---- highlightsFromPoint: the ranges it finds ----
+{
+  const box = document.createElement("div");
+  box.style.cssText = "position:absolute;left:0;top:0;font:16px/20px monospace;background:white;z-index:9";
+  box.innerHTML = "<p style='margin:0'>hello world</p><p style='margin:0'>second <b>line</b></p><div style='width:90px'></div>";
+  document.body.append(box);
+  const [p1, p2, host] = box.children, t1 = p1.firstChild, t2 = p2.firstChild, inner = host.attachShadow({ mode: "open" });
+  inner.innerHTML = "shadow";
+  const part = (C, a, ao, b, bo) => { if (C === StaticRange) return new StaticRange({ startContainer: a, startOffset: ao, endContainer: b, endOffset: bo }); const x = new Range(); x.setStart(a, ao); x.setEnd(b, bo); return x; };
+  const live = part(Range, t1, 0, t1, 5), fixed = part(StaticRange, t1, 3, t2, 4), all = part(Range, box, 0, box, 2), hidden = part(Range, inner.firstChild, 1, inner.firstChild, 4), caret = part(Range, t1, 2, t1, 2);
+  const label = new Map([[live, "live"], [fixed, "static"], [all, "all"], [hidden, "shadow"], [caret, "caret"]]);
+  const low = new Highlight(live, fixed, caret), high = new Highlight(all, hidden), same = new Highlight(fixed);
+  high.priority = 2;
+  const which = new Map([[low, "low"], [high, "high"], [same, "same"]]);
+  reg.clear();
+  reg.set("low", low); reg.set("high", high); reg.set("same", same);
+  const hits = (x, y, options) => reg.highlightsFromPoint(x, y, options).map(h => `${which.get(h.highlight)}:${h.ranges.map(r => label.get(r))}`).join(" ");
+  const x3 = part(Range, t1, 3, t1, 3).getBoundingClientRect().x, x5 = part(Range, t1, 5, t1, 5).getBoundingClientRect().x;
+  for (const [what, x, y] of [["first letter", 2, 10], ["the static range's start", x3, 10], ["just before it", x3 - 0.1, 10], ["the live range's end", x5, 10], ["just before its end", x5 - 0.1, 10],
+    ["second line", 2, 30], ["the bold part", part(Range, p2, 1, p2, 2).getBoundingClientRect().x + 2, 30], ["right of the text", 300, 10], ["shadow tree", 15, 50], ["below", 2, 300]]) attempt(`point: ${what}`, () => hits(x, y));
+  attempt("point: shadow tree named", () => hits(15, 50, { shadowRoots: [inner] }));
+  attempt("point: a page's own getClientRects", () => { const own = Range.prototype.getClientRects; Range.prototype.getClientRects = () => []; try { return hits(2, 10); } finally { Range.prototype.getClientRects = own; } });
+  attempt("point: static range out of date", () => { t2.data = "x"; return hits(x3 + 1, 10); });
+  attempt("point: removed", () => { p1.remove(); return hits(2, 10); });
+}
 </script>

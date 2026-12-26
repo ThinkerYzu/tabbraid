@@ -119,6 +119,8 @@
   // loadPiece(name) gives this window's instance of it; the build puts the call in its place.
   const loadPiece = global.__mrtPiece;
   delete global.__mrtPiece;
+  const nativeRangeRects = global.__mrtRangeRects;
+  delete global.__mrtRangeRects;
   const legacyFactoryNative = global.__mrtLegacyFactory;
   delete global.__mrtLegacyFactory;
   // The members whose implementations are pieces (native_html.h, task bd9f6): a native stand-in per
@@ -6113,20 +6115,31 @@
   // (HTMLElement's member, as in Gecko's HTMLElement.webidl: an SVG element has none)
   // (a native stand-in over the piece "html-misc", at the end of this file: native_html.h, task bd9f6)
   if (!isWorker) lazyMember(HTMLElement.prototype, "click", "method", 0, LAZY_MISC);
-  // An element's client rectangles [x, y, width, height]..., from the layout thread (mrt-layout's
-  // GetClientRects); null when it has no box. What is in an <svg> has no box in the runtime: where
-  // Firefox has one, the list has one rectangle of zeros, or none for what SVG never draws (<defs>).
-  const clientRects = el => {
-    const answer = __mrtComputed(11, el, "", ""), rects = [];
-    if (answer === "none") return null;
+  // The rectangles [x, y, width, height]... in a string of their numbers
+  const rectsOfNumbers = answer => {
+    const rects = [];
     if (answer === "") return rects;
     const n = answer.split(" ").map(Number);
     for (let i = 0; i < n.length; i += 4) rects[rects.length] = [n[i], n[i + 1], n[i + 2], n[i + 3]];
     return rects;
   };
-  if (!isWorker) define(Element.prototype, "getClientRects", function () {
-    return makeList(DOMRectList, (clientRects(this) || []).map(r => makeRect(DOMRect.prototype, true, r[0], r[1], r[2], r[3])));
-  });
+  // An element's client rectangles [x, y, width, height]..., from the layout thread (mrt-layout's
+  // GetClientRects); null when it has no box. What is in an <svg> has no box in the runtime: where
+  // Firefox has one, the list has one rectangle of zeros, or none for what SVG never draws (<defs>).
+  const clientRects = el => {
+    const answer = __mrtComputed(11, el, "", "");
+    return answer === "none" ? null : rectsOfNumbers(answer);
+  };
+  const makeRectList = rects => makeList(DOMRectList, rects.map(r => makeRect(DOMRect.prototype, true, r[0], r[1], r[2], r[3])));
+  if (!isWorker) define(Element.prototype, "getClientRects", function () { return makeRectList(clientRects(this) || []); });
+  // What Range's getClientRects and getBoundingClientRect give (native_ranges.h, Range_clientRects)
+  if (!isWorker) {
+    global.__mrt.rangeRectList = numbers => makeRectList(rectsOfNumbers(numbers));
+    global.__mrt.rangeRect = numbers => {
+      const r = rectsOfNumbers(numbers)[0] || [0, 0, 0, 0];
+      return makeRect(DOMRect.prototype, true, r[0], r[1], r[2], r[3]);
+    };
+  }
   // The scrolling element's client area is the root scroll frame's scroll port and its scroll size
   // the scroll range plus the port (Gecko's Element::GetClientAreaRect and GetScrollSize). With no
   // classic scrollbars, as in the Firefox it is compared with, the port is the viewport. Amazon's
@@ -15513,16 +15526,16 @@
     // Highlight::RangesAtPoint: the ranges that have a box at the point. In a shadow tree
     // (`pointRoot`) only those of that tree count; elsewhere, those of the document and of the shadow
     // trees in `shadowRoots`.
+    // (compared in app units, 60 to a CSS px, as Gecko does)
     const rangesAtPoint = (highlight, x, y, shadowRoots, pointRoot) => {
-      const found = [];
+      const found = [], units = v => mathRound(v * 60), px = units(x), py = units(y);
       backing.set.forEach(rangesOf(highlight), range => {
-        const live = new Range();
-        live.setStart(range.startContainer, range.startOffset);
-        live.setEnd(range.endContainer, range.endOffset);
-        const root = live.commonAncestorContainer.getRootNode(), shadow = root instanceof ShadowRoot ? root : null;
+        const root = range.startContainer.getRootNode(), shadow = root instanceof ShadowRoot ? root : null;
         if (pointRoot !== null ? shadow !== pointRoot : shadow !== null && !shadowRoots.includes(shadow)) return;
-        for (const r of live.getClientRects()) {
-          if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) { appendOwn(found, range); return; }
+        const rects = rectsOfNumbers(nativeRangeRects(range));
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (px >= units(r[0]) && px < units(r[0] + r[2]) && py >= units(r[1]) && py < units(r[1] + r[3])) { appendOwn(found, range); return; }
         }
       });
       return found;
