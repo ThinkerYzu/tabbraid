@@ -1,7 +1,6 @@
 <meta charset="utf-8">
 <title>The size and color attributes of a font element in quirks mode (GAPS B609)</title>
-<!-- No doctype: the page is in quirks mode. A table does not take its color from its parent there, which the runtime
-     does not do yet: only its font size is compared. -->
+<!-- No doctype: the page is in quirks mode. A table does not take its color or font size from its parent there. -->
 <div id="root"></div>
 <script>
 const L = window.__log = [document.compatMode], root = document.getElementById("root");
@@ -18,6 +17,6 @@ say("color in a link", "<a href='x:y'><font class=t color=red>a</font></a>");
 say("the link", "<a class=t href='x:y' style='color: blue'><font color=red>a</font></a>");
 say("underlined by style", "<font class=t color=red style='text-decoration: underline'>a</font>");
 say("child", "<font color=red><i class=t>a</i></font>");
-say("table", "<font color=red size=6><table><tr><td class=t>a</td></tr></table></font>", s => s.fontSize);
+say("table", "<font color=red size=6><table><tr><td class=t>a</td></tr></table></font>");
 L.push("end");
 </script>

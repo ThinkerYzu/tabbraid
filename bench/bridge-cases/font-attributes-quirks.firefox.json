@@ -34,6 +34,6 @@
 "the link: rgb(0, 0, 255) 16px 'underline' 'underline'",
 "underlined by style: rgb(255, 0, 0) 16px 'underline' 'underline'",
 "child: rgb(255, 0, 0) 16px 'none' 'none'",
-"table: 16px",
+"table: rgb(0, 0, 0) 16px 'none' 'none'",
 "end"
 ]

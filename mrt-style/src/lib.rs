@@ -331,6 +331,9 @@ impl RegisteredSpeculativePainters for NoPainters {
 ///     `::-moz-text-control-preview`, `::-moz-select-content`; unknown here) are removed from the
 ///     lists that have `::placeholder`, whose style `getComputedStyle` gives (B502). So is
 ///     `:not(:-moz-autofill-preview)`: no control here previews an autofill.
+///
+/// quirk.css gets the color of a table, which is the body's and not the parent's. Firefox 162 has it in the
+/// sheet (bug 2085757); before that it was a presentational hint of Gecko's Stylo.
 fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
     const HEADINGS: &str = r#"@media not (-moz-pref("dom.headingoffset.enabled")) {"#;
     const VIEW_TRANSITIONS: &str = r#"@media -moz-pref("dom.viewTransitions.enabled") {"#;
@@ -344,6 +347,8 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         ("\ninput::placeholder,\ninput::-moz-text-control-editing-root,\ninput::-moz-text-control-preview {", "\ninput::placeholder {"),
         ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-select-content,\noptgroup::before {", "\n::placeholder,\noptgroup::before {"),
     ];
+    const QUIRKS_TABLE: &str = "\ntable {\n  text-align: start;";
+    const QUIRKS_TABLE_WITH_COLOR: &str = "\ntable {\n  color: -moz-inherit-from-body;\n  text-align: start;";
     // A select with `multiple` or a size above 1 is a list box (the pseudo-class :-moz-select-list-box).
     const SELECT_LIST_BOX: &str = ":-moz-select-list-box";
     const SELECT_LIST_BOX_SELECTOR: &str = ":is([multiple], [size]:where(:not([size=\"0\"], [size=\"1\"], [size=\"\"])))";
@@ -365,12 +370,13 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         || css.contains(HEADINGS)
         || css.contains(VIEW_TRANSITIONS)
         || css.contains(BORDER)
+        || css.contains(QUIRKS_TABLE)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
         || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
         return std::borrow::Cow::Borrowed(css);
     }
-    let mut out = css.replace(HEADINGS, "@media all {").replace(VIEW_TRANSITIONS, "@media all {");
+    let mut out = css.replace(HEADINGS, "@media all {").replace(VIEW_TRANSITIONS, "@media all {").replace(QUIRKS_TABLE, QUIRKS_TABLE_WITH_COLOR);
     for (from, to) in DIR_STATES {
         out = out.replace(from, to);
     }

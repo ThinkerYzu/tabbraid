@@ -757,6 +757,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_table_color_quirks(self):
+        """Task 543efb5d (B620): in quirks mode a table takes its color from the body, as in Firefox 162
+        (table-color-quirks.firefox.json, the log of compare_bridge.py table-color-quirks)."""
+        name = "table-color-quirks.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("table-color-quirks")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "table-color-quirks.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/table-color-quirks.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_obsolete_attributes(self):
         """Task b0290005 (B547): the plain reflected attributes of body, table, hr, marquee and others, as in
         Firefox 162 (obsolete-attributes.firefox.json, the log of compare_bridge.py obsolete-attributes)."""

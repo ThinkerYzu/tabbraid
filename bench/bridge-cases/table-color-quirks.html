@@ -1,0 +1,67 @@
+<meta charset="utf-8">
+<title>The color of a table in quirks mode (GAPS B620)</title>
+<!-- No doctype: the page is in quirks mode, where a table takes its color from the body, not from its parent. -->
+<style>.green { color: green } .hidden { display: none }</style>
+<div id="root"></div>
+<iframe id="quirks"></iframe>
+<iframe id="standards" srcdoc="<!DOCTYPE html><body style='color: teal'><div style='color: red'><table><tr><td class=t>a</table></div>"></iframe>
+<script>
+const L = window.__log = [document.compatMode], root = document.getElementById("root"), body = document.body;
+const color = (e, pseudo) => getComputedStyle(e, pseudo).color;
+const say = (name, html) => { root.innerHTML = html; L.push(`${name}: ${[...root.querySelectorAll(".t")].map(e => color(e)).join(" ")}`); };
+const cell = "<tr><td class=t>a</td></tr>";
+const cases = () => {
+  say("font", `<font color=red><table class=t>${cell}</table></font>`);
+  say("styled parent", `<div style="color: red"><table class=t>${cell}</table></div>`);
+  say("in a cell of a colored table", `<table class=t style="color: red"><tr><td class=t><table class=t>${cell}</table></td></tr></table>`);
+  say("class on the table", `<div style="color: red"><table class="t green">${cell}</table></div>`);
+  say("inherit", `<div style="color: red"><table class=t style="color: inherit">${cell}</table></div>`);
+  say("unset", `<div style="color: red"><table class=t style="color: unset">${cell}</table></div>`);
+  say("revert", `<div style="color: red"><table class=t style="color: revert">${cell}</table></div>`);
+  say("currentcolor", `<div style="color: red"><table class=t style="color: currentcolor">${cell}</table></div>`);
+  say("display: table", `<div style="color: red"><div class=t style="display: table">a</div></div>`);
+  say("undisplayed", `<div class=hidden style="color: red"><table class=t>${cell}</table></div>`);
+  say("undisplayed table", `<div style="color: red"><table class="t hidden">${cell}</table></div>`);
+  say("attributes", `<div style="color: red"><table class=t border=3 cellspacing=2 bgcolor=yellow>${cell}</table></div>`);
+};
+cases();
+root.innerHTML = `<div style="color: red"><table border=1 id=table>${cell}</table></div>`;
+const table = document.getElementById("table");
+L.push(`border: ${getComputedStyle(table).borderTopColor}`);
+
+// A table made by a script, in and out of the HTML namespace.
+for (const ns of ["http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg", ""]) {
+  const parent = document.createElement("div"), made = document.createElementNS(ns, "table");
+  parent.style.color = "red";
+  parent.append(made);
+  root.append(parent);
+  L.push(`namespace '${ns}': ${color(made)}`);
+}
+
+// A later change of the body's color, with the table under a parent that keeps its own.
+const change = (name, f) => { f(); L.push(`${name}: ${color(body)} ${color(table)} ${color(table.rows[0].cells[0])}`); };
+change("start", () => {});
+change("body style", () => { body.style.color = "blue"; });
+change("body style again", () => { body.style.color = "purple"; });
+change("parent style", () => { table.parentNode.style.color = "orange"; });
+change("table class", () => { table.className = "green"; });
+change("no table class", () => { table.className = ""; });
+change("html style", () => { body.style.color = ""; document.documentElement.style.color = "navy"; });
+body.style.color = "blue";
+cases();
+
+// Frames: each document has its own body.
+const quirks = document.getElementById("quirks").contentDocument;
+quirks.head.innerHTML = "<style>i { color: gray }</style>";
+quirks.body.innerHTML = `<div style="color: red"><table>${cell}</table></div>`;
+L.push(`frame: ${quirks.compatMode} ${color(quirks.querySelector("td"))}`);
+quirks.body.style.color = "green";
+L.push(`frame, body style: ${color(quirks.querySelector("td"))}`);
+quirks.body.style.color = "purple";
+L.push(`frame, body style again: ${color(quirks.querySelector("td"))}`);
+addEventListener("load", () => {
+  const standards = document.getElementById("standards").contentDocument;
+  L.push(`standards frame: ${standards.compatMode} ${color(standards.querySelector("td"))}`);
+  L.push("end");
+});
+</script>

@@ -666,7 +666,7 @@ impl ToCss for Color {
                 dest.write_char(')')
             },
             Color::System(system) => system.to_css(dest),
-            Color::InheritFromBodyQuirk => dest.write_str("-moz-inherit-from-body-quirk"),
+            Color::InheritFromBodyQuirk => dest.write_str("-moz-inherit-from-body"),
         }
     }
 }

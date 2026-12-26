@@ -194,6 +194,11 @@ pub fn parse_color_with(
             .map(|(r, g, b, a)| {
                 SpecifiedColor::from_absolute_color(AbsoluteColor::srgb_legacy(r, g, b, a))
             }),
+        Token::Ident(ref value)
+            if context.in_ua_sheet() && value.eq_ignore_ascii_case("-moz-inherit-from-body") =>
+        {
+            Ok(SpecifiedColor::InheritFromBodyQuirk)
+        },
         Token::Ident(ref value) => parse_color_keyword(value),
         Token::Function(ref name) => {
             let name = name.clone();

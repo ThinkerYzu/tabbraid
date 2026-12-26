@@ -221,6 +221,9 @@ bench/bridge-cases/stylesheet-list.css
 bench/bridge-cases/stylesheet-list.html
 bench/bridge-cases/svelte-apis.html
 bench/bridge-cases/svg-element.html
+bench/bridge-cases/table-color-quirks.case.json
+bench/bridge-cases/table-color-quirks.firefox.json
+bench/bridge-cases/table-color-quirks.html
 bench/bridge-cases/tables.html
 bench/bridge-cases/target-phase.html
 bench/bridge-cases/touch-events.html
