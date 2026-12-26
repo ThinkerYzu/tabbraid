@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- file: URLs and the few other URLs Firefox parses otherwise than the URL Standard, against release Firefox:
+     bench/compare_bridge.py url-file (GAPS B545). url-parser.html has the rest of the parser. -->
+<html><head><meta charset="utf-8"><title>url-file</title></head><body><p>url file</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const show = s => String(s).replaceAll(location.host, "HOST").replaceAll(":" + location.port, ":PORT").replaceAll(location.port, "PORT").replace(/[^ -~]/g, c => "\\x" + c.charCodeAt(0).toString(16));
+  const parts = u => ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"].map(p => u[p]).join(" | ");
+  const add = (name, f) => { let r; try { r = f(); } catch (e) { r = "throws " + e.name; } log.push(show(name) + ": " + show(r)); };
+  try {
+    for (const s of ["file:", "file:/", "file://", "file:///", "file:////", "file://///", "file:a/b", "file:/a/b", "file:////a", "file://///a//b/", "file:////a/../../b", "file:///..//b", "file:////..", "file://h", "file://h?q", "file://h#f", "file://h?q/r#f/g",
+      "file://u:p@h:80/a", "file://a%/b", "file://a b/c", "file://[::1/c", "file://localhost", "file:?q", "file:#f", "file:.", "file:..", "file:./a/%2E%2e/b", "file:///%2e", "file:///a/b/.?q#f",
+      "file:C:/a", "file:/C:/a", "file://C:/a", "file:///C:/a", "file:////C:/a", "file:C|/a", "file:/C|/a", "file://C|/a", "file:///C|/a", "file://C:", "file://C|", "file://C:?q", "file://C:a/b", "file://CC:/a", "file:///C:/..", "file:///C:/../..", "file:///C:/../D:/a", "file:///C|/../x", "file:///C%3A/..", "file:///a/C:/../..",
+      "file:\\C:\\a\\..\\b", "file:\\\\C:\\a", "file:\\\\\\\\h\\a", "file:/\\h\\a?\\#\\", "file:///a b\"<>`{}|^'%zz\u00e9?a b\"<>`{}|^'%zz\u00e9#a b\"<>`{}|^'%zz\u00e9", "file:///a\u007f\u0001b", "FILE:///A", "  file:\t//h\n/a ", "file:///a;b,c@d:e/$&+=!*()[]~", "file:///\ud800", "file:///a.b.c/.d/e.", "file:///a?", "file:///a#", "file:///a?#",
+      "https://0x/", "https://0x.0x.0x.0x/", "https://0x.1/", "https://1.0x/", "https://1.0X/", "https://1.0x./", "https://0x0/", "https://a.0x/", "https://%30x/", "https://\uff10x/", "https://u:p@0x:80/", "https:0x", "https:\\\\1.0x", "https:////0x", "ws://0x", "ftp://0x/", "foo://0x/", "https://00x1/", "https://1.2.3.0x/?q", "https://1..0x/", "https://1.2.3.4.0x/", "https://b0x/", "https://1.2.3.4/0x",
+      "https://h.example/C:/..", "https://h.example/C:/../x", "https://h.example/a/C:/../..", "https://h.example/C|/../x", "foo://h/C:/../x", "foo:/C:/.."])
+      add("new " + s, () => parts(new URL(s)));
+    const BASES = ["file:///a/b/c?q#f", "file:///C:/a/b", "file:////a/b", "file:///", "file:///C:", "file:///C|/a?q", "file:///a/C:/b"];
+    for (const b of BASES) for (const s of ["", "#", "#n", "?", "?n", "?n#m", "x", ".", "..", "../../../x", "/", "/x", "/x/../y", "/..", "//", "//h", "//h/x", "//h/x/../y", "//h?q", "///x", "////x", "/////x/../y", "//C:/x", "//C|/x", "/C:/x", "/C|/x", "D:/x", "D|/x", "D|", "D|x", "D:", "C|/../x", "/C:/../x", "x/D:/y",
+      "file:x", "file:/x", "file://h/x", "file:///x", "file:", "file:?n", "file:#n", "file:D:/x", "file:D|/x", "file:D|", "file:../x", "FILE:x", "\\x\\y", "\\\\h\\x", "x\\y?\\", "file:\\x", "http:x", "foo:x", "x:/y", "1a:b", "a b:c", "x?a/../b#c/../d", "%2e%2e/x", " x\ty\n", "C:"])
+      add("new " + s + " on " + b, () => new URL(s, b).href);
+    for (const [s, b] of [["file:x", "https://h/a/b"], ["file:/x", "about:blank"], ["//0x", "https://h/"], ["https:0x", "https://h/a/b"], ["https:0x", "https://1.2.3.4/a/b"], ["https:0x", "http://1.2.3.4/a/b"], ["https:/0x", "https://1.2.3.4/a/b"], ["https://0x", "https://1.2.3.4/a/b"], ["0x", "https://1.2.3.4/a/b"], ["\\\\0x/", "https://1.2.3.4/"], ["///0x", "https://1.2.3.4/"], ["x", "file://a%/b"], ["x", "https://0x/"], ["..", "https://h/C:/a"], ["../x", "https://h/C:/a/b"], ["../../x", "https://h/C:/a/b"], ["C|/../x", "https://h/a/b"], ["../../x", "foo://h/C:/a/b"]])
+      add("new " + s + " on " + b, () => new URL(s, b).href);
+    const set = (url, part, v) => add(`${url} ${part} = ${v}`, () => { const u = new URL(url); u[part] = v; return parts(u); });
+    for (const url of ["file:///a/b?q#f", "file:////a", "file:///C:/a", "file:///"]) {
+      for (const v of ["", "x", "/x", "//x", "///x/../y", "//..", "/C:/x", "C:/..", "C|/x", "/C|", "../..", "\\\\x\\y", "/x?#y", "a b^|'\u00e9", "/x/%2e%2E/", ".", "\t/x\n"]) set(url, "pathname", v);
+      for (const v of ["", "?", "x", "?a b'\u00e9#", "a\\b"]) { set(url, "search", v); set(url, "hash", v); }
+      for (const v of ["http", "https:", "file", "FILE:", "ftp", "foo", "", "1x"]) set(url, "protocol", v);
+      for (const part of ["host", "hostname", "port", "username", "password"]) for (const v of ["", "x", "80", "h:80", "a%"]) set(url, part, v);
+    }
+    for (const url of ["http://h.example/a/b?q#f", "http://h.example", "http://h.example:81/a", "http://u@h.example/a", "http://:p@h.example/a", "https://h.example//a", "https://h.example/C:/a", "ftp://h.example/a", "ws://h.example/a", "foo://h/a", "foo:/a", "foo:a", "data:/a", "about:blank", "javascript:/a"])
+      for (const v of ["file", "FILE:", "file:x", "fi\tle", "ftp", "foo", "data", "about", "javascript", "blob"]) set(url, "protocol", v);
+    for (const url of ["data:/x", "data:/x?q#f", "data:/", "data:/x ?q", "data:x", "data:", "data://h/x", "data:/x;base64,A A", "javascript:/x?q#f", "javascript:x", "about:/x?q#f", "about:blank", "about:/x"])
+      for (const v of ["", "y", "/y", "/y?r#g", "y#g?r", "?", "#", "//h/z", "/a/../b", "a b\u00e9\u0001", "\\a", "a\tb\n", " a ", ";base64,A A"]) set(url, "pathname", v);
+    for (const v of ["0x", "0x:80", "1.0x", "1.0x.", "a.0x", "0x1", "%30x", "0x/y", "0x?y", "\t0x", "x0x", "0x\\y"]) { set("https://h.example:81/a", "host", v); set("https://h.example:81/a", "hostname", v); set("https://1.2.3.4/a", "host", v); set("foo://h/a", "host", v); }
+    for (const v of ["C:/..", "/C:/../x", "\t/x", "\n//x\t/y", "/a\n/../b", " /x"]) for (const url of ["https://h.example/a", "foo://h/a", "foo:/a"]) set(url, "pathname", v);
+    for (const url of ["https://h.example/", "https://h.example:81/", "foo://h/"]) for (const v of ["a:b:c", "a:1:2", "a::1", "a:", "[::1]:8:9", "[::1]x", "[::1]:", "a/b:c:d", "\ta:\n82"]) set(url, "host", v);
+    const a = document.createElement("a");
+    for (const [url, part, v] of [["file:///C:/a", "pathname", "/x"], ["data:/x?q", "pathname", "y"], ["http://h.example/a", "protocol", "file"], ["file://a%/b", "hash", "f"], ["https://0x/", "hash", "f"], ["https://h.example/", "host", "0x"], ["file:////a", "search", "q"]])
+      add(`a ${url} ${part} = ${v}`, () => { a.setAttribute("href", url); a[part] = v; return a.getAttribute("href") + " " + a.href + " " + a.pathname; });
+
+    // A frame's location: what setting a part throws. The frame goes away before it loads anything.
+    const frameAt = async src => { const f = document.createElement("iframe"); if (src !== null) f.src = src; const loaded = new Promise(r => f.onload = r); document.body.append(f); if (src !== null) await loaded; return f; };
+    const error = e => `${e.name} ${e.code} ${e.message} ${e.constructor === DOMException} ${e instanceof DOMException}`;
+    const values = {
+      host: ["", ":", ":80", "a b", "a%", "x:y", "x:99999", "x:-1", "[::1", "[::1]", "x]", "a:b:c", "0x", "/x", "?", "x/y", "a<b", "u@x", "1.2.3.4.5", "\t", "xn--a", "n.example"],
+      hostname: ["", ":", ":80", "a b", "a%", "x:80", "[::1", "[::1]", "x]", "a:b:c", "0x", "/x", "x/y", "a<b", "u@x", "\t", "n.example"],
+      port: ["", ":", "x", "x82", "82x", "-1", "-2", "99999", "65536", "65535", "0", " 82", ":82", "::82", ":x", "+82", "8\t2", "4294967376", "99999999999999999999", null],
+      protocol: ["", ":", "1x", "a b", "foo", "data", "file", "javascript", "ftp", "\t", "ht\ntp", "x:y"],
+      pathname: ["", "a b"], search: ["", "x"], hash: ["", "x"],
+    };
+    for (const [name, src] of [["http", "url-file-frame.html"], ["blank", null], ["srcdoc", ""]]) for (const part in values) for (const v of values[part]) {
+      const f = await frameAt(src);
+      add(`${name} location.${part} = ${v}`, () => { try { f.contentWindow.location[part] = v; return "ok"; } catch (e) { return error(e) + " " + (e instanceof f.contentWindow.DOMException); } });
+      f.remove();
+    }
+    {
+      const f = await frameAt("url-file-frame.html");
+      for (const [part, v] of [["host", ""], ["host", "a b"], ["host", "0x"], ["hostname", "%30x"], ["host", "0x.:80"], ["port", "x"], ["port", "99999"]])
+        add(`exception of ${part} = ${v}`, () => { try { f.contentWindow.location[part] = v; } catch (e) { return `${e.result} ${e} ${Object.prototype.toString.call(e)}`; } });
+      f.remove();
+    }
+    for (const src of ["url-file-frame.html", null]) {
+      const f = await frameAt(src), l = f.contentWindow.location;
+      f.remove();
+      for (const [part, v] of [["host", "a b"], ["hostname", ""], ["port", "x"], ["port", "99999"], ["protocol", "1x"], ["pathname", "x"]])
+        add(`removed ${src} ${part} = ${v}`, () => { try { l[part] = v; return "ok"; } catch (e) { return error(e); } });
+    }
+    // The ports that are read as the page's own, which the frame loads again
+    for (const v of [location.port, ":" + location.port, " " + location.port, location.port + "x", "+" + location.port, String(4294967296 + Number(location.port)), "0" + location.port]) {
+      const f = await frameAt("url-file-frame.html?" + encodeURIComponent(v).replaceAll(location.port, "PORT"));
+      const again = new Promise(r => { f.onload = () => r("loads " + f.contentWindow.location.href); setTimeout(() => r("loads nothing"), 1500); });
+      f.contentWindow.location.port = v;
+      log.push(show("port " + v) + ": " + show(await again));
+      f.remove();
+    }
+  } catch (e) { log.push("failed: " + e); }
+  log.push("end");
+})();
+</script></body></html>

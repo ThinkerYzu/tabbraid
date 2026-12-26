@@ -700,11 +700,56 @@
     try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
     navigateTo(String(u), source ? { ...opts, source } : opts);
   };
-  // (a part that cannot be set navigates nowhere; a protocol that is no scheme is an error)
+  const LONG_MAX = 2n ** 63n - 1n;
+  const atLongLimit = n => (n > LONG_MAX ? LONG_MAX : n < -LONG_MAX ? -LONG_MAX - 1n : n);
+  // The port Location::SetPort reads from `v`: the number `v` starts with, after a colon or not, as C's
+  // atol reads it (0 for none) and kept in 32 bits; "" for the default port (-1)
+  const locationPort = v => {
+    if (v === "") return "";
+    const digits = /^[ \t-\r]*([+-]?[0-9]+)/.exec(v.startsWith(":") ? v.slice(1) : v);
+    const n = digits ? Number(BigInt.asIntN(32, atLongLimit(BigInt(digits[1].replace("+", ""))))) : 0;
+    return n === -1 ? "" : n;
+  };
+  // What setting the host or hostname (`part`) of an http(s) URL to `v`, which is refused, throws: the
+  // nsresult of nsStandardURL::SetHostPort or SetHost
+  const hostError = (part, v) => {
+    let host = /^[^/\\?#]*/.exec(v.replace(/[\t\n\r]/g, ""))[0];
+    if (part === "host") {
+      if (/[[\]]/.test(host) || host.split(":").length > 2) return "NS_ERROR_MALFORMED_URI";
+      host = host.split(":")[0];
+    }
+    if (host === "") return "NS_ERROR_UNEXPECTED";
+    // (a host that is valid with a label after it is refused as an IPv4 address)
+    try { if (!host.includes("@") && parseURL(`http://${host}.z/`)) return "NS_ERROR_FAILURE"; } catch (e) {}
+    return "NS_ERROR_MALFORMED_URI";
+  };
+  const LOCATION_ERRORS = {
+    NS_ERROR_FAILURE: [0x80004005, "Failure"],
+    NS_ERROR_UNEXPECTED: [0x8000ffff, "Unexpected error"],
+    NS_ERROR_MALFORMED_URI: [0x804b000a, "The URI is malformed"],
+    NS_ERROR_PORT_ACCESS_NOT_ALLOWED: [0x804b0013, "Establishing a connection to an unsafe or otherwise banned port was prohibited"],
+  };
+  // A part that cannot be set: a host or port throws, a protocol only when it is no scheme, and the
+  // others navigate nowhere. A protocol other than http(s) navigates nowhere either.
   const navigateToPart = (part, v) => {
-    const u = withURLPart(pageURL, part, `${v}`);
-    if (u !== null) navigateTo(u.href, { location: true });
-    else if (part === "protocol" && !/^[a-zA-Z][a-zA-Z0-9+.-]*(:|$)/.test(`${v}`)) throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
+    v = `${v}`;
+    // (a removed frame's window has no URL to change, and a worker's location is read-only)
+    if (isWorker || __mrtWindows(5, global)) return;
+    const fail = name => global.__mrt.geckoException(name, ...LOCATION_ERRORS[name]);
+    const isHostPart = part === "host" || part === "hostname", isHTTP = pageURL.host !== "";
+    if (part === "port" && isHTTP) {
+      v = locationPort(v);
+      if (v < -1 || v > 65535) throw fail("NS_ERROR_MALFORMED_URI");
+      if (v === 0) throw fail("NS_ERROR_PORT_ACCESS_NOT_ALLOWED");
+      v = `${v}`;
+    }
+    const u = withURLPart(pageURL, part, v);
+    if (u === null) {
+      if (isHostPart || part === "port") throw fail(isHTTP ? hostError(part, v) : "NS_ERROR_FAILURE");
+      if (part === "protocol" && !/^[a-zA-Z][a-zA-Z0-9+.-]*(:|$)/.test(v.replace(/[\t\n\r]/g, ""))) throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
+      return;
+    }
+    if (part !== "protocol" || u.protocol === "http:" || u.protocol === "https:") navigateTo(u.href, { location: true });
   };
   const Location = { Location: function () { throw new TypeError("Illegal constructor."); } }.Location;
   defineOwn(Location.prototype, Symbol.toStringTag, { value: "Location", configurable: true });

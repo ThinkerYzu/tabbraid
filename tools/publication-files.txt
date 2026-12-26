@@ -1670,6 +1670,9 @@ bench/bridge-cases/reset-event.html
 bench/bridge-cases/form-resubmit.html
 bench/bridge-cases/form-encoding.html
 bench/bridge-cases/url-encoding.html
+bench/bridge-cases/url-file-frame.html
+bench/bridge-cases/url-file.case.json
+bench/bridge-cases/url-file.html
 bench/bridge-cases/url-parser-worker.js
 bench/bridge-cases/url-parser.case.json
 bench/bridge-cases/url-parser.html
