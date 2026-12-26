@@ -5,7 +5,7 @@
      form again; the log is that of "Cancel". One after another: the answer, what is there after the
      reload, and the answer to the same form sent again, which has the number of requests its URL had
      (posted_pages.py). The page is on localhost.
-     Not here: a frame of another origin whose reload Firefox makes with GET. TabBraid makes none
+     Not here: a frame of another origin of the page's site, whose reload Firefox makes with GET. TabBraid makes none
      (GAPS B52). -->
 <form id="f" method="post"><input id="a" name="a"></form>
 <script>

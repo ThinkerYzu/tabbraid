@@ -3004,15 +3004,16 @@ START
         self.assertEqual(len(asked[0]), 5)
 
     def test_posted_frames_sent_again(self):
-        """The same for frames that reload themselves, but those in a page of another origin, whose reload
-        is not made at all (GAPS B52): nobody is asked about them."""
+        """The same for frames that reload themselves, one of another site too (GAPS B608), but not one of
+        another origin of the page's site, whose reload is not made at all (GAPS B52): nobody is asked
+        about it."""
         asked = []
         script = "controls-restore-posted-reload"
-        lines = lambda log, port: [line for line in log.split("\n") if line.startswith(("port:", "far:")) == port]
+        lines = lambda log, port: [line for line in log.split("\n") if line.startswith("port:") == port]
         got = self.restored_log(script + ".html", lambda: asked.append(self.person(True)))
         self.assertEqual(lines(got, False), lines(firefox_log(script + ".resent"), False))
         self.assertEqual(lines(got, True), lines(firefox_log(script), True))
-        self.assertEqual(len(asked[0]), 4)
+        self.assertEqual(len(asked[0]), 5)
 
     def test_question_answers(self):
         """A question: Cancel leaves the page and asks the server for nothing; an answer to an earlier one, or

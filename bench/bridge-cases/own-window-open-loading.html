@@ -7,8 +7,7 @@
      The page loads itself again for every case: the case it is at and the log are in sessionStorage. A
      document that finds a case begun is the one that case loaded.
 
-     test_mcp.py runs ?top in the viewer, against Firefox's log in own-window-open-loading.firefox.txt.
-     That has ?frame's log too, but in the runtime such a frame cannot load another document itself.
+     test_mcp.py runs both in the viewer, against Firefox's log in own-window-open-loading.firefox.txt.
      The project's tools/own-window-open-firefox.py makes that log. With ?held it runs other cases, in
      Firefox only: something done while the server holds the next document back. -->
 <html><head><meta charset="utf-8"><title>own-window-open-loading</title></head><body><p>first</p>
@@ -86,7 +85,7 @@
     window.__log = [...state.log, "done"];
   }
   function openFrame() {
-    addEventListener("message", e => { window.progress = e.data; if (e.data.at === undefined) window.__log = [...e.data, "done"]; });
+    addEventListener("message", e => { window.progress = e.data; if (Array.isArray(e.data)) window.__log = [...e.data, "done"]; });
     document.body.append(Object.assign(document.createElement("iframe"), { src: `http://127.0.0.1:${location.port}${location.pathname}?framed` }));
   }
   // (no document comes back from Firefox's back/forward cache)

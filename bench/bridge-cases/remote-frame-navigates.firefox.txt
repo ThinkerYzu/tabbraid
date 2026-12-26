@@ -1,0 +1,18 @@
+src: {"hello":"first","referrer":"http://localhost/","name":"first name","kept":null,"hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+location: {"hello":"location","referrer":"?child=first","name":"named by script","kept":"yes","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+replace: {"hello":"replace","referrer":"?child=location","name":"named by script","kept":"at pagehide","hash":"#part","state":null,"field":"","type":255}, source true, window true, document null, frames true, loads 1
+link: {"hello":"link","referrer":"?child=replace","name":"named by script","kept":"at pagehide","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+noreferrer: {"hello":"noreferrer","referrer":"","name":"named by script","kept":"at pagehide","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+relative form: {"hello":"form","referrer":"?child=noreferrer","name":"named by script","kept":"at pagehide","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+redirect: {"hello":"redirected","referrer":"?n=1&child=form","name":"named by script","kept":"at pagehide","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+reload: {"hello":"redirected","referrer":"?n=1&child=form","name":"named by script","kept":"at pagehide","hash":"","state":{"a":[1,2]},"field":"","type":1}, source true, window true, document null, frames true, loads 1
+post: {"request":{"method":"POST","query":"post","body":"n=1","content-type":"application/x-www-form-urlencoded","origin":"http://127.0.0.1","referer":"?child=redirected","sec-fetch-site":"same-origin","sec-fetch-mode":"navigate","sec-fetch-dest":"iframe"},"name":"named by script"}, source true, window true, document null, frames true, loads 1
+src again: {"hello":"second","referrer":"http://localhost/","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+no content: {"pong":"second"}, source true, window true, document null, frames true, loads 0
+nested: {"hasInner":true}, source true, window true, document null, frames true, loads 0
+location with a frame inside: {"hello":"location","referrer":"?child=second","name":"named by script","kept":"yes","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+javascript string: {"hello":"string","referrer":"","origin":"http://127.0.0.1"}, source true, window true, document null, frames true, loads 1
+at once: {"hello":"in its place","referrer":"?child=at%20once","hash":"","state":null,"field":"","type":255}, source true, window true, document null, frames true, loads 1
+removed: {"removed":0}, source false, window false, document null, frames false, loads 0
+inserted again: {"hello":"third","referrer":"http://localhost/","hash":"","state":null,"field":"","type":0}, source true, window true, document null, frames true, loads 1
+done

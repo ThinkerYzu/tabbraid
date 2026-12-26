@@ -103,6 +103,48 @@ class Authorization(unittest.TestCase):
     def message(self, to, **fields):
         return {"op": "frameMessage", "to": to, "data": {"v": 1}, "targetOrigin": "*", "time": 1.0, **fields}
 
+    def navigated(self):
+        """B's frame loaded another document itself: its runtime, under the frame id 5"""
+        new = runtime(5, "http://c.test", self.page)
+        new.frames.append((5, "http://c.test/"))
+        self.frames.move_frame(self.b, new)
+        self.frames.frame_host[5], self.frames.frame_origin[5] = new, new.origin
+        self.frames.runtimes.append(new)
+        return new
+
+    # -- a frame that navigated itself (GAPS B608) --------------------------------------------
+
+    def test_old_frame_id_reaches_the_new_document(self):
+        # the page has not heard of the new id yet; the target's origin is the new document's
+        new = self.navigated()
+        self.frames.handle(self.page, self.message(1, targetOrigin="http://b.test"))
+        self.assertEqual(new.queue, [])
+        self.frames.handle(self.page, self.message(1, targetOrigin="http://c.test"))
+        self.assertEqual([m["to"] for m in new.queue], [5])
+        self.assertEqual(self.b.queue, [])
+
+    def test_old_frame_id_is_only_its_embedders(self):
+        self.navigated()
+        self.refused(self.c, self.message(1))
+        self.refused(self.c, {"op": "frameResize", "to": 1, "width": 10, "height": 10})
+        self.frames.handle(self.c, {"op": "frameClose", "to": 1})
+        self.assertIn(5, self.frames.frame_host)
+
+    def test_old_frame_id_closes_the_new_document(self):
+        new = self.navigated()
+        self.frames.handle(self.page, {"op": "frameClose", "to": 1})
+        self.assertTrue(new.done)
+        self.assertNotIn(5, self.frames.frame_parent)
+
+    def test_frame_navigates_twice(self):
+        first, second = self.navigated(), runtime(6, "http://b.test", self.page)
+        self.frames.move_frame(first, second)
+        self.assertEqual([self.frames.current_frame(self.page, i) for i in (1, 5, 6, 2)], [6, 6, 6, 2])
+
+    def test_frame_does_not_unload_the_page(self):
+        self.frames.handle(self.b, {"op": "navigateDone"})
+        self.assertFalse(self.frames.unloaded)
+
     # -- refused ------------------------------------------------------------------------------
 
     def test_forged_origin(self):

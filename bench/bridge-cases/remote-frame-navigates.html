@@ -1,0 +1,85 @@
+<!doctype html>
+<!-- A frame of another site that loads other documents in its own window (GAPS B608): what each new
+     document gets (referrer, name, sessionStorage, history.state, form values), what its request says,
+     and what the page that has the frame sees: the frame's window object, messages and load events.
+
+     test_mcp.py runs it in the viewer, against Firefox's log in remote-frame-navigates.firefox.txt,
+     which the project's tools/own-window-open-firefox.py makes. In the Firefox bridge such a frame does
+     not navigate itself. -->
+<html><head><meta charset="utf-8"><title>remote-frame-navigates</title></head><body>
+<input id="field"><a id="link">x</a><form id="form" method="post"><input name="n" value="1"></form>
+<script>
+  const query = new URLSearchParams(location.search), child = query.get("child");
+  if (child !== null) runChild(); else runTop();
+
+  function runChild() {
+    const at = name => `${location.pathname}?child=${name}`;
+    const link = document.getElementById("link"), form = document.getElementById("form");
+    const DO = {
+      ping() { parent.postMessage({ pong: child }, "*"); },
+      location() { window.name = "named by script"; sessionStorage.setItem("kept", "yes"); location.href = at("location"); },
+      replace() { addEventListener("pagehide", () => sessionStorage.setItem("kept", "at pagehide")); location.replace(at("replace") + "#part"); },
+      link() { link.href = at("link"); link.click(); },
+      noreferrer() { link.href = at("noreferrer"); link.rel = "noreferrer"; link.click(); },
+      "relative form"() { form.method = "get"; form.append(Object.assign(document.createElement("input"), { name: "child", value: "form" })); form.submit(); },
+      post() { form.action = "/frame?post"; form.submit(); },
+      "no content"() { location.href = "/frame?status=204"; },
+      redirect() { location.href = `/frame?status=302&to=${encodeURIComponent(at("redirected"))}`; },
+      reload() { history.replaceState({ a: [1, 2] }, ""); document.getElementById("field").value = "typed"; location.reload(); },
+      "javascript string"() { location.href = "javascript:'<script>parent.postMessage({ hello: \"string\", referrer: document.referrer, origin }, \"*\")<\/script>'"; },
+      nested() { document.body.append(Object.assign(document.createElement("iframe"), { src: `http://localhost:${location.port}${at("inner")}` })); },
+    };
+    if (child === "inner") { parent.postMessage({ inner: true }, "*"); return; }
+    addEventListener("message", e => { if (e.data.inner) parent.postMessage({ hasInner: true }, "*"); else DO[e.data](); });
+    // (another document before this one has loaded)
+    if (child === "at once") { location.replace(at("in its place")); return; }
+    // (not measured here: what a new src keeps of the name and the storage that the frame's own scripts set)
+    const own = ["second", "in its place", "third"].includes(child) ? {} : { name: window.name, kept: sessionStorage.getItem("kept") };
+    const hello = () => parent.postMessage({ hello: child, referrer: document.referrer.replace(/^.*\?/, "?"), ...own, hash: location.hash, state: history.state, field: document.getElementById("field").value,
+      type: performance.navigation.type }, "*");
+    addEventListener("load", () => setTimeout(hello));
+  }
+
+  function runTop() {
+    window.__log = [];
+    const log = [], frame = document.createElement("iframe"), wait = ms => new Promise(r => setTimeout(r, ms));
+    let loads = 0, heard = null, win;
+    const src = name => `http://127.0.0.1:${location.port}${location.pathname}?child=${name}`;
+    addEventListener("message", e => { if (heard) heard(e); });
+    const next = () => new Promise((resolve, reject) => {
+      const late = setTimeout(() => resolve(null), 6000);
+      heard = e => { clearTimeout(late); heard = null; resolve(e); };
+    });
+    // the line of one step: what the frame said, and what this page saw of it
+    async function step(name, start) {
+      loads = 0;
+      const answer = next();
+      start();
+      const e = await answer;
+      await wait(150);
+      if (!e) { log.push(`${name}: nothing`); return; }
+      const said = e.data.request ? { ...e.data, request: { ...e.data.request, origin: e.data.request.origin?.replace(/:\d+$/, ""), referer: e.data.request.referer?.replace(/^.*\?/, "?") } } : e.data;
+      if (said.origin) said.origin = said.origin.replace(/:\d+$/, "");
+      if (said.referrer) said.referrer = said.referrer.replace(/:\d+\//, "/");
+      log.push(`${name}: ${JSON.stringify(said)}, source ${e.source === win}, window ${frame.contentWindow === win}, document ${frame.contentDocument}, frames ${window[0] === win}, loads ${loads}`);
+    }
+    const tell = what => () => win.postMessage(what, "*");
+    addEventListener("load", async () => {
+      frame.name = "first name";
+      frame.src = src("first");
+      frame.addEventListener("load", () => loads++);
+      await step("src", () => { document.body.append(frame); win = frame.contentWindow; });
+      for (const what of ["location", "replace", "link", "noreferrer", "relative form", "redirect", "reload", "post"]) await step(what, tell(what));
+      await step("src again", () => { frame.src = src("second"); });
+      await step("no content", () => { tell("no content")(); setTimeout(tell("ping"), 700); });
+      await step("nested", tell("nested"));
+      await step("location with a frame inside", tell("location"));
+      await step("javascript string", tell("javascript string"));
+      await step("at once", () => { frame.src = src("at once"); });
+      // the frame leaves while its next document loads
+      await step("removed", () => { tell("location")(); setTimeout(() => frame.remove(), 5); setTimeout(() => postMessage({ removed: window.length }, "*"), 700); });
+      await step("inserted again", () => { frame.src = src("third"); document.body.append(frame); win = frame.contentWindow; });
+      window.__log = [...log, "done"];
+    });
+  }
+</script></body></html>

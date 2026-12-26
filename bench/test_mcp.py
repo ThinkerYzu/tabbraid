@@ -1035,6 +1035,15 @@ class Headless(Service):
         still load (bridge-cases/own-window-open-loading.html, whose log in Firefox is beside it)"""
         self.check_page_log("own-window-open-loading", part="top")
 
+    def test_document_open_ends_the_navigation_of_a_frame_of_another_site(self):
+        """the same in a frame of another site, which loads other documents in its own window (GAPS B608)"""
+        self.check_page_log("own-window-open-loading", part="frame")
+
+    def test_frame_of_another_site_navigates_itself(self):
+        """What a frame's next document and the page around it see when the frame's own script loads it: location,
+        a link, forms, a reload, a redirect, no content, and a removal meanwhile (GAPS B608)"""
+        self.check_page_log("remote-frame-navigates")
+
     def check_page_log(self, case, part=None):
         """The log of bridge-cases/<case>.html, once it ends with "done", is Firefox's. `part`: the page is opened
         with that query and has only this part of Firefox's log, below the line "== <part>". It may load itself

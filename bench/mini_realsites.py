@@ -2478,6 +2478,14 @@ class Runtime:
         # frame in a B frame in an A page): the partition key's foreign-ancestor bit, which the
         # launcher puts on its forwarded requests and in its direct-channel grants (task d74f0)
         self.ancestor = False
+        # a standalone frame runtime: whether a frame of another site can be above it, whatever its own
+        # site is (`ancestor` for the document it navigates to); what the frame's documents left in
+        # sessionStorage, by origin; and the runtime its own navigation replaced it with (navigate_frame)
+        self.under_other_site = False
+        self.sessions = {}
+        self.successor = None
+        self.unloading = False      # its document unloads for that navigation
+        self.left = None            # what its unload listeners changed (its navigateDone)
 
     def next_time(self):
         times = [m["time"] for m in self.queue]
@@ -2535,6 +2543,9 @@ class Frames:
         self.frame_parent = {}
         self.frame_origin = {}
         self.frame_opener_origin = {}
+        # the id of a frame that navigated itself -> (its embedder, the frame's id now): the embedder
+        # names the old one until it has read `moved` (navigate_frame)
+        self.frame_moved = {}
         self.frame_loaded = set()
         self.frame_ports = {}       # exported endpoint id -> (owning runtime, entangled id)
         self.context = None
@@ -2952,23 +2963,10 @@ class Frames:
             gone()
             return
         url = document_url(doc["ok"]["url"], req["url"])
-        origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
-        # (the site first: its lookup can fail for want of descriptors before the log is open, B365)
-        frame_site = self.site(url) or origin
-        fetches = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w")
-        rt = Runtime(None, fid, origin, fetches, parent)
-        rt.url = url
-        rt.site = frame_site
-        # (task 64af4) what a checkpoint's manifest records of it
-        rt.secure, rt.isolated = bool(secure), bool(isolated)
-        rt.ckpt_partition = f"{frame_site}^{self.page.site or frame_site}"
-        # (the bit for the document's final site: a redirect to another site leaves the top's)
-        rt.ancestor = bool(ancestor) and frame_site == site
-        rt.frames.append((fid, url))
+        rt = self.frame_runtime(parent, fid, doc["ok"], url, site, ancestor)
+        rt.under_other_site = bool(req.get("ancestor")) or parent is not self.page
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or ""}
-        rt.no_store = no_store(doc["ok"].get("headers"))
-        rt.posted = posted_answer(doc["ok"], url)
         # (a redirect can lead to another document than the one the states are from)
         if kept and kept["url"] == url:
             rt.navigation.update(controls=kept["controls"], traversed=True)
@@ -2979,20 +2977,51 @@ class Frames:
         # (task 85de4: and the scripted policy's facts say so)
         if (FRAME_AD_EXPANDED or FRAME_POLICY_SCRIPT) and isinstance(req.get("adFrame"), str) and req["adFrame"]:
             rt.navigation["adFrame"] = req["adFrame"]
-        rt.csp = trusted_types_of(csp_policies(doc["ok"].get("headers"), doc["ok"]["body"], url))
-        rt.doc = doc_policies(doc["ok"].get("headers"), doc["ok"]["body"], url)
+        started = self.launch_frame(rt, doc["ok"], w, h)
+        if started is None:
+            gone()
+        elif started:
+            self.serve_frame(rt)
+
+    def frame_runtime(self, parent, fid, ok, url, site, ancestor):
+        """A Runtime, not started, for frame `fid` of `parent` with the document of the fetch reply `ok`,
+        whose URL is `url`: what follows from the document. `site`, `ancestor`: the site it was asked
+        of, and the foreign-ancestor bit for that site."""
+        origin, secure, isolated = document_global(url, ok.get("headers"))
+        # (the site first: its lookup can fail for want of descriptors before the log is open, B365)
+        frame_site = self.site(url) or origin
+        rt = Runtime(None, fid, origin, open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}-requests.jsonl"), "w"), parent)
+        rt.url = url
+        rt.site = frame_site
+        # (task 64af4) what a checkpoint's manifest records of it
+        rt.secure, rt.isolated = bool(secure), bool(isolated)
+        rt.ckpt_partition = f"{frame_site}^{self.page.site or frame_site}"
+        # (the bit for the document's final site: a redirect to another site leaves the top's)
+        rt.ancestor = bool(ancestor) and frame_site == site
+        rt.frames.append((fid, url))
+        rt.no_store = no_store(ok.get("headers"))
+        rt.posted = posted_answer(ok, url)
+        rt.csp = trusted_types_of(csp_policies(ok.get("headers"), ok["body"], url))
+        rt.doc = doc_policies(ok.get("headers"), ok["body"], url)
+        return rt
+
+    def launch_frame(self, rt, ok, w, h, replaces=None):
+        """Start the realsite of frame runtime `rt` with the document of the fetch reply `ok`, in a frame
+        of `w` by `h`, and register it: True, and the caller serves it (serve_frame). None when its files
+        could not be written; False when the frame is gone, or its embedder. `replaces`: the frame's
+        runtime until now, whose document navigated (navigate_frame)."""
+        fid, parent, url = rt.id, rt.parent, rt.url
         html_file = os.path.join(OUT_DIR, f"{self.name}-frame{fid}.html")
         try:
-            doc_args = write_document(html_file, doc["ok"])
+            doc_args = write_document(html_file, ok)
             log = open(os.path.join(OUT_DIR, f"{self.name}-frame{fid}.log"), "w")
         except OSError as e:
             # Out of descriptors (EMFILE, B365) or disk: this frame fails, not the service.
             #
             # The frame has no runtime yet, so it ends as a document that cannot be shown does.
             print(f"  frame {fid}: not started: {e!r}"[:300], file=sys.stderr, flush=True)
-            fetches.close()
-            gone()
-            return
+            rt.fetches.close()
+            return None
         env = dict(os.environ, MRT_DUMP_CONSOLE=os.path.join(CONSOLE_DIR, f"{self.name}-mini-frame{fid}.json"))
         # The env grant (task 32cdd), made before `serving` is taken.
         #
@@ -3008,25 +3037,29 @@ class Frames:
             self.env_grant(rt, env)
         with self.serving:
             # (the embedder ended, or closed the frame, while its document loaded)
-            if parent.done or self.frame_parent.get(fid) is not parent or self.stopping or self.closing:
+            if (parent.done or self.stopping or self.closing or
+                    (self.frame_parent.get(fid) is not parent if replaces is None else self.frame_host.get(replaces.id) is not replaces)):
                 self.frame_sizes.pop(fid, None)
-                fetches.close()
+                rt.fetches.close()
                 log.close()
-                return
-            w, h = self.frame_sizes.pop(fid, (w, h))
+                return False
+            w, h = self.frame_sizes.pop(fid, (w, h)) if replaces is None else replaces.viewport
             rt.viewport = [w, h]
             if granted != ([w, h], self.gen):
                 env.pop("MRT_ENV_GRANT", None)
-            args = [REALSITE, html_file, url, "--origin", origin, "--secure-context", str(int(bool(secure))),
-                    "--cross-origin-isolated", str(int(bool(isolated))), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
+            args = [REALSITE, html_file, url, "--origin", rt.origin, "--secure-context", str(int(rt.secure)),
+                    "--cross-origin-isolated", str(int(rt.isolated)), "--viewport", str(w), str(h), "--frame", "0"] + doc_args
             args += shlex.split(os.environ.get("REALSITE_ARGS", "")) + ["--interactive"] + checkpoint_args(rt.ckpt_partition)
-            self.frame_origin[fid] = origin
+            if replaces is not None:
+                self.move_frame(replaces, rt)
+            self.frame_origin[fid] = rt.origin
             self.frame_url[fid] = url
             self.frame_host[fid] = rt
             self.runtimes.append(rt)
             self.viewer.add_frame(fid)
             # (before anything the frame sends; the old document's runtime ends when the embedder sees it)
-            parent.queue.append({"kind": "commit", "from": fid, "time": 0})
+            parent.queue.append({"kind": "commit", "from": fid, "time": 0} if replaces is None else
+                                {"kind": "moved", "from": replaces.id, "by": fid, "time": 0})
             try:
                 rt.proc = start_realsite(args, log, env)
             except OSError as e:
@@ -3037,7 +3070,121 @@ class Frames:
         self.viewer.wake()
         # (the child has its own copy of its stderr; this one would stay open while it is served)
         log.close()
-        self.serve_frame(rt)
+        return True
+
+    # ---- a frame of another site that navigates its own window (GAPS B608) ----
+    #
+    # The new document gets a runtime and a frame id of its own, as one of a new src does, so that input
+    # and control records made for the old document cannot reach it. The embedder learns the new id with
+    # `moved` and keeps the frame's window object; until then what it sends to the old id goes to the new
+    # one (current_frame).
+
+    def current_frame(self, rt, to):
+        """The id now of the frame that `rt`, its embedder, calls `to`."""
+        moved = self.frame_moved.get(to) if isinstance(to, int) else None
+        return moved[1] if moved and moved[0] is rt else to
+
+    def move_frame(self, old, new):
+        """The frame of runtime `old` is runtime `new`'s from now on (under `serving`)."""
+        was, parent = old.id, new.parent
+        self.frame_parent[new.id] = parent
+        self.frame_opener_origin[new.id] = self.frame_opener_origin.get(was)
+        for ident, (embedder, now) in list(self.frame_moved.items()):
+            if embedder.done:
+                del self.frame_moved[ident]
+            elif now == was:
+                self.frame_moved[ident] = (embedder, new.id)
+        self.frame_moved[was] = (parent, new.id)
+        for table in (self.frame_host, self.frame_parent, self.frame_url):
+            table.pop(was, None)
+        self.frame_log.append({"t": time.time(), "op": "close", "frame": was})
+        old.successor, old.done = new, True
+
+    def navigate_frame(self, rt, req):
+        """A frame runtime's `navigate`, on the frame's own thread: the document is fetched as a navigation
+        that the frame started, the old document unloads, and the new one runs in a runtime that serve_frame
+        serves next (rt.successor). An answer that shows no document (an error, 204, a download) leaves the
+        old one, as for the page.
+
+        Returns the refusal, which answers `navigate`, or `navigateDone` if the document has unloaded; None
+        when the runtime was replaced. The tab's history has no entry for it (GAPS B52)."""
+        url, parent = str(req.get("url") or ""), rt.parent
+        if rt.unloading or not NO_FIREFOX:
+            return {"err": "this frame cannot navigate itself now" if rt.unloading else "a frame of the Firefox bridge does not navigate itself"}
+        if req.get("traverse") is not None:
+            return {"err": "a frame's documents are not in the history (GAPS B52)"}
+        if not url.lower().startswith(("http:", "https:")):
+            return {"err": f"{url.split(':', 1)[0]}: URLs are not loaded"}
+        before, reload = rt.navigation or {}, bool(req.get("reload"))
+        site = self.site(url)
+        ancestor = rt.under_other_site and site == (self.page.site or (self.site(self.page_url) if self.page_url else None))
+        inherit = req.get("document") is not None
+        if inherit:
+            # (a javascript: URL's string: a document of this one's URL, origin and policies)
+            raw = str(req["document"]).encode("utf-8", "surrogatepass").decode("utf-8", "replace").encode("utf-8")
+            url = url if same_origin(url, rt.url) else rt.url
+            ok = {"url": url, "headers": [["content-type", "text/html;charset=utf-8"]], "body": raw.decode("utf-8"), "raw": raw, "referrer": ""}
+        else:
+            by = {"origin": req.get("origin") or rt.origin, **{k: str(req.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
+            if reload:
+                # (what is kept has been through the first load's policy already)
+                referrer = before.get("referrer") or ""
+                by.update(referrer=referrer, referrerPolicy="unsafe-url" if referrer else "no-referrer", metaReferrer="")
+            asked = {"url": url, "method": req.get("method"), "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "user": req.get("user"),
+                     "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [], "initiator": by,
+                     "cache": "reload" if reload else "default", "postedForm": req.get("postedForm")}
+            try:
+                doc = self.standalone_doc(rt, asked, site, ancestor)
+            except ValueError:
+                # (the frame was closed meanwhile, and its request log with it)
+                if rt.done or self.closing:
+                    return {"err": "the frame is gone"}
+                raise
+            if "err" in doc:
+                return {"err": doc["err"]}
+            ok = doc["ok"]
+            if any(k.lower() == "content-disposition" and "attachment" in v.lower() for k, v in ok.get("headers") or []):
+                return {"err": "a download (Content-Disposition: attachment)"}
+        if rt.done:
+            return {"err": "the frame is gone"}
+        rt.unloading = True
+        if not self.unload_page(rt):
+            return {"err": "the frame was stopped"}
+        rt.unloading = False
+        # what the old document leaves, as it is after its pagehide and unload listeners
+        left = {**{k: req.get(k) for k in ("sessionStorage", "controls")}, **(rt.left or {})}
+        stored = left["sessionStorage"] if isinstance(left["sessionStorage"], dict) else {}
+        if rt.origin != "null" and stored.get("origin") == rt.origin:
+            rt.sessions[rt.origin] = stored.get("items") or []
+        with self.serving:
+            fid = self.next_frame
+            self.next_frame += 1
+        new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), site, ancestor)
+        if inherit:
+            new.origin, new.site, new.ancestor, new.csp, new.doc = rt.origin, rt.site, rt.ancestor, rt.csp, rt.doc
+            new.secure, new.isolated, new.no_store, new.ckpt_partition = rt.secure, rt.isolated, rt.no_store, rt.ckpt_partition
+        new.under_other_site, new.sessions = rt.under_other_site, rt.sessions
+        new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
+                          "referrer": ok.get("referrer") or "",
+                          # (performance.navigation.type: Firefox gives 255, TYPE_RESERVED, for a replace)
+                          "type": 1 if reload else 255 if req.get("replace") else 0,
+                          "sessionStorage": {"origin": new.origin, "items": new.sessions.get(new.origin, [])},
+                          **({"adFrame": before["adFrame"]} if before.get("adFrame") else {})}
+        if reload and same_origin(url, new.url):
+            new.navigation["controls"] = kept_controls(left["controls"], rt.no_store)
+            history = req.get("history") or {}
+            state = (history.get("states") or [])[int(history.get("index") or 0):][:1]
+            if state and state[0] is not None:
+                new.navigation["state"] = state[0]
+        started = self.launch_frame(new, ok, *rt.viewport, replaces=rt)
+        if not started:
+            return {"err": "the frame is gone" if started is False else "its document could not be written"}
+        # the frames in the old document, and its connections
+        for child in [f for f, embedder in list(self.frame_parent.items()) if embedder is rt]:
+            self.close_frame(rt, {"to": child})
+        if self.ws_release:
+            self.ws_release(rt)
+        return None
 
     def close_later(self, rt, req):
         """frameClose with the standalone viewer: answered at once, the frame closed (close_frame)
@@ -3081,8 +3228,8 @@ class Frames:
         Each leaves the viewer and runtime control at once, so that their pending operations fail and
         their frame and document ids are gone, and its <iframe> leaves the bridge tab (but a first
         window's, the context of the runtime's own requests, until the runtime ends)."""
-        fid = req.get("to")
         with self.serving:
+            fid = self.current_frame(rt, req.get("to"))
             if self.frame_parent.get(fid) is not rt:
                 return {"ok": None}
             # `closed`: the frames whose <iframe> leaves the bridge tab and the viewer
@@ -3160,6 +3307,13 @@ class Frames:
         return req
 
     def serve_frame(self, rt):
+        """A frame's runtime served until it exits (serve_frame_runtime), then the one that its own
+        navigation put in its place, and so on."""
+        while rt is not None:
+            self.serve_frame_runtime(rt)
+            rt = rt.successor
+
+    def serve_frame_runtime(self, rt):
         """A frame runtime on the real clock (open_standalone, or open with REAL_FRAMES): its requests
         served until it exits. Its waits go to its own channel of the viewer, with the messages
         queued for it; beside a bridge tab, to wait_frame_bridge, and its other requests are served
@@ -3177,7 +3331,10 @@ class Frames:
                     # (a realsite without --interactive would step; this one never should)
                     rt.reply({"ok": {"go": True, "messages": self.take_messages(rt)}})
                 elif self.viewer:
-                    rt.reply(self.handle(rt, req))
+                    reply = self.handle(rt, req)
+                    if rt.successor is not None:
+                        break
+                    rt.reply(reply)
                 else:
                     # a request that fails gets an error, as a page's would; the runtime goes on
                     with self.mlock:
@@ -3197,7 +3354,8 @@ class Frames:
                 rt.done = True
                 self.close_runtime_ports(rt)
                 # the frames it ran that had not loaded no longer block their embedders' loads
-                for fid, _ in rt.frames:
+                # (a frame that navigated itself is not gone: its next document takes that over)
+                for fid, _ in rt.frames if rt.successor is None else ():
                     parent = self.frame_parent.get(fid)
                     if fid not in self.frame_loaded and parent and not parent.done:
                         parent.queue.append({"kind": "gone", "from": fid, "time": 0})
@@ -3796,6 +3954,7 @@ class Frames:
                               self.frame_opener_origin, self.frame_url):
                     table.pop(fid, None)
                 self.frame_loaded.discard(fid)
+            self.frame_moved = {fid: moved for fid, moved in self.frame_moved.items() if belongs_to_new(moved[0])}
             # (task 19e0d) the old document's windows of other origins are no one's now
             self.context_owner = {cid: owner for cid, owner in self.context_owner.items()
                                   if any(owner[0] is r for r in self.runtimes)}
@@ -3892,7 +4051,8 @@ class Frames:
             the request is rewritten to carry the window's origin;
           - a frame a request speaks for (frameMessage, frameLoaded, frameNavigate) must run in `rt`;
           - a message to a frame, a resize or location change of one, must come from the runtime
-            that embeds it; a message or location change for "parent" goes to the embedder the
+            that embeds it (by the id it had before it navigated itself, too: current_frame); a
+            message or location change for "parent" goes to the embedder the
             driver recorded, if any;
           - frameContext opens a window of the requesting window's own site only;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
@@ -3908,6 +4068,8 @@ class Frames:
         if "origin" in req or req["op"] in ("frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
+        if op_ in ("frameMessage", "frameNavigate", "frameResize"):
+            req["to"] = self.current_frame(rt, req.get("to"))
         # (GAPS B462) the window whose link or form navigates a frame, when it is not the frame's
         # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
         self.agreed_form(rt, req)
@@ -4022,6 +4184,7 @@ class Frames:
             # a frame element of another runtime laid out at a new size: that runtime's viewport, when
             # the frame is its first window (B201; across the bridge's runtimes not built, GAPS B75)
             with self.serving:
+                req["to"] = self.current_frame(rt, req.get("to"))
                 target = self.frame_host.get(req.get("to"))
                 if self.viewer and target is not None and target.id == req.get("to") and not target.done:
                     target.viewport = [max(1, int(req["width"])), max(1, int(req["height"]))]
@@ -4097,6 +4260,7 @@ class Frames:
                 message = {"kind": "message", "from": sender, "origin": origin, "data": req["data"], "time": time_}
             else:
                 # from an embedder to its frame, wherever the frame runs
+                req["to"] = self.current_frame(rt, req["to"])
                 target, target_origin = self.frame_host.get(req["to"]), self.frame_origin.get(req["to"])
                 message = {"kind": "message", "from": "parent", "to": req["to"], "origin": origin, "data": req["data"], "time": time_}
             # postMessage's targetOrigin: "*", or the target's origin; else dropped (Window::PostMessage)
@@ -4148,6 +4312,10 @@ class Frames:
             if self.navigate is None:
                 return {"ok": None} if req.get("refused") else {"err": "navigation needs the HTTP viewer (VIEWER_HTTP); the bridge tab keeps the document (GAPS B151)"}
             return self.navigate(rt, req)
+        if req["op"] == "navigateDone" and rt.id is not None:
+            # (a frame's document: navigate_frame waits for it. It is not the page's)
+            rt.left = {k: req[k] for k in ("sessionStorage", "controls") if k in req}
+            return {"ok": None}
         if req["op"] == "navigateDone":
             # the old page has unloaded: drive() switches to the new one once that is ready
             self.unloaded = True
@@ -4883,7 +5051,7 @@ def run(name, url, app=None):
             fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], **frame_submission(req), "bytes": True,
                          "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or rt.url or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
-                         "initiatorSite": api_site(rt), "cache": "default", "user": bool(req.get("user")),
+                         "initiatorSite": api_site(rt), "cache": "reload" if req.get("cache") == "reload" else "default", "user": bool(req.get("user")),
                          **({"ancestor": True} if ancestor else {}), **(req.get("initiator") or {})}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
@@ -5508,9 +5676,10 @@ def run(name, url, app=None):
             viewer = frames.viewer
             hist = req.get("history") or {}
             current = hist["entries"][hist["index"]] if hist.get("entries") else rt.url
-            of_page = rt is page and not req.get("refused")
+            # (of the runtime's own first window: a refusal can be of a frame in it)
+            own_window = (rt is page or rt.id is not None) and not req.get("refused")
             form = req.get("form") if req.get("refused") else None
-            if of_page and req.get("reload"):
+            if own_window and req.get("reload"):
                 sends = reload_sends_form(rt.posted, current, req.get("rewritten"))
                 if req.get("postedForm") and not (sends and req["postedForm"] == rt.posted[0]):
                     # (never the URL with GET in its place: the user agreed to something else)
@@ -5526,8 +5695,10 @@ def run(name, url, app=None):
                 # (a page.navigate gets the refusal: an agent does not decide this for the user, nor do
                 # they get a question they did not cause)
                 if not viewer.navigation_notice(f"Not navigated to {req.get('url')}: {why}", req.get("url")) and kept:
-                    frames.ask_to_send_form(rt, req.get("url"), form, not of_page)
+                    frames.ask_to_send_form(rt, req.get("url"), form, not own_window)
                 return {"ok": None}
+            if rt.id is not None:
+                return frames.navigate_frame(rt, req)
             if rt is not page or frames.pending_page is not None:
                 return {"err": "another navigation is committing"}
             def keep_session(req):

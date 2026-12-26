@@ -4621,6 +4621,16 @@ onmessage = e => {{
         self.assertTrue(again(elements), sorted(k for k in elements if k))
         self.assertEqual(elements["remote"].get("rf"), fid)
         self.assertEqual(elements["child-send"]["i"], click("child-send", 0)["target"])
+        # (GAPS B608) a link in the frame: its next document is another remote frame of the same element
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("child-next", 1)]})
+        moved = lambda e: e["remote"].get("rf") != fid and e.get("child-send", {}).get("i", 0) >= (e["remote"].get("rf") or 0) * http_viewer.REMOTE_BASE > 0
+        batches, elements = self.collect(b, moved, batches)
+        self.assertTrue(moved(elements), elements["remote"])
+        self.assertEqual(elements["child-got"]["text"], "none")
+        self.assertEqual(elements["child-size"]["text"], "500x180")
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("child-send", 2)]})
+        batches, elements = self.collect(b, got, batches)
+        self.assertEqual(elements["got"]["text"], f'remote http://127.0.0.1:{port} {{"clicks":1,"trusted":true,"own":true}}')
         self.call("stop", {})
         self.proc.wait(timeout=15)
         result = json.loads((self.root / "result.json").read_text())["demo"]
@@ -5868,6 +5878,14 @@ onmessage = e => {{
             reached(["remote"], "child-got", f'http://localhost:{port} {{"ping":1}}')
             browser.find_element("id", "child-send").click()
             reached([], "got", f'remote http://127.0.0.1:{port} {{"clicks":2,"trusted":true,"own":true}}')
+            # (GAPS B608) a link in the frame shows its next document there, which gets clicks too
+            into("remote")
+            browser.find_element("id", "child-next").click()
+            reached(["remote"], "child-got", "none")
+            into("remote")
+            self.assertEqual(browser.execute_script('return getComputedStyle(document.getElementById("child-state")).color'), "rgb(200, 30, 30)")
+            browser.find_element("id", "child-send").click()
+            reached([], "got", f'remote http://127.0.0.1:{port} {{"clicks":1,"trusted":true,"own":true}}')
         finally:
             firefox_exit.close(browser)
         self.call("stop", {})

@@ -12072,6 +12072,19 @@
   // The navigation's start: beforeunload, then the driver's load of the destination; on commit the
   // document unloads (pagehide, unload) and the driver ends this runtime
   function startNavigation() {
+    makeNavigation();
+    // (not reached once the document unloaded for the next one: the driver ends this runtime)
+    if (frameLoadHeld) tellFrameLoaded();
+  }
+  // The load of this frame runtime's document, for its embedder in another runtime. A navigation that
+  // is about to start ends that load, as in Firefox: the embedder gets the next document's only. If it
+  // comes to nothing, the embedder gets this one then.
+  let frameLoadHeld = false;
+  function tellFrameLoaded() {
+    frameLoadHeld = navigation.pending !== null;
+    if (!frameLoadHeld) bridge("frameLoaded", { frame: rootFrameId });
+  }
+  function makeNavigation() {
     navigation.queued = false;
     let nav = navigation.pending;
     navigation.pending = null;
@@ -12148,7 +12161,9 @@
       reply = bridge("navigate", { ...nav, rewritten: rewrittenEntry(entries[historyState.index]), origin: global.origin, referrer: nav.noReferrer ? "" : nav.referrerOverride ?? referrerURL(),
         metaReferrer: docMetaReferrer(), history: { entries: entries.map(e => e.url), index: historyState.index, own: entries.map(e => !e.other),
           states: own(encodeState), scrolls: own(e => e.scroll) },
-        sessionStorage: { origin: pageURL.origin, items }, controls });
+        sessionStorage: { origin: pageURL.origin, items }, controls,
+        // (a frame's window keeps its name)
+        ...(isFrameRuntime ? { name: contextNames.byWindow.get(global) ?? "" } : {}) });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
       return;
@@ -19877,7 +19892,7 @@
       if (afterDeferredScripts(() => this.documentLoaded(loaded))) return;
       // (`stopped`: the load was cancelled, so the frame element gets no load event)
       const told = stopped => {
-        if (isFrameRuntime) bridge("frameLoaded", { frame: rootFrameId });
+        if (isFrameRuntime) tellFrameLoaded();
         if (loaded) loaded(stopped);
       };
       if (loadCancelled) {
@@ -21398,6 +21413,20 @@
     // its WindowProxy forwards to the frame's runtime (B260)
     if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
   }
+  // The frame that the driver called `id` navigated itself: its document now runs in the runtime of
+  // frame `by` (GAPS B608). The element, its window object and this window's wait for its load stay.
+  function moveRemoteFrame(id, by) {
+    const el = crossFrames.get(id);
+    // (closed or replaced meanwhile: the driver has closed `by` then)
+    if (!el || crossFrameOf.get(el) !== id) return;
+    for (const byId of [crossFrames, crossFrameSizes, crossFrameUnblocks, shared.crossFrameOwners]) {
+      if (byId.has(id)) byId.set(by, byId.get(id));
+      byId.delete(id);
+    }
+    if (crossOriginFaces.delete(id)) __mrtWindows(16, el, null);
+    crossFrameOf.set(el, by);
+    if (__mrtWindows(16, el, crossOriginWindow(by))) crossOriginFaces.set(by, __mrtWindows(0, el));
+  }
   if (!isWorker) {
   // (prelude.js's accessors are the same on HTMLIFrameElement and HTMLFrameElement)
   frameContent.window = objectGetOwnPropertyDescriptor(global.HTMLIFrameElement.prototype, "contentWindow");
@@ -21416,6 +21445,7 @@
     const answered = crossFrameAnswers.get(m.from);
     crossFrameAnswers.delete(m.from);
     if (answered) answered();
+    if (m.kind === "moved") { moveRemoteFrame(m.from, m.by); return; }
     // The frame's document came (`commit`), or never will (`gone`): with no content (204, 205) the
     // element keeps what it had, without a load event; after a failure it does not.
     const loading = crossFrames.get(m.from);
@@ -21460,7 +21490,7 @@
   }
   const frameMessageArrival = frameMessage => () => {
     const { deliver, mrt } = frameMessageRoute(frameMessage);
-    if (frameMessage.kind === "load" || frameMessage.kind === "gone" || frameMessage.kind === "commit") deliver(frameMessage);
+    if (frameMessage.kind === "load" || frameMessage.kind === "gone" || frameMessage.kind === "commit" || frameMessage.kind === "moved") deliver(frameMessage);
     else mrt.queueTask(frameMessageDispatch(frameMessage));
   };
   const frameMessageDispatch = frameDispatch => () => frameMessageRoute(frameDispatch).deliver(frameDispatch);
