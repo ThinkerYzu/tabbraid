@@ -1484,6 +1484,18 @@ impl Host {
         rows
     }
 
+    /// `cancel()` of the CSS animation or transition called `name` on `node` or its pseudo-element
+    /// (`StyleDom::cancel_animation`), style flushed first.
+    fn cancel_animation(&mut self, node: NodeId, pseudo: &str, css_animation: bool, name: &str) {
+        let Some(doc) = self.layout_document(node) else { return };
+        if !self.flush_document(doc) {
+            return;
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return };
+        self.dom = thread.cancel_animation(std::mem::take(&mut self.dom), node, pseudo, css_animation, name);
+        self.changed();
+    }
+
     /// Makes `transition` the active view transition of the document whose root element is `root`, or
     /// ends it (None); what `:active-view-transition` and its types match restyles. What it captured
     /// changes only the pseudo-elements' styles, which are computed when they are read.
@@ -1944,9 +1956,12 @@ enum LayoutMessage {
     /// The boxes of one element (`read_box`), or of every element with a frame (None), with the DOM
     /// as for ComputedValue.
     Boxes { dom: Dom, node: Option<NodeId> },
-    /// The document's CSS animations and transitions (`getAnimations()`), after canceling the
-    /// `cancel`th of them first if given, with the DOM as for ComputedValue.
-    Animations { dom: Dom, cancel: Option<usize> },
+    /// The document's CSS animations and transitions (`getAnimations()`), with the DOM as for
+    /// ComputedValue.
+    Animations { dom: Dom },
+    /// Cancel a CSS animation or transition (`StyleDom::cancel_animation`), with the DOM as for
+    /// ComputedValue.
+    CancelAnimation { dom: Dom, node: NodeId, pseudo: String, css_animation: bool, name: String },
 }
 
 /// A question an IntersectionObserver's update asks a document's frames, in app units relative to
@@ -2057,9 +2072,13 @@ impl LayoutThread {
                             let (dom, boxes) = boxes_of(&mut state, dom, node);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: Some(boxes), restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
-                        LayoutMessage::Animations { dom, cancel } => {
-                            let (dom, computed) = animation_list(&mut state, dom, cancel);
+                        LayoutMessage::Animations { dom } => {
+                            let (dom, computed) = animation_list(&mut state, dom);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::CancelAnimation { dom, node, pseudo, css_animation, name } => {
+                            let dom = cancel_animation(&mut state, dom, node, &pseudo, css_animation, &name);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Flush(request) => {
                             if let Some(recorder) = recorder.as_mut().filter(|_| request.doc == mrt_style::mrt_dom::DOCUMENT) {
@@ -2174,9 +2193,13 @@ impl LayoutThread {
         (reply.dom, reply.boxes.unwrap_or_default())
     }
 
-    fn animations(&self, dom: Dom, cancel: Option<usize>) -> (Dom, String) {
-        let reply = self.ask(LayoutMessage::Animations { dom, cancel });
+    fn animations(&self, dom: Dom) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::Animations { dom });
         (reply.dom, reply.computed)
+    }
+
+    fn cancel_animation(&self, dom: Dom, node: NodeId, pseudo: &str, css_animation: bool, name: &str) -> Dom {
+        self.ask(LayoutMessage::CancelAnimation { dom, node, pseudo: pseudo.to_string(), css_animation, name: name.to_string() }).dom
     }
 
     fn drop_style(&self, dom: Dom) -> Dom {
@@ -2614,22 +2637,27 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
 }
 
 /// The document's animations and transitions as JSON rows `[node, pseudo, isCSSAnimation, name,
-/// startTime, currentTime, playState, [properties], index, [from, to]]` (mrt_style::animations::AnimationInfo;
-/// the values are a transition's, null for an animation), after
-/// canceling one if asked (the next flush restyles its element and reports the cancel event).
-fn animation_list(state: &mut LayoutState, dom: Dom, cancel: Option<usize>) -> (Dom, String) {
+/// startTime, currentTime, playState, [properties], [from, to]]` (mrt_style::animations::AnimationInfo;
+/// the values are a transition's, null for an animation).
+fn animation_list(state: &mut LayoutState, dom: Dom) -> (Dom, String) {
     let Some(sd) = state.style.as_mut() else {
         return (dom, "[]".to_string());
     };
     sd.attach_dom_unchanged(dom);
-    if let Some(index) = cancel {
-        sd.cancel_animation(index);
-    }
-    let rows = sd.animation_list().iter().enumerate().map(|(i, a)| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {i}, {}]", a.node, crate::js_string(a.pseudo), a.css_animation,
+    let rows = sd.animation_list().iter().map(|a| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {}]", a.node, crate::js_string(a.pseudo), a.css_animation,
         crate::js_string(&a.name), a.start_time, a.current_time, crate::js_string(a.play_state),
         a.properties.iter().map(|p| crate::js_string(p)).collect::<Vec<_>>().join(","),
         a.transition_values.as_ref().map_or("null".to_string(), |[from, to]| format!("[{}, {}]", crate::js_string(from), crate::js_string(to))))).collect::<Vec<_>>().join(",");
     (state.style.as_mut().unwrap().detach_dom(), format!("[{rows}]"))
+}
+
+/// Cancels a CSS animation or transition, on the layout thread (`StyleDom::cancel_animation`); the next
+/// flush restyles its element and reports the cancel event.
+fn cancel_animation(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: &str, css_animation: bool, name: &str) -> Dom {
+    let Some(sd) = state.style.as_mut() else { return dom };
+    sd.attach_dom_unchanged(dom);
+    sd.cancel_animation(node, pseudo, css_animation, name);
+    sd.detach_dom()
 }
 
 /// A computed value on the layout thread, from the style data and frames of the last flush (which the
@@ -4978,6 +5006,12 @@ extern "C" fn mrt_dom_computed_style(
         }
         // whether a navigation from or to the document of element `id` makes a view transition
         20 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Rule, "none") } else { "none".to_string() },
+        // cancels the CSS animation (21) or the transition (22) `name` of element `id` or its
+        // pseudo-element
+        21 | 22 => {
+            if valid(h, id) { h.cancel_animation(id, pseudo, op == 21, name); }
+            String::new()
+        }
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);
@@ -5010,20 +5044,17 @@ extern "C" fn mrt_dom_computed_style(
         }
         // whether a document has an animation or transition pending or running
         7 => if h.shells.values().any(|s| s.animating && s.layout_thread.is_some()) { "1".into() } else { String::new() },
-        // getAnimations(): `[doc, rows]` for each document that has animations, after a flush; with
-        // `name` "doc,index", that animation canceled first
+        // getAnimations(): `[doc, rows]` for each document that has animations, after a flush
         8 => {
-            let cancel = name.split_once(',').and_then(|(d, i)| Some((d.parse::<NodeId>().ok()?, i.parse::<usize>().ok()?)));
             let docs: Vec<NodeId> = h.shells.keys().copied().collect();
             let mut out = Vec::new();
             for doc in docs {
                 if !h.flush_document(doc) { continue; }
                 let Some(thread) = &h.shells[&doc].layout_thread else { continue };
-                let (dom, rows) = thread.animations(std::mem::take(&mut h.dom), cancel.filter(|c| c.0 == doc).map(|c| c.1));
+                let (dom, rows) = thread.animations(std::mem::take(&mut h.dom));
                 h.dom = dom;
                 if rows != "[]" { out.push(format!("[{doc}, {rows}]")); }
             }
-            if cancel.is_some() { h.changed(); }
             format!("[{}]", out.join(","))
         }
         5 => {

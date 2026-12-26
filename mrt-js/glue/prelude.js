@@ -2890,10 +2890,7 @@
         if (!row) { reflectApply(Animation.prototype.cancel, this, []); return; }
         if (row.canceled) return;
         const [node, pseudo, isAnimation, name] = row.row;
-        for (const [doc, rows] of nativeComputed(8, null, "", "")) {
-          const now = rows.find(r => r[0] === node && r[1] === pseudo && r[2] === isAnimation && r[3] === name);
-          if (now) { nativeComputed(8, null, "", `${doc},${now[8]}`); break; }
-        }
+        nativeComputed(isAnimation ? 21 : 22, node, pseudo, name);
         row.canceled = true;
         rejectFinished(animationOf(this), new DOMException("The operation was aborted. ", "AbortError"));
       });
@@ -2973,8 +2970,8 @@
         const key = `${pseudo}|${isAnimation}|${name}`;
         let a = objects.get(key);
         // (a transition with another start or other values is another one)
-        const last = a ? cssAnimationRows.get(a) : null, values = row[9];
-        if (!last || last.canceled || (!isAnimation && !(last.row[4] === row[4] && last.row[9][0] === values[0] && last.row[9][1] === values[1]))) {
+        const last = a ? cssAnimationRows.get(a) : null, values = row[8];
+        if (!last || last.canceled || (!isAnimation && !(last.row[4] === row[4] && last.row[8][0] === values[0] && last.row[8][1] === values[1]))) {
           const C = cssAnimationClasses[isAnimation ? "CSSAnimation" : "CSSTransition"];
           // (an object of the class without running its constructor, which pages cannot call)
           a = reflectConstruct(nativeAnimationClasses.Animation, [new nativeAnimationClasses.KeyframeEffect(node, [], {})], C);

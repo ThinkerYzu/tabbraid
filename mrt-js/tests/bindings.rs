@@ -2289,15 +2289,21 @@ fn css_animation_order_checks() -> usize {
 
 /// A CSS animation that a script canceled (B668, d8d0fe9e) stays canceled, with one cancel event, when all
 /// style data is dropped (a new sheet in a shadow tree, a hibernation) and when its timing changes; it starts
-/// again once the style has not named it for a while.
+/// again once the style has not named it for a while. So does one that had finished when it was canceled
+/// (B672, 04ad5fb0), without a cancel event.
 fn css_canceled_animation_checks() -> usize {
     let html = r#"<!doctype html><style>
     div { position: relative; left: 1px }
     @keyframes a { from, to { left: 10px } }
     #e { animation: a 10s }
-    </style><div id=e></div><div id=h></div>
+    #f { animation: a 50ms }
+    </style><div id=e></div><div id=f></div><div id=h></div>
     <script>
-    var log = [];
+    var log = [], ended = [];
+    const f = document.getElementById("f"), finished = f.getAnimations()[0];
+    for (const type of ["animationstart", "animationend", "animationcancel"]) f.addEventListener(type, x => ended.push(type.slice(9)));
+    setTimeout(() => { finished.cancel(); f.style.animationDuration = "20s"; ended.push(f.getAnimations().length + " " + getComputedStyle(f).left); }, 200);
+    setTimeout(() => ended.push(finished.playState + " " + f.getAnimations().length + " " + getComputedStyle(f).left), 1000);
     const e = document.getElementById("e"), now = () => log.push(e.getAnimations().length + " " + getComputedStyle(e).left);
     for (const type of ["animationstart", "animationcancel"]) e.addEventListener(type, x => log.push(type.slice(9)));
     setTimeout(() => { now(); e.getAnimations()[0].cancel(); document.getElementById("h").attachShadow({ mode: "open" }).innerHTML = "<style>p { color: red }</style>"; now(); }, 100);
@@ -2312,9 +2318,10 @@ fn css_canceled_animation_checks() -> usize {
     page.hibernate();
     page.wake();
     run_timers_on_set_clock(&mut page, 1_500);
-    page.eval("console.log(log.join(' ; '))", "check");
+    page.eval("console.log(log.join(' ; ')); console.log(ended.join(' ; '))", "check");
     let want = "start ; 1 10px ; 0 1px ; cancel ; 0 1px ; 0 1px ; 0 1px ; 1 10px ; start";
-    let ok = page.errors() == 0 && page.console() == [want];
+    let want = [want, "start ; end ; 0 1px ; idle 0 1px"];
+    let ok = page.errors() == 0 && page.console() == want;
     println!("{} a CSS animation that a script canceled", if ok { "ok  " } else { "FAIL" });
     if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }
     usize::from(!ok)

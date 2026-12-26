@@ -7879,13 +7879,14 @@ NATIVE(Global_mrtStyle) {
 // an SVG element's geometry (bridge.js, SVGGraphicsElement), op 11 an element's client rectangles
 // (bridge.js, getClientRects), op 13 where a mouse event is from an element (bridge.js, keepOffsetBase),
 // ops 14 to 17 and 19 the active view transition, what it captures and its animations, op 20 the
-// document's @view-transition rule (bridge.js, view transitions), op 18 a CSS animation's keyframes.
+// document's @view-transition rule (bridge.js, view transitions), op 18 a CSS animation's keyframes,
+// ops 21 and 22 cancel a CSS animation or transition.
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 20)) && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 22)) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;

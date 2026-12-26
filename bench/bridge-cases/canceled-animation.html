@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>canceled-animation</title>
-<!-- B668 (task d8d0fe9e): a CSS animation that a script canceled, or that finished, stays so when sheets, styles or
+<!-- B668 (task d8d0fe9e), B672 (task 04ad5fb0): a CSS animation that a script canceled, or that finished, stays so when sheets, styles or
      shadow trees change. Logged lines are compared with Firefox. -->
 <style>
 .box { height: 20px; width: 100px; position: relative; left: 0px }
@@ -58,6 +58,13 @@ addEventListener("load", async () => {
   await step("turned", e, () => { e.style.animation = "other 10s, move 10s"; }); await step("only the canceled one", e, () => { e.style.animation = "other 10s"; });
   await step("without", e, () => { e.style.animation = ""; }); await step("again", e, () => { e.style.animation = "other 10s"; });
   e = make("move 50ms"); await wait(150); seen(); await step("finished, shadow root", e, () => shadow("p {}"));
+  for (const what of ["none", "longer", "page keyframes", "removed and named again"]) {
+    e = make("move 50ms"); getComputedStyle(e).left; const a = e.getAnimations()[0]; await wait(150); seen();
+    await step(`finished, canceled, ${what}`, e, () => { a.cancel(); changes[what]?.(e); });
+    log(`the object: ${a.playState} ${e.getAnimations()[0] === a}`);
+    await step(`finished, canceled, ${what}, longer`, e, () => changes.longer(e)); extra.textContent = "";
+  }
+  e = make("move 50ms"); await wait(150); seen(); await step("finished, longer", e, () => changes.longer(e));
   e = make("move 50ms forwards"); await wait(150); seen(); await step("filling, shadow root", e, () => shadow("p {}"));
   await step("filling, canceled", e, () => { cancel(e); }); await step("filling, canceled, shadow root", e, () => shadow("p {}"));
   e = make("", "box b"); await wait(100); seen();

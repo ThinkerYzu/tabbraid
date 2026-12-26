@@ -349,26 +349,25 @@ impl StyleDom {
         out
     }
 
-    /// `animation.cancel()` for the `index`th entry of `animation_list` (Web Animations: the
-    /// animation is canceled, its element restyled without it, an `animationcancel` or
-    /// `transitioncancel` reported at the next `finish_animations`).
-    pub fn cancel_animation(&mut self, index: usize) {
-        let list = self.animation_list();
-        let Some(info) = list.get(index) else { return };
+    /// `animation.cancel()` for the CSS animation (or, without `css_animation`, the transition of the
+    /// property) called `name` on `node` or its pseudo-element (Web Animations: it is canceled, its
+    /// element restyled without it, an `animationcancel` or `transitioncancel` reported at the next
+    /// `finish_animations`). Also for a finished one that `animation_list` leaves out.
+    pub fn cancel_animation(&mut self, node: NodeId, pseudo: &str, css_animation: bool, name: &str) {
         let animations = self.sheet_cache.animations.clone();
         let mut sets = animations.sets.write();
         for (key, set) in sets.iter_mut() {
-            if key.node.0 as NodeId != info.node || pseudo_name(key) != info.pseudo {
+            if key.node.0 as NodeId != node || pseudo_name(key) != pseudo {
                 continue;
             }
             set.dirty = true;
-            if info.css_animation {
-                set.cancel_animation_from_script(&info.name);
-            } else if let Some(t) = set.transitions.iter_mut().find(|t| t.state != AnimationState::Canceled && t.property_animation.property_id().name() == info.name) {
+            if css_animation {
+                set.cancel_animation_from_script(name);
+            } else if let Some(t) = set.transitions.iter_mut().find(|t| t.state != AnimationState::Canceled && t.property_animation.property_id().name() == name) {
                 t.state = AnimationState::Canceled;
             }
         }
         drop(sets);
-        self.restyle_for_animation(info.node);
+        self.restyle_for_animation(node);
     }
 }
