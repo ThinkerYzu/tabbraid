@@ -1,0 +1,109 @@
+<!doctype html>
+<!-- What becomes of a module that did not load, against release Firefox: bench/compare_bridge.py module-load-failures.
+     ws_echo.py's /h gives the modules, and /log how often each was asked for. A delay keeps two loads in flight
+     together. -->
+<html><head><meta charset="utf-8"><title>module-load-failures</title>
+<script>
+const parsed = [];
+const ran = name => parsed.push(`${name} ran`), ev = (name, event) => parsed.push(`${name} ${event.type}`);
+</script>
+<!-- two of the markup with one URL: the second waits for the load of the first (the hash is of "x") -->
+<script type="module" src="http://localhost:@WS_PORT@/h?acao=%2A&amp;id=markup-integrity&amp;delay=400&amp;type=text/javascript&amp;body=ran%28%22markup%22%29" integrity="sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" onload="ev('markup bad', event)" onerror="ev('markup bad', event)"></script>
+<script type="module" src="http://localhost:@WS_PORT@/h?acao=%2A&amp;id=markup-integrity&amp;delay=400&amp;type=text/javascript&amp;body=ran%28%22markup%22%29" onload="ev('markup none', event)" onerror="ev('markup none', event)"></script>
+<script type="module" src="http://localhost:@WS_PORT@/h?acao=%2A&amp;id=markup-404&amp;delay=400&amp;status=404&amp;type=text/javascript&amp;body=1" onload="ev('markup 404', event)" onerror="ev('markup 404', event)"></script>
+<script type="module">import "http://localhost:@WS_PORT@/h?acao=%2A&id=markup-404&delay=400&status=404&type=text/javascript&body=1"; ran("inline");</script>
+</head><body><p>module load failures</p>
+<script>
+addEventListener("load", async () => {
+  const log = [], other = "http://localhost:@WS_PORT@";
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const run = Math.random();
+  const h = (id, query = {}) => `${other}/h?${new URLSearchParams({ acao: "*", type: "text/javascript", id: `${id}-${run}`, body: "ran('module')", ...query })}`;
+  const requests = async id => (await (await fetch(`${other}/log`)).json()).filter(r => r.id === id || r.id === `${id}-${run}`).length;
+  // inserts a module script; what happened to it
+  const limit = p => Promise.race([p, sleep(2500).then(() => "nothing")]);
+  const insert = (src, attributes = {}) => limit(new Promise(resolve => {
+    const el = document.createElement("script");
+    el.type = "module";
+    el.src = src;
+    for (const [k, v] of Object.entries(attributes)) if (k === "async") el.async = v; else if (v !== null) el.setAttribute(k, v);
+    const before = parsed.length;
+    el.onload = el.onerror = event => resolve(`${event.type}${parsed.length > before ? " ran" : ""}`);
+    document.head.append(el);
+  }));
+  const load = (url, options) => limit(import(url, options).then(() => "loaded", e => e.name));
+  const say = async (name, id, results) => log.push(`${name}: ${results.join(", ")}; requests: ${await requests(id)}`);
+  const inOrder = async loads => { const out = []; for (const f of loads) out.push(await f()); return out; };
+  try {
+    log.push(`markup: ${parsed.join(", ")}`);
+    for (const id of ["markup-integrity", "markup-404"]) log.push(`${id} was loaded: ${await requests(id) > 0}`);
+    const good = "sha256-" + btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("ran('module')")))));
+    const bad = "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=";
+
+    // one after another
+    const failures = { "404": { status: 404 }, "no CORS header": { acao: "none" }, "a wrong type": { type: "text/plain" } };
+    for (const [name, query] of Object.entries(failures)) {
+      const url = h(name, query);
+      await say(`scripts, ${name}`, name, await inOrder([() => insert(url), () => insert(url)]));
+      const url2 = h(name + " import", query);
+      await say(`imports, ${name}`, name + " import", await inOrder([() => load(url2), () => load(url2), () => insert(url2), () => load(url2)]));
+    }
+    for (const name of ["bad, good", "bad, none", "bad, bad", "bad, bad, good"]) {
+      const url = h(name), given = name.split(", ").map(n => ({ bad, good, none: null })[n]);
+      await say(`integrity ${name}`, name, await inOrder(given.map(integrity => () => insert(url, { integrity }))));
+    }
+    { const url = h("bad, import"); await say("integrity bad, then import()", "bad, import", await inOrder([() => insert(url, { integrity: bad }), () => load(url), () => insert(url, { integrity: bad })])); }
+    { const url = h("json"); await say("a script's module as JSON", "json", await inOrder([() => load(url, { with: { type: "json" } }), () => load(url, { with: { type: "json" } }), () => load(url)])); }
+    log.push(`no server: ${(await inOrder([() => insert("http://localhost:1/x.js"), () => insert("http://localhost:1/x.js"), () => load("http://localhost:1/x.js")])).join(", ")}`);
+    // what did load stays in the map, also with an error of its own
+    for (const [name, body] of [["a syntax error", "syntax error"], ["a throw", "throw 1"]]) {
+      const url = h(name, { body });
+      await say(name, name, await inOrder([() => load(url).then(r => r === "loaded"), () => load(url).then(r => r === "loaded")]));
+    }
+
+    // together: they share the load
+    { const url = h("together 404", { status: 404, delay: 300 });
+      await say("together, 404", "together 404", await Promise.all([insert(url), load(url), insert(url), load(url)])); }
+    { const url = h("together", { delay: 300 });
+      await say("together, bad and good", "together", await Promise.all([insert(url, { integrity: bad }), insert(url, { integrity: good }), load(url)]));
+      await say("and after them", "together", [await insert(url)]); }
+    { const url = h("together good", { delay: 300 });
+      await say("together, good and bad", "together good", await Promise.all([insert(url, { integrity: good }), insert(url, { integrity: bad })])); }
+
+    // in a graph
+    { const dep = h("dep", { status: 404 }), root = h("root", { body: `import "${dep}"` }), root2 = h("root2", { body: `import "${dep}"; // 2` });
+      await say("a dependency", "dep", await inOrder([() => insert(root), () => insert(root), () => insert(root2), () => load(root), () => load(dep)]));
+      log.push(`its importers: ${await requests("root")}, ${await requests("root2")}`); }
+    { const dep = h("shared", { status: 404, delay: 300 }), a = h("a", { body: `import "${dep}"; // a` }), b = h("b", { body: `import "${dep}"; // b` });
+      const root = h("two importers", { body: `import "${a}"; import "${b}"` });
+      await say("two importers of one", "shared", [await insert(root)]);
+      await say("and again", "shared", [await insert(root)]); }
+    { const dep = h("late", { status: 404 }), a = h("quick", { body: `import "${dep}"; // a` }), b = h("slow", { delay: 500, body: `import "${dep}"; // b` });
+      const root = h("a late importer", { body: `import "${a}"; import "${b}"` });
+      const first = await insert(root);
+      await sleep(700);
+      await say("a late importer", "late", [first]); }
+
+    // ordered scripts: the second asks for the module after the first failed and before it had its turn
+    { const url = h("ordered"), slow = h("ordered slow", { delay: 900, body: "1" });
+      const results = [insert(slow, { async: false }), insert(url, { async: false, integrity: bad })];
+      await sleep(400);
+      results.push(insert(url, { async: false, integrity: good }));
+      await say("ordered", "ordered", await Promise.all(results)); }
+    { const url = h("ordered 404", { status: 404 }), slow = h("ordered slow 2", { delay: 900, body: "2" });
+      const results = [insert(slow, { async: false }), insert(url, { async: false })];
+      await sleep(400);
+      results.push(insert(url), load(url));
+      await say("ordered, 404", "ordered 404", await Promise.all(results)); }
+
+    // in a module worker
+    { const dep = h("worker", { status: 404 });
+      const code = `const load = () => import(${JSON.stringify(dep)}).then(() => "loaded", e => e.name); postMessage([await load(), await load(), ...await Promise.all([load(), load()])]);`;
+      const w = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })), { type: "module" });
+      const results = [].concat(await limit(new Promise(r => { w.onmessage = e => r(e.data); w.onerror = () => r("worker error"); })));
+      w.terminate();
+      await say("a module worker", "worker", results); }
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+});
+</script></body></html>

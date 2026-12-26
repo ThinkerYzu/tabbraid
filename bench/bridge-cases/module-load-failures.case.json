@@ -1,0 +1,7 @@
+{
+  "about": "a module that did not load: a later script, import() or graph asks the server for it again, those that waited for the same load share its failure; with the number of requests",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 9
+}

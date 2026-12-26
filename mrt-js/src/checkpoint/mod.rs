@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 41;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 48;
+pub const REGISTRY_VERSION: u64 = 49;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -259,6 +259,10 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js scripts.nomodule", "save"),
     ("bridge.js scripts.not_js", "save"),
     ("bridge.js scripts.fetch_failed", "save"),
+    // (task 0ace144c) the modules that failed for a module script that waits for its turn: a restored
+    // page's script loads them again
+    ("bridge.js moduleFailures", "rebuild"),
+    ("bridge.js waitingFailures", "rebuild"),
     ("prelude.js frameStates", "nodes"),
     ("prelude.js frameTurns", "nodes"),
     // (a link's or script's task that waits is refused as a runtime task, so a save finds none counted)

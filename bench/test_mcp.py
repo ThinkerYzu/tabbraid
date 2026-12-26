@@ -1333,7 +1333,7 @@ class Headless(Service):
 
     def test_slow_imports_do_not_hold_the_page(self):
         """B555: while the modules of import() calls are fetched, the page and its workers run their timers,
-        IndexedDB and other imports; then each import settles, each module fetched and run once"""
+        IndexedDB and other imports; then each import settles, each module that loads fetched and run once"""
         held = threading.Event()
         asked = []
 
@@ -1407,8 +1407,8 @@ class Headless(Service):
                 await self.value_of(client, rid, doc, "() => { told('later', import('/s/top.js').then(m => m.v)); }")
                 await until("() => log.at(-1)", "later: top bc")
         self.run_async(flow())
-        # (c.js: for the page and for the worker)
-        for name, count in {"top": 1, "b": 1, "shared": 1, "missing": 1, "last": 1, "c": 2}.items():
+        # (c.js: for the page and for the worker; missing.js: again for gone.js, once it had failed)
+        for name, count in {"top": 1, "b": 1, "shared": 1, "missing": 2, "last": 1, "c": 2}.items():
             self.assertEqual(asked.count(f"/s/{name}.js"), count, name)
 
     def test_slow_written_loads_do_not_hold_the_page(self):

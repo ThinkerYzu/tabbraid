@@ -315,8 +315,9 @@ struct ModuleScript {
   bool HasErrorToRethrow() const { return !mErrorToRethrow.unbarrieredGet().isUndefined(); }
 };
 
-// The module map (mFetchedModules), keyed by type and URL as Gecko's ModuleMapKey. A null entry is a
-// fetch that failed. Inline module scripts are not in it; their scripts are kept in `mInline` for
+// The module map (mFetchedModules), keyed by type and URL as Gecko's ModuleMapKey. A module that did not
+// load is not in it, so the next script or import() that names it fetches it again. Inline module
+// scripts are not in it; their scripts are kept in `mInline` for
 // as long as the page lives, as their records may be imported from (a cycle) or hold import.meta.
 // A static import the engine asked for while a graph loads (HostLoadImportedModule), kept until
 // LoadImportGroup loads it with the other imports of its module (task 79471).
@@ -335,6 +336,9 @@ struct PendingImport {
 
 struct ModuleLoader {
   std::unordered_map<std::string, std::unique_ptr<ModuleScript>> mFetchedModules;
+  // while a graph loads (FailedModulesScope): the keys of its modules that did not load, which its
+  // other importers do not fetch again
+  std::unordered_set<std::string> mFailedModules;
   std::vector<std::unique_ptr<ModuleScript>> mInline;
   // while StartFetchingModuleDependencies runs: the static imports asked for and not loaded yet
   std::vector<std::unique_ptr<PendingImport>> mPendingImports;
@@ -8194,6 +8198,39 @@ static void ReportModuleFetchFailure(const std::string& aURI) {
   mrt_console(tJs->host, line.data(), line.size());
 }
 
+// The load of one graph: the modules that fail in it are failed for all of it, and forgotten after it.
+// In Gecko the requests that wait for one fetch share its failure, and a later one fetches again
+// (SetModuleFetchFinishedAndGetWaitingRequests).
+//
+// `aFailures`: [[url, type], ...], those that failed when bridge.js loaded the graph beforehand
+// (loadModuleGraph); undefined when there are none.
+class MOZ_RAII FailedModulesScope {
+ public:
+  FailedModulesScope() { std::swap(mOuter, tJs->modules.mFailedModules); }
+  ~FailedModulesScope() { std::swap(mOuter, tJs->modules.mFailedModules); }
+  bool Init(JSContext* cx, JS::HandleValue aFailures) {
+    if (!aFailures.isObject()) return true;
+    JS::RootedObject list(cx, &aFailures.toObject()), pair(cx);
+    JS::RootedValue item(cx), url(cx), type(cx);
+    uint32_t length = 0;
+    if (!JS::GetArrayLength(cx, list, &length)) return false;
+    for (uint32_t i = 0; i < length; i++) {
+      if (!JS_GetElement(cx, list, i, &item) || !item.isObject()) return false;
+      pair = &item.toObject();
+      std::string uri, kind;
+      if (!JS_GetElement(cx, pair, 0, &url) || !JS_GetElement(cx, pair, 1, &type) || !ArgUTF8(cx, url, uri) ||
+          !ArgUTF8(cx, type, kind)) {
+        return false;
+      }
+      tJs->modules.mFailedModules.insert(ModuleMapKey(uri, kind == "json" ? JS::ModuleType::JSON : JS::ModuleType::JavaScript));
+    }
+    return true;
+  }
+
+ private:
+  std::unordered_set<std::string> mOuter;
+};
+
 // The module's source text: __mrt.fetchModule(url, type, withCredentials) gives {url, text} (the final URL after
 // redirects), or null when the fetch failed, the status was not 2xx or the MIME type is not the
 // module type's (MimeTypeMatchesExpectedModuleType). Gecko's StartFetch through OnStreamComplete,
@@ -8277,14 +8314,15 @@ static bool FinishStaticImport(JSContext* cx, ModuleLoadRequest* aRequest, JS::H
 
 // The fetches of `group` (imports asked for together, by one module) announced to
 // __mrt.prefetchModules, which starts them at once in the HTTP viewer; those of modules already
-// in the map are left out. A failed or missing hook only loses the head start.
+// in the map, or failed in this graph, are left out. A failed or missing hook only loses the head start.
 static void PrefetchImportGroup(JSContext* cx, const std::vector<std::unique_ptr<PendingImport>>& aGroup) {
   ModuleLoader& loader = tJs->modules;
   JS::RootedObject list(cx, JS::NewArrayObject(cx, 0));
   uint32_t n = 0;
   for (auto& p : aGroup) {
     if (!list) break;
-    if (loader.mFetchedModules.count(ModuleMapKey(p->mURI, p->mModuleType))) continue;
+    std::string key = ModuleMapKey(p->mURI, p->mModuleType);
+    if (loader.mFetchedModules.count(key) || loader.mFailedModules.count(key)) continue;
     JS::RootedValue url(cx), type(cx);
     if (!NewString(cx, p->mURI.data(), p->mURI.size(), &url)) break;
     JSString* t = JS_NewStringCopyZ(cx, p->mModuleType == JS::ModuleType::JSON ? "json" : "javascript");
@@ -8377,24 +8415,28 @@ static bool OnLoadRequestedModulesRejected(JSContext* cx, JS::HandleValue aHostD
   return true;
 }
 
-// StartModuleLoad, through OnFetchComplete: a module in the map (fetched before, or a failed fetch)
-// is used as it is (WaitForModuleFetch, then ResumeWaitingRequest); otherwise it is fetched and
-// compiled and put in the map. Afterwards mModuleScript is null when the fetch failed.
+// StartModuleLoad, through OnFetchComplete: a module in the map is used as it is (WaitForModuleFetch,
+// then ResumeWaitingRequest), but one that failed in this graph stays failed; otherwise it is fetched
+// and compiled and put in the map. Afterwards mModuleScript is null when the fetch failed.
 static void StartModuleLoad(JSContext* cx, ModuleLoadRequest* aRequest) {
   ModuleLoader& loader = tJs->modules;
   std::string key = ModuleMapKey(aRequest->mURI, aRequest->mModuleType);
+  // (failed first: a script that started later may have loaded it since)
+  bool failed = loader.mFailedModules.count(key);
   auto it = loader.mFetchedModules.find(key);
-  if (it == loader.mFetchedModules.end()) {
+  if (!failed && it == loader.mFetchedModules.end()) {
     std::string baseURL;
     JS::RootedString text(cx);
     std::unique_ptr<ModuleScript> ms;
     if (FetchModuleSource(cx, aRequest, baseURL, &text)) {
       CreateModuleScript(cx, ms, text, baseURL, aRequest->mURI, aRequest->mModuleType, aRequest->mWithCredentials);
     }
-    // SetModuleFetchFinishedAndGetWaitingRequests: the result goes into the map, failed or not
-    it = loader.mFetchedModules.emplace(key, std::move(ms)).first;
+    // SetModuleFetchFinishedAndGetWaitingRequests: only a module that loaded goes into the map
+    failed = !ms;
+    if (failed) loader.mFailedModules.insert(key);
+    else it = loader.mFetchedModules.emplace(key, std::move(ms)).first;
   }
-  aRequest->mModuleScript = it->second.get();
+  aRequest->mModuleScript = failed ? nullptr : it->second.get();
   if (!aRequest->mModuleScript || aRequest->mModuleScript->HasParseError()) aRequest->mErrored = true;
 }
 
@@ -8464,10 +8506,12 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
     // modules are fetched
     // (no referrer: it only records the module on an importing module, which the module map does
     // here too; the shell's loader passes none either)
-    JS::RootedObject closure(cx, JS_NewPlainObject(cx));
+    // (`failures`: startImport puts the modules in it that did not load)
+    JS::RootedObject closure(cx, JS_NewPlainObject(cx)), failures(cx, JS::NewArrayObject(cx, 0));
     JS::RootedValue request(cx, JS::ObjectValue(*aModuleRequest)), urlValue(cx);
     JS::RootedValue credentialsValue(cx, JS::BooleanValue(withCredentials));
-    if (!closure || !NewString(cx, url.data(), url.size(), &urlValue) ||
+    if (!closure || !failures || !NewString(cx, url.data(), url.size(), &urlValue) ||
+        !JS_DefineProperty(cx, closure, "failures", failures, 0) ||
         !JS_DefineProperty(cx, closure, "moduleRequest", request, 0) ||
         !JS_DefineProperty(cx, closure, "payload", aPayload, 0) || !JS_DefineProperty(cx, closure, "url", urlValue, 0) ||
         !JS_DefineProperty(cx, closure, "withCredentials", credentialsValue, 0)) {
@@ -8521,9 +8565,12 @@ static bool DynamicImportTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   bool cancelled = JS::ToBoolean(args.get(1));
   JS::RootedValue requestValue(cx), payload(cx), urlValue(cx), credentialsValue(cx);
   std::string url;
+  JS::RootedValue failures(cx);
+  FailedModulesScope failed;
   if (!JS_GetProperty(cx, closure, "moduleRequest", &requestValue) || !JS_GetProperty(cx, closure, "payload", &payload) ||
       !JS_GetProperty(cx, closure, "url", &urlValue) || !ArgUTF8(cx, urlValue, url) ||
-      !JS_GetProperty(cx, closure, "withCredentials", &credentialsValue)) {
+      !JS_GetProperty(cx, closure, "withCredentials", &credentialsValue) ||
+      !JS_GetProperty(cx, closure, "failures", &failures) || !failed.Init(cx, failures)) {
     return false;
   }
   JS::RootedObject moduleRequest(cx, &requestValue.toObject());
@@ -8622,10 +8669,12 @@ struct EnvironmentPreparer final : js::ScriptEnvironmentPreparer {
 };
 static EnvironmentPreparer sEnvironmentPreparer;
 
-// __mrtModuleScript(url, text, withCredentials): a <script type=module>'s module graph fetched, linked and evaluated,
-// as ScriptLoader and ModuleLoaderBase do for a top-level module request. `text` null: an external
-// script at `url`; otherwise an inline one whose base URL is `url`. `withCredentials`: whether its
-// crossorigin is use-credentials, for its fetch and its imports'. Returns 0 when evaluated, 1 when
+// __mrtModuleScript(url, text, withCredentials[, failures]): a <script type=module>'s module graph
+// fetched, linked and evaluated, as ScriptLoader and ModuleLoaderBase do for a top-level module request.
+// `text` null: an external script at `url`; otherwise an inline one whose base URL is `url`.
+// `withCredentials`: whether its crossorigin is use-credentials, for its fetch and its imports'.
+// `failures`: the modules that already failed to load for this script (FailedModulesScope). Returns 0
+// when evaluated, 1 when
 // the script or a module of its graph could not be fetched (the element's error event), 2 when it
 // threw while compiling, linking or evaluating (reported on the console). In a module worker (no
 // element; `text` null) a graph that did not compile or link returns 3 with nothing reported, and an
@@ -8643,17 +8692,20 @@ NATIVE(Global_mrtModuleScript) {
     request.mModuleScript = CreateModuleScript(cx, ms, text, url, url, JS::ModuleType::JavaScript, request.mWithCredentials);
     if (ms) loader.mInline.push_back(std::move(ms));
     if (!request.mModuleScript || request.mModuleScript->HasParseError()) request.mErrored = true;
-  } else {
-    StartModuleLoad(cx, &request);
+  }
+  {
+    FailedModulesScope failed;
+    if (!failed.Init(cx, args.get(3))) return false;
+    if (!args.get(1).isString()) StartModuleLoad(cx, &request);
+    ModuleScript* loaded = request.mModuleScript;
+    if (loaded && loaded->HasParseError()) {
+      // OnFetchFailed for a top-level request: the parse error is the error to rethrow
+      loaded->mErrorToRethrow = loaded->mParseError;
+    } else if (loaded && !loaded->HasErrorToRethrow()) {
+      StartFetchingModuleDependencies(cx, &request);
+    }
   }
   ModuleScript* ms = request.mModuleScript;
-  if (ms && ms->HasParseError()) {
-    // OnFetchFailed for a top-level request: the parse error is the error to rethrow
-    ms->mErrorToRethrow = ms->mParseError;
-  } else if (ms && !ms->HasErrorToRethrow()) {
-    StartFetchingModuleDependencies(cx, &request);
-  }
-  ms = request.mModuleScript;
   if (!ms) {
     // the error event (the failed fetch was reported on the console)
     args.rval().setInt32(1);
@@ -8798,7 +8850,8 @@ static bool IgnoreLoadRequestedModulesError(JSContext* cx, JS::HandleValue aHost
 // [[url, type, withCredentials], ...]. `text` null: the module at `url`, fetched (__mrt.fetchModule) and put in the
 // module map if it is not there; with `fetch` false one that is not there gives null. `text` a string:
 // an inline script with base URL `url`, compiled only to read its imports. A module that did not load
-// or compile, or has an import that does not resolve, gives the imports found before the error:
+// gives false, for bridge.js to keep: the map does not. One that did not compile, or has an import
+// that does not resolve, gives the imports found before the error:
 // __mrtModuleScript meets the error again and reports it.
 NATIVE(Global_mrtModuleImports) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -8818,8 +8871,13 @@ NATIVE(Global_mrtModuleImports) {
       return true;
     }
     ModuleLoadRequest request{ModuleLoadRequest::Kind::StaticImport, url, moduleType, withCredentials};
+    FailedModulesScope failed;
     StartModuleLoad(cx, &request);
     ms = request.mModuleScript;
+    if (!ms) {
+      args.rval().setBoolean(false);
+      return true;
+    }
   }
   std::vector<std::unique_ptr<PendingImport>> imports;
   JS::RootedObject module(cx, ms && !ms->HasParseError() ? ms->mModuleRecord.get() : nullptr);
@@ -8859,12 +8917,10 @@ NATIVE(Global_mrtModuleImports) {
 NATIVE(Global_mrtModuleStats) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   ModuleLoader& loader = tJs->modules;
-  size_t modules = 0;
-  for (auto& [key, ms] : loader.mFetchedModules) modules += ms ? 1 : 0;
   JS::RootedValueArray<3> values(cx);
   values[0].setNumber(double(loader.mFetches));
   values[1].setNumber(double(loader.mFetchFailures));
-  values[2].setNumber(double(modules + loader.mInline.size()));
+  values[2].setNumber(double(loader.mFetchedModules.size() + loader.mInline.size()));
   JSObject* array = JS::NewArrayObject(cx, values);
   if (!array) return false;
   args.rval().setObject(*array);

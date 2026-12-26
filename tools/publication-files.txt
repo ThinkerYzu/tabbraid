@@ -2459,3 +2459,5 @@ bench/http-viewer/popovers.html
 bench/bridge-cases/user-activation.actions.json
 bench/bridge-cases/user-activation.case.json
 bench/bridge-cases/user-activation.html
+bench/bridge-cases/module-load-failures.case.json
+bench/bridge-cases/module-load-failures.html.in

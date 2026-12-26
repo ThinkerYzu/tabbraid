@@ -3416,9 +3416,13 @@
     } catch (e) { return undefined; }
   };
   // The modules that inserted module scripts, import()s and module workers wait for (loadModuleGraph): "<type> <url>" ->
-  // { id, r, error, taken, waiting }: its job, then the answer or the error; `taken` when a load
-  // that cannot wait for the job's polls took the job; what to call once it has ended.
+  // { id, r, error, taken, failed, waiting }: its job, then the answer or the error; `taken` when a load
+  // that cannot wait for the job's polls took the job; whether it gave no module; what to call once it
+  // has ended.
   const moduleLoads = new Map();
+  // Without live jobs, the `failures` (loadModuleGraph) of the module scripts and import()s that wait for
+  // their turn: each fetches when it runs, but in Firefox they load together and share a failure.
+  const waitingFailures = new Set();
   // The prefetched answer for a module; undefined when there is none or its job failed, and the
   // module is fetched as before.
   const takeModulePrefetch = (url, moduleType) => {
@@ -3436,6 +3440,16 @@
     return waitForJob(id);
   };
   global.__mrt.fetchModule = (url, moduleType, withCredentials) => {
+    const load = moduleLoads.get(moduleType + " " + url);
+    const module = fetchModuleNow(url, moduleType, withCredentials);
+    // (the module map keeps no failure: those that wait for this load learn it here)
+    if (module === null) {
+      if (load !== undefined) load.failed = true;
+      for (const failures of waitingFailures) failures.push([url, moduleType]);
+    }
+    return module;
+  };
+  const fetchModuleNow = (url, moduleType, withCredentials) => {
     const checked = checkedModule !== null && moduleType === "javascript" && checkedModule.url === url ? checkedModule.integrity : {};
     const { integrity } = checked;
     // (one with an integrity is fetched, for its bytes)
@@ -3463,9 +3477,11 @@
   //
   // `url`: the script's, or an inline script's base URL with its `text`; `type`: the module's;
   // `withCredentials`: the script's credentials mode, which its imports take over; `integrity`: the
-  // script element's (integrityOf), for the module at `url` only. A module
-  // that does not load is a failed entry in the map; the script's run finds it and reports the failure.
-  function loadModuleGraph(url, text, done, type = "javascript", withCredentials = false, integrity = {}) {
+  // script element's (integrityOf), for the module at `url` only. `failures`: an array
+  // that gets the [url, type] of each module that does not load. The script's run is given it and reports
+  // the failure without a new fetch. The module map keeps none, so a load that starts later fetches the
+  // module again; one that waits for the same job shares its failure.
+  function loadModuleGraph(url, text, failures, done, type = "javascript", withCredentials = false, integrity = {}) {
     const asked = new Set();
     let waiting = 0;
     const need = (url, type, withCredentials, integrity = {}) => {
@@ -3483,25 +3499,26 @@
           if (job && job.job) load = startModuleLoad(key, job.job);
           else imports = read(true);
         }
-        if (imports !== null) { needAll(imports); return; }
+        if (imports !== null) { found(url, type, imports); return; }
       }
       waiting++;
       load.waiting.push(() => {
         waiting--;
-        needAll(__mrtModuleImports(url, type, null, true, withCredentials));
+        found(url, type, !load.failed && __mrtModuleImports(url, type, null, true, withCredentials));
         if (waiting === 0) done();
       });
     };
+    const found = (url, type, imports) => { if (imports === false) failures.push([url, type]); else needAll(imports); };
     const needAll = imports => { for (const [url, type, withCredentials] of imports) need(url, type, withCredentials); };
     if (text === null) need(url, type, withCredentials, integrity);
     else needAll(__mrtModuleImports(url, "javascript", text, true, withCredentials));
     return waiting > 0;
   }
   function startModuleLoad(key, id) {
-    const load = { id, r: null, error: null, taken: false, waiting: [] };
+    const load = { id, r: null, error: null, taken: false, failed: false, waiting: [] };
     moduleLoads.set(key, load);
     const ended = () => { for (const f of load.waiting) f(); };
-    // (the poll after another load took the job fails: the module is in the map by then)
+    // (the poll after another load took the job fails: the module is in the map by then, or `failed` set)
     pollJob("fetch", id, {}, () => load.taken, r => { load.r = r; ended(); }, e => { load.error = e; ended(); });
     return load;
   }
@@ -3515,7 +3532,7 @@
   global.__mrt.startImport = (url, moduleType, task, closure, withCredentials) => {
     const loading = !isWorker && !loadFired;
     let unblock = null, load = null;
-    if (env.fetchAsync && loadModuleGraph(url, null, () => runLoadedScript(() => {
+    if (env.fetchAsync && loadModuleGraph(url, null, closure.failures, () => runLoadedScript(() => {
       load();
       if (load.dropped()) return;
       if (!loading) { task(closure); return; }
@@ -3528,7 +3545,9 @@
       load = trackOtherLoad(() => task(closure, true), () => { if (load.dropped() && loading) unblock(); });
       return;
     }
-    global.__mrt.queueTask(task, closure);
+    if (env.fetchAsync) { global.__mrt.queueTask(task, closure); return; }
+    waitingFailures.add(closure.failures);
+    global.__mrt.queueTask(closure => { try { task(closure); } finally { waitingFailures.delete(closure.failures); } }, closure);
   };
   // (a module script, and an import() of a classic one, resolve against the document's base URL: its
   // <base href>, B440; an srcdoc frame's is its parent's, B383)
@@ -3618,7 +3637,9 @@
       const started = startedModules.get(el);
       startedModules.delete(el);
       const url = started?.url ?? (hasAttribute(el, "src") ? global.__mrt.moduleScriptURL(el) : null);
-      const r = withModuleIntegrity(url, integrityOf(el), () => global.__mrt.runModuleScript(el, started?.url, started?.withCredentials));
+      const r = withModuleIntegrity(url, integrityOf(el), () => global.__mrt.runModuleScript(el, started?.url, started?.withCredentials, moduleFailures.get(el)));
+      waitingFailures.delete(moduleFailures.get(el));
+      moduleFailures.delete(el);
       if (r === 1) scripts.module_fetch_failed++;
       else if (r === 2) scripts.module_failed++;
       else scripts.module++;
@@ -3719,21 +3740,26 @@
   // for an inline one) and crossorigin when it was inserted, whatever the page set since (ScriptLoader's
   // request has them)
   const startedModules = new WeakMap();
+  // The modules of such a script's graph that did not load (loadModuleGraph's `failures`)
+  const moduleFailures = new WeakMap();
   // Notes that, and starts loading an inserted module script's graph with live jobs; whether `done` will be called.
   const startModuleScript = (el, done) => {
     if (__mrtScriptsBlocked()) return false;
     const withCredentials = global.__mrt.moduleWithCredentials(el);
+    const failures = [];
+    moduleFailures.set(el, failures);
+    if (!env.fetchAsync) waitingFailures.add(failures);
     if (!hasAttribute(el, "src")) {
       startedModules.set(el, { url: undefined, withCredentials });
       if (!env.fetchAsync) return false;
       const text = childText(el);
-      return /\b(?:im|ex)port\b/.test(text) && loadModuleGraph(global.__mrt.baseURL(), text, done, "javascript", withCredentials);
+      return /\b(?:im|ex)port\b/.test(text) && loadModuleGraph(global.__mrt.baseURL(), text, failures, done, "javascript", withCredentials);
     }
     const url = global.__mrt.moduleScriptURL(el);
     if (url === null) return false;
     startedModules.set(el, { url, withCredentials });
     if (!env.fetchAsync) return false;
-    return loadModuleGraph(url, null, done, "javascript", withCredentials, integrityOf(el));
+    return loadModuleGraph(url, null, failures, done, "javascript", withCredentials, integrityOf(el));
   };
   // An inserted module script's run, in a task. (task 9f3f1: a maker whose scope capture.js savedTask
   // knows, kind "insertedModule"; saved when the document's load has fired, so its unblocking does
@@ -23631,15 +23657,17 @@
     // module loader, which reports what it throws (workerError); a graph that does not load is a
     // plain error event at the Worker
     // With live jobs the graph loads first, polled for as a classic worker's script is (loadMainScript).
+    // the modules of its graph that did not load
+    const workerFailures = [];
     const startModuleWorker = () => {
       const url = config.url;
       blobModuleParsedLive = u => u === url && config.blobLive;
       const refused = !/^data:/i.test(url) && parseURL(url).origin !== config.owner;
-      if (refused || !env.fetchAsync || !loadModuleGraph(url, null, () => runModuleWorker(false))) runModuleWorker(refused);
+      if (refused || !env.fetchAsync || !loadModuleGraph(url, null, workerFailures, () => runModuleWorker(false))) runModuleWorker(refused);
     };
     const runModuleWorker = refused => {
       started = true;
-      const result = refused ? 1 : __mrtModuleScript(config.url);
+      const result = refused ? 1 : __mrtModuleScript(config.url, null, false, workerFailures);
       if (result === 1 || result === 3) {
         out({ load: "failed" });
         closeScope();

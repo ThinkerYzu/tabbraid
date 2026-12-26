@@ -37,6 +37,7 @@ from unittest.mock import patch
 
 import http_viewer
 import page_transition
+import ws_echo
 from http_viewer import Service, Viewer
 if os.environ.get("VIEWER_FRONTEND") == "asgi":
     from viewer_asgi import Service
@@ -2720,6 +2721,15 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
             self.server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
             threading.Thread(target=self.server2.serve_forever, daemon=True).start()
             page = f"module-credentials.html?far={self.server2.server_port}"
+        if self._testMethodName == "test_module_load_failures":
+            # (task 0ace144c) the bridge case's page and its server; its log goes into the document
+            peer = ws_echo.Server(("127.0.0.1", 0), ws_echo.Handler)
+            self.addCleanup(peer.server_close)
+            self.addCleanup(peer.shutdown)
+            threading.Thread(target=peer.serve_forever, daemon=True).start()
+            text = (HERE / "bridge-cases" / "module-load-failures.html.in").read_text().replace("@WS_PORT@", str(peer.server_address[1]))
+            source, page = self.root, "module-load-failures.html"
+            (source / page).write_text(text.replace("window.__log = log;", "state.textContent = log.join('\\n');").replace("<body>", "<body><p id=state></p>"))
         if self._testMethodName in ("test_modes", "test_browser_modes"):
             page = "modes-quirks.html"
         if self._testMethodName in ("test_modes_standards", "test_browser_modes_standards"):
@@ -4814,6 +4824,47 @@ onmessage = e => {{
         self.assertEqual(sorted(self.module_requests), sorted(want))
         self.call("stop", {})
         self.proc.wait(timeout=15)
+    def test_module_load_failures(self):
+        """Task 0ace144c: with live fetch jobs, a module that did not load is asked for again by the next
+        script or import(), and those that waited for the same load share its failure. The lines are
+        release Firefox 162's (compare_bridge.py module-load-failures, which runs without live jobs)."""
+        done = lambda e: e.get("state", {}).get("text", "") != ""
+        a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
+        batches, elements = self.collect(a, done, limit=40)
+        self.assertEqual(elements["state"]["text"].split("\n"), [
+            "markup: markup bad error, markup none error, markup 404 error",
+            "markup-integrity was loaded: true",
+            "markup-404 was loaded: true",
+            "scripts, 404: error, error; requests: 2",
+            "imports, 404: TypeError, TypeError, error, TypeError; requests: 4",
+            "scripts, no CORS header: error, error; requests: 2",
+            "imports, no CORS header: TypeError, TypeError, error, TypeError; requests: 4",
+            "scripts, a wrong type: error, error; requests: 2",
+            "imports, a wrong type: TypeError, TypeError, error, TypeError; requests: 4",
+            "integrity bad, good: error, load ran; requests: 2",
+            "integrity bad, none: error, load ran; requests: 2",
+            "integrity bad, bad: error, error; requests: 2",
+            "integrity bad, bad, good: error, error, load ran; requests: 3",
+            "integrity bad, then import(): error, loaded, load; requests: 2",
+            "a script's module as JSON: TypeError, TypeError, loaded; requests: 3",
+            "no server: error, error, TypeError",
+            "a syntax error: false, false; requests: 1",
+            "a throw: false, false; requests: 1",
+            "together, 404: error, TypeError, error, TypeError; requests: 1",
+            "together, bad and good: error, error, TypeError; requests: 1",
+            "and after them: load ran; requests: 2",
+            "together, good and bad: load ran, load ran; requests: 1",
+            "a dependency: error, error, error, TypeError, TypeError; requests: 5",
+            "its importers: 1, 1",
+            "two importers of one: error; requests: 1",
+            "and again: error; requests: 2",
+            "a late importer: error; requests: 1",
+            "ordered: load, error, load ran; requests: 2",
+            "ordered, 404: load, error, error, TypeError; requests: 2",
+            "a module worker: TypeError, TypeError, TypeError, TypeError; requests: 3"])
+        self.call("stop", {})
+        self.proc.wait(timeout=15)
+        self.assertEqual(json.loads((self.root / "result.json").read_text())["demo"]["js_errors"], 0)
 
     def test_form_target_frame(self):
         """B462 (task 13437): forms whose target names an iframe of the page, a GET then a POST, into a

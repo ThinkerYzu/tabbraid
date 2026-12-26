@@ -119,8 +119,8 @@ addEventListener("load", async () => {
     };
     await late("good, then bad", "good", await sri(256, "x"));
     await late("bad, then empty", "bad", "");
-    // two module scripts of one URL share its entry in the module map
-    for (const [a, b] of [["good", "bad"], ["good", null]]) {
+    // two module scripts of one URL share its entry in the module map, which a failed load does not make
+    for (const [a, b] of [["good", "bad"], ["good", null], ["bad", "good"], ["bad", null]]) {
       const body = `ran("now") // ${++serial}`, src = h({ type: "text/javascript", body });
       const of = async v => (v === null ? null : sri(256, v === "good" ? body : "x"));
       for (const v of [a, b]) log.push(`module, ${a} and ${b}: ${await insert("script", { type: "module", src, integrity: await of(v) })}`);

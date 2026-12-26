@@ -2701,7 +2701,8 @@ static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* v
 // the order the writer numbered them. Each item is [inline, url, base, kind, text, value, withCredentials]: kind
 // "javascript" (`text`, the generated module of the saved one, compiled with `url` as its name and
 // `base` as the URL its imports resolve against, fetched with credentials if `withCredentials`), "json" (a JSON module whose default export is
-// `value`, the restored object) or "failed" (a fetch that failed, kept in the map as one). The
+// `value`, the restored object) or "failed" (a fetch that failed,
+// which older images hold; it is left out, as the map keeps none). The
 // modules go into the module map under their URLs (inline ones into the inline list), then each
 // JavaScript module is loaded, linked and evaluated with fetching off: every import must be one of
 // these, and their generated bodies only hand the loader what they made. Returns each module's
@@ -2759,6 +2760,7 @@ static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Valu
       loader.mInline.push_back(std::move(ms));
       continue;
     }
+    if (!made[i]) continue;
     std::string key = ModuleMapKey(url, type);
     if (loader.mFetchedModules.count(key)) return CheckpointFail(cx, "module key");
     loader.mFetchedModules.emplace(key, std::move(ms));

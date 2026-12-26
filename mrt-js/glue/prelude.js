@@ -3355,7 +3355,8 @@
   // error when its graph could not be fetched (ScriptLoader::ProcessRequest and FireScriptAvailable).
   // Returns __mrtModuleScript's result: 0 evaluated, 1 not fetched, 2 threw; -1 when the element
   // had already started (ScriptElement's mAlreadyStarted). `loaded`: the URL its graph was loaded from
-  // before (bridge.js startModuleScript), used instead of its src; `withCredentials`: its credentials mode then.
+  // before (bridge.js startModuleScript), used instead of its src; `withCredentials`: its credentials mode then;
+  // `failures`: the modules that did not load in it.
   const alreadyStarted = share("alreadyStarted", () => new WeakSet());
   // The scripts the fragment parser (innerHTML, outerHTML, insertAdjacentHTML) or DOMParser made
   // never run, wherever they are inserted later: they are marked already started
@@ -3383,18 +3384,18 @@
   // (its element's GetCORSMode: use-credentials)
   const moduleWithCredentials = el => (readAttribute(el, "crossorigin") || "").toLowerCase() === "use-credentials";
   const moduleRunTask = moduleRunElement => () => runModuleScript(moduleRunElement);
-  function runModuleScript(el, loaded, withCredentials = moduleWithCredentials(el)) {
+  function runModuleScript(el, loaded, withCredentials = moduleWithCredentials(el), failures = undefined) {
     if (alreadyStarted.has(el)) return -1;
     alreadyStarted.add(el);
     const inline = loaded === undefined && readAttribute(el, "src") === null;
     let result;
     // the module's evaluation is page code (ScriptLoader::EvaluateScript's nsAutoMicroTask)
     if (inline) {
-      result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent, withCredentials]);
+      result = callPage(__mrtModuleScript, undefined, [global.__mrt.baseURL(), global.__mrt.scriptText ? global.__mrt.scriptText(el) : el.textContent, withCredentials, failures]);
     } else {
       // an empty or unparsable src: the error event, nothing fetched
       const url = loaded ?? moduleScriptURL(el);
-      result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null, withCredentials]);
+      result = url === null ? 1 : callPage(__mrtModuleScript, undefined, [url, null, withCredentials, failures]);
     }
     if (result === 1) el.dispatchEvent(trustEvent(new Event("error")));
     else if (!inline) el.dispatchEvent(trustEvent(new Event("load")));
