@@ -5436,7 +5436,7 @@
     startParsedScript(el);
     const wait = { el, ready: false };
     wait.ready = !awaitsSource(el, () => { wait.ready = true; });
-    if (wait.ready && !sheetsHoldParser()) { checkHeldScripts(); return false; }
+    if (wait.ready && !sheetsHoldParser()) return false;
     parserWait = wait;
     queueParsedLinkEvents();
     return true;
@@ -5463,10 +5463,10 @@
   function runParsedScripts(end) {
     const goOn = () => { if (parseEnd === end) runParseEnd(end); };
     while (parseEnd === end && end.ahead?.length) {
-      const el = end.ahead[0], loads = blocksParser(el);
-      if (loads || runsInline(el)) {
+      // (the scripts that were held back run after those that block the parser: ScriptLoader::ProcessPendingRequests)
+      const el = end.ahead[0];
+      if (blocksParser(el) || runsInline(el)) {
         if (awaitsSource(el, goOn) || sheetsHoldParser()) { queueParsedLinkEvents(); return; }
-        if (loads) checkHeldScripts();
       }
       runAhead(end.ahead.shift());
     }

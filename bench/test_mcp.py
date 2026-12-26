@@ -1689,6 +1689,12 @@ class Headless(Service):
         "/frame": PARSED_SCRIPT_START + """<script>setTimeout(() => say('timer'), 100);</script>
             <script async src=/s/async.js></script><script src=/s/second.js></script><script>say('inline');</script>
             <script defer src=/s/deferred.js></script><script defer src=/s/quick.js></script>""",
+        # (the parser reaches a second script that blocks it, which has loaded by then)
+        "/ready-frames": PARSED_SCRIPT_START + """<iframe src=/ready-frame?same onload="say('same loaded')"></iframe>
+            <iframe src=http://b.test.localhost:PORT/ready-frame?cross onload="say('cross loaded')"></iframe><script>say('end');</script>""",
+        "/ready-frame": PARSED_SCRIPT_START + """<script>setTimeout(() => say('timer'), 100);</script>
+            <script async src=/s/async.js></script><script src=/s/second.js></script><script src=/s/quick.js></script>
+            <script>say('inline');</script>""",
         # (stylesheets that scripts wait for: B561)
         "/sheets": PARSED_SCRIPT_START + """<p id=t>t</p><script>
             setTimeout(() => say('timer ' + document.readyState + ' ' + !!document.getElementById('one')), 100);
@@ -1802,7 +1808,10 @@ class Headless(Service):
                     if isinstance(release, str):
                         await self.value_of(client, rid, doc, release)
                         release = ()
-                    for name in release:
+                    for n, name in enumerate(release):
+                        # (they arrive in the order named, well within the 2.5 s that a waiting parser holds an async one back)
+                        if n:
+                            await asyncio.sleep(0.5)
                         held[name].set()
                     released = time.monotonic()
                     for who, messages in more.items():
@@ -1848,6 +1857,16 @@ class Headless(Service):
             (("async", "second"), frame("second false false false", "inline", "async")),
             (("deferred",), dict(frame("deferred interactive", "quick", "content loaded", "load"),
                                  page=["cross loaded", "same loaded", "load"])),
+        ])
+
+    def test_held_script_waits_for_loaded_parsed_scripts(self):
+        """An async script held back while the parser waits also runs after the next script that blocks the
+        parser, when that one has loaded already"""
+        frame = lambda *messages: {"same": list(messages), "cross": list(messages)}
+        self.parsed_scripts("/ready-frames", ("async", "second"), [
+            ((), dict(frame("timer"), page=["end", "content loaded"])),
+            (("async", "second"), dict(frame("second false false false", "quick", "inline", "async", "content loaded", "load"),
+                                       page=["cross loaded", "same loaded", "load"])),
         ])
 
     def test_document_opened_while_a_parsed_script_loads(self):
