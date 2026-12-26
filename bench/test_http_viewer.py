@@ -2235,16 +2235,17 @@ class Runtime(unittest.TestCase):
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
-                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-same.html", "/xsite-media.html",
+                if self.path in ("/xsite.html", "/xsite-child.html", "/xsite-child.html?next", "/xsite-same.html", "/xsite-media.html",
                                  "/xsite-media-child.html", "/frame-registry-media.html",
                                  "/xsite-relative-image.html", "/xsite-relative-image-embed.html"):
                     # (B201) the page names both servers' ports; the cross-site child sets a cookie
                     runtime.xsite_requests.append(dict({k: self.headers.get(k) for k in ("Cookie", "Referer", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site")},
                                                        path=self.path, host=self.headers.get("Host")))
-                    data = (HERE / "http-viewer" / self.path[1:]).read_text().replace("@PORT@", str(runtime.server.server_port))
+                    name = self.path[1:].split("?")[0]
+                    data = (HERE / "http-viewer" / name).read_text().replace("@PORT@", str(runtime.server.server_port))
                     data = data.replace("@PORT2@", str(runtime.server2.server_port if runtime.server2 else 0)).encode()
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
-                    if self.path == "/xsite-child.html":
+                    if name == "xsite-child.html":
                         self.send_header("Set-Cookie", "framed=1; Path=/; SameSite=None")
                     self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
                     return
@@ -4762,6 +4763,18 @@ onmessage = e => {{
         self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("child-send", 2)]})
         batches, elements = self.collect(b, got, batches)
         self.assertEqual(elements["got"]["text"], f'remote http://127.0.0.1:{port} {{"clicks":1,"trusted":true,"own":true}}')
+        # (GAPS B616) it is a new entry of the tab's history, which the toolbar's Back is enabled by. A link to the
+        # URL that the document has loads it again in the same entry, as in Firefox (task d2b8ac80)
+        history = lambda: [op[1:3] for batch in batches for op in batch["ops"] if op[0] == "history"][-1]
+        self.assertEqual(history(), [1, 2])
+        fid = elements["remote"]["rf"]
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("child-same", 3)]})
+        batches, elements = self.collect(b, moved, batches)
+        self.assertTrue(moved(elements), elements["remote"])
+        self.call("input", {"session": b, "ack": batches[-1]["seq"], "events": [click("ping", 4, "ping")]})
+        batches, elements = self.collect(b, again, batches)
+        self.assertEqual(elements["child-got"]["text"], f'http://localhost:{port} {{"ping":1}}')
+        self.assertEqual(history(), [1, 2])
         self.call("stop", {})
         self.proc.wait(timeout=15)
         result = json.loads((self.root / "result.json").read_text())["demo"]

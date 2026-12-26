@@ -3,7 +3,7 @@
 <link rel="stylesheet" href="xsite-child.css">
 <p id="child-state">child</p>
 <p id="child-name"></p>
-<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html">Next</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output>
+<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html?next">Next</a> <a id="child-same" href="">Same</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output>
 <script>
 document.getElementById("child-state").textContent = "child " + location.origin + " top " + (window.top === window.parent) + " " + (function () {
   try { parent.document; return "open"; } catch (e) { return e.name; }
