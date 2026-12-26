@@ -7880,7 +7880,7 @@ NATIVE(Global_mrtStyle) {
 // (bridge.js, getClientRects), op 13 where a mouse event is from an element (bridge.js, keepOffsetBase),
 // ops 14 to 17 and 19 the active view transition, what it captures and its animations, op 20 the
 // document's @view-transition rule (bridge.js, view transitions), op 18 a CSS animation's keyframes,
-// ops 21 and 22 cancel a CSS animation or transition.
+// op 21 cancels a CSS animation or transition, op 22 is a CSS animation's playState.
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;

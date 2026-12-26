@@ -2290,14 +2290,16 @@ fn css_animation_order_checks() -> usize {
 /// A CSS animation that a script canceled (B668, d8d0fe9e) stays canceled, with one cancel event, when all
 /// style data is dropped (a new sheet in a shadow tree, a hibernation) and when its timing changes; it starts
 /// again once the style has not named it for a while. So does one that had finished when it was canceled
-/// (B672, 04ad5fb0), without a cancel event.
+/// (B672, 04ad5fb0), without a cancel event. The object of the canceled one stays idle beside the new one, and
+/// so does that of a removed one (B675, 9eb63e25), whose cancel() leaves the new one running.
 fn css_canceled_animation_checks() -> usize {
     let html = r#"<!doctype html><style>
     div { position: relative; left: 1px }
     @keyframes a { from, to { left: 10px } }
     #e { animation: a 10s }
     #f { animation: a 50ms }
-    </style><div id=e></div><div id=f></div><div id=h></div>
+    #g { animation: a 10s }
+    </style><div id=e></div><div id=f></div><div id=g></div><div id=h></div>
     <script>
     var log = [], ended = [];
     const f = document.getElementById("f"), finished = f.getAnimations()[0];
@@ -2310,6 +2312,10 @@ fn css_canceled_animation_checks() -> usize {
     setTimeout(() => { e.style.animationDuration = "20s"; now(); }, 300);
     setTimeout(now, 700);
     setTimeout(() => { e.style.animationName = "none"; now(); e.style.animationName = "a"; now(); }, 900);
+    const g = document.getElementById("g"), removed = g.getAnimations()[0], replaced = [];
+    const compare = () => { const a = g.getAnimations()[0]; replaced.push(removed.playState + " " + (a === removed) + " " + a.playState); };
+    setTimeout(compare, 700);
+    setTimeout(() => { g.style.animationName = "none"; getComputedStyle(g).left; g.style.animationName = "a"; compare(); removed.cancel(); compare(); }, 900);
     </script>"#;
     let mut page = Page::new(Dom::parse(html));
     stop_clock(&mut page);
@@ -2318,9 +2324,9 @@ fn css_canceled_animation_checks() -> usize {
     page.hibernate();
     page.wake();
     run_timers_on_set_clock(&mut page, 1_500);
-    page.eval("console.log(log.join(' ; ')); console.log(ended.join(' ; '))", "check");
+    page.eval("console.log(log.join(' ; ')); console.log(ended.join(' ; ')); console.log(replaced.join(' ; '))", "check");
     let want = "start ; 1 10px ; 0 1px ; cancel ; 0 1px ; 0 1px ; 0 1px ; 1 10px ; start";
-    let want = [want, "start ; end ; 0 1px ; idle 0 1px"];
+    let want = [want, "start ; end ; 0 1px ; idle 0 1px", "running true running ; idle false running ; idle false running"];
     let ok = page.errors() == 0 && page.console() == want;
     println!("{} a CSS animation that a script canceled", if ok { "ok  " } else { "FAIL" });
     if !ok { println!("  want: {want:?}\n  got: {:?} errors {}", page.console(), page.errors()); }

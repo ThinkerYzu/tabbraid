@@ -1484,15 +1484,28 @@ impl Host {
         rows
     }
 
-    /// `cancel()` of the CSS animation or transition called `name` on `node` or its pseudo-element
+    /// `playState` of the CSS animation with this number on `node` or its pseudo-elements
+    /// (`StyleDom::animation_play_state`), style flushed first.
+    fn animation_play_state(&mut self, node: NodeId, number: u64) -> String {
+        let Some(doc) = self.layout_document(node) else { return "idle".into() };
+        if !self.flush_document(doc) {
+            return "idle".into();
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return "idle".into() };
+        let (dom, state) = thread.animation_play_state(std::mem::take(&mut self.dom), node, number);
+        self.dom = dom;
+        state
+    }
+
+    /// `cancel()` of the CSS animation or transition with this number on `node` or its pseudo-elements
     /// (`StyleDom::cancel_animation`), style flushed first.
-    fn cancel_animation(&mut self, node: NodeId, pseudo: &str, css_animation: bool, name: &str) {
+    fn cancel_animation(&mut self, node: NodeId, number: u64) {
         let Some(doc) = self.layout_document(node) else { return };
         if !self.flush_document(doc) {
             return;
         }
         let Some(thread) = &self.shells[&doc].layout_thread else { return };
-        self.dom = thread.cancel_animation(std::mem::take(&mut self.dom), node, pseudo, css_animation, name);
+        self.dom = thread.cancel_animation(std::mem::take(&mut self.dom), node, number);
         self.changed();
     }
 
@@ -1961,7 +1974,9 @@ enum LayoutMessage {
     Animations { dom: Dom },
     /// Cancel a CSS animation or transition (`StyleDom::cancel_animation`), with the DOM as for
     /// ComputedValue.
-    CancelAnimation { dom: Dom, node: NodeId, pseudo: String, css_animation: bool, name: String },
+    CancelAnimation { dom: Dom, node: NodeId, number: u64 },
+    /// A CSS animation's `playState` (`StyleDom::animation_play_state`), with the DOM as for ComputedValue.
+    AnimationPlayState { dom: Dom, node: NodeId, number: u64 },
 }
 
 /// A question an IntersectionObserver's update asks a document's frames, in app units relative to
@@ -2076,8 +2091,12 @@ impl LayoutThread {
                             let (dom, computed) = animation_list(&mut state, dom);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
-                        LayoutMessage::CancelAnimation { dom, node, pseudo, css_animation, name } => {
-                            let dom = cancel_animation(&mut state, dom, node, &pseudo, css_animation, &name);
+                        LayoutMessage::AnimationPlayState { dom, node, number } => {
+                            let (dom, computed) = animation_play_state(&mut state, dom, node, number);
+                            let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
+                        }
+                        LayoutMessage::CancelAnimation { dom, node, number } => {
+                            let dom = cancel_animation(&mut state, dom, node, number);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::Flush(request) => {
@@ -2198,8 +2217,13 @@ impl LayoutThread {
         (reply.dom, reply.computed)
     }
 
-    fn cancel_animation(&self, dom: Dom, node: NodeId, pseudo: &str, css_animation: bool, name: &str) -> Dom {
-        self.ask(LayoutMessage::CancelAnimation { dom, node, pseudo: pseudo.to_string(), css_animation, name: name.to_string() }).dom
+    fn animation_play_state(&self, dom: Dom, node: NodeId, number: u64) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::AnimationPlayState { dom, node, number });
+        (reply.dom, reply.computed)
+    }
+
+    fn cancel_animation(&self, dom: Dom, node: NodeId, number: u64) -> Dom {
+        self.ask(LayoutMessage::CancelAnimation { dom, node, number }).dom
     }
 
     fn drop_style(&self, dom: Dom) -> Dom {
@@ -2637,27 +2661,35 @@ fn layout_flush(state: &mut LayoutState, request: LayoutRequest) -> (LayoutReply
 }
 
 /// The document's animations and transitions as JSON rows `[node, pseudo, isCSSAnimation, name,
-/// startTime, currentTime, playState, [properties], [from, to]]` (mrt_style::animations::AnimationInfo;
+/// startTime, currentTime, playState, [properties], [from, to], number]` (mrt_style::animations::AnimationInfo;
 /// the values are a transition's, null for an animation).
 fn animation_list(state: &mut LayoutState, dom: Dom) -> (Dom, String) {
     let Some(sd) = state.style.as_mut() else {
         return (dom, "[]".to_string());
     };
     sd.attach_dom_unchanged(dom);
-    let rows = sd.animation_list().iter().map(|a| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {}]", a.node, crate::js_string(a.pseudo), a.css_animation,
+    let rows = sd.animation_list().iter().map(|a| format!("[{}, {}, {}, {}, {}, {}, {}, [{}], {}, {}]", a.node, crate::js_string(a.pseudo), a.css_animation,
         crate::js_string(&a.name), a.start_time, a.current_time, crate::js_string(a.play_state),
         a.properties.iter().map(|p| crate::js_string(p)).collect::<Vec<_>>().join(","),
-        a.transition_values.as_ref().map_or("null".to_string(), |[from, to]| format!("[{}, {}]", crate::js_string(from), crate::js_string(to))))).collect::<Vec<_>>().join(",");
+        a.transition_values.as_ref().map_or("null".to_string(), |[from, to]| format!("[{}, {}]", crate::js_string(from), crate::js_string(to))), a.number)).collect::<Vec<_>>().join(",");
     (state.style.as_mut().unwrap().detach_dom(), format!("[{rows}]"))
 }
 
 /// Cancels a CSS animation or transition, on the layout thread (`StyleDom::cancel_animation`); the next
 /// flush restyles its element and reports the cancel event.
-fn cancel_animation(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: &str, css_animation: bool, name: &str) -> Dom {
+fn cancel_animation(state: &mut LayoutState, dom: Dom, node: NodeId, number: u64) -> Dom {
     let Some(sd) = state.style.as_mut() else { return dom };
     sd.attach_dom_unchanged(dom);
-    sd.cancel_animation(node, pseudo, css_animation, name);
+    sd.cancel_animation(node, number);
     sd.detach_dom()
+}
+
+/// A CSS animation's `playState`, on the layout thread (`StyleDom::animation_play_state`).
+fn animation_play_state(state: &mut LayoutState, dom: Dom, node: NodeId, number: u64) -> (Dom, String) {
+    let Some(sd) = state.style.as_mut() else { return (dom, "idle".to_string()) };
+    sd.attach_dom_unchanged(dom);
+    let play_state = sd.animation_play_state(node, number).to_string();
+    (sd.detach_dom(), play_state)
 }
 
 /// A computed value on the layout thread, from the style data and frames of the last flush (which the
@@ -5006,12 +5038,17 @@ extern "C" fn mrt_dom_computed_style(
         }
         // whether a navigation from or to the document of element `id` makes a view transition
         20 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Rule, "none") } else { "none".to_string() },
-        // cancels the CSS animation (21) or the transition (22) `name` of element `id` or its
-        // pseudo-element
-        21 | 22 => {
-            if valid(h, id) { h.cancel_animation(id, pseudo, op == 21, name); }
+        // cancels the CSS animation or transition with the number `name` (op 8's rows) of element `id`
+        // or its pseudo-elements
+        21 => {
+            if let Some(number) = name.parse().ok().filter(|_| valid(h, id)) { h.cancel_animation(id, number); }
             String::new()
         }
+        // the playState of the CSS animation with the number `name`, "idle" when it is gone
+        22 => match name.parse() {
+            Ok(number) if valid(h, id) => h.animation_play_state(id, number),
+            _ => "idle".into(),
+        },
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

@@ -36,6 +36,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use servo_arc::Arc;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Represents an animation for a given property.
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -563,9 +564,19 @@ impl ComputedKeyframe {
     }
 }
 
+/// mrt: a number that no other animation or transition of this process has.
+fn next_animation_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A CSS Animation
 #[derive(Clone, MallocSizeOf)]
 pub struct Animation {
+    /// mrt: tells this animation from another one with the same name, before or after it. Updates
+    /// keep it.
+    pub number: u64,
+
     /// The name of this animation as defined by the style.
     pub name: Atom,
 
@@ -755,8 +766,10 @@ impl Animation {
         let old_direction = self.current_direction;
         let old_state = self.state.clone();
         let old_iteration_state = self.iteration_state.clone();
+        let number = self.number;
 
         *self = other.clone();
+        self.number = number;
         self.current_direction = old_direction;
 
         if self.delay != old_delay {
@@ -1094,6 +1107,9 @@ impl fmt::Debug for Animation {
 /// A CSS Transition
 #[derive(Clone, Debug, MallocSizeOf)]
 pub struct Transition {
+    /// mrt: tells this transition from another one of the same property, as `Animation::number`.
+    pub number: u64,
+
     /// The start time of this transition, which is the current value of the animation
     /// timeline when this transition was created plus any animation delay.
     pub start_time: f64,
@@ -1136,6 +1152,7 @@ impl Transition {
             duration,
         };
         Self {
+            number: next_animation_number(),
             start_time,
             delay,
             property_animation,
@@ -1279,11 +1296,11 @@ impl ElementAnimationSet {
         self.dirty |= changed;
     }
 
-    /// mrt: cancels the CSS animation called `name` for script (`Animation.cancel()`). It stays in
-    /// the set, idle, until the style no longer names it.
-    pub fn cancel_animation_from_script(&mut self, name: &str) {
+    /// mrt: cancels the CSS animation with this number for script (`Animation.cancel()`). It stays
+    /// in the set, idle, until the style no longer names it.
+    pub fn cancel_animation_from_script(&mut self, number: u64) {
         for animation in self.animations.iter_mut() {
-            if *animation.name != *name
+            if animation.number != number
                 || matches!(
                     animation.state,
                     AnimationState::Canceled | AnimationState::Idle { .. }
@@ -2008,6 +2025,7 @@ pub fn maybe_start_animations<E>(
         );
 
         let mut new_animation = Animation {
+            number: next_animation_number(),
             name: name.clone(),
             properties_changed: keyframe_animation.properties_changed.clone(),
             computed_steps,

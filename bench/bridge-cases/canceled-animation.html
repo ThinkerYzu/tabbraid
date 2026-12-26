@@ -2,9 +2,10 @@
 <meta charset="utf-8">
 <title>canceled-animation</title>
 <!-- B668 (task d8d0fe9e), B672 (task 04ad5fb0): a CSS animation that a script canceled, or that finished, stays so when sheets, styles or
-     shadow trees change. Logged lines are compared with Firefox. -->
+     shadow trees change. B675 (task 9eb63e25): the object of a removed one does not stand for a new one with its name. Logged lines are compared with Firefox. -->
 <style>
 .box { height: 20px; width: 100px; position: relative; left: 0px }
+.t { transition: left 10s linear }
 .b::before { content: "x"; animation: move 10s }
 @keyframes move { from, to { left: 11px } }
 @keyframes other { from, to { left: 22px } }
@@ -70,6 +71,34 @@ addEventListener("load", async () => {
   e = make("", "box b"); await wait(100); seen();
   await step("::before", e, () => { cancel(e); }); await step("::before, shadow root", e, () => shadow("p {}"));
   await step("::before, removed", e, () => { e.className = "box"; }); await step("::before, again", e, () => { e.className = "box b"; });
+  // The object of an animation that is gone, when the element has a new one with the same name
+  const removals = {
+    "removed": e => { e.style.animation = "none"; getComputedStyle(e).left; e.style.animation = "move 10s"; },
+    "removed, no style read": e => { e.style.animation = "none"; e.style.animation = "move 10s"; },
+    "hidden": changes["hidden and shown"],
+    "moved": e => { e.remove(); getComputedStyle(place).left; place.append(e); },
+    "removed, ::before": e => { e.className = "box"; getComputedStyle(e).left; e.className = "box b"; },
+  };
+  for (const [what, change] of Object.entries(removals)) {
+    for (const first of what.includes("::before") ? [""] : ["move 10s", "move 50ms"]) {
+      e = make(first, first ? "box" : "box b"); getComputedStyle(e).left; const a = e.getAnimations({ subtree: true })[0]; await wait(150); seen();
+      const about = `${what}, ${first || "::before"}`;
+      log(`${about}: ${a.playState}`); change(e);
+      const now = e.getAnimations({ subtree: true })[0];
+      log(`${about}: ${a.playState} ${a.startTime === null} ${a.currentTime === null} ${now === a} ${now?.playState}`);
+      await wait(100); seen();
+      await step(`${about}, old one canceled`, e, () => a.cancel());
+      log(`${about}: ${a.playState} ${now?.playState} ${e.getAnimations({ subtree: true })[0] === now}`);
+    }
+  }
+  e = make("move 10s"); await wait(100); let old = e.getAnimations()[0]; e.style.animation = "none";
+  log(`removed for good: ${old.playState} ${old.startTime} ${old.currentTime} ${old.animationName}`);
+  e.style.animation = "move 10s"; log(`named again, no list asked for: ${old.playState}`); await step("named again, old one canceled", e, () => old.cancel());
+  e = make("move 10s"); await wait(100); old = e.getAnimations()[0]; e.style.animation = "other 10s, move 20s"; log(`updated: ${old.playState} ${e.getAnimations()[1] === old}`);
+  // The same for a transition
+  e = make("", "box t"); getComputedStyle(e).left; e.style.left = "100px"; old = e.getAnimations()[0]; await wait(100);
+  e.style.left = "300px"; let next = e.getAnimations()[0]; log(`transition: ${next === old} ${e.getAnimations().length}`);
+  old.cancel(); log(`transition, old one canceled: ${next.playState} ${e.getAnimations()[0] === next} ${getComputedStyle(e).left !== "300px"}`);
   // Inside a shadow tree whose own sheets change
   const h = shadow(".box { position: relative; left: 0px; animation: in 10s } @keyframes in { from, to { left: 55px } }"), i = document.createElement("div");
   i.className = "box"; h.shadowRoot.append(i); await wait(100);

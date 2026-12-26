@@ -2870,18 +2870,36 @@
     //
     // getAnimations() makes one object per running CSS animation or transition (cssAnimationOf),
     // over its row from the style engine (`__mrtComputed` op 8): timing as of the last refresh
-    // tick, its element and pseudo-element as its effect's target. cancel() cancels it in the
+    // tick, its element and pseudo-element as its effect's target. An animation that the element's
+    // style dropped is idle for good, also when a new one has its name. cancel() cancels it in the
     // style engine; commitStyles() writes its properties' current values into the element's style
     // attribute. Playback control (pause, play, playbackRate, currentTime's setter) is not built.
     const cssRow = a => cssAnimationRows.get(a);
+    // The number of `a`'s animation in the style engine. A restored checkpoint's objects have none until
+    // getAnimations() finds their animations; undefined when it finds none.
+    const cssNumber = (a, node) => {
+      if (!cssAnimationNumbers.has(a)) cssAnimations(n => n === node);
+      return cssAnimationNumbers.get(a);
+    };
+    // The playState of a CSS animation now; one that is gone counts as canceled from then on.
+    // (a transition's is that of the last getAnimations(): the engine forgets a finished one)
+    const cssPlayState = (a, entry) => {
+      const [node, , isAnimation] = entry.row;
+      if (entry.canceled) return "idle";
+      if (!isAnimation) return entry.row[6];
+      const number = cssNumber(a, node), state = number === undefined ? "idle" : nativeComputed(22, node, "", `${number}`);
+      if (state === "idle") entry.canceled = true;
+      return state;
+    };
     const illegal = () => { throw new TypeError("Illegal constructor."); };
     const cssMembers = C => {
       for (const name of ["playState", "currentTime", "startTime"]) {
         const get = function () {
           const row = cssRow(this);
           if (!row) return objectGetOwnPropertyDescriptor(Animation.prototype, name).get.call(this);
-          if (row.canceled) return name === "playState" ? "idle" : null;
-          return name === "playState" ? row.row[6] : name === "currentTime" ? row.row[5] : row.row[4];
+          const state = cssPlayState(this, row);
+          if (name === "playState") return state;
+          return state === "idle" ? null : row.row[name === "currentTime" ? 5 : 4];
         };
         defineOwn(C.prototype, name, { get, configurable: true, enumerable: true });
       }
@@ -2889,8 +2907,8 @@
         const row = cssRow(this);
         if (!row) { reflectApply(Animation.prototype.cancel, this, []); return; }
         if (row.canceled) return;
-        const [node, pseudo, isAnimation, name] = row.row;
-        nativeComputed(isAnimation ? 21 : 22, node, pseudo, name);
+        const node = row.row[0], number = cssNumber(this, node);
+        if (number !== undefined) nativeComputed(21, node, "", `${number}`);
         row.canceled = true;
         rejectFinished(animationOf(this), new DOMException("The operation was aborted. ", "AbortError"));
       });
@@ -2950,6 +2968,9 @@
   // of each (pseudo-element, kind, name), so a second call gives the same object
   const cssAnimationRows = share("cssAnimationRows", () => new WeakMap());
   const cssAnimationObjects = share("cssAnimationObjects", () => new WeakMap());
+  // which of the style engine's animations each stands for: the number its row ends with. Not saved in a
+  // checkpoint, since the restored engine numbers its animations anew.
+  const cssAnimationNumbers = share("cssAnimationNumbers", () => new WeakMap());
   const cssAnimationClasses = objectCreate(null);
   // (for bridge.js's view transitions)
   shared.cssAnimationClasses = () => { ensureAnimations(); return cssAnimationClasses; };
@@ -2969,9 +2990,12 @@
         if (!objects) cssAnimationObjects.set(node, (objects = new Map()));
         const key = `${pseudo}|${isAnimation}|${name}`;
         let a = objects.get(key);
-        // (a transition with another start or other values is another one)
-        const last = a ? cssAnimationRows.get(a) : null, values = row[8];
-        if (!last || last.canceled || (!isAnimation && !(last.row[4] === row[4] && last.row[8][0] === values[0] && last.row[8][1] === values[1]))) {
+        // (a new animation with the name of the last one is another one; after a restored checkpoint,
+        // which has no numbers, the CSS animation with the name is taken for the saved object's)
+        const last = a ? cssAnimationRows.get(a) : null, values = row[8], number = row[9];
+        const known = last ? cssAnimationNumbers.get(a) : undefined;
+        if (!last || last.canceled || (known === undefined ? !isAnimation : known !== number)) {
+          if (last && isAnimation) last.canceled = true;
           const C = cssAnimationClasses[isAnimation ? "CSSAnimation" : "CSSTransition"];
           // (an object of the class without running its constructor, which pages cannot call)
           a = reflectConstruct(nativeAnimationClasses.Animation, [new nativeAnimationClasses.KeyframeEffect(node, [], {})], C);
@@ -2982,6 +3006,7 @@
           cssAnimationRows.set(a, { row, canceled: false });
         }
         cssAnimationRows.get(a).row = row;
+        cssAnimationNumbers.set(a, number);
         out.push(a);
       }
     }

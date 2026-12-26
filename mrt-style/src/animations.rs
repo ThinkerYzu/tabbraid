@@ -38,6 +38,8 @@ pub struct AnimationEvent {
 
 /// One of an element's animations or transitions, as `getAnimations()` reports it.
 pub struct AnimationInfo {
+    /// Which one it is (Stylo's `Animation::number`, `Transition::number`).
+    pub number: u64,
     pub node: NodeId,
     pub pseudo: &'static str,
     /// Whether it is a CSS animation (else a CSS transition).
@@ -60,6 +62,16 @@ fn keyframe_text(value: &AnimationValue) -> String {
     let mut out = String::new();
     let _ = value.uncompute().to_css(&mut out);
     out
+}
+
+/// `playState` of an animation or transition in this state; an idle or canceled one is in no list.
+fn play_state(state: &AnimationState) -> &'static str {
+    match state {
+        AnimationState::Paused(_) => "paused",
+        AnimationState::Finished => "finished",
+        AnimationState::Canceled | AnimationState::Idle { .. } => "idle",
+        AnimationState::Pending | AnimationState::Running => "running",
+    }
 }
 
 fn pseudo_name(key: &AnimationSetKey) -> &'static str {
@@ -315,11 +327,6 @@ impl StyleDom {
         let mut keys: Vec<&AnimationSetKey> = sets.keys().collect();
         keys.sort_by_key(|k| (k.node.0, pseudo_name(k)));
         let mut out = Vec::new();
-        let state_name = |s: &AnimationState| match s {
-            AnimationState::Paused(_) => "paused",
-            AnimationState::Finished => "finished",
-            _ => "running",
-        };
         for key in keys {
             let set = &sets[key];
             for t in &set.transitions {
@@ -327,9 +334,9 @@ impl StyleDom {
                     continue;
                 }
                 let start = (t.start_time - t.delay) * 1000.0;
-                out.push(AnimationInfo { node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: false,
+                out.push(AnimationInfo { number: t.number, node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: false,
                     name: t.property_animation.property_id().name().to_string(), start_time: start, current_time: now * 1000.0 - start,
-                    play_state: state_name(&t.state), properties: vec![t.property_animation.property_id().name().to_string()],
+                    play_state: play_state(&t.state), properties: vec![t.property_animation.property_id().name().to_string()],
                     transition_values: Some([&t.property_animation.from, &t.property_animation.to].map(keyframe_text)) });
             }
             for a in &set.animations {
@@ -341,30 +348,34 @@ impl StyleDom {
                     AnimationState::Paused(p) => (a.delay + (iteration_of(&a.iteration_state) + p) * a.duration) * 1000.0,
                     _ => now * 1000.0 - start,
                 };
-                out.push(AnimationInfo { node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: true,
-                    name: a.name.to_string(), start_time: start, current_time: current, play_state: state_name(&a.state),
+                out.push(AnimationInfo { number: a.number, node: key.node.0 as NodeId, pseudo: pseudo_name(key), css_animation: true,
+                    name: a.name.to_string(), start_time: start, current_time: current, play_state: play_state(&a.state),
                     properties: a.properties_changed.iter().map(|p| p.name().to_string()).collect(), transition_values: None });
             }
         }
         out
     }
 
-    /// `animation.cancel()` for the CSS animation (or, without `css_animation`, the transition of the
-    /// property) called `name` on `node` or its pseudo-element (Web Animations: it is canceled, its
-    /// element restyled without it, an `animationcancel` or `transitioncancel` reported at the next
-    /// `finish_animations`). Also for a finished one that `animation_list` leaves out.
-    pub fn cancel_animation(&mut self, node: NodeId, pseudo: &str, css_animation: bool, name: &str) {
+    /// `playState` of the CSS animation with this number on `node` or one of its pseudo-elements: "idle"
+    /// when it was canceled or is gone. Also for a finished one that `animation_list` leaves out.
+    pub fn animation_play_state(&self, node: NodeId, number: u64) -> &'static str {
+        let sets = self.sheet_cache.animations.sets.read();
+        let mut animations = sets.iter().filter(|(key, _)| key.node.0 as NodeId == node).flat_map(|(_, set)| &set.animations);
+        animations.find(|a| a.number == number).map_or("idle", |a| play_state(&a.state))
+    }
+
+    /// `animation.cancel()` for the CSS animation or transition with this number on `node` or one of its
+    /// pseudo-elements (Web Animations: it is canceled, its element restyled without it, an
+    /// `animationcancel` or `transitioncancel` reported at the next `finish_animations`). Also for a
+    /// finished one that `animation_list` leaves out. Nothing when it is gone.
+    pub fn cancel_animation(&mut self, node: NodeId, number: u64) {
         let animations = self.sheet_cache.animations.clone();
         let mut sets = animations.sets.write();
-        for (key, set) in sets.iter_mut() {
-            if key.node.0 as NodeId != node || pseudo_name(key) != pseudo {
-                continue;
-            }
-            set.dirty = true;
-            if css_animation {
-                set.cancel_animation_from_script(name);
-            } else if let Some(t) = set.transitions.iter_mut().find(|t| t.state != AnimationState::Canceled && t.property_animation.property_id().name() == name) {
+        for (_, set) in sets.iter_mut().filter(|(key, _)| key.node.0 as NodeId == node) {
+            set.cancel_animation_from_script(number);
+            if let Some(t) = set.transitions.iter_mut().find(|t| t.number == number) {
                 t.state = AnimationState::Canceled;
+                set.dirty = true;
             }
         }
         drop(sets);
