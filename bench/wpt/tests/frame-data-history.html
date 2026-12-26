@@ -1,0 +1,13 @@
+<!doctype html><script src="/resources/testharness.js"></script><script src="/resources/testharnessreport.js"></script>
+<iframe id=f src="/common/blank.html"></iframe><script>
+promise_test(async () => {
+  await new Promise(r => onload = () => setTimeout(r, 20));
+  const wait = () => new Promise(r => { f.onload = () => setTimeout(r, 20); }); let said = []; onmessage = e => said.push(e.data);
+  f.contentWindow.location.href = "data:text/html,<p>D<script>parent.postMessage('data ran', '*')<\/script>"; await wait();
+  assert_array_equals(said, ["data ran"]); assert_equals(f.contentDocument, null);
+  f.src = "/common/blank.html?2"; await wait();
+  assert_equals(f.contentWindow.history.length, 3); assert_equals(f.contentWindow.navigation.entries().length, 1);
+  f.contentWindow.history.back(); await wait();
+  assert_array_equals(said, ["data ran", "data ran"]); assert_equals(f.contentDocument, null);
+}, "back to a data: document");
+</script>
