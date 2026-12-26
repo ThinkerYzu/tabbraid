@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- btoa, atob and TextEncoder, against release Firefox: bench/compare_bridge.py base64-text (GAPS B239).
+     The cases are in base64-text-worker.js, which runs them in the page and in a worker. -->
+<html><head><meta charset="utf-8"><title>base64-text</title></head><body><p>base64 and text</p>
+<iframe></iframe>
+<script src="base64-text-worker.js"></script>
+<script>
+(async function () {
+  const log = [];
+  try {
+    base64TextCases(log);
+    // a frame's window: its own errors, and an array of its realm
+    const w = document.querySelector("iframe").contentWindow;
+    try { w.atob("-"); } catch (e) { log.push(`frame ${e.name} ${e instanceof w.DOMException} ${e instanceof DOMException}`); }
+    log.push("frame " + w.btoa("a") + " " + (new w.TextEncoder().encode("a") instanceof w.Uint8Array));
+    const bytes = new w.Uint8Array(3);
+    log.push("frame " + JSON.stringify(new TextEncoder().encodeInto("ab", bytes)) + " " + bytes.join());
+    const worker = new Worker("base64-text-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(e.message); worker.postMessage(""); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

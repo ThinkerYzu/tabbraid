@@ -829,6 +829,10 @@
       return v;
     };
   })();
+  // TextEncoder's conversion (the C++ layer's): encodeUTF8(text) is a new Uint8Array, encodeUTF8(text, dest)
+  // writes what fits into the Uint8Array `dest` and returns {read, written}
+  const encodeUTF8 = global.__mrtEncodeUTF8;
+  delete global.__mrtEncodeUTF8;
   // ECMAScript's own constructors, whose names and aliases are the language's (String.prototype's
   // trimLeft is its trimStart)
   const ES_CONSTRUCTORS = /^(Aggregate|Eval|Range|Reference|Syntax|Type|URI|Suppressed|Internal)?Error$|^(Big)?(Int|Uint|Float)(8|16|32|64)(Clamped)?Array$|^Big(Int|Uint)64Array$|^(Array|ArrayBuffer|SharedArrayBuffer|AsyncDisposableStack|DisposableStack|BigInt|Boolean|DataView|Date|FinalizationRegistry|Function|Iterator|Map|Number|Object|Promise|Proxy|RegExp|Set|String|Symbol|WeakMap|WeakRef|WeakSet)$/;
@@ -2157,7 +2161,7 @@
         t._high = 0;
         const last = s.charCodeAt(s.length - 1);
         if (last >= 0xd800 && last <= 0xdbff) { t._high = last; s = s.slice(0, -1); }
-        if (s) c.enqueue(utf8Encode(s));
+        if (s) c.enqueue(encodeUTF8(s));
         return undefined;
       }
       // (CompressionStream's and DecompressionStream's TransformCallbackImpl)
@@ -2178,7 +2182,7 @@
         return undefined;
       }
       if (t._kind === "textEncoder") {
-        if (t._high) c.enqueue(utf8Encode("�"));
+        if (t._high) c.enqueue(encodeUTF8("�"));
         return undefined;
       }
       // (FlushCallbackImpl)
@@ -2427,35 +2431,17 @@
     // Firefox decodes every label encoding_rs knows; here every label decodes as UTF-8 (GAPS B27).
     // The decoder follows the Encoding standard's UTF-8 decoder: U+FFFD for each maximal invalid
     // subpart (or a TypeError when `fatal`), the BOM dropped unless `ignoreBOM`, and with `stream` an
-    // incomplete sequence at the end kept for the next call.
-    const utf8Encode = str => {
-      const out = [];
-      for (let i = 0; i < str.length; i++) {
-        let c = str.charCodeAt(i);
-        if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
-          const d = str.charCodeAt(i + 1);
-          if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }
-        }
-        if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
-        if (c < 0x80) out.push(c);
-        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-      }
-      return new Uint8Array(out);
-    };
+    // incomplete sequence at the end kept for the next call. The encoder is the C++ layer's
+    // (encodeUTF8, the engine's conversion, as Gecko's TextEncoder).
     class TextEncoder {
       constructor() { brand(this, TextEncoder); }
       get encoding() { return "utf-8"; }
-      encode(s = "") { return utf8Encode(String(s)); }
+      encode(s = "") { return encodeUTF8(s); }
       encodeInto(s, dest) {
-        s = String(s);
+        s = `${s}`;
         if (!ArrayBuffer.isView(dest) || dest[Symbol.toStringTag] !== "Uint8Array") throw new TypeError("TextEncoder.encodeInto: Argument 2 does not implement interface Uint8Array.");
-        bufferChecks(dest, "TextEncoder.encodeInto: Argument 2", true);
-        const bytes = utf8Encode(s);
-        const n = mathMin(bytes.length, dest.length);
-        dest.set(bytes.subarray(0, n));
-        return { read: String(s).length, written: n };
+        bufferChecks(dest, "TextEncoder.encodeInto: Argument 2");
+        return encodeUTF8(s, dest);
       }
     }
     const toBytes = input => {

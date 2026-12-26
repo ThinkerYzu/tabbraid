@@ -1411,30 +1411,11 @@
 
   // ---- base64 and text encoding ----
 
-  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  define(global, "btoa", s => {
-    s = String(s);
-    let out = "";
-    for (let i = 0; i < s.length; i += 3) {
-      const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2);
-      if (a > 255 || b > 255 || c > 255) throw new DOMException("String contains an invalid character", "InvalidCharacterError");
-      const n = (a << 16) | ((b || 0) << 8) | (c || 0);
-      out += B64[n >> 18] + B64[(n >> 12) & 63] + (i + 1 < s.length ? B64[(n >> 6) & 63] : "=") + (i + 2 < s.length ? B64[n & 63] : "=");
-    }
-    return out;
-  });
-  define(global, "atob", s => {
-    s = String(s).replace(/[\s=]/g, "");
-    let out = "", bits = 0, n = 0;
-    for (const ch of s) {
-      const v = B64.indexOf(ch === "-" ? "+" : ch === "_" ? "/" : ch);
-      if (v < 0) throw new DOMException("String contains an invalid character", "InvalidCharacterError");
-      n = (n << 6) | v;
-      bits += 6;
-      if (bits >= 8) { bits -= 8; out += stringFromCharCode((n >> bits) & 255); }
-    }
-    return out;
-  });
+  // the C++ layer's (mrt_js.cpp, Gecko's nsContentUtils::Btoa and Atob)
+  define(global, "btoa", global.__mrtBtoa);
+  define(global, "atob", global.__mrtAtob);
+  delete global.__mrtBtoa;
+  delete global.__mrtAtob;
   // TextEncoder and TextDecoder are in the prelude
 
   // ---- fetch and XMLHttpRequest ----
@@ -1486,8 +1467,7 @@
   const formDataBody = body => (body !== null && typeof body === "object" && implementsInterface(body, "FormData") ? multipartBody(body._list) : null);
   // a body's bytes (a Request's or a Response's), and a Blob of them with the given type
   const bodyBlob = (bytes, type) => createBlob(new MemoryBlobImpl(bytes, makeValidBlobType(type || "")));
-  // Base64 to a Uint8Array and back, by the engine's own methods (task 32239a8a: the window's atob and
-  // btoa, in JS, take about 45 ms for 1 MB).
+  // Base64 to a Uint8Array and back, by the engine's own methods (task 32239a8a).
   const fromBase64 = Uint8Array.fromBase64.bind(Uint8Array);
   const toBase64 = Function.prototype.call.bind(Uint8Array.prototype.toBase64);
   const bodyAsText = b => (typeof b === "string" ? b : new TextDecoder().decode(b));

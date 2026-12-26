@@ -1701,6 +1701,41 @@ console.log(a instanceof NativeAnimation, a.effect instanceof NativeEffect, a.pl
         &["true true running 1"],
     ),
     (
+        "TextEncoder's encode and encodeInto",
+        // the engine's conversion (task 08cc7): each length of UTF-8, lone surrogates as U+FFFD, a rope, and
+        // encodeInto stopping before a character that does not fit; the encodeInto lines are those of
+        // web-platform-tests' encodeInto.any.js
+        r#"<script>
+        const e = new TextEncoder(), cc = String.fromCharCode;
+        const show = s => console.log(e.encode(s).join());
+        show("aZ"); show(cc(0x7f, 0x80, 0xe9, 0x7ff)); show(cc(0x800, 0xffff)); show(cc(0xd834, 0xdf06)); show(cc(0xd834) + "A" + cc(0xdf06, 0xd834));
+        console.log(e.encode().length, e.encode("").length, e.encode(null).join(), e.encode(cc(0xe9).repeat(70000) + "x").length, e.encode("ab".repeat(9) + cc(0x20ac)).length);
+        for (const [s, n] of [["Hi", 0], ["A", 10], [cc(0xd834, 0xdf06), 4], [cc(0xd834, 0xdf06) + "A", 3], [cc(0xd834) + "A" + cc(0xdf06) + "A" + cc(0xa5) + "Hi", 10], ["A" + cc(0xdf06), 4], [cc(0xa5, 0xa5), 3]]) {
+          const all = new Uint8Array(n + 4).fill(1), r = e.encodeInto(s, all.subarray(2, 2 + n));
+          console.log(JSON.stringify(r), all.join());
+        }
+        for (const f of [() => e.encode(Symbol()), () => e.encodeInto(Symbol(), new Uint8Array(1)), () => e.encodeInto("", new Int8Array(1))]) try { f(); } catch (x) { console.log(x.name); }
+        </script>"#,
+        &[
+            "97,90",
+            "127,194,128,195,169,223,191",
+            "224,160,128,239,191,191",
+            "240,157,140,134",
+            "239,191,189,65,239,191,189,239,191,189",
+            "0 0 110,117,108,108 140001 21",
+            r#"{"read":0,"written":0} 1,1,1,1"#,
+            r#"{"read":1,"written":1} 1,1,65,1,1,1,1,1,1,1,1,1,1,1"#,
+            r#"{"read":2,"written":4} 1,1,240,157,140,134,1,1"#,
+            r#"{"read":0,"written":0} 1,1,1,1,1,1,1"#,
+            r#"{"read":5,"written":10} 1,1,239,191,189,65,239,191,189,65,194,165,1,1"#,
+            r#"{"read":2,"written":4} 1,1,65,239,191,189,1,1"#,
+            r#"{"read":1,"written":2} 1,1,194,165,1,1,1"#,
+            "TypeError",
+            "TypeError",
+            "TypeError",
+        ],
+    ),
+    (
         "streams and text decoding",
         // the Streams standard (ReadableStream, its reader, pulls, WritableStream, TransformStream,
         // pipes, tee, async iteration, errors, cancel), streaming UTF-8 decoding and TextDecoderStream;

@@ -5821,6 +5821,186 @@ NATIVE(Global_mrtEncode) {
   return NewString(cx, s, len, args.rval());
 }
 
+// ---- base64 and UTF-8 (window.btoa and atob, TextEncoder) ----
+
+static const char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+// each character's value; 255 for one outside the alphabet
+struct Base64DecodeTable {
+  uint8_t mValues[256];
+  constexpr Base64DecodeTable() : mValues() {
+    for (int i = 0; i < 256; i++) mValues[i] = 255;
+    for (int i = 0; i < 64; i++) mValues[uint8_t(kBase64Alphabet[i])] = uint8_t(i);
+  }
+};
+static constexpr Base64DecodeTable kBase64Decode;
+
+using Latin1Buffer = js::UniquePtr<JS::Latin1Char[], JS::FreePolicy>;
+
+// `aLength` characters as base64 into `aOut` (4 for each 3 begun); false when one is over U+00FF.
+template <typename CharT>
+static bool EncodeBase64(const CharT* aText, size_t aLength, JS::Latin1Char* aOut) {
+  // (all of them ORed together: a check for each would slow the loop down)
+  uint32_t seen = 0;
+  size_t i = 0;
+  for (; i + 3 <= aLength; i += 3) {
+    uint32_t a = aText[i], b = aText[i + 1], c = aText[i + 2];
+    seen |= a | b | c;
+    uint32_t n = ((a & 255) << 16) | ((b & 255) << 8) | (c & 255);
+    *aOut++ = kBase64Alphabet[n >> 18];
+    *aOut++ = kBase64Alphabet[(n >> 12) & 63];
+    *aOut++ = kBase64Alphabet[(n >> 6) & 63];
+    *aOut++ = kBase64Alphabet[n & 63];
+  }
+  if (i < aLength) {
+    bool two = i + 1 < aLength;
+    uint32_t a = aText[i], b = two ? aText[i + 1] : 0;
+    seen |= a | b;
+    uint32_t n = ((a & 255) << 16) | ((b & 255) << 8);
+    *aOut++ = kBase64Alphabet[n >> 18];
+    *aOut++ = kBase64Alphabet[(n >> 12) & 63];
+    *aOut++ = two ? kBase64Alphabet[(n >> 6) & 63] : '=';
+    *aOut++ = '=';
+  }
+  return seen < 256;
+}
+
+// The bytes of base64 text into `aOut`, one character each, and their count (nsContentUtils::Atob and
+// Base64.cpp's Base64DecodeHelper, the HTML standard's forgiving-base64 decode): ASCII whitespace is
+// skipped, one or two '=' may end a text whose length is then a multiple of 4, and the bits left over
+// at the end are dropped. False for anything else.
+template <typename CharT>
+static bool DecodeBase64(const CharT* aText, size_t aLength, JS::Latin1Char* aOut, size_t* aOutLength) {
+  JS::Latin1Char* out = aOut;
+  uint32_t bits = 0;
+  size_t digits = 0, pads = 0;
+  for (size_t i = 0; i < aLength; i++) {
+    uint32_t c = aText[i];
+    uint8_t value = c < 256 ? kBase64Decode.mValues[c] : 255;
+    if (value == 255) {
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r') continue;
+      if (c != '=' || ++pads > 2) return false;
+      continue;
+    }
+    if (pads) return false;
+    bits = (bits << 6) | value;
+    if ((++digits & 3) == 0) {
+      *out++ = JS::Latin1Char(bits >> 16);
+      *out++ = JS::Latin1Char(bits >> 8);
+      *out++ = JS::Latin1Char(bits);
+    }
+  }
+  if (pads && (digits + pads) % 4 != 0) return false;
+  switch (digits & 3) {
+    case 1:
+      return false;
+    case 2:
+      *out++ = JS::Latin1Char(bits >> 4);
+      break;
+    case 3:
+      *out++ = JS::Latin1Char(bits >> 10);
+      *out++ = JS::Latin1Char(bits >> 2);
+      break;
+  }
+  *aOutLength = out - aOut;
+  return true;
+}
+
+// What btoa and atob share: the argument as a string, `aConvert(chars, length, out, &outLength)` run on
+// its characters with room for `aRoom(length)`, and the result as a string.
+template <typename Room, typename Convert>
+static bool ConvertBase64(JSContext* cx, const JS::CallArgs& args, const char* aName, Room aRoom, Convert aConvert) {
+  if (args.length() < 1) {
+    return ThrowTypeError(cx, "%s.%s: At least 1 argument required, but only 0 passed", tJs->worker ? "WorkerGlobalScope" : "Window", aName);
+  }
+  JS::RootedString str(cx, JS::ToString(cx, args[0]));
+  if (!str) return false;
+  JSLinearString* linear = JS_EnsureLinearString(cx, str);
+  if (!linear) return false;
+  size_t length = JS::GetLinearStringLength(linear), outLength = 0;
+  Latin1Buffer out(js_pod_malloc<JS::Latin1Char>(aRoom(length) + 1));
+  if (!out) {
+    JS_ReportOutOfMemory(cx);
+    return false;
+  }
+  bool ok;
+  {
+    JS::AutoCheckCannotGC nogc;
+    ok = JS::LinearStringHasLatin1Chars(linear) ? aConvert(JS::GetLatin1LinearStringChars(nogc, linear), length, out.get(), &outLength)
+                                                : aConvert(JS::GetTwoByteLinearStringChars(nogc, linear), length, out.get(), &outLength);
+  }
+  if (!ok) return ThrowNamedDOMException(cx, "InvalidCharacterError", "String contains an invalid character");
+  JSString* result = JS_NewLatin1String(cx, std::move(out), outLength);
+  if (!result) return false;
+  args.rval().setString(result);
+  return true;
+}
+
+// btoa and atob of a window or a worker; bridge.js puts them in place.
+NATIVE(Global_mrtBtoa) {
+  return ConvertBase64(cx, JS::CallArgsFromVp(argc, vp), "btoa", [](size_t n) { return (n + 2) / 3 * 4; },
+                       [](const auto* aText, size_t aLength, JS::Latin1Char* aOut, size_t* aOutLength) {
+                         *aOutLength = (aLength + 2) / 3 * 4;
+                         return EncodeBase64(aText, aLength, aOut);
+                       });
+}
+NATIVE(Global_mrtAtob) {
+  return ConvertBase64(cx, JS::CallArgsFromVp(argc, vp), "atob", [](size_t n) { return n / 4 * 3 + 2; },
+                       [](const auto* aText, size_t aLength, JS::Latin1Char* aOut, size_t* aOutLength) {
+                         return DecodeBase64(aText, aLength, aOut, aOutLength);
+                       });
+}
+
+// __mrtEncodeUTF8(text): a new Uint8Array of the text's UTF-8, a lone surrogate as U+FFFD
+// (TextEncoder::Encode). __mrtEncodeUTF8(text, dest): as many whole characters as fit written into the
+// Uint8Array `dest`, and {read, written} (TextEncoder::EncodeInto).
+NATIVE(Global_mrtEncodeUTF8) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedString str(cx, JS::ToString(cx, args.get(0)));
+  if (!str) return false;
+  if (args.length() > 1) {
+    // (made linear first: the conversion of a rope could collect)
+    if (!JS_EnsureLinearString(cx, str)) return false;
+    JSObject* dest = args[1].isObject() ? JS::Uint8Array::unwrap(&args[1].toObject()).asObject() : nullptr;
+    if (!dest) return ThrowTypeError(cx, "__mrtEncodeUTF8: dest must be a Uint8Array");
+    mozilla::Maybe<std::tuple<size_t, size_t>> done;
+    {
+      JS::AutoCheckCannotGC nogc;
+      size_t length;
+      bool shared;
+      uint8_t* data;
+      js::GetUint8ArrayLengthAndData(dest, &length, &shared, &data);
+      done = JS_EncodeStringToUTF8BufferPartial(cx, str, mozilla::Span<char>(reinterpret_cast<char*>(data), length));
+    }
+    if (!done) {
+      JS_ReportOutOfMemory(cx);
+      return false;
+    }
+    JS::RootedObject result(cx, JS_NewPlainObject(cx));
+    if (!result || !JS_DefineProperty(cx, result, "read", double(std::get<0>(*done)), JSPROP_ENUMERATE) ||
+        !JS_DefineProperty(cx, result, "written", double(std::get<1>(*done)), JSPROP_ENUMERATE)) {
+      return false;
+    }
+    args.rval().setObject(*result);
+    return true;
+  }
+  JSLinearString* linear = JS_EnsureLinearString(cx, str);
+  if (!linear) return false;
+  size_t length = JS::GetDeflatedUTF8StringLength(linear);
+  JSObject* bytes = JS_NewUint8Array(cx, length);
+  if (!bytes) return false;
+  {
+    JS::AutoCheckCannotGC nogc;
+    bool shared;
+    uint8_t* data;
+    size_t room;
+    js::GetUint8ArrayLengthAndData(bytes, &room, &shared, &data);
+    // (`str` is linear since JS_EnsureLinearString; the allocation may have moved it)
+    JS::DeflateStringToUTF8Buffer(JS_ASSERT_STRING_IS_LINEAR(str), mozilla::Span<char>(reinterpret_cast<char*>(data), room));
+  }
+  args.rval().setObject(*bytes);
+  return true;
+}
+
 // The names of a URL record's properties, in the order src/url.rs gives their values.
 static const char* const kURLRecordNames[] = {"protocol", "username", "password", "host", "hostname", "port",
                                               "pathname", "search", "hash", "origin", "href"};
@@ -9501,6 +9681,9 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtIntegrity", Global_mrtIntegrity, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtBtoa", Global_mrtBtoa, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtAtob", Global_mrtAtob, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtEncodeUTF8", Global_mrtEncodeUTF8, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtDocumentURL", Global_mrtDocumentURL, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
@@ -11677,6 +11860,9 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtIntegrity", Global_mrtIntegrity, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtCompression", Global_mrtCompression, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncode", Global_mrtEncode, 3, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtBtoa", Global_mrtBtoa, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtAtob", Global_mrtAtob, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtEncodeUTF8", Global_mrtEncodeUTF8, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||

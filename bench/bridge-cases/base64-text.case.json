@@ -1,0 +1,3 @@
+{
+  "about": "btoa, atob and TextEncoder in the page, a frame's window and a worker: what they accept, their results and their errors"
+}
