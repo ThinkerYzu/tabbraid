@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><title>Cancelled Tab and arrow keys</title>
+<style>body{margin:8px;font:14px sans-serif} p{margin:6px 0} iframe{border:1px solid}</style>
+<p><input id="first"><input id="field"><input id="other"><button id="plain">plain</button></p>
+<p><input type="radio" name="r" id="r1" checked><input type="radio" name="r" id="r2"><input type="radio" name="r" id="r3"></p>
+<p><button id="t1">roving 1</button><button id="t2" tabindex="-1">roving 2</button></p>
+<p id="edit" contenteditable>hello</p>
+<iframe id="frame" width="500" height="50" srcdoc="<!doctype html><body style='margin:4px'><input id=ffield><input id=fother><input type=radio name=f id=f1><input type=radio name=f id=f2>"></iframe>
+<p><input id="last"></p>
+<script>
+// Task ff245: what a page sees of a Tab, or an arrow key at a radio, whose keydown it cancels. Firefox
+// then moves no focus. test_browser_canceled_focus_keys gives this page the same input in Firefox and in
+// the viewer and compares the logs. `canceling` is switched with the c key at #plain.
+const $ = id => document.getElementById(id);
+const nameOf = n => n ? n.id || n.nodeName : "none";
+window.seen = [];
+let canceling = true, moving = false;
+const say = s => { seen.push(s); console.log("KEY " + s); };
+const report = e => {
+  // (nor the focus of the window itself, which the document gets, and which the viewer's page has all along)
+  if (e.target.nodeType === 9) return;
+  const inner = $("frame").contentDocument;
+  say(`${e.type} ${nameOf(e.target)}` + (e.key ? ` ${e.key}` : "") + `` + (moving ? "" : ` on=${nameOf(document.activeElement)},${nameOf(inner.activeElement)}`) +
+    ("relatedTarget" in e && e.type !== "click" ? ` related=${nameOf(e.relatedTarget)}` : "") +
+    (e.type === "input" || e.type === "change" ? ` value=${e.target.value ?? e.target.textContent}` : ""));
+};
+const key = e => {
+  if (e.target.id === "plain" && e.key === "c") canceling = !canceling;
+  if (!canceling || !(e.key === "Tab" || (e.key.startsWith("Arrow") && e.target.type === "radio") || ["t1", "t2"].includes(e.target.id))) return;
+  e.preventDefault();
+  // (a page that cancels the key and moves the focus itself; activeElement meanwhile is another gap, ec2e4)
+  moving = true;
+  if (e.target.id === "t1") $("t2").focus();
+  else if (e.target.id === "t2") $("t1").focus();
+  moving = false;
+};
+const TYPES = ["keydown", "keyup", "click", "focus", "blur", "focusin", "focusout", "input", "change"];
+const watch = doc => { for (const type of TYPES) doc.addEventListener(type, report, true); doc.addEventListener("keydown", key); };
+watch(document);
+$("frame").addEventListener("load", () => { watch($("frame").contentDocument); say("ready"); });
+</script>

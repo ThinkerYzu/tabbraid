@@ -19880,8 +19880,8 @@
   //   ["adopted", text]             the document's adopted sheets, as one <style> in the tab
   //   ["escroll", id, x, y, seq]    an element scroll container the page scrolled (elementScroll)
   //   ["focus", id, seq]            the element the page focused, or 0 for none (focus)
-  //   ["pc", task]                  the page cancelled the press of that input task: the tab puts its
-  //                                 focus back (refusePress)
+  //   ["pc", task]                  the page cancelled the press, or the key that moves the focus, of
+  //                                 that input task: the tab puts its focus back (refusePress)
   //   ["v", id, value, checked]     a form control's value and checkedness, once they are not what
   //                                 its attributes and text give; for a file input with files, their
   //                                 names follow, for an indeterminate checkbox true
@@ -21522,7 +21522,7 @@
   // mirror.press, shared with the frames' windows, since a press in one moves the focus of another:
   //   prevented: the page cancelled the pointerdown; released: its pointerup has come, so the next
   //   mouseup is the last event dropped; refusing: the focus events that come next are the press's
-  // mirror.focusRefused: the task of the last press refused. Until the tab says that it has undone it
+  // mirror.focusRefused: the task of the last press or key refused. Until the tab says that it has undone it
   // (`pressUndone`), or the owner moves the focus otherwise, its focus and selection are not the page's.
   //
   // When the owner moves the focus before the tab has undone it (a quick click at a label, whose click
@@ -21530,17 +21530,36 @@
   // focused element gets its blur here then (leaveFocus), and the tab's is not fired. In mirror.press:
   //   lost: the element whose blur was not fired, for its focusout; gained: the one that has got the
   //   focus and from: the id of the page's element that lost it, for the relatedTarget of both events
+  //
+  // A key that moves the focus, Tab or an arrow at a radio, is refused in the same way when the page
+  // cancels its keydown (task ff245, B614). The tab gives the key's keyup, and the next such key, to
+  // the element it moved to: until it has undone the move they are the page's focused element's
+  // (refusedKeyTarget).
   const FOCUS_EVENTS = new Set(["focus", "blur", "focusin", "focusout"]);
+  const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
   const tabKeepsPress = ev => mirror.focusRefused > (ev.pressUndone ?? 0);
   function refusePress(ev) {
     mirror.press.refusing = true;
     mirror.focusRefused = ev.task;
     mirror.pressesCanceled.push(ev.task);
   }
-  // Notes what the owner's event `e`, now dispatched, means for the rest of its press
-  function pressCanceled(ev, e) {
+  // Whether Firefox moves the focus for the key event with `fields` at `target` (the same rule as
+  // movesFocus in viewer.js, which keeps the focus before such a key)
+  function movesFocus(fields, target) {
+    if (!fields || fields.isComposing || fields.keyCode === 229 || fields.altKey || fields.ctrlKey || fields.metaKey) return false;
+    return fields.key === "Tab" || (ARROW_KEYS.has(fields.key) && isBox(target) && typeOf(target) === "radio");
+  }
+  // The element that gets the owner's key event `ev`, which the tab gave to `target`: the page's
+  // focused element while the tab has not undone the last refused press or key
+  function refusedKeyTarget(ev, target) {
+    if (!tabKeepsPress(ev) || !(ev.type === "keyup" || (ev.type === "keydown" && movesFocus(ev.fields, target)))) return target;
+    const el = global.__mrt.focusedInside();
+    return el && mirror.ids.has(el) ? el : target;
+  }
+  // Notes what the owner's event `e`, now dispatched at `target`, means for the rest of its press or key
+  function pressCanceled(ev, e, target) {
     if (!e.defaultPrevented) return;
-    if (ev.type === "mousedown") refusePress(ev);
+    if (ev.type === "mousedown" || (ev.type === "keydown" && movesFocus(ev.fields, target))) refusePress(ev);
     // (a touch's mouse events come after its pointerup, and are not this pointer's)
     else if (ev.type === "pointerdown" && ev.fields && ev.fields.isPrimary && ev.fields.pointerType !== "touch") {
       mirror.press.prevented = true;
@@ -21729,10 +21748,17 @@
     // (an element's scroll, with its offset in the tab: `elementScroll`, below)
     const elementScrolled = (ev.type === "scroll" || ev.type === "scrollend") && arrayIsArray(ev.elementScroll);
     if (!elementScrolled && (ev.type === "scroll" || ev.type === "scrollend") && (ev.echo || !rootOffset)) return;
-    const target = node(ev.target);
+    let target = node(ev.target);
     if (!target) { input.missed++; return; }
     input.events++;
-    if (!passed && droppedPress(ev, target)) return;
+    if (!passed) {
+      if (droppedPress(ev, target)) return;
+      const focused = refusedKeyTarget(ev, target);
+      if (focused !== target) {
+        target = focused;
+        ev.target = mirror.ids.get(target);
+      }
+    }
     // (task ded77) the owner's click on a frame the ad pilot holds asks for it
     if (ev.type === "click") frameLoadByInput(target);
     // a node of a frame's document: its window dispatches the event, with its own focus, selection
@@ -21886,7 +21912,7 @@
     } finally { navigation.input--; }
     editCanceled(ev, e, target);
     keyClickCanceled(ev, e);
-    pressCanceled(ev, e);
+    pressCanceled(ev, e, target);
   }
   // The value of a control after the edit the tab made from `base` to `edited`, made on the runtime's
   // value `current` instead (task 464ad): `base` is what the tab had, which differs from the
@@ -22860,6 +22886,12 @@
     // a field of this window that owes its change event, which came with a focus move the page
     // refused (droppedPress): it is fired when the field loses the focus (commitTyped)
     oweChange(field) { typedField = { field, value: null }; },
+    // the focused element of this window, or of the focused frame; the body when there is none
+    focusedInside() {
+      const el = focusedElement(), win = el && frameWindowOf(el);
+      if (win && !crossOriginWindowsHeld.has(win) && !__mrtWindows(5, win)) return win.__mrt.focusedInside();
+      return el || document.body;
+    },
     // takes the focus from this window's focused element, or from the one in the focused frame, for
     // `to` (or nothing), with its change, blur and focusout. The id of the element, or null when there
     // is none or it is of another document than `to`

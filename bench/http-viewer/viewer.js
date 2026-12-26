@@ -366,7 +366,8 @@ let focusSeq = 0, focusWanted = null, pageFocusing = false;
 // The owner's presses of the last PRESS_KEPT ms and what had the focus in the copy before each
 // (capture): {task, at, type, moving, focus, caret}. The page may cancel one in the runtime, after this
 // Firefox moved the focus and the caret (task e747c): the runtime says so with a "pc" op naming the task
-// of the pointerdown or mousedown, and they are put back (undoPress), unless the focus moved again
+// of the pointerdown or mousedown (or of the keydown of a key that moves the focus, movesFocus: task
+// ff245), and they are put back (undoPress), unless the focus moved again
 // since. After another press (a double click) they are what that one goes back to. `moving` while the
 // focus events of the press itself come. pressUndone is the last such task taken, sent with each
 // event: from then on the copy's focus is the page's again.
@@ -441,7 +442,14 @@ function focusedDeep() {
     el = inner;
   }
 }
-// Undoes the press of the input task `task`. The caret it put back, in an editing host, or null.
+// Whether this Firefox moves the focus for the keydown `e` at `el`, unless the page cancels it (the same
+// rule as movesFocus in bridge.js)
+function movesFocus(e, el) {
+  if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return false;
+  return e.key === "Tab" || (/^Arrow/.test(e.key) && el.localName === "input" && el.type === "radio");
+}
+// Undoes the press, or the key's focus move, of the input task `task`. The caret it put back, in an
+// editing host, or null.
 function undoPress(task) {
   pressUndone = Math.max(pressUndone, task);
   const at = presses.findLastIndex(p => p.task <= task);
@@ -452,9 +460,13 @@ function undoPress(task) {
   const top = frame.contentDocument, now = focusedDeep();
   pageFocusing = true;
   try {
-    if (focus && focus !== top.body) { if (focus !== now && focus.isConnected) focus.focus({preventScroll: true}); }
+    // (Tab at the copy's last element moved to #page-end, Shift+Tab at its first one to the viewer's
+    // buttons: `focus` is still what has the focus in the copy)
+    const left = !top.hasFocus() && document.hasFocus();
+    if (focus && focus !== top.body) { if ((focus !== now || left) && focus.isConnected) focus.focus({preventScroll: true}); }
     // (in a frame: its element there, then the frame itself)
     else if (now && now !== top.body) { now.blur(); if (now.ownerDocument !== top) focusedIn(top)?.blur(); }
+    if (left && !top.hasFocus()) frame.contentWindow.focus();
   } finally { pageFocusing = false; }
   if (caret) restoreEditableSelection(caret.host.ownerDocument, caret);
   return caret;
@@ -1423,7 +1435,7 @@ function capture(e) {
   const sel = view.getSelection();
   if (sel) ev.selection = [sel.type, sel.toString(), idOf(sel.anchorNode), sel.anchorOffset, idOf(sel.focusNode), sel.focusOffset];
   const caret = editableSelection(doc);
-  if (e.type === "pointerdown" || e.type === "mousedown") {
+  if (e.type === "pointerdown" || e.type === "mousedown" || (e.type === "keydown" && movesFocus(e, path[0]))) {
     // (the mousedown after a pointerdown is the same press)
     const last = presses.at(-1);
     if (e.type === "mousedown" && last?.type === "pointerdown") { last.type = "mousedown"; last.moving = true; }

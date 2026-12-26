@@ -934,9 +934,12 @@ const listener = e => {
     cancelable: e.cancelable, composed: e.composed, fields, scroll: [window.scrollX, window.scrollY],
     scrollSeq: globalThis.mirrorScrollSeq || 0, focusSeq: globalThis.mirrorFocusSeq || 0,
     pressUndone: globalThis.mirrorPressUndone || 0, at: Date.now() };
-  // the owner's press and the focus before it, for a page that cancels it (the "pc" op)
+  // the owner's press, or key that moves the focus, and the focus before it, for a page that cancels
+  // it (the "pc" op)
   const press = globalThis.mirrorPress;
-  if (e.type === "pointerdown" || (e.type === "mousedown" && press?.type !== "pointerdown")) globalThis.mirrorPress = { task, type: e.type, focus: active, moving: true };
+  const movesFocus = e.type === "keydown" && !e.isComposing && e.keyCode !== 229 && !e.altKey && !e.ctrlKey && !e.metaKey
+    && (e.key === "Tab" || (/^Arrow/.test(e.key) && path[0].localName === "input" && path[0].type === "radio"));
+  if (movesFocus || e.type === "pointerdown" || (e.type === "mousedown" && press?.type !== "pointerdown")) globalThis.mirrorPress = { task, type: e.type, focus: active, moving: true };
   else if (e.type === "mousedown") press.type = "mousedown";
   else if (["focus", "blur", "focusin", "focusout"].includes(e.type)) { if (!press?.moving) globalThis.mirrorPress = null; }
   else if (press && e.type !== "change") press.moving = false;

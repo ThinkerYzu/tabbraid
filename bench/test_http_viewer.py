@@ -2503,6 +2503,8 @@ class Runtime(unittest.TestCase):
             page = "box-clicks.html"
         if self._testMethodName == "test_browser_canceled_press":
             page = "canceled-press.html"
+        if self._testMethodName == "test_browser_canceled_focus_keys":
+            page = "canceled-focus-keys.html"
         if self._testMethodName == "test_browser_closed_shadow":
             page = "closed-shadow.html"
         if self._testMethodName == "test_browser_style_text":
@@ -8748,6 +8750,109 @@ onmessage = e => {{
                 viewer.append((name, seen[last:], browser.execute_script(focused)))
                 last = len(seen)
             self.assertEqual(viewer, firefox)
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_canceled_focus_keys(self):
+        # Task ff245 (B614): the page cancels the keydown of Tab, or of an arrow key at a radio. As in this
+        # Firefox, the focus stays, in the page and in the copy, the next keys go there, and an edited field
+        # fires its change only when it loses the focus. The log is the one the page gives opened in this Firefox.
+        from marionette_driver.by import By
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        self.maxDiff = None
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        state = """const name = d => d.activeElement?.id || d.activeElement?.nodeName, inner = document.getElementById("frame").contentDocument;
+            return [name(document), name(inner), document.hasFocus(), [...document.querySelectorAll("[type=radio]"), ...inner.querySelectorAll("[type=radio]")].filter(r => r.checked).map(r => r.id)]"""
+        find = lambda name: browser.find_element(By.ID, name)
+        TAB, SHIFT, DOWN, UP, END = "\ue004", "\ue008", "\ue015", "\ue013", "\ue010"
+
+        def press(name):
+            ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"}).pointer_move(0, 0, origin=find(name)).pointer_down(0).pointer_up(0).perform()
+
+        def framed(name):
+            browser.switch_to_frame(find("frame"))
+            press(name)
+            browser.switch_to_parent_frame()
+
+        def typed(text, shift=False, hold=0):
+            """Keys at whatever has the focus; `hold`: ms between a key's down and up, as a person's"""
+            keys = ActionSequence(browser, "key", "keyboard")
+            if shift:
+                keys.key_down(SHIFT)
+            for c in text:
+                keys.key_down(c)
+                if hold:
+                    keys.pause(hold)
+                keys.key_up(c)
+            if shift:
+                keys.key_up(SHIFT)
+            keys.perform()
+
+        at = lambda name: (name, lambda: press(name))
+        inside = lambda name: (name, lambda: framed(name))
+        keys = lambda name, *args, **kw: (name, lambda: typed(*args, **kw))
+        tab, back, twice = keys("Tab", TAB), keys("Shift+Tab", TAB, shift=True), keys("Tab twice", TAB + TAB)
+        leave, leave_back = keys("Tab out", TAB, hold=250), keys("Shift+Tab out", TAB, shift=True, hold=250)
+        steps = [("load", lambda: None),
+                 # nothing has the focus, then a field; a key held as long as a person holds it
+                 tab, at("field"), tab, keys("a", "a"), tab, keys("b", "b"), back, twice, keys("held Tab", TAB, hold=120), keys("c", "c"), at("other"), tab, at("plain"), tab,
+                 # the first and the last element: Tab would leave the page (and a keyup that comes before the
+                 # copy has its focus back goes to the viewer)
+                 at("first"), leave_back, keys("d", "d"), at("last"), leave, keys("e", "e"), at("plain"),
+                 # radios, then the page's own focus moves
+                 at("r1"), keys("Down", DOWN), keys("Up", UP), keys("Down twice", DOWN + DOWN), tab, keys("held Down", DOWN, hold=120), at("r2"), keys("Down", DOWN),
+                 at("t1"), keys("held Down", DOWN, hold=120), tab, tab, keys("held Down", DOWN, hold=120), at("plain"),
+                 # an editing host keeps its caret
+                 at("edit"), keys("End 1", END + "1"), tab, keys("2", "2"), back, keys("3", "3"),
+                 # in a frame, and out of it
+                 inside("ffield"), tab, keys("f", "f"), back, keys("g", "g"), inside("f1"), keys("Down", DOWN), tab, inside("fother"), at("edit"), tab, keys("4", "4"),
+                 # keys the page does not cancel move the focus as ever
+                 at("plain"), keys("c", "c"), at("first"), tab, keys("h", "h"), tab, back, at("r1"), keys("Down", DOWN), at("plain"), keys("c", "c"), at("field"), tab, keys("i", "i"), at("plain")]
+        marks = lambda: re.findall(r"KEY (.*)", log.read_text())
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/canceled-focus-keys.html")
+            self.until(lambda: browser.execute_script("return window.wrappedJSObject.seen.length") == 1)
+            firefox, last = [], 1
+            for name, act in steps:
+                act()
+                time.sleep(0.1)
+                seen = browser.execute_script("return window.wrappedJSObject.seen")
+                firefox.append((name, seen[last:], browser.execute_script(state)))
+                last = len(seen)
+
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
+            browser.switch_to_frame(find("page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: marks() == ["ready"])
+            # (the copy has the window's focus, as the page opened in Firefox does)
+            browser.execute_script("window.focus()")
+            viewer, last = [], 1
+            for name, act in steps:
+                expected = firefox[len(viewer)]
+                act()
+                try:
+                    self.until(lambda: len(marks()) - last >= len(expected[1]) and browser.execute_script(state) == expected[2], 1.5)
+                except AssertionError:
+                    pass
+                # (nothing comes late, and the copy keeps its focus)
+                time.sleep(0.2)
+                seen = marks()
+                viewer.append((name, seen[last:], browser.execute_script(state)))
+                last = len(seen)
+            self.assertEqual([(i, *step) for i, step in enumerate(viewer)], [(i, *step) for i, step in enumerate(firefox)])
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
         finally:

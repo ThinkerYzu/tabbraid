@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>canceled-focus-keys</title>
+<!-- Keys the page cancels that would move the focus (B614): Firefox moves none for a cancelled Tab, or
+     a cancelled arrow key at a radio. canceled-focus-keys.actions.json types them at a field that has just
+     been edited and at a radio, then at a button where the page does not cancel them. -->
+<style>button, input { margin: 6px; }</style>
+<input id="field"><input id="other"><input type="radio" name="r" id="r1" checked><input type="radio" name="r" id="r2"><button id="plain">plain</button><button id="next">next</button>
+<script>
+const log = window.__log = [];
+const nameOf = n => n ? n.id || n.nodeName : "none";
+for (const type of ["keydown", "keyup", "click", "focus", "blur", "focusin", "focusout", "input", "change"])
+  document.addEventListener(type, e => {
+    if (e.target === document) return;
+    log.push(`${type} ${nameOf(e.target)}` + (e.key ? ` ${e.key}` : "") + ` active ${nameOf(document.activeElement)}` + (e instanceof FocusEvent ? ` related ${nameOf(e.relatedTarget)}` : "") + (type === "input" || type === "change" ? ` value ${e.target.value}` : ""));
+  }, true);
+document.addEventListener("keydown", e => { if (e.target.id !== "plain" && (e.key === "Tab" || e.key.startsWith("Arrow"))) e.preventDefault(); });
+document.getElementById("next").addEventListener("keyup", () => setTimeout(() => log.push("end"), 100));
+</script>

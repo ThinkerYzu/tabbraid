@@ -2530,3 +2530,7 @@ bench/bridge-cases/frame-sandbox-worker.js
 bench/bridge-cases/frame-sandbox.case.json
 bench/bridge-cases/frame-sandbox.firefox.txt
 bench/bridge-cases/frame-sandbox.html
+bench/http-viewer/canceled-focus-keys.html
+bench/bridge-cases/canceled-focus-keys.actions.json
+bench/bridge-cases/canceled-focus-keys.case.json
+bench/bridge-cases/canceled-focus-keys.html
