@@ -839,6 +839,10 @@
   // writes what fits into the Uint8Array `dest` and returns {read, written}
   const encodeUTF8 = global.__mrtEncodeUTF8;
   delete global.__mrtEncodeUTF8;
+  // TextDecoder's (the C++ layer's): decodeUTF8(bytes, fatal, pending) is the text of a Uint8Array, or
+  // null when `fatal` and malformed. An array `pending` gets the bytes of a character unfinished at the end.
+  const decodeUTF8 = global.__mrtDecodeUTF8;
+  delete global.__mrtDecodeUTF8;
   // ECMAScript's own constructors, whose names and aliases are the language's (String.prototype's
   // trimLeft is its trimStart)
   const ES_CONSTRUCTORS = /^(Aggregate|Eval|Range|Reference|Syntax|Type|URI|Suppressed|Internal)?Error$|^(Big)?(Int|Uint|Float)(8|16|32|64)(Clamped)?Array$|^Big(Int|Uint)64Array$|^(Array|ArrayBuffer|SharedArrayBuffer|AsyncDisposableStack|DisposableStack|BigInt|Boolean|DataView|Date|FinalizationRegistry|Function|Iterator|Map|Number|Object|Promise|Proxy|RegExp|Set|String|Symbol|WeakMap|WeakRef|WeakSet)$/;
@@ -2451,8 +2455,9 @@
     // Firefox decodes every label encoding_rs knows; here every label decodes as UTF-8 (GAPS B27).
     // The decoder follows the Encoding standard's UTF-8 decoder: U+FFFD for each maximal invalid
     // subpart (or a TypeError when `fatal`), the BOM dropped unless `ignoreBOM`, and with `stream` an
-    // incomplete sequence at the end kept for the next call. The encoder is the C++ layer's
-    // (encodeUTF8, the engine's conversion, as Gecko's TextEncoder).
+    // incomplete sequence at the end kept for the next call. Both conversions are the C++ layer's:
+    // encodeUTF8 (the engine's, as Gecko's TextEncoder) and decodeUTF8 (encoding_rs, as Gecko's
+    // TextDecoder). What a decoder keeps between calls is data here, which a checkpoint saves.
     class TextEncoder {
       constructor() { brand(this, TextEncoder); }
       get encoding() { return "utf-8"; }
@@ -2466,10 +2471,14 @@
     }
     const toBytes = input => {
       if (input === undefined) return new Uint8Array(0);
-      if (input instanceof ArrayBuffer) return new Uint8Array(bufferChecks(input, "TextDecoder.decode: Argument 1", true));
+      // (a detached buffer, or a view of one, has no bytes)
+      if (input instanceof ArrayBuffer) {
+        bufferChecks(input, "TextDecoder.decode: ArrayBuffer branch of (ArrayBufferView or ArrayBuffer)");
+        return input.detached ? new Uint8Array(0) : new Uint8Array(input);
+      }
       if (ArrayBuffer.isView(input)) {
-        bufferChecks(input, "TextDecoder.decode: Argument 1", true);
-        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        bufferChecks(input, "TextDecoder.decode: ArrayBufferView branch of (ArrayBufferView or ArrayBuffer)");
+        return input.buffer.detached ? new Uint8Array(0) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       }
       throw new TypeError("TextDecoder.decode: Argument 1 could not be converted to any of: ArrayBufferView, ArrayBuffer.");
     };
@@ -2485,37 +2494,27 @@
       get encoding() { return "utf-8"; }
       decode(input, options = {}) {
         const stream = !!(options && options.stream);
-        const fresh = toBytes(input);
-        const bytes = this._pending.length ? Uint8Array.from([...this._pending, ...fresh]) : fresh;
-        this._pending = [];
-        let out = "", i = 0;
-        const fail = () => { if (this.fatal) { this._pending = []; this._bomSeen = false; throw new TypeError("TextDecoder.decode: Decoding failed."); } out += "\ufffd"; };
-        while (i < bytes.length) {
-          const b = bytes[i];
-          if (b < 0x80) { out += stringFromCharCode(b); i++; continue; }
-          let need, lower = 0x80, upper = 0xbf, cp;
-          if (b >= 0xc2 && b <= 0xdf) { need = 1; cp = b & 0x1f; }
-          else if (b >= 0xe0 && b <= 0xef) { need = 2; cp = b & 0xf; if (b === 0xe0) lower = 0xa0; if (b === 0xed) upper = 0x9f; }
-          else if (b >= 0xf0 && b <= 0xf4) { need = 3; cp = b & 7; if (b === 0xf0) lower = 0x90; if (b === 0xf4) upper = 0x8f; }
-          else { fail(); i++; continue; }
-          let j = 1;
-          for (; j <= need; j++) {
-            if (i + j >= bytes.length) break;
-            const c = bytes[i + j];
-            if (c < lower || c > upper) break;
-            lower = 0x80; upper = 0xbf;
-            cp = (cp << 6) | (c & 0x3f);
-          }
-          if (j > need) { out += stringFromCodePoint(cp); i += need + 1; continue; }
-          if (i + j >= bytes.length && stream) { this._pending = [...bytes.subarray(i)]; break; }
-          fail();
-          i += j;
+        let bytes = toBytes(input);
+        const before = this._pending;
+        if (before.length) {
+          const joined = new Uint8Array(before.length + bytes.length);
+          joined.set(before);
+          joined.set(bytes, before.length);
+          bytes = joined;
+        }
+        const pending = [];
+        let out = decodeUTF8(bytes, this.fatal, stream ? pending : undefined);
+        this._pending = pending;
+        if (out === null) {
+          // (a stream goes on after its error, past the place of a BOM)
+          this._bomSeen = stream;
+          throw new TypeError("TextDecoder.decode: Decoding failed.");
         }
         if (!this._bomSeen && out.length > 0) {
           this._bomSeen = true;
           if (!this.ignoreBOM && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
         }
-        if (!stream) { this._pending = []; this._bomSeen = false; }
+        if (!stream) this._bomSeen = false;
         return out;
       }
     }

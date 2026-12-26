@@ -1736,6 +1736,37 @@ console.log(a instanceof NativeAnimation, a.effect instanceof NativeEffect, a.pl
         ],
     ),
     (
+        "TextDecoder's decode",
+        // encoding_rs's conversion (task d9e32): one-byte and two-byte texts, U+FFFD for each malformed part,
+        // a BOM, fatal, a stream cut inside a character, shared bytes refused; Firefox's results
+        r#"<script>
+        const show = s => [...s].map(c => c.codePointAt(0).toString(16)).join(" ");
+        const run = (options, ...calls) => { const d = new TextDecoder("utf-8", options); console.log(calls.map(([bytes, stream]) => { try { return show(d.decode(Uint8Array.from(bytes), { stream })); } catch (e) { return e.name; } }).join("|")); };
+        run({}, [[0x61, 0xc3, 0xbf]], [[0xe2, 0x82, 0xac]], [[0xf0, 0x9f, 0x98, 0x80, 0x62]], [[]]);
+        run({}, [[0xc0, 0x80]], [[0xe2, 0x82]], [[0xed, 0xa0, 0x80]], [[0xf0, 0x9f, 0x98, 0x61]]);
+        run({}, [[0xef, 0xbb], true], [[0xbf, 0x61], true], [[0xef, 0xbb, 0xbf]], [[0xef, 0xbb, 0xbf, 0x62]]);
+        run({ ignoreBOM: true }, [[0xef, 0xbb, 0xbf, 0x61]]);
+        run({}, [[0x61, 0xf0, 0x9f], true], [[0x98], true], [[0x80, 0xc3], true], [[]], [[0x61]]);
+        run({ fatal: true }, [[0x61, 0xe2], true], [[0x82, 0xac], true], [[0xff, 0xe2], true], [[0x62]], [[0xc3]]);
+        const shared = new Uint8Array(new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer, 0, 3);
+        shared.set([0x61, 0xc3, 0xa9]);
+        run({ fatal: true }, [[0xff]], [[0xef, 0xbb, 0xbf, 0x61]]);
+        try { new TextDecoder().decode(shared); } catch (e) { console.log(e.name); }
+        console.log(new TextDecoder().decode(new Uint8Array(1 << 20).fill(97)).length);
+        </script>"#,
+        &[
+            "61 ff|20ac|1f600 62|",
+            "fffd fffd|fffd|fffd fffd fffd|fffd 61",
+            "|61|feff|62",
+            "feff 61",
+            "61||1f600|fffd|61",
+            "61|20ac|TypeError|62|TypeError",
+            "TypeError|61",
+            "TypeError",
+            "1048576",
+        ],
+    ),
+    (
         "streams and text decoding",
         // the Streams standard (ReadableStream, its reader, pulls, WritableStream, TransformStream,
         // pipes, tee, async iteration, errors, cancel), streaming UTF-8 decoding and TextDecoderStream;

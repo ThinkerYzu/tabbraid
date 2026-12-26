@@ -14,6 +14,7 @@ mod host;
 mod integrity;
 pub mod procmem;
 mod url;
+mod utf8;
 mod worker;
 
 use std::ffi::{c_char, c_int, c_void, CString};

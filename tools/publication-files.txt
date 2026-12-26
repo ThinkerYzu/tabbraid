@@ -507,6 +507,7 @@ mrt-js/src/lib.rs
 mrt-js/src/procmem.rs
 mrt-js/src/procmem/linux.rs
 mrt-js/src/url.rs
+mrt-js/src/utf8.rs
 mrt-js/src/worker.rs
 mrt-js/tests/bindings.rs
 mrt-js/tools/build-android.sh
@@ -2424,6 +2425,9 @@ tools/test_browser_origins.py
 bench/bridge-cases/base64-text-worker.js
 bench/bridge-cases/base64-text.case.json
 bench/bridge-cases/base64-text.html
+bench/bridge-cases/text-decoder-worker.js
+bench/bridge-cases/text-decoder.case.json
+bench/bridge-cases/text-decoder.html
 bench/bridge-cases/script-integrity.case.json
 bench/bridge-cases/script-integrity.css
 bench/bridge-cases/script-integrity.html.in

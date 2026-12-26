@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- TextDecoder's UTF-8, against release Firefox: bench/compare_bridge.py text-decoder.
+     The cases are in text-decoder-worker.js, which runs them in the page and in a worker. -->
+<html><head><meta charset="utf-8"><title>text-decoder</title></head><body><p>text decoder</p>
+<iframe></iframe>
+<script src="text-decoder-worker.js"></script>
+<script>
+(async function () {
+  const log = [];
+  try {
+    textDecoderCases(log);
+    // a frame's window: its own errors, and bytes of its realm
+    const w = document.querySelector("iframe").contentWindow;
+    try { new w.TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([255])); } catch (e) { log.push(`frame ${e.name} ${e instanceof w.TypeError} ${e instanceof TypeError}`); }
+    log.push("frame " + new TextDecoder().decode(new w.Uint8Array([97, 98])));
+    // the runtime's own users
+    const body = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0xc3, 0xa9, 0xff, 0xe2, 0x82]);
+    log.push("Response.text " + escape(await new Response(body).text()), "Blob.text " + escape(await new Blob([body]).text()));
+    const parts = [];
+    const source = new ReadableStream({ start(c) { for (const b of body) c.enqueue(Uint8Array.of(b)); c.close(); } });
+    for await (const s of source.pipeThrough(new TextDecoderStream())) parts.push(escape(s));
+    log.push("TextDecoderStream " + parts.join("|"));
+    const worker = new Worker("text-decoder-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(e.message); worker.postMessage(""); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

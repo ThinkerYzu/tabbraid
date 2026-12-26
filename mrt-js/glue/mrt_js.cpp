@@ -6033,6 +6033,88 @@ NATIVE(Global_mrtEncodeUTF8) {
   return true;
 }
 
+// UTF-8 decoded for __mrtDecodeUTF8: the characters, in one of the two buffers, before they are a string.
+struct DecodedUTF8 {
+  Latin1Buffer mLatin1;            // text without a character above U+00FF, which the engine keeps so
+  JS::UniqueTwoByteChars mTwoByte;  // any other text
+  size_t mLength = 0;
+  bool mMalformed = false;  // no text: `fatal`, and a malformed sequence
+
+  // Decodes `aBytes`, which is not empty. False when out of memory. Cannot collect.
+  bool Decode(const uint8_t* aBytes, size_t aLength, bool aFatal) {
+    if (mrt_utf8_is_latin1(aBytes, aLength)) {
+      mLatin1.reset(js_pod_malloc<JS::Latin1Char>(aLength));
+      if (!mLatin1) return false;
+      mLength = mrt_utf8_to_latin1(aBytes, aLength, mLatin1.get());
+      return true;
+    }
+    mTwoByte.reset(js_pod_malloc<char16_t>(aLength + 1));
+    if (!mTwoByte) return false;
+    mLength = mrt_utf8_to_utf16(aBytes, aLength, mTwoByte.get(), aFatal);
+    if (mLength == SIZE_MAX) {
+      mMalformed = true;
+      return true;
+    }
+    // (the string keeps the buffer, which is up to three times as long as the text)
+    if (char16_t* fitting = js_pod_realloc(mTwoByte.get(), aLength + 1, mLength)) {
+      (void)mTwoByte.release();
+      mTwoByte.reset(fitting);
+    }
+    return true;
+  }
+};
+
+// __mrtDecodeUTF8(bytes, fatal, pending): the text of a Uint8Array, a BOM kept and each malformed
+// sequence as U+FFFD, or null for a malformed one when `fatal` (TextDecoderCommon::DecodeNative). With an
+// array `pending`, a character unfinished at the end is no error: its bytes are added to the array.
+NATIVE(Global_mrtDecodeUTF8) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JSObject* bytes = args.get(0).isObject() ? JS::Uint8Array::unwrap(&args[0].toObject()).asObject() : nullptr;
+  if (!bytes) return ThrowTypeError(cx, "__mrtDecodeUTF8: bytes must be a Uint8Array");
+  bool fatal = JS::ToBoolean(args.get(1)), streams = args.get(2).isObject();
+  DecodedUTF8 text;
+  uint8_t rest[3];
+  size_t unfinished = 0;
+  bool shared, ok = true;
+  {
+    JS::AutoCheckCannotGC nogc;
+    size_t length;
+    uint8_t* data;
+    js::GetUint8ArrayLengthAndData(bytes, &length, &shared, &data);
+    // (another thread could write to shared bytes while they are decoded; prelude.js refuses them too)
+    if (shared) length = 0;
+    if (streams && length) {
+      unfinished = mrt_utf8_unfinished(data, length);
+      length -= unfinished;
+      memcpy(rest, data + length, unfinished);
+    }
+    if (length) ok = text.Decode(data, length, fatal);
+  }
+  if (shared) return ThrowTypeError(cx, "__mrtDecodeUTF8: bytes must not be shared");
+  if (!ok) {
+    JS_ReportOutOfMemory(cx);
+    return false;
+  }
+  if (text.mMalformed) {
+    args.rval().setNull();
+    return true;
+  }
+  if (unfinished) {
+    JS::RootedObject pending(cx, &args[2].toObject());
+    uint32_t at;
+    if (!JS::GetArrayLength(cx, pending, &at)) return false;
+    for (size_t i = 0; i < unfinished; i++) {
+      if (!JS_DefineElement(cx, pending, at + i, uint32_t(rest[i]), JSPROP_ENUMERATE)) return false;
+    }
+  }
+  JSString* str = text.mLatin1     ? JS_NewLatin1String(cx, std::move(text.mLatin1), text.mLength)
+                  : text.mTwoByte ? JS_NewUCString(cx, std::move(text.mTwoByte), text.mLength)
+                                  : JS_GetEmptyString(cx);
+  if (!str) return false;
+  args.rval().setString(str);
+  return true;
+}
+
 // The names of a URL record's properties, in the order src/url.rs gives their values.
 static const char* const kURLRecordNames[] = {"protocol", "username", "password", "host", "hostname", "port",
                                               "pathname", "search", "hash", "origin", "href"};
@@ -9722,6 +9804,7 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtBtoa", Global_mrtBtoa, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtAtob", Global_mrtAtob, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncodeUTF8", Global_mrtEncodeUTF8, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtDecodeUTF8", Global_mrtDecodeUTF8, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtDocumentURL", Global_mrtDocumentURL, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
@@ -11901,6 +11984,7 @@ static bool InitWorkerGlobal(JSContext* cx, JS::HandleObject global, const char*
       !JS_DefineFunction(cx, global, "__mrtBtoa", Global_mrtBtoa, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtAtob", Global_mrtAtob, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtEncodeUTF8", Global_mrtEncodeUTF8, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtDecodeUTF8", Global_mrtDecodeUTF8, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtURL", Global_mrtURL, 4, 0) ||
       !JS_DefineFunction(cx, global, "__mrtImplements", Global_mrtImplements, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRealmOf", Global_mrtRealmOf, 1, 0) ||
