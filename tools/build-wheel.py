@@ -35,6 +35,7 @@ FILES = (
     "bench/heap_compress.py",
     "bench/http_viewer.py",
     "bench/idb_bridge.js",
+    "bench/kept_files.py",
     "bench/mcp_service.py",
     "bench/mini_realsites.py",
     "bench/replay.py",

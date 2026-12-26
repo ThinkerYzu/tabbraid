@@ -1172,6 +1172,7 @@ tools/sdk/sdk.py
 tools/sdk/test_sdk.py
 tools/test_discovery_run.py
 tools/test_view.py
+tools/test_wheel_files.py
 tools/view.py
 vendor/stylo/.cargo-ok
 vendor/stylo/.cargo_vcs_info.json
