@@ -1,0 +1,32 @@
+all at once, then one more: rejects TypeError
+  the others: 256 x 200
+one after them: 200
+  the others: 
+five too many: rejects TypeError
+  the others: 256 x 200, 5 x rejects TypeError
+full, without keepalive: 200
+  the others: 256 x 200
+full, another server: rejects TypeError
+  the others: 256 x 200
+full, no-cors: rejects TypeError
+  the others: 256 x 200
+full, data:: rejects TypeError
+  the others: 256 x 200
+full, a beacon: true
+  the others: 256 x 200
+full, order: called microtask refused
+  the others: 256 x 200
+full, one ended: rejects TypeError | 200
+  the others: 256 x 200
+full, failed ones ended: rejects TypeError | 256 x 200
+  the others: 250 x 200, 6 x rejects TypeError
+full, a worker: rejects TypeError
+  the others: 256 x 200
+full, a frame: rejects TypeError
+  the others: 256 x 200
+full, a frame of another origin: 200
+  the others: 256 x 200
+full together: rejects TypeError | rejects TypeError | rejects TypeError | 200
+  the others: 56 x 200
+  the worker's: 100 x 200
+  the frame's: 100 x 200

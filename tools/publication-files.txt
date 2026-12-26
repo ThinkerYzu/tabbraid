@@ -61,6 +61,10 @@ bench/bridge-cases/fetch-integrity-worker.js
 bench/bridge-cases/fetch-integrity.html.in
 bench/bridge-cases/fetch-keepalive-worker.js
 bench/bridge-cases/fetch-keepalive.html.in
+bench/bridge-cases/keepalive-count-frame.html
+bench/bridge-cases/keepalive-count-worker.js
+bench/bridge-cases/keepalive-count.firefox.txt
+bench/bridge-cases/keepalive-count.html.in
 bench/bridge-cases/fetch-policy.html.in
 bench/bridge-cases/fetch-policy.html.headers.in
 bench/bridge-cases/fetch-xframe-child.html

@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 
 import http_viewer
 import runtime_control
+import ws_echo
 from posted_pages import PostedPages
 from runtime_control import Broker, ControlError
 
@@ -1391,6 +1392,26 @@ class Evaluate(Service):
             return [await send(1), await send(2), await send(1), await slow, await send(65536)];
         }""", "rolling")["value"]
         self.assertEqual(out, [200, "TypeError", 200, 200, 200])
+
+    def test_keepalive_count(self):
+        """256 keepalive requests of an origin may be under way, over its windows and workers, and the next
+        one is refused (task 9a034bab): bridge-cases/keepalive-count.html gives Firefox's log."""
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
+        echo = ws_echo.Server(("127.0.0.1", 0), ws_echo.Handler)
+        for server in (other, echo):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        for path in (HERE / "bridge-cases").glob("keepalive-count*"):
+            text = path.read_text().replace("@WS_PORT@", str(echo.server_address[1])).replace("@OTHER_PORT@", str(other.server_port))
+            (self.root / "site" / path.name.removesuffix(".in")).write_text(text)
+        self.maxDiff = None
+        info = self.open("keepalive-count.html")
+        end, log = time.monotonic() + 60, None
+        while log is None and time.monotonic() < end:
+            time.sleep(0.2)
+            log = self.value(info, "() => window.__log || null", f"log{time.monotonic()}").get("value")
+        self.assertEqual("\n".join(log or []), firefox_log("keepalive-count"))
 
     def test_filling_a_select(self):
         """2400 options added to a select on the page, each way well inside one turn (1 s): the time

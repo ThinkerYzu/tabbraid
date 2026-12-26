@@ -56,7 +56,7 @@ const PENDING: Duration = Duration::from_millis(5000);
 const NAVIGATION_LIMIT: Duration = Duration::from_secs(30);
 /// Fetch's redirect limit (Gecko's network.http.redirection-limit)
 const MAX_REDIRECTS: usize = 20;
-const NETWORK_ERROR: &str = "TypeError: NetworkError when attempting to fetch resource.";
+pub const NETWORK_ERROR: &str = "TypeError: NetworkError when attempting to fetch resource.";
 /// Why a response that its request does not accept (Request::accepts) is a network error
 const INTEGRITY: &str = "the response does not match the request's integrity";
 /// the replay proxy's recorded duration (replay_addon.py)

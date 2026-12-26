@@ -1,0 +1,87 @@
+<!doctype html>
+<!-- How many keepalive requests may be under way: 256 of an origin, over all its windows and workers. The log of
+     release Firefox is keepalive-count.firefox.txt; test_runtime_control's test_keepalive_count compares the runtime's
+     with it, because a compare_bridge.py run has no requests at the same time. ws_echo.py's /h gives the answers.
+
+     A server gets 6 requests at once, so 6 slow ones hold back all that follow them. -->
+<html><head><meta charset="utf-8"><title>keepalive-count</title></head><body><p>keepalive count</p>
+<script>
+(async function () {
+  const log = [], server = "http://localhost:@WS_PORT@", LIMIT = 256, SLOW = 6;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  // (each its own URL: Firefox's cache sends requests for the same one after another)
+  let urls = 0;
+  const url = (delay = 0) => `${server}/h?acao=echo&body=ok&id=${++urls}${delay ? `&delay=${delay}` : ""}`;
+  // (the messages of network errors differ: task e44c1)
+  const outcome = p => p.then(r => `${r.status}`, e => `rejects ${e.name}`);
+  const send = (to = url(), init = {}) => outcome(fetch(to, { keepalive: true, ...init }));
+  // "3 x 200, 1 x ..." for a list of outcomes
+  const counted = list => Object.entries(Object.groupBy(list, x => x)).map(([x, all]) => `${all.length} x ${x}`).join(", ");
+  // `n` requests under way for `slow` ms; `first` ms for the first of them
+  const fill = (n, first = 800, slow = first) => Array.from({ length: n }, (_, i) => send(url(i === 0 ? first : i < SLOW ? slow : 0)));
+  const round = async (title, held, f) => {
+    await wait(100);
+    log.push(`${title}: ${await f()}`);
+    log.push(`  the others: ${counted(await Promise.all(held))}`);
+    await wait(200);
+  };
+  // a worker or a frame: says(url, n) sends `n` requests and gives the promise of their ends
+  let calls = 0;
+  const client = (from, post) => (to, n) => new Promise(sent => {
+    const id = ++calls;
+    let ended;
+    const ends = new Promise(r => { ended = r; });
+    from.addEventListener("message", ({ data: [of, what] }) => {
+      if (of !== id) return;
+      if (what === "sent") sent({ ends }); else ended(what);
+    });
+    post([to, n, id]);
+  });
+  const frame = async set => {
+    const f = document.createElement("iframe");
+    set(f);
+    await new Promise(r => { f.onload = r; document.body.append(f); });
+    return client(window, m => f.contentWindow.postMessage(m, "*"));
+  };
+  try {
+    await fetch(url());  // (the first connection takes longer)
+    await round("all at once, then one more", fill(LIMIT), () => send());
+    await round("one after them", [], () => send());
+    await round("five too many", fill(LIMIT + 5), () => send());
+    await round("full, without keepalive", fill(LIMIT), async () => (await fetch(url())).status);
+    await round("full, another server", fill(LIMIT), () => send(location.href));
+    await round("full, no-cors", fill(LIMIT), () => send(url(), { mode: "no-cors" }));
+    await round("full, data:", fill(LIMIT), () => send("data:,x"));
+    await round("full, a beacon", fill(LIMIT), () => navigator.sendBeacon(`${server}/h?acao=echo&acac=true`, "x"));
+    await round("full, order", fill(LIMIT), async () => {
+      const order = [], p = send().then(() => order.push("refused"));
+      queueMicrotask(() => order.push("microtask"));
+      order.push("called");
+      await p;
+      return order.join(" ");
+    });
+
+    // a place comes back when a request ends
+    { const held = fill(LIMIT, 600, 1500); await round("full, one ended", held, async () => { const full = await send(); await held[0]; await wait(100); return `${full} | ${await send()}`; }); }
+    { const failing = Array.from({ length: SLOW }, () => send(`${server}/h?delay=400&id=${++urls}`)), held = [...failing, ...Array.from({ length: LIMIT - SLOW }, () => send())];
+      await round("full, failed ones ended", held, async () => { const full = await send(); await Promise.all(held); await wait(100); return `${full} | ${counted(await Promise.all(fill(LIMIT)))}`; }); }
+
+    // who shares the count
+    const worker = new Worker("keepalive-count-worker.js");
+    const inWorker = client(worker, m => worker.postMessage(m));
+    const inFrame = await frame(f => { f.srcdoc = `<script src="keepalive-count-worker.js"><\/script>`; });
+    const inOther = await frame(f => { f.src = "http://localhost:@OTHER_PORT@/keepalive-count-frame.html"; });
+    const one = async (who, n = 1) => (await who(url(), n)).ends;
+    await round("full, a worker", fill(LIMIT), () => one(inWorker));
+    await round("full, a frame", fill(LIMIT), () => one(inFrame));
+    await round("full, a frame of another origin", fill(LIMIT), () => one(inOther));
+    { const slow = fill(SLOW, 2000); await wait(100);
+      const { ends: a } = await inWorker(url(), 100), { ends: b } = await inFrame(url(), 100);
+      await wait(100);
+      const held = [...slow, ...Array.from({ length: LIMIT - SLOW - 200 }, () => send())];
+      await round("full together", held, async () => (await Promise.all([send(), one(inWorker), one(inFrame), one(inOther)])).join(" | "));
+      log.push(`  the worker's: ${counted((await a).split(","))}`, `  the frame's: ${counted((await b).split(","))}`); }
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

@@ -15,11 +15,24 @@ const LIMIT: usize = 16;
 const HOST_LIMIT: usize = 6;
 // Handles a page may hold before a start is refused; only a page that never polls gets here.
 const PENDING_LIMIT: usize = 4096;
+// The keepalive requests under way at once, of one origin and in all, before the next one is refused
+// (dom.fetchKeepalive.request_limit_per_origin and total_request_limit). Firefox counts all of the
+// browser's; here each API process counts its own.
+const KEEPALIVE_ORIGIN_LIMIT: usize = 256;
+const KEEPALIVE_LIMIT: usize = 2048;
 type Owner = (String, String, bool, String, Option<DirectOwner>);
 type DirectOwner = (String, String); // connection token and operation
 fn owner(req: &Value, connection: Option<&str>) -> Owner {
     let text = |k: &str| req[k].as_str().unwrap_or("").to_owned();
     (text("site"), text("top"), req["ancestor"].as_bool().unwrap_or(false), text("origin"), connection.map(|token| (token.to_owned(), text("op"))))
+}
+/// Whose keepalive requests count together: an origin's. Each opaque origin is one of its own, so
+/// those of a direct connection, which is one runtime's, are told apart by it.
+fn keepalive_origin(req: &Value, connection: Option<&str>) -> String {
+    match req["origin"].as_str().unwrap_or("") {
+        "null" => format!("null {}", connection.unwrap_or("")),
+        origin => origin.to_owned(),
+    }
 }
 fn host(req: &Value) -> String {
     let url = url::Url::parse(req["url"].as_str().unwrap_or(""));
@@ -31,6 +44,34 @@ struct Job {
     // Set when a worker takes the request; a queued job does not expire.
     started: Arc<OnceLock<Instant>>,
     answer: Arc<Mutex<mpsc::Receiver<Answer>>>,
+}
+/// The keepalive requests under way, by the origin that sent them (FetchService's
+/// mPendingKeepAliveRequestsPerOrigin).
+type KeepaliveCounts = Arc<Mutex<HashMap<String, usize>>>;
+/// The place of one keepalive request in the counts, given back when it is dropped.
+struct KeepalivePlace {
+    counts: KeepaliveCounts,
+    origin: String,
+}
+impl KeepalivePlace {
+    /// A place for a request of `origin`, or None when a limit is reached (DoesExceedsKeepaliveResourceLimits).
+    fn take(counts: &KeepaliveCounts, origin: String) -> Option<KeepalivePlace> {
+        let mut by_origin = counts.lock().unwrap();
+        if by_origin.values().sum::<usize>() >= KEEPALIVE_LIMIT || by_origin.get(&origin).is_some_and(|n| *n >= KEEPALIVE_ORIGIN_LIMIT) {
+            return None;
+        }
+        *by_origin.entry(origin.clone()).or_default() += 1;
+        Some(KeepalivePlace { counts: counts.clone(), origin })
+    }
+}
+impl Drop for KeepalivePlace {
+    fn drop(&mut self) {
+        let mut by_origin = self.counts.lock().unwrap();
+        if let Some(n) = by_origin.get_mut(&self.origin) {
+            *n -= 1;
+            if *n == 0 { by_origin.remove(&self.origin); }
+        }
+    }
 }
 /// A started request that still waits for the rest of its body.
 struct Upload {
@@ -48,6 +89,7 @@ struct Request {
     started: Arc<OnceLock<Instant>>,
     queued: Instant,
     send: mpsc::Sender<Answer>,
+    keepalive: Option<KeepalivePlace>,
 }
 #[derive(Default)]
 struct Queue {
@@ -86,6 +128,7 @@ pub struct Jobs {
     // The viewer's copy's loads (op "media", B367): counted apart, so that the copy's images, which
     // only the viewer makes, never hold up the page's own fetches and images.
     viewer_queue: Arc<Mutex<Queue>>,
+    keepalive: KeepaliveCounts,
     // The workers' connection pools (B222), made at the first start; each worker takes a share.
     net: Option<fetch::Net>,
 }
@@ -115,6 +158,8 @@ fn work(queue: Arc<Mutex<Queue>>, first: Request, stores: Arc<Mutex<Stores>>, mu
                 value
             })
         };
+        // (before the page can see the answer, and send the next one)
+        current.keepalive = None;
         let _ = current.send.send(result);
         let mut queue = queue.lock().unwrap();
         queue.release(&current.host);
@@ -186,8 +231,15 @@ impl Jobs {
                 };
                 let (send, answer) = mpsc::channel();
                 let started = Arc::new(OnceLock::new());
-                let request = Request { id: id.clone(), host: host(req), request: req.clone(), started: started.clone(), queued: Instant::now(), send };
-                if req["op"] == "fetch" && req["bodyFollows"] == true {
+                let counted = req["op"] == "fetch" && req["keepalive"] == true;
+                let keepalive = if counted { KeepalivePlace::take(&self.keepalive, keepalive_origin(req, connection)) } else { None };
+                let refused = counted && keepalive.is_none();
+                let request = Request { id: id.clone(), host: host(req), request: req.clone(), started: started.clone(), queued: Instant::now(), send, keepalive };
+                if refused {
+                    // (a job all the same: the page sees the error in a later task, as in Firefox)
+                    let _ = started.set(Instant::now());
+                    let _ = request.send.send(Err(format!("{} (too many keepalive requests)", fetch::NETWORK_ERROR)));
+                } else if req["op"] == "fetch" && req["bodyFollows"] == true {
                     self.uploads.insert(id.clone(), Upload { request, heard: Instant::now() });
                 } else {
                     self.run(request, stores)?;
@@ -513,6 +565,49 @@ mod tests {
         // no-cors from another origin: each answer is an opaque response, not an error
         for id in &ids { assert_eq!(poll_until_done(&mut jobs, &stores, id).unwrap()["type"], "opaque"); }
         assert_eq!(jobs.queue.lock().unwrap().running, 0);
+    }
+    #[test]
+    fn keepalive_requests_over_the_limit_are_refused() {
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let jobs = Mutex::new(Jobs::default());
+        let (release, held) = mpsc::channel();
+        let mut start = live_start(&held_server(held));
+        start["op"] = json!("fetch"); start["keepalive"] = json!(true);
+        let mut poll = request("poll");
+        poll["op"] = json!("fetch"); poll["wait"] = json!(20);
+        let begin = |start: &Value, connection: &str| handle_shared(&jobs, start, &stores, Some(connection)).unwrap()["job"].clone();
+        let counts = || jobs.lock().unwrap().keepalive.lock().unwrap().clone();
+        // two windows of an origin fill it together
+        let ids: Vec<_> = (0..KEEPALIVE_ORIGIN_LIMIT).map(|i| begin(&start, if i % 2 == 0 { "next" } else { "other" })).collect();
+        poll["id"] = begin(&start, "next");
+        assert!(handle_shared(&jobs, &poll, &stores, Some("next")).unwrap_err().starts_with(fetch::NETWORK_ERROR));
+        assert_eq!(counts()["http://localhost"], KEEPALIVE_ORIGIN_LIMIT);
+        // one without keepalive, and one of another origin, are not refused
+        let mut plain = start.clone(); plain["keepalive"] = json!(false);
+        let mut elsewhere = start.clone(); elsewhere["origin"] = json!("http://localhost:1");
+        begin(&plain, "next");
+        begin(&elsewhere, "next");
+        assert_eq!((counts().len(), counts()["http://localhost:1"]), (2, 1));
+        // each opaque origin counts alone
+        let mut opaque = start.clone(); opaque["origin"] = json!("null");
+        begin(&opaque, "next");
+        begin(&opaque, "other");
+        assert_eq!(counts().len(), 4);
+        // an answer gives its place back before the page sees it
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let answered = |id: &Value, connection: &str| {
+            let mut poll = poll.clone(); poll["id"] = id.clone();
+            handle_shared(&jobs, &poll, &stores, Some(connection)).unwrap()["pending"] != true
+        };
+        while !ids[..HOST_LIMIT].iter().enumerate().any(|(i, id)| answered(id, if i % 2 == 0 { "next" } else { "other" })) { assert!(Instant::now() < deadline); }
+        assert_eq!(counts()["http://localhost"], KEEPALIVE_ORIGIN_LIMIT - 1);
+        // and so do those that a closed page leaves in the queue
+        jobs.lock().unwrap().disconnect("other");
+        assert!(counts()["http://localhost"] <= KEEPALIVE_ORIGIN_LIMIT / 2 + HOST_LIMIT);
+        for i in 0..KEEPALIVE_LIMIT { let _ = KeepalivePlace::take(&jobs.lock().unwrap().keepalive, i.to_string()).map(std::mem::forget); }
+        assert_eq!(counts().values().sum::<usize>(), KEEPALIVE_LIMIT);
+        for _ in 0..KEEPALIVE_ORIGIN_LIMIT + 4 { let _ = release.send(()); }
     }
     // A keep-alive server that counts the connections made to it.
     fn counting_server() -> (String, Arc<Mutex<usize>>) {
