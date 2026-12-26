@@ -202,6 +202,24 @@ addEventListener("hashchange", () => log("hashchange"));
   const e = n.currentEntry;
   other.remove();
   log(`removed: ${[e.url, e.key, e.id, e.index, e.sameDocument, e.getState(), n.entries().length, n.currentEntry, n.canGoForward].map(v => v === "" ? '""' : v)}`);
+  log("-- a sandboxed frame");
+  const box = document.createElement("iframe"), message = new Promise(r => addEventListener("message", e => r(e.data)));
+  box.sandbox = "allow-scripts";
+  box.srcdoc = `<script>
+    const said = [], show = v => v === null ? null : v instanceof DOMException ? v.name + ": " + v.message : typeof v;
+    const look = () => said.push([navigation.entries().length, show(navigation.currentEntry), show(navigation.activation), navigation.canGoBack, navigation.canGoForward].join());
+    navigation.onnavigate = () => said.push("navigate");
+    onload = () => setTimeout(async () => {
+      look();
+      location.hash = "1";
+      look();
+      try { navigation.updateCurrentEntry({ state: 1 }); } catch (e) { said.push(show(e)); }
+      for (const f of [() => navigation.back(), () => navigation.traverseTo("x"), () => navigation.navigate("https://a b/")]) await f().committed.catch(e => said.push(show(e)));
+      parent.postMessage(said, "*");
+    }, 20);
+  <\/script>`;
+  document.body.append(box);
+  for (const line of await message) log(line);
   window.__done = true;
 })();
 </script>
