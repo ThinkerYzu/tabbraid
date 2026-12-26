@@ -1,0 +1,159 @@
+<!doctype html>
+<!-- The rules of @keyframes, changed by script, against release Firefox: bench/compare_bridge.py
+     keyframes-rule (GAPS B621, task 74779114). The animations are paused in their middle, so each computed
+     value shows which keyframes the style uses. -->
+<html><head><title>keyframes-rule</title><meta charset="utf-8">
+<style id="main">
+  #a { position: absolute; top: 0; animation: move 10s -5s linear paused both }
+  #b { position: absolute; animation: inner 10s -5s linear paused both }
+  @keyframes move { from { left: 0px } to { left: 100px } }
+  @media all { @keyframes inner { from { left: 10px } to { left: 30px } } }
+  @keyframes spare { from { top: 1px } 50% { top: 2px } to { top: 3px } }
+  @keyframes vars { from { font: var(--f); font-weight: bold } }
+  p { color: red; & b { color: blue } }
+</style>
+</head><body>
+<div id="a">a</div><div id="b">b</div><div id="c">c</div>
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" "));
+  const tryLog = (what, f) => { try { log(what, "->", String(f())); } catch (e) { log(what, "threw", e.name, e.message); } };
+  const byId = id => document.getElementById(id);
+  const main = byId("main").sheet;
+  const [move, media, spare, vars, para] = Array.from(main.cssRules).slice(2);
+  const inner = media.cssRules[0];
+  const show = r => JSON.stringify(r.cssText);
+  const texts = r => Array.from(r.cssRules, k => k.cssText).join(" | ");
+  const left = id => getComputedStyle(byId(id)).left;
+  const frames = id => JSON.stringify(byId(id).getAnimations().map(a => a.effect.getKeyframes().map(f => [f.offset, f.left, f.top, f.easing])));
+
+  // the interfaces
+  for (const [C, names] of [[CSSKeyframesRule, ["name", "cssRules", "length", "appendRule", "deleteRule", "findRule"]], [CSSKeyframeRule, ["keyText", "style"]]]) {
+    log(C.name, C.length, Object.keys(C.prototype).sort());
+    for (const n of names) {
+      const d = Object.getOwnPropertyDescriptor(C.prototype, n);
+      log(C.name, n, typeof d.value, d.value && d.value.length, typeof d.get, typeof d.set, d.enumerable, d.configurable);
+    }
+    tryLog("new " + C.name, () => new C());
+  }
+  log("iterator", CSSKeyframesRule.prototype[Symbol.iterator] === Array.prototype[Symbol.iterator], Array.from(spare).length, Object.prototype.toString.call(spare));
+  for (const m of ["appendRule", "deleteRule", "findRule"]) {
+    tryLog(m + "()", () => move[m]());
+    tryLog(m + " on another object", () => move[m].call({}, "from"));
+    tryLog(m + "(Symbol)", () => move[m](Symbol("x")));
+  }
+
+  // the indexed getter
+  log("index", spare[0] === spare.cssRules[0], spare[2].keyText, spare[3], 2 in spare, 3 in spare, Object.keys(spare).filter(k => /^\d/.test(k)), spare.length);
+  log("parents", spare[0].parentRule === spare, spare[0].parentStyleSheet === main, inner.parentRule === media, inner[0].parentRule === inner, main.cssRules[4] === spare);
+
+  // appendRule
+  const list = move.cssRules, first = list[0];
+  log("start", left("a"), left("b"));
+  tryLog("append 50%", () => move.appendRule("50% { left: 80px }"));
+  log(texts(move), list === move.cssRules, list.length, move.length, first === list[0], left("a"), frames("a"));
+  for (const text of ["from { left: 5px }", "", "p { left: 1px }", "50% { left: 1px", "50% { left: 90px } 60% { left: 1px }", "120% { left: 1px }", "from, 20% { color: red !important; bad: 1; left: 7px }",
+    "@media all {}", "  70%{}  ", "from { animation-timing-function: ease-in; animation-name: x; animation-duration: 3s }"]) {
+    tryLog("append " + JSON.stringify(text), () => move.appendRule(text));
+    log(move.length, texts(move), left("a"));
+  }
+  log(show(move));
+
+  // findRule and deleteRule
+  for (const key of ["from", "0%", "to", "100%", "50%", "FROM", " 50% ", "from, 20%", "0%,20%", "20%, 0%", "70%", "33%", "", "x", "50% 60%"]) {
+    tryLog("find " + JSON.stringify(key), () => { const r = move.findRule(key); return r && [Array.from(list).indexOf(r), r.cssText]; });
+  }
+  const removed = move.findRule("50%");
+  for (const key of ["33%", "x", "50%", "from", "0%,20%", "70%", "from"]) {
+    tryLog("delete " + JSON.stringify(key), () => move.deleteRule(key));
+    log(move.length, texts(move), left("a"), frames("a"));
+  }
+  log("removed", removed.cssText, removed.keyText, removed.parentRule, removed.parentStyleSheet, removed.style.left);
+  tryLog("removed style.left =", () => { removed.style.left = "44px"; return removed.cssText; });
+  tryLog("removed setProperty", () => { removed.style.setProperty("top", "1px"); return removed.cssText; });
+  tryLog("removed removeProperty", () => { removed.style.removeProperty("left"); return removed.cssText; });
+  tryLog("removed style =", () => { removed.style = "left: 45px"; return removed.cssText; });
+  tryLog("removed keyText", () => { removed.keyText = "10%"; return removed.cssText; });
+  log("removed, changed", removed.cssText, removed.style.cssText, removed.style.parentRule === removed, texts(move), left("a"));
+
+  // the style of a keyframe
+  const to = move.findRule("to"), style = to.style;
+  log("style", style === to.style, style instanceof CSSStyleProperties, style.length, style[0], style.left, style.cssText, style.parentRule === to);
+  style.left = "200px"; log("left", to.cssText, move.cssText.includes("200px"), left("a"), frames("a"));
+  style.setProperty("top", "9px", "important"); log("important", to.cssText, style.getPropertyPriority("top"), getComputedStyle(byId("a")).top);
+  style.setProperty("top", "9px"); log("not important", to.cssText, getComputedStyle(byId("a")).top);
+  style.removeProperty("top"); log("removed", to.cssText);
+  style.animationTimingFunction = "ease"; log("timing", to.cssText);
+  style.animationName = "x"; log("animation-name", to.cssText);
+  style.setProperty("animation-duration", "2s"); log("animation-duration", to.cssText);
+  style.setProperty("--x", "1px"); log("custom", to.cssText);
+  style.left = "bad value"; log("bad", to.cssText);
+  to.style = "left: 300px; color: rgb(1, 2, 3); animation-name: y; top: 1px !important"; log("style =", to.cssText, to.style === style, left("a"));
+  style.cssText = "left: 120px"; log("cssText", to.cssText, left("a"));
+  vars[0].style.color = "red"; log("vars", vars[0].cssText.slice(-35), vars[0].cssText.includes("font-size: ;"));
+
+  // keyText
+  to.keyText = "50%"; log("keyText", to.keyText, to.cssText, left("a"), frames("a"));
+  for (const text of ["from,TO", "", "x", "110%", "10% , 20%", null]) { tryLog("keyText " + text, () => { to.keyText = text; return to.keyText; }); }
+  to.keyText = "to";
+
+  // name
+  move.name = "gone"; log("name", move.name, left("a"), byId("a").getAnimations().length, show(move));
+  spare.name = "move"; log("another", getComputedStyle(byId("a")).top, frames("a"));
+  for (const name of ["move", "none", "initial", "", "a b", "1x", "\u{1f600}", null]) { tryLog("name " + JSON.stringify(name), () => { move.name = name; return JSON.stringify(move.name) + move.cssText.slice(0, 24); }); }
+  move.name = "move"; spare.name = "spare"; log("back", left("a"));
+
+  // inside @media, and beside a rule inserted before it
+  main.insertRule("i { color: red }", 2);
+  inner.appendRule("50% { left: 70px }"); log("inner", left("b"), inner[2].cssText, media.cssText.replace(/\s+/g, " "));
+  inner[2].style.left = "71px"; log("inner style", left("b"), inner.length);
+  inner.deleteRule("50%"); log("inner delete", left("b"));
+
+  // a constructed sheet
+  const made = new CSSStyleSheet();
+  made.replaceSync("@keyframes made { to { left: 10px } }");
+  document.adoptedStyleSheets = [made];
+  byId("c").style.cssText = "position: absolute; animation: made 10s -5s linear paused both; left: 0";
+  const old = made.cssRules[0];
+  log("made", left("c"));
+  old.appendRule("from { left: 50px }"); log("made append", left("c"));
+  old[0].style.left = "100px"; log("made style", left("c"), old.cssText);
+  made.replaceSync("@keyframes made { to { left: 20px } }");
+  log("replaced", left("c"), old.parentStyleSheet, old.cssText.replace(/\s+/g, " "), made.cssRules[0].cssText.replace(/\s+/g, " "));
+
+  // rules taken out of the sheet
+  const kept = spare[1], spareStyle = spare[0].style;
+  main.deleteRule(Array.from(main.cssRules).indexOf(spare));
+  log("out", spare.parentStyleSheet, spare.parentRule, kept.parentStyleSheet, kept.parentRule === spare, spare.length);
+  tryLog("out append", () => spare.appendRule("70% { top: 7px }")); log(texts(spare));
+  tryLog("out find", () => spare.findRule("50%") === kept);
+  tryLog("out style", () => { spareStyle.top = "11px"; });
+  kept.keyText = "60%"; spare.name = "other"; log("out changed", show(spare));
+  tryLog("out delete", () => spare.deleteRule("60%")); log(show(spare), kept.parentRule, kept.cssText);
+  const nested = para.cssRules[0], paraStyle = para.style;
+  main.deleteRule(Array.from(main.cssRules).indexOf(para));
+  tryLog("style rule out set", () => { paraStyle.color = "green"; }); log("style rule out", para.parentStyleSheet, para.style.color, para.cssText.replace(/\s+/g, " "));
+  tryLog("nested out set", () => { nested.style.color = "lime"; }); log("nested out", nested.cssText, para.cssText.replace(/\s+/g, " "));
+  log("sheet", Array.from(main.cssRules).filter(r => r !== vars).map(r => r.cssText.replace(/\s+/g, " ")).join(" / "));
+  (async () => {
+    // what a change of any rule does to animations that finished or were canceled, to the second of two
+    // names, to an infinite one, and to one whose rule comes and goes
+    const anim = document.createElement("style");
+    anim.textContent = "@keyframes one { from { left: 1px } to { left: 11px } } @keyframes two { from { top: 1px } to { top: 11px } }";
+    document.head.append(anim);
+    const [one, two] = anim.sheet.cssRules, c = byId("c");
+    const states = () => c.getAnimations().map(a => [a.animationName, a.playState, a.currentTime]).join(" ; ");
+    const both = () => { const s = getComputedStyle(c); return s.left + " " + s.top; };
+    const start = v => { c.style.cssText = "position: absolute; left: 0; top: 0"; both(); c.style.animation = v; return both(); };
+    const frames2 = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    start("one 1s -2s linear"); await frames2(); log("finished", both(), states()); one.appendRule("50% { left: 90px }"); log(both(), states());
+    start("one 1s -2s linear forwards"); await frames2(); log("filled", both(), c.getAnimations()[0].playState); one[1].style.left = "12px"; log(both(), c.getAnimations()[0].playState);
+    log("canceled", start("one 10s -5s linear paused")); c.getAnimations()[0].cancel(); log(both(), states()); one.appendRule("50% { left: 91px }"); log(both(), states());
+    anim.sheet.insertRule("#c { color: red }", 2); log("another rule", both(), states());
+    log("two", start("one 10s -5s linear paused, two 10s -5s linear paused"), states()); two[1].style.top = "21px"; log(both(), states());
+    log("infinite", start("two 10s -25s linear infinite alternate paused"), states()); two[1].style.top = "31px"; log(both(), states());
+    log("no rule", start("later 10s -5s linear paused"), states()); two.name = "later"; log(both(), states()); two.name = "two"; log(both(), states()); two.name = "later"; log(both(), states());
+    log("done");
+  })().catch(e => log("failed", e));
+</script>
+</body></html>

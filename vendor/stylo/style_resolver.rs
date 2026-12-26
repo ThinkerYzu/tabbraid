@@ -655,4 +655,25 @@ where
         let style = self.cascade_style_and_visited_with_default_parents(inputs);
         Some(style.0)
     }
+
+    /// mrt: an element's style without the values of its CSS animations and transitions, or None when
+    /// it has none (tab-hibernation B621, 74779114).
+    #[cfg(feature = "servo")]
+    pub fn style_without_animations(
+        &mut self,
+        primary_style: &Arc<ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
+        let rules = primary_style.rules();
+        if !rules.has_animation_or_transition_rules() {
+            return None;
+        }
+        let rules = self.context.shared.stylist.rule_tree().remove_animation_rules(rules);
+        let inputs = CascadeInputs {
+            rules: Some(rules),
+            visited_rules: primary_style.visited_rules().cloned(),
+            flags: primary_style.flags.for_cascade_inputs(),
+            included_cascade_flags: RuleCascadeFlags::empty(),
+        };
+        Some(self.cascade_style_and_visited_with_default_parents(inputs).0)
+    }
 }

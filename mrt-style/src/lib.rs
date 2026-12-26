@@ -246,6 +246,9 @@ pub struct StyleDom {
     /// What the page's sheet changes since the last `flush_stylist` invalidate (Stylist::flush), for
     /// it to mark on the elements: a stylist kept through a change of the page's sheets.
     sheet_invalidations: bool,
+    /// Set by a change of the page's sheets when there are `@keyframes` rules, for the next `resolve`
+    /// to update the running animations: the names that had no such rule before.
+    keyframes_changed: Option<std::collections::HashSet<style::Atom>>,
     /// The parsed sheets of earlier style builds of the same page, given back by `take_sheet_cache`.
     sheet_cache: SheetCache,
     /// The viewport the device was made for (a new stylist needs a new device).
@@ -754,6 +757,7 @@ impl StyleDom {
             ua_parse_errors: Vec::new(),
             twins: HashMap::new(),
             sheet_invalidations: false,
+            keyframes_changed: None,
             sheet_cache,
             viewport,
             preferred_color_scheme,
@@ -1313,9 +1317,16 @@ impl StyleDom {
             let tree = &self.tree;
             let _scope = TreeScope::enter(tree);
             let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
+            let changed = std::mem::take(&mut self.sheet_invalidations);
+            let old_keyframes: std::collections::HashSet<style::Atom> =
+                if changed { self.stylist.author_keyframes_names().cloned().collect() } else { Default::default() };
             let invalidations = self.stylist.flush(&guards);
             // (a new stylist: every element is restyled anyway)
-            if std::mem::take(&mut self.sheet_invalidations) {
+            if changed {
+                if !old_keyframes.is_empty() || self.stylist.author_keyframes_names().next().is_some() {
+                    let new = self.stylist.author_keyframes_names().filter(|name| !old_keyframes.contains(*name)).cloned();
+                    self.keyframes_changed.get_or_insert_default().extend(new);
+                }
                 if let Some(root) = tree.handle(tree.doc).first_element_child() {
                     invalidations.process_style(root, Some(&tree.snapshots));
                 }
@@ -1332,6 +1343,13 @@ impl StyleDom {
     /// Compute the style of every element.
     pub fn resolve(&mut self) {
         self.flush_stylist();
+        // Gecko: RestyleManager's mRestyleForCSSRuleChanges
+        let mut traversal_flags = TraversalFlags::empty();
+        let mut animations = self.sheet_cache.animations.clone();
+        if let Some(new_keyframes) = self.keyframes_changed.take() {
+            traversal_flags |= TraversalFlags::ForCSSRuleChanges;
+            animations.new_keyframes = new_keyframes;
+        }
         // (a block: the traversal borrows the tree, which the snapshots below are cleared from)
         {
             thread_state::enter(ThreadState::LAYOUT);
@@ -1341,12 +1359,12 @@ impl StyleDom {
             let root = tree.handle(tree.doc).first_element_child().expect("document has no root element");
 
             let context = SharedStyleContext {
-                traversal_flags: TraversalFlags::empty(),
+                traversal_flags,
                 stylist: &self.stylist,
                 options: GLOBAL_STYLE_DATA.options.clone(),
                 guards,
                 visited_styles_enabled: false,
-                animations: self.sheet_cache.animations.clone(),
+                animations,
                 current_time_for_animations: self.sheet_cache.animation_time,
                 snapshot_map: &tree.snapshots,
                 registered_speculative_painters: &NoPainters,

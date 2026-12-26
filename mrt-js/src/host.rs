@@ -4439,7 +4439,7 @@ extern "C" fn mrt_dom_set_sheet(h: *mut c_void, id: u32, s: *const c_char, len: 
 /// `n`), the new rule's JSON, 3 deleteRule(`n`), "", 4 set `disabled` to `n`, "", 5 `disabled` ("1"
 /// or ""), 6 replaceSync(`text`) on a constructed sheet, "", 7 a new constructed sheet
 /// with media list `text`, disabled when `n` is 1, its id. 8 reads/edits a rule declaration using
-/// a form-encoded path/name/value and `n`'s operation/importance flags. 9 a link's sheet text as
+/// a form-encoded path/name/value and `n`'s operation (mrt_dom's DeclarationOp)/importance flags. 9 a link's sheet text as
 /// loaded, "" once script changed its rules. 10 a new constructed sheet's base URL, `text`. A refused operation answers
 /// "!" and the DOMException's name. The result string goes to `out`.
 #[unsafe(no_mangle)]
@@ -4527,12 +4527,14 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
         8 => {
             let kind = n as u8 & 15;
             if let Some(edit) = mrt_style::cssom::declaration_request(text, n as u8) {
-                if matches!(kind, 2 | 3 | 7) { h.edit_sheet(key); } else { h.read_sheet(key); }
+                let changes = mrt_style::mrt_dom::DeclarationOp::changes(kind);
+                if changes { h.edit_sheet(key); } else { h.read_sheet(key); }
                 let answer = h.cssom_sheet(key).declaration(&edit);
                 match answer {
                     Err(name) => format!("!{name}"),
                     Ok(result) => {
-                        if matches!(kind, 2 | 3 | 7) {
+                        // (an edit of keyframes that did nothing answers "")
+                        if changes && (kind < 8 || !result.is_empty()) {
                             let op = mrt_style::mrt_dom::RuleOp::Declaration(Box::new(edit));
                             match key {
                                 SheetKey::Owner(id) => {

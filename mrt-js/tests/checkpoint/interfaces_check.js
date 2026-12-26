@@ -150,6 +150,10 @@
   if (!(fx.mediaRuleList instanceof MediaList) || fx.mediaRuleList.mediaText !== "(min-width: 1px)" || fx.mediaRuleList.length !== 1 ||
       fx.mediaRuleList.item(0) !== "(min-width: 1px)") fail("MediaList");
   if (fx.styleRule.style !== fx.ruleStyle || fx.ruleStyle.color !== "red" || fx.ruleStyle.expando !== 1 || fx.ruleStyle.parentRule !== fx.styleRule) fail("rule style");
+  // (task 74779114) the @keyframes rule, with the keyframe that script added
+  if (!(fx.keyframesRule instanceof CSSKeyframesRule) || fx.keyframesEl.sheet.cssRules[0] !== fx.keyframesRule || fx.keyframesRule.length !== 3 ||
+      fx.keyframesRule[2] !== fx.keyframeRule || fx.keyframesRule.findRule("50%") !== fx.keyframeRule || fx.keyframeRule.parentRule !== fx.keyframesRule ||
+      fx.keyframeRule.style !== fx.keyframeStyle || fx.keyframeStyle.left !== "3px") fail("CSSKeyframesRule");
   // (task cdad1) the RadioNodeList: the collection's list for the name, live
   if (!(fx.radios instanceof RadioNodeList) || fx.radioForm.elements.namedItem("r") !== fx.radios || fx.radioForm.elements.r !== fx.radios ||
       fx.radios.length !== 2 || fx.radios.value !== "b") fail("RadioNodeList " + fx.radios.length);
@@ -211,6 +215,9 @@
     // (the rule's declaration writes through to the rule)
     fx.ruleStyle.color = "green";
     if (fx.styleRule.cssText !== "p { color: green; }") fail("rule style set " + fx.styleRule.cssText);
+    fx.keyframeStyle.left = "4px";
+    fx.keyframesRule.deleteRule("from");
+    if (fx.keyframesRule.cssRules.length !== 2 || fx.keyframesRule[1].cssText !== "50% { left: 4px; }") fail("keyframes changed " + fx.keyframesRule.cssText);
     // (a rule inserted before them: the held rules move along)
     fx.sheet.insertRule("div { color: green }", 0);
     if (fx.cssRules.length !== 3 || fx.cssRules[1] !== fx.styleRule || fx.cssRules[2] !== fx.mediaRule) fail("insertRule");

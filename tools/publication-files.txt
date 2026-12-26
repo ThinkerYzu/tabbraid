@@ -2480,3 +2480,6 @@ bench/bridge-cases/module-load-failures.case.json
 bench/bridge-cases/module-load-failures.html.in
 bench/bridge-cases/animation-order.case.json
 bench/bridge-cases/animation-order.html
+bench/bridge-cases/keyframes-rule.case.json
+bench/bridge-cases/keyframes-rule.firefox.json
+bench/bridge-cases/keyframes-rule.html

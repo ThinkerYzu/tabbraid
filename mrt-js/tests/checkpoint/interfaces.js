@@ -190,6 +190,13 @@ var interfacesFixture = (() => {
   const cssRules = sheet.cssRules;
   const styleRule = cssRules[0], mediaRule = cssRules[1];
   const mediaRules = mediaRule.cssRules, innerRule = mediaRules[0];
+  // (task 74779114) an @keyframes rule, which is a proxy, one of its keyframes and that one's declaration
+  const keyframesEl = document.createElement("style");
+  keyframesEl.textContent = "@keyframes held { from { left: 1px } to { left: 2px } }";
+  document.head.append(keyframesEl);
+  const keyframesRule = keyframesEl.sheet.cssRules[0];
+  keyframesRule.appendRule("50% { left: 3px }");
+  const keyframeRule = keyframesRule[2], keyframeStyle = keyframeRule.style;
   // (a style rule's declaration, with an expando)
   const mediaRuleList = mediaRule.media;
   const ruleStyle = styleRule.style;
@@ -351,7 +358,7 @@ var interfacesFixture = (() => {
     navigator.geolocation.clearWatch(navigator.geolocation.watchPosition(() => runtimeLog.push("cleared watch")));
     return runtimeLog.length === 0;
   };
-  return { navigation, serverTiming, navigationJSON, highlightRange, highlight, highlights, transition, transitionLog, readResponse, readBody, bytesRequest, paramsRequest, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
+  return { navigation, serverTiming, navigationJSON, highlightRange, highlight, highlights, transition, transitionLog, readResponse, readBody, bytesRequest, paramsRequest, adoptedSheet, shadowSheet, adoptedList, adoptedHost, adoptedRoot, readRoot, runtimeLog, queueRuntimeTasks, cachedImage, storageFrame, orphan, orphanChain, cssAnimation, radioForm, radios, imageRadios, mediaRuleList, ruleStyle, keyframesEl, keyframesRule, keyframeRule, keyframeStyle, styleEl, sheet, cssRules, styleRule, mediaRule, mediaRules, innerRule, defaultPolicy, policy, trustedHTML, emptyHTML, media, video, trackLog, track, cue, mediaSource, mediaURL, buffered, canvas, ctx2d, gradient, path, imageData, perfObserver, controller, follower, taskLog, mql, mqlLog, markA, made, loadedFace, idleFace, badFace, pastForm, pastControl, faceForm, face, faceStates, faceValidity, tableForm, request, copy, response, streams, blob, reader, readerLog, idleReader, perf: performance, now: performance.now, nav: navigator, screen, crypto,
     storage: localStorage, url, params, query, headers, form, encoder, decoder, partial, counts, lengths, rect, readOnly, point, quad,
     quadPoint: quad.p2 };
 })();

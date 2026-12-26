@@ -771,6 +771,20 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_keyframes_rule(self):
+        """Task 74779114 (B621): the rules of @keyframes changed by script, and what the running animations then
+        show, as in Firefox 162 (keyframes-rule.firefox.json, the log of compare_bridge.py keyframes-rule)."""
+        name = "keyframes-rule.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("keyframes-rule")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "keyframes-rule.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/keyframes-rule.firefox.json").read_text())
+        self.assertEqual(want[-1], "done")
+        self.assertEqual(lines[-1], want)
+
     def test_obsolete_attributes(self):
         """Task b0290005 (B547): the plain reflected attributes of body, table, hr, marquee and others, as in
         Firefox 162 (obsolete-attributes.firefox.json, the log of compare_bridge.py obsolete-attributes)."""

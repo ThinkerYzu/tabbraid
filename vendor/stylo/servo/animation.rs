@@ -807,6 +807,11 @@ impl Animation {
                     &mut KeyframesIterationState::Finite(ref mut iters, _),
                     KeyframesIterationState::Finite(old_iters, _),
                 ) => *iters = old_iters,
+                // mrt: an infinite one keeps its count too: `started_at` has moved on by it
+                (
+                    &mut KeyframesIterationState::Infinite(ref mut iters),
+                    KeyframesIterationState::Infinite(old_iters),
+                ) => *iters = old_iters,
                 _ => {},
             }
 
@@ -1349,18 +1354,27 @@ impl ElementAnimationSet {
 
     /// Update our animations given a new style, canceling or starting new animations
     /// when appropriate.
+    ///
+    /// mrt: `only_rules_changed` says that the style names the same animations as before, so only
+    /// their `@keyframes` rules can have changed. An animation that is not in the set then was
+    /// canceled by script (Gecko keeps it, idle), and must not start again.
     pub fn update_animations_for_new_style<E>(
         &mut self,
         element: E,
         context: &SharedStyleContext,
         new_style: &Arc<ComputedValues>,
+        only_rules_changed: bool,
         resolver: &mut StyleResolverForElement<E>,
     ) where
         E: TElement,
     {
-        self.cancel_animations(|animation| animation.is_cancelled_in_new_style(new_style));
+        // mrt: one without a @keyframes rule too, as in Gecko (B621, 74779114)
+        self.cancel_animations(|animation| {
+            animation.is_cancelled_in_new_style(new_style)
+                || context.stylist.lookup_keyframes(&animation.name, element).is_none()
+        });
 
-        maybe_start_animations(element, &context, &new_style, self, resolver);
+        maybe_start_animations(element, &context, &new_style, only_rules_changed, self, resolver);
 
         // mrt: in the order of animation-name, which is the composite order: a later one wins, and
         // getAnimations() gives them so (Gecko's BuildAnimations; tab-hibernation B622, 81920e92)
@@ -1731,6 +1745,10 @@ pub struct DocumentAnimationSet {
     /// The `ElementAnimationSet`s that this set contains.
     #[ignore_malloc_size_of = "Arc is hard"]
     pub sets: Arc<RwLock<FxHashMap<AnimationSetKey, ElementAnimationSet>>>,
+    /// mrt: for a traversal with `TraversalFlags::ForCSSRuleChanges`, the names that had no
+    /// `@keyframes` rule before the change (tab-hibernation B621, 74779114).
+    #[ignore_malloc_size_of = "Atoms"]
+    pub new_keyframes: std::collections::HashSet<Atom>,
 }
 
 impl DocumentAnimationSet {
@@ -1880,6 +1898,7 @@ pub fn maybe_start_animations<E>(
     element: E,
     context: &SharedStyleContext,
     new_style: &Arc<ComputedValues>,
+    only_rules_changed: bool,
     animation_state: &mut ElementAnimationSet,
     resolver: &mut StyleResolverForElement<E>,
 ) where
@@ -1903,6 +1922,15 @@ pub fn maybe_start_animations<E>(
         };
 
         debug!("maybe_start_animations: animation {} found", name);
+
+        if only_rules_changed
+            && !context.animations.new_keyframes.contains(name)
+            && !animation_state.animations.iter().any(|animation| {
+                animation.name == *name && animation.state != AnimationState::Canceled
+            })
+        {
+            continue;
+        }
 
         // NB: This delay may be negative, meaning that the animation may be created
         // in a state where we have advanced one or more iterations or even that the

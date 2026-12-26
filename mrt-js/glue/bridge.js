@@ -5300,8 +5300,8 @@
   // rules a sheet starts with are parsed into cssRules, and a rule a script inserts is parsed at the
   // call (a SyntaxError as Gecko's) and reaches the style. What a script does to the sheet of a
   // <style> or <link> is page state in the arena (SPEC decision 13): its rules once changed, and
-  // `disabled`. CSSStyleRule.style edits reach the same parsed rules and arena operation log.
-  // Other rule setters and CSSGroupingRule mutation remain GAPS B117.
+  // `disabled`. The edits of a style rule's or a keyframe's declarations and of @keyframes rules reach
+  // the same parsed rules and arena operation log. Other rule setters and CSSGroupingRule mutation remain GAPS B117.
   const CSSOM = { generation: 0, rules: 1, insert: 2, remove: 3, setDisabled: 4, disabled: 5, replace: 6, create: 7, declaration: 8, sourceText: 9, setBase: 10 };
   // how many times script changed the rules of each <style> or <link>'s sheet, for the bridge tab's
   // copy of the document (mirrorFlush), which takes the rules again when the count moves
@@ -5336,8 +5336,8 @@
   };
   // WebIDL's unsigned long
   const unsignedLong = v => Number(v) >>> 0;
-  // CSSRuleList: a live list over its owner's rule objects (a sheet's, or a grouping rule's
-  // children), indexed as Gecko's. Every list's proxy has the one handler below, made with the
+  // CSSRuleList: a live list over its owner's rule objects (a sheet's, or a grouping or @keyframes
+  // rule's children), indexed as Gecko's. Every list's proxy has the one handler below, made with the
   // bridge, and the list keeps its owner (task cdad1: a checkpoint saves the proxy with the handler
   // as a path, %made.cssRuleListHandler%, and the list's state, its own properties).
   const ruleListRules = t => t._owner instanceof CSSStyleSheet ? t._owner._ruleObjects() : childRules(t._owner);
@@ -5428,20 +5428,48 @@
     rule._d = data;
     if (rule._kids) rule._kids.forEach((child, i) => updateRuleData(child, data.r[i]));
   };
+  // Kinds of edits inside a rule (mrt_dom's DeclarationOp); 0 to 7 are ruleDeclaration's
+  const RULE_EDIT = { append: 8, deleteKeyframe: 9, name: 10, keyText: 11, find: 12 };
+  // A rule that its sheet no longer has (css::Rule::DropReferences)
+  const dropRule = rule => {
+    rule._sheet = null;
+    if (rule._kids) rule._kids.forEach(dropRule);
+  };
+  // Where the runtime keeps `rule`: its sheet, and the index at each level down to it. A rule that was
+  // taken out of its sheet still has its declarations and keyframes, as in Gecko. They are in a
+  // constructed sheet of its own, made at the first use.
+  const ruleAddress = rule => {
+    const path = [];
+    let root = rule;
+    for (; root._parent; root = root._parent) path.unshift(childRules(root._parent).indexOf(root));
+    const target = root._sheet && root._sheet._live();
+    const index = root._sheet ? root._sheet._ruleObjects().indexOf(root) : -1;
+    if (index >= 0) return { sheet: root._sheet, target, root, path: [index, ...path] };
+    const isKeyframe = root instanceof CSSKeyframeRule;
+    if (!root._own) {
+      root._own = new CSSStyleSheet();
+      root._own.replaceSync(isKeyframe ? `@keyframes k { ${root.cssText} }` : root.cssText);
+    }
+    return { sheet: null, target: root._own._target, root, isKeyframe, path: isKeyframe ? [0, 0, ...path] : [0, ...path] };
+  };
+  const editRule = (address, kind, name = "", value = "") => cssomCall(CSSOM.declaration, address.target,
+    "path=" + address.path.join(",") + "&name=" + encodeURIComponent(name.toWellFormed()) + "&value=" + encodeURIComponent(value.toWellFormed()), kind);
+  // After an edit: the rule objects take the rules' new texts, and the sheet counts it.
+  const ruleEdited = ({ sheet, target, root, isKeyframe }) => {
+    const data = jsonParse(__mrtCssom(CSSOM.rules, target));
+    if (!sheet) { updateRuleData(root, isKeyframe ? data[0].r[0] : data[0]); return; }
+    sheet._ruleObjects().forEach((r, i) => updateRuleData(r, data[i]));
+    noteSheetEdit(sheet._owner, sheet);
+  };
+  const isStyleProperty = name => name.startsWith("--") || Object.prototype.hasOwnProperty.call(CSSStyleProperties.prototype, name.toLowerCase());
   function ruleDeclaration(rule) {
     const call = (kind, name = "", value = "", important = false) => {
       if (name.includes("\0")) return "";
-      const sheet = rule._sheet, target = sheet._live(), path = [];
-      for (let r = rule; r; r = r._parent) {
-        const siblings = r._parent ? childRules(r._parent) : sheet._ruleObjects();
-        path.unshift(siblings.indexOf(r));
-      }
-      const result = cssomCall(CSSOM.declaration, target, "path=" + path.join(",") + "&name=" + encodeURIComponent(name.toWellFormed()) + "&value=" + encodeURIComponent(value.toWellFormed()), kind + (important ? 16 : 0));
-      if ([2, 3, 7].includes(kind)) {
-        const data = jsonParse(__mrtCssom(CSSOM.rules, target));
-        sheet._ruleObjects().forEach((r, i) => updateRuleData(r, data[i]));
-        noteSheetEdit(sheet._owner, sheet);
-      }
+      // (Gecko parses a value in the sheet's context, so not for a rule its sheet no longer has)
+      if (!rule._sheet && (kind === 7 || (kind === 2 && isStyleProperty(name)))) throw global.__mrt.geckoException("NS_ERROR_NOT_AVAILABLE", 0x80040111, "");
+      const address = ruleAddress(rule);
+      const result = editRule(address, kind + (important ? 16 : 0), name, value);
+      if ([2, 3, 7].includes(kind)) ruleEdited(address);
       return result;
     };
     return global.__mrt.makeDeclaration({
@@ -5484,11 +5512,64 @@
     get prefix() { return this._d.p; }
   }
   class CSSKeyframesRule extends CSSRule {
+    constructor(...args) {
+      super(...args);
+      // (`rule[0]` is its first keyframe, as in its list; the page holds the proxy)
+      this._owner = brand(new Proxy(this, cssRuleListHandler));
+      return this._owner;
+    }
     get name() { return this._d.n; }
+    set name(v) {
+      const name = `${v}`;
+      if (name === this._d.n) return;
+      const address = ruleAddress(this);
+      editRule(address, RULE_EDIT.name, "", name);
+      ruleEdited(address);
+    }
+    appendRule(rule) {
+      requireArgs(1, arguments.length, "CSSKeyframesRule.appendRule");
+      const text = `${rule}`;
+      // (Gecko parses it in the sheet's context, so not without a sheet)
+      if (!this._sheet) return;
+      const address = ruleAddress(this);
+      if (editRule(address, RULE_EDIT.append, "", text) === "") return;
+      ruleEdited(address);
+      if (this._kids) this._kids.push(makeRule(this._d.r[this._kids.length], this._sheet, this));
+    }
+    deleteRule(select) {
+      requireArgs(1, arguments.length, "CSSKeyframesRule.deleteRule");
+      const key = `${select}`, address = ruleAddress(this);
+      const index = editRule(address, RULE_EDIT.deleteKeyframe, "", key);
+      if (index === "") return;
+      if (this._kids) for (const keyframe of this._kids.splice(Number(index), 1)) {
+        dropRule(keyframe);
+        keyframe._parent = null;
+      }
+      ruleEdited(address);
+    }
+    findRule(select) {
+      requireArgs(1, arguments.length, "CSSKeyframesRule.findRule");
+      const index = editRule(ruleAddress(this), RULE_EDIT.find, "", `${select}`);
+      return index === "" ? null : childRules(this)[Number(index)];
+    }
     get cssRules() { return this._list || (this._list = new CSSRuleList(internal, this)); }
     get length() { return childRules(this).length; }
   }
-  class CSSKeyframeRule extends CSSRule { get keyText() { return this._d.k; } }
+  // (Web IDL: an interface with an indexed getter and a length is iterable)
+  defineOwn(CSSKeyframesRule.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  // (enumerateMembers leaves members called name or length as the class made them, not enumerable)
+  for (const key of ["name", "length"]) {
+    defineOwn(CSSKeyframesRule.prototype, key, { ...objectGetOwnPropertyDescriptor(CSSKeyframesRule.prototype, key), enumerable: true });
+  }
+  class CSSKeyframeRule extends CSSRule {
+    get keyText() { return this._d.k; }
+    set keyText(v) {
+      const text = `${v}`, address = ruleAddress(this);
+      if (editRule(address, RULE_EDIT.keyText, "", text) !== "") ruleEdited(address);
+    }
+    get style() { return this._style || (this._style = ruleDeclaration(this)); }
+    set style(text) { reflectSet(this.style, "cssText", text); }
+  }
   class CSSFontFaceRule extends CSSRule {}
   class CSSCounterStyleRule extends CSSRule {}
   class CSSFontFeatureValuesRule extends CSSRule {}
@@ -5664,7 +5745,7 @@
         throw new DOMException(`CSSStyleSheet.deleteRule: Cannot delete rule at index ${index} because the number of rules is only ${rules.length}`, "IndexSizeError");
       }
       cssomCall(CSSOM.remove, target, undefined, index);
-      rules.splice(index, 1);
+      rules.splice(index, 1).forEach(dropRule);
       noteSheetEdit(this._owner, this);
     }
     // StyleSheet::AddRule: "selector { style }" at the end by default; returns -1
@@ -5678,6 +5759,7 @@
     replaceSync(text) {
       if (!this._constructed) throw new DOMException("CSSStyleSheet.replaceSync: Can only be called on constructed style sheets", "NotAllowedError");
       __mrtCssom(CSSOM.replace, this._id, String(text), 0);
+      if (this._rules) this._rules.forEach(dropRule);
       // (the rule objects are made when cssRules is first read)
       this._rules = null;
       noteSheetEdit(null, this);

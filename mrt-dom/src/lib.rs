@@ -493,17 +493,30 @@ pub enum RuleOp {
     Insert(u32, String),
     /// `deleteRule(index)` that succeeded.
     Delete(u32),
-    /// A declaration edit on a style rule, addressed after the preceding edits.
+    /// An edit inside a rule (a style rule's or a keyframe's declarations, an `@keyframes` rule's
+    /// keyframes or name), addressed after the preceding edits.
     Declaration(Box<DeclarationOp>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeclarationOp {
+    /// The indexes that lead to the rule: in the sheet, then in each rule around it.
     pub path: Vec<u32>,
+    /// On declarations: 0 value, 1 priority, 2 set, 3 remove, 4 text, 5 length, 6 item, 7 set text.
+    /// On an `@keyframes` rule: 8 append the keyframe `value`, 9 delete the one with the selector
+    /// `value`, 10 set the name, 12 find the one with the selector `value`. On a keyframe: 11 set
+    /// its selector.
     pub kind: u8,
     pub name: String,
     pub value: String,
     pub important: bool,
+}
+
+impl DeclarationOp {
+    /// Whether edits of this kind change the sheet, and so are kept in its operations.
+    pub fn changes(kind: u8) -> bool {
+        matches!(kind, 2 | 3 | 7..=11)
+    }
 }
 
 /// A constructed style sheet: the text it was last given (`replace`, `replaceSync`), the changes
@@ -3215,7 +3228,7 @@ impl<'a> Reader<'a> {
                     if n > 1024 { return None; }
                     let path = (0..n).map(|_| self.u32()).collect::<Option<Vec<_>>>()?;
                     let kind = self.take(1)?[0];
-                    if path.is_empty() || !matches!(kind, 2 | 3 | 7) { return None; }
+                    if path.is_empty() || !DeclarationOp::changes(kind) { return None; }
                     RuleOp::Declaration(Box::new(DeclarationOp { path, kind,
                         name: self.string()?, value: self.string()?, important: self.take(1)?[0] != 0 }))
                 }

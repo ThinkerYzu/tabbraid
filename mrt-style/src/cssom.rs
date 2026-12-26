@@ -249,8 +249,10 @@ pub fn font_face_descriptor(name: &str, value: &str) -> Option<String> {
 // ---- style sheets and their rules (CSSStyleSheet, CSSRuleList, CSSRule) ----
 
 use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};
+use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelectors, KeyframesRule};
 use style::stylesheets::import_rule::{ImportLayer, ImportRule, ImportSheet, ImportSupportsCondition};
 use style::stylesheets::{AllowImportRules, CssRule, CssRuleTypes, CssRules, RulesMutateError, StylesheetContents, StylesheetLoader};
+use style::values::KeyframesName;
 use style_traits::ToCss;
 
 /// The `@import` rules of a sheet the CSSOM reads, as Gecko's Loader would give them, but never
@@ -324,18 +326,83 @@ pub fn declaration_request(text: &str, flags: u8) -> Option<mrt_dom::Declaration
         value: fields.get("value")?.to_string(), important: flags & 16 != 0 })
 }
 
-// CSSStyleRule.style edits operate on the parsed block, avoiding serialization and
-// reparsing of unrelated declarations (notably shorthand values containing var()).
-fn rule_declaration(contents: &StylesheetContents, lock: &SharedRwLock, edit: &mrt_dom::DeclarationOp) -> Result<String, &'static str> {
-    let declarations = {
-        let guard = lock.read();
-        let mut path = edit.path.iter();
-        let mut rule = contents.rules.read_with(&guard).0.get(*path.next().ok_or("IndexSizeError")? as usize).cloned().ok_or("IndexSizeError")?;
-        for index in path { rule = rule.children(&guard).get(*index as usize).cloned().ok_or("IndexSizeError")?; }
-        let CssRule::Style(rule) = rule else { return Err("InvalidStateError") };
-        let block = rule.read_with(&guard).block.clone();
-        block
+/// The rule at `path` (the index in the sheet, then in each rule around it). For a keyframe, its
+/// `@keyframes` rule and the keyframe.
+fn rule_at(contents: &StylesheetContents, guard: &SharedRwLockReadGuard, path: &[u32]) -> Option<(CssRule, Option<ServoArc<Locked<Keyframe>>>)> {
+    let (first, rest) = path.split_first()?;
+    let mut rule = contents.rules.read_with(guard).0.get(*first as usize)?.clone();
+    for (depth, index) in rest.iter().enumerate() {
+        // (Stylo does not count keyframes as child rules)
+        if let CssRule::Keyframes(keyframes) = &rule {
+            let keyframe = keyframes.read_with(guard).keyframes.get(*index as usize)?.clone();
+            return (depth + 1 == rest.len()).then_some((rule, Some(keyframe)));
+        }
+        let child = rule.children(guard).get(*index as usize)?.clone();
+        rule = child;
+    }
+    Some((rule, None))
+}
+
+/// One edit inside a rule, or a read of it: the text read, or for an edit of keyframes what it did
+/// ("" for nothing).
+fn edit_rule(contents: &StylesheetContents, lock: &SharedRwLock, edit: &mrt_dom::DeclarationOp) -> Result<String, &'static str> {
+    let (rule, keyframe) = rule_at(contents, &lock.read(), &edit.path).ok_or("IndexSizeError")?;
+    if edit.kind >= 8 {
+        return match (rule, keyframe) {
+            (CssRule::Keyframes(rule), None) => edit_keyframes(contents, lock, &rule, edit),
+            (_, Some(keyframe)) if edit.kind == 11 => Ok(set_key_text(lock, &keyframe, &edit.value)),
+            _ => Err("InvalidStateError"),
+        };
+    }
+    let (declarations, rule_type) = match (&rule, &keyframe) {
+        (_, Some(keyframe)) => (keyframe.read_with(&lock.read()).block.clone(), CssRuleType::Keyframe),
+        (CssRule::Style(rule), None) => (rule.read_with(&lock.read()).block.clone(), CssRuleType::Style),
+        _ => return Err("InvalidStateError"),
     };
+    edit_declarations(contents, lock, &declarations, rule_type, edit)
+}
+
+/// CSSKeyframesRule's edits, and the search for a keyframe by its selector: the index of the keyframe
+/// found or deleted, "1" for another change, "" when nothing was found or changed.
+// Gecko: Servo_KeyframesRule_AppendRule, _DeleteRule, _FindRule and _SetName
+fn edit_keyframes(contents: &StylesheetContents, lock: &SharedRwLock, rule: &Locked<KeyframesRule>, edit: &mrt_dom::DeclarationOp) -> Result<String, &'static str> {
+    let done = || Ok("1".to_string());
+    match edit.kind {
+        8 => {
+            let Ok(keyframe) = Keyframe::parse(&edit.value, contents, lock) else { return Ok(String::new()) };
+            rule.write_with(&mut lock.write()).keyframes.push(keyframe);
+            done()
+        }
+        9 | 12 => {
+            let found = {
+                let guard = lock.read();
+                rule.read_with(&guard).find_rule(&guard, &edit.value)
+            };
+            let Some(index) = found else { return Ok(String::new()) };
+            if edit.kind == 9 {
+                rule.write_with(&mut lock.write()).keyframes.remove(index);
+            }
+            Ok(index.to_string())
+        }
+        10 => {
+            rule.write_with(&mut lock.write()).name = KeyframesName::from_ident(&edit.value);
+            done()
+        }
+        _ => Err("InvalidStateError"),
+    }
+}
+
+/// CSSKeyframeRule's `keyText` set: "1", or "" for text that is no selector, which changes nothing.
+// Gecko: Servo_Keyframe_SetKeyText
+fn set_key_text(lock: &SharedRwLock, keyframe: &Locked<Keyframe>, text: &str) -> String {
+    let Ok(selector) = cssparser::Parser::new(text).parse_entirely(KeyframeSelectors::parse) else { return String::new() };
+    keyframe.write_with(&mut lock.write()).selector = selector;
+    "1".to_string()
+}
+
+/// An edit or a read of the declarations of a rule of type `rule_type`. It works on the parsed block,
+/// so the other declarations are not serialized and parsed again (notably shorthands with var()).
+fn edit_declarations(contents: &StylesheetContents, lock: &SharedRwLock, declarations: &Locked<PropertyDeclarationBlock>, rule_type: CssRuleType, edit: &mrt_dom::DeclarationOp) -> Result<String, &'static str> {
     let mut guard = lock.write();
     let decls = declarations.write_with(&mut guard);
     let id = PropertyId::parse_enabled_for_all_content(&edit.name).ok();
@@ -344,10 +411,10 @@ fn rule_declaration(contents: &StylesheetContents, lock: &SharedRwLock, edit: &m
         0 => if let Some(id) = id { decls.property_value_to_css(&id, &mut result).unwrap(); },
         1 => if let Some(id) = id { if decls.property_priority(&id) == Importance::Important { result.push_str("important"); } },
         2 => if let Some(id) = id {
-            if id.non_custom_id().is_none_or(|id| id.allowed_in_rule(CssRuleType::Style.into())) {
+            if id.non_custom_id().is_none_or(|id| id.allowed_in_rule(rule_type.into())) {
                 let mut source = SourcePropertyDeclaration::default();
                 if parse_one_declaration_into(&mut source, id, &edit.value, Origin::Author, &contents.url_data, None,
-                    ParsingMode::DEFAULT, contents.quirks_mode, CssRuleType::Style).is_ok() {
+                    ParsingMode::DEFAULT, contents.quirks_mode, rule_type).is_ok() {
                     let importance = if edit.important { Importance::Important } else { Importance::Normal };
                     let mut updates = Default::default();
                     if decls.prepare_for_update(&source, importance, &mut updates) { decls.update(source.drain(), importance, &mut updates); }
@@ -361,7 +428,7 @@ fn rule_declaration(contents: &StylesheetContents, lock: &SharedRwLock, edit: &m
         4 => result = to_text(decls),
         5 => result = decls.declarations().len().to_string(),
         6 => result = edit.value.parse::<usize>().ok().and_then(|i| decls.declarations().get(i)).map(|d| d.id().name().into_owned()).unwrap_or_default(),
-        7 => *decls = parse_style_attribute(&edit.value, &contents.url_data, None, contents.quirks_mode, CssRuleType::Style),
+        7 => *decls = parse_style_attribute(&edit.value, &contents.url_data, None, contents.quirks_mode, rule_type),
         _ => return Err("InvalidStateError"),
     }
     Ok(result)
@@ -384,7 +451,7 @@ fn apply_op(contents: &StylesheetContents, lock: &SharedRwLock, op: &mrt_dom::Ru
             contents.rules.write_with(&mut guard).0.insert(index, parsed);
             Ok(json)
         }
-        mrt_dom::RuleOp::Declaration(edit) => rule_declaration(contents, lock, edit),
+        mrt_dom::RuleOp::Declaration(edit) => edit_rule(contents, lock, edit),
         mrt_dom::RuleOp::Delete(index) => {
             let mut guard = lock.write();
             let rules: &mut CssRules = contents.rules.write_with(&mut guard);
@@ -404,7 +471,7 @@ impl CssomSheet {
     }
 
     pub fn declaration(&mut self, edit: &mrt_dom::DeclarationOp) -> Result<String, &'static str> {
-        rule_declaration(&self.contents, &self.lock, edit)
+        edit_rule(&self.contents, &self.lock, edit)
     }
 
     /// The number of top-level rules (`cssRules.length`).
@@ -628,6 +695,32 @@ mod tests {
         assert!(live.rules_json().contains("font-style: ;"));
         assert!(live.rules_json().contains("height: 33px"));
         assert!(live.rules_json().contains("width: 29px"));
+    }
+
+    #[test]
+    fn keyframe_edits_replay_to_the_same_rules() {
+        let css = "@media all { @keyframes a { from { left: 1px } to { left: 2px } } }";
+        let edit = |path: &[u32], kind, name: &str, value: &str| RuleOp::Declaration(Box::new(mrt_dom::DeclarationOp {
+            path: path.into(), kind, name: name.into(), value: value.into(), important: false,
+        }));
+        let mut live = CssomSheet::parse(css, &[], 0, false);
+        let ops = [edit(&[0, 0], 8, "", "50% { top: 3px }"), edit(&[0, 0, 2], 2, "color", "red"), edit(&[0, 0, 2], 11, "", "40%, 60%"),
+                   edit(&[0, 0], 9, "", "0%"), edit(&[0, 0], 10, "", "none")];
+        let answers: Vec<_> = ops.iter().map(|op| live.apply(op).unwrap()).collect();
+        assert_eq!(answers, ["1", "", "1", "0", "1"]);
+        let json = live.rules_json();
+        assert!(json.contains("\"k\":\"40%, 60%\"") && json.contains("top: 3px; color: red;") && !json.contains("left: 1px"), "{json}");
+        assert!(json.contains("\"n\":\"none\"") && json.contains("@keyframes \\\"none\\\""), "{json}");
+        assert_eq!(CssomSheet::parse(css, &ops, 0, false).rules_json(), json);
+        // nothing found, not a keyframe, not a selector: no change
+        for op in [edit(&[0, 0], 12, "", "70%"), edit(&[0, 0], 9, "", "x"), edit(&[0, 0], 8, "", "p { left: 0 }"), edit(&[0, 0, 0], 11, "", "120%")] {
+            assert_eq!(live.apply(&op).unwrap(), "");
+        }
+        assert_eq!(live.apply(&edit(&[0, 0], 12, "", "60%, 40%")).unwrap(), "");
+        assert_eq!(live.apply(&edit(&[0, 0], 12, "", "40%,60%")).unwrap(), "1");
+        assert_eq!(live.apply(&edit(&[0, 0, 5], 2, "left", "0")), Err("IndexSizeError"));
+        assert_eq!(live.apply(&edit(&[0], 8, "", "from {}")), Err("InvalidStateError"));
+        assert_eq!(live.rules_json(), json);
     }
 
     #[test]
