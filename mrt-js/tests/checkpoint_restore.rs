@@ -2739,13 +2739,44 @@ mod linux {
         assert_eq!(warm_threads(), 0, "a warmup thread is left after reading {}", path.display());
     }
 
-    /// (task bde1e) This process's live warmup threads (input.rs names them `checkpoint-warm`).
+    /// (task bde1e) This process's running warmup threads (input.rs names them `checkpoint-warm`).
+    ///
+    /// (task de73068a) A thread that is exiting does not count: join returns while the kernel is still
+    /// ending the thread, so /proc can list a joined thread for some milliseconds more. The kernel
+    /// sets PF_EXITING before it wakes the joiner, so a joined thread always has it. Waiting for
+    /// the thread to go instead would miss a thread nobody joined, which soon ends by itself.
     fn warm_threads() -> usize {
+        const PF_EXITING: u32 = 0x4;
         std::fs::read_dir("/proc/self/task")
             .unwrap()
-            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .filter(|name| name.trim() == "checkpoint-warm")
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("stat")).ok())
+            .filter(|stat| {
+                // "tid (name) state ppid pgrp session tty tpgid flags ..."; a name may hold ") "
+                let (head, tail) = stat.rsplit_once(") ").unwrap();
+                let flags: u32 = tail.split(' ').nth(6).unwrap().parse().unwrap();
+                head.ends_with("(checkpoint-warm") && flags & PF_EXITING == 0
+            })
             .count()
+    }
+
+    /// (task de73068a) [`warm_threads`] counts a warmup thread that runs, and never one that was joined.
+    fn warm_threads_counted() {
+        let start = |body: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name("checkpoint-warm".into()).spawn(body).unwrap();
+        let (running, wait_running) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let left = start(Box::new(move || {
+            running.send(()).unwrap();
+            let _ = wait_release.recv();
+        }));
+        wait_running.recv().unwrap();
+        assert_eq!(warm_threads(), 1, "a running warmup thread is not counted");
+        drop(release);
+        left.join().unwrap();
+        // often enough that /proc still lists some of them after the join
+        for _ in 0..1000 {
+            start(Box::new(|| {})).join().unwrap();
+            assert_eq!(warm_threads(), 0, "a joined warmup thread is counted");
+        }
     }
 
     /// (task bde1e) The warmup thread, in this process, on files in the target directory (a disk
@@ -2887,6 +2918,7 @@ mod linux {
         drop(held);
         std::fs::write(&image, &bytes).unwrap();
         println!("input arms read the same bytes; fallback, limits, replacement and cleanup checked");
+        warm_threads_counted();
         warmup_reads();
 
         // In fresh processes: the same image restored through each arm (each child asserts the arm it
