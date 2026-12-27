@@ -1,5 +1,5 @@
 {
-  "about": "images, preload links, XMLHttpRequest and fetch() of a frame's document, written or loaded, on which the page calls document.open while they load, also right after it navigated the frame (GAPS B565): which events and callbacks come, and when",
+  "about": "images, preload links, XMLHttpRequest and fetch() of a frame's document, written or loaded, on which the page calls document.open or stop() while they load, also right after it navigated the frame (GAPS B565, B689): which events and callbacks come, and when",
   "doc": true,
   "url_suffix": "?ws={ws}",
   "env": {

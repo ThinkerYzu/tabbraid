@@ -2596,12 +2596,12 @@ mod linux {
             ("navigator.locks.request('b', () => new Promise(() => {})); navigator.locks.request('b', () => {});",
              "Web Locks lock held or requested (Firefox keeps a page with a lock out of the bfcache)"),
             // (task 30f05) an image still loading, a decode() waiting for it: a load in flight
-            ("const i = new Image(); i.src = 'http://localhost:8000/slow.png'; natives.held = i.decode();", "in-flight network request"),
+            ("const i = new Image(); i.src = 'http://localhost:8000/slow.png'; natives.held = i.decode();", "image, module, preload or request still loading"),
             // (task 30f05) a closure the driver queued
             ("__mrt.queueTimeout(() => {}, 1000);", "task the driver queued (a closure of the driver's, which it queues again itself)"),
-            ("fetch('http://localhost:8000/data.json');", "in-flight network request"),
+            ("fetch('http://localhost:8000/data.json');", "image, module, preload or request still loading"),
             ("navigator.sendBeacon('/beacon', 'x');", "in-flight network request"),
-            ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "in-flight network request"),
+            ("const x = new XMLHttpRequest(); x.open('GET', '/x'); x.send();", "image, module, preload or request still loading"),
             // (task 7d843) a form's submission a frame still loads
             ("const f = document.createElement('iframe'); f.name = 'into'; const form = document.createElement('form'); form.target = 'into'; \
               form.action = 'http://localhost:8000/never'; document.body.append(f, form); form.submit(); for (let i = 0; i < 5; i++) __mrt.runNextTimer(1e9);",

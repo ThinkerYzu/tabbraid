@@ -1,0 +1,428 @@
+== loading
+loading, open: document: interactive, DOMContentLoaded, open, interactive (at once), done, complete, load, ends complete "written"
+loading, open: image: nothing
+loading, open: detached image: nothing
+loading, open: script: nothing
+loading, open: stylesheet: nothing
+loading, open: preload: nothing
+loading, open: import: rejected TypeError
+loading, open: fetch: rejected TypeError
+loading, open: xhr: 4 0, abort, loadend
+loading, open: frame's page: nothing
+loading, open: frame's xhr: nothing
+loading, open: frame's image: nothing
+loading, open: frame's document: nothing
+loading, open: parser script: nothing
+loading, open: complete: image false, detached image false
+loading, open: complete at the end: image true, detached image true
+loading, stop: document: interactive, DOMContentLoaded, stop, complete (at once), done, ends complete "first after"
+loading, stop: image: nothing
+loading, stop: detached image: nothing
+loading, stop: script: error
+loading, stop: stylesheet: error
+loading, stop: preload: load
+loading, stop: import: rejected TypeError
+loading, stop: fetch: rejected TypeError
+loading, stop: xhr: 4 0, abort, loadend
+loading, stop: frame's page: nothing
+loading, stop: frame's xhr: abort, loadend
+loading, stop: frame's image: nothing
+loading, stop: frame's document: nothing
+loading, stop: parser script: nothing
+loading, stop: complete: image false, detached image false
+loading, stop: complete at the end: image true, detached image true
+loading, write only: document: interactive, DOMContentLoaded, write only, interactive (at once), done, complete, load, ends complete "written"
+loading, write only: image: nothing
+loading, write only: detached image: nothing
+loading, write only: script: nothing
+loading, write only: stylesheet: nothing
+loading, write only: preload: nothing
+loading, write only: import: rejected TypeError
+loading, write only: fetch: rejected TypeError
+loading, write only: xhr: 4 0, abort, loadend
+loading, write only: frame's page: nothing
+loading, write only: frame's xhr: nothing
+loading, write only: frame's image: nothing
+loading, write only: frame's document: nothing
+loading, write only: parser script: nothing
+loading, write only: complete: image false, detached image false
+loading, write only: complete at the end: image true, detached image true
+loading, open only: document: interactive, DOMContentLoaded, open only, done, ends loading ""
+loading, open only: image: nothing
+loading, open only: detached image: nothing
+loading, open only: script: nothing
+loading, open only: stylesheet: nothing
+loading, open only: preload: nothing
+loading, open only: import: rejected TypeError
+loading, open only: fetch: rejected TypeError
+loading, open only: xhr: 4 0, abort, loadend
+loading, open only: frame's page: nothing
+loading, open only: frame's xhr: nothing
+loading, open only: frame's image: nothing
+loading, open only: frame's document: nothing
+loading, open only: parser script: nothing
+loading, open only: complete: image false, detached image false
+loading, open only: complete at the end: image true, detached image true
+loading, stop twice: document: interactive, DOMContentLoaded, stop twice, complete (at once), done, ends complete "first after"
+loading, stop twice: image: nothing
+loading, stop twice: detached image: nothing
+loading, stop twice: script: error
+loading, stop twice: stylesheet: error
+loading, stop twice: preload: load
+loading, stop twice: import: rejected TypeError
+loading, stop twice: fetch: rejected TypeError
+loading, stop twice: xhr: 4 0, abort, loadend
+loading, stop twice: frame's page: nothing
+loading, stop twice: frame's xhr: abort, loadend
+loading, stop twice: frame's image: nothing
+loading, stop twice: frame's document: nothing
+loading, stop twice: parser script: nothing
+loading, stop twice: complete: image false, detached image false
+loading, stop twice: complete at the end: image true, detached image true
+loading, stop, load: document: interactive, DOMContentLoaded, stop, load, complete (at once), done, ends complete "first after"
+loading, stop, load: image: load
+loading, stop, load: detached image: load
+loading, stop, load: script: error, runs, load
+loading, stop, load: stylesheet: error, load
+loading, stop, load: preload: load, load
+loading, stop, load: import: rejected TypeError, runs, resolved
+loading, stop, load: fetch: rejected TypeError, resolved
+loading, stop, load: xhr: 4 0, abort, loadend, 2 200, 3 200, 4 200, load, loadend
+loading, stop, load: frame's page: runs, load
+loading, stop, load: frame's xhr: abort, loadend, load, loadend
+loading, stop, load: frame's image: load
+loading, stop, load: frame's document: load
+loading, stop, load: parser script: nothing
+loading, stop, load: complete: image false, detached image false
+loading, stop, load: complete at the end: image true, detached image true
+done
+== parsing
+parser waits, open: document: open, interactive (at once), done, complete, load, ends complete "written"
+parser waits, open: image: nothing
+parser waits, open: detached image: nothing
+parser waits, open: script: nothing
+parser waits, open: stylesheet: nothing
+parser waits, open: preload: nothing
+parser waits, open: import: nothing
+parser waits, open: fetch: rejected TypeError
+parser waits, open: xhr: 4 0, abort, loadend
+parser waits, open: frame's page: nothing
+parser waits, open: frame's xhr: nothing
+parser waits, open: frame's image: nothing
+parser waits, open: frame's document: nothing
+parser waits, open: parser script: nothing
+parser waits, open: complete: image false, detached image false
+parser waits, open: complete at the end: image true, detached image true
+parser waits, stop: document: stop, interactive (at once), complete (at once), done, DOMContentLoaded, ends complete "first"
+parser waits, stop: image: nothing
+parser waits, stop: detached image: nothing
+parser waits, stop: script: nothing
+parser waits, stop: stylesheet: error
+parser waits, stop: preload: load
+parser waits, stop: import: nothing
+parser waits, stop: fetch: rejected TypeError
+parser waits, stop: xhr: 4 0, abort, loadend
+parser waits, stop: frame's page: nothing
+parser waits, stop: frame's xhr: abort, loadend
+parser waits, stop: frame's image: nothing
+parser waits, stop: frame's document: nothing
+parser waits, stop: parser script: nothing
+parser waits, stop: complete: image false, detached image false
+parser waits, stop: complete at the end: image true, detached image true
+while parsing, open: document: open, done, interactive, complete, load, ends complete "first written after"
+while parsing, open: image: nothing
+while parsing, open: detached image: nothing
+while parsing, open: script: nothing
+while parsing, open: stylesheet: nothing
+while parsing, open: preload: nothing
+while parsing, open: import: nothing
+while parsing, open: fetch: nothing
+while parsing, open: xhr: nothing
+while parsing, open: frame's page: nothing
+while parsing, open: frame's xhr: nothing
+while parsing, open: frame's image: nothing
+while parsing, open: frame's document: nothing
+while parsing, open: parser script: nothing
+while parsing, open: complete: 
+while parsing, open: complete at the end: 
+while parsing, stop: document: stop, interactive (at once), complete (at once), done, DOMContentLoaded, ends complete "first"
+while parsing, stop: image: nothing
+while parsing, stop: detached image: nothing
+while parsing, stop: script: nothing
+while parsing, stop: stylesheet: nothing
+while parsing, stop: preload: nothing
+while parsing, stop: import: nothing
+while parsing, stop: fetch: nothing
+while parsing, stop: xhr: nothing
+while parsing, stop: frame's page: nothing
+while parsing, stop: frame's xhr: nothing
+while parsing, stop: frame's image: nothing
+while parsing, stop: frame's document: nothing
+while parsing, stop: parser script: nothing
+while parsing, stop: complete: 
+while parsing, stop: complete at the end: 
+at DOMContentLoaded, open: document: interactive, DOMContentLoaded, open, interactive (at once), done, complete, load, ends complete "written"
+at DOMContentLoaded, open: image: nothing
+at DOMContentLoaded, open: detached image: nothing
+at DOMContentLoaded, open: script: nothing
+at DOMContentLoaded, open: stylesheet: nothing
+at DOMContentLoaded, open: preload: nothing
+at DOMContentLoaded, open: import: nothing
+at DOMContentLoaded, open: fetch: nothing
+at DOMContentLoaded, open: xhr: nothing
+at DOMContentLoaded, open: frame's page: nothing
+at DOMContentLoaded, open: frame's xhr: nothing
+at DOMContentLoaded, open: frame's image: nothing
+at DOMContentLoaded, open: frame's document: nothing
+at DOMContentLoaded, open: parser script: nothing
+at DOMContentLoaded, open: complete: 
+at DOMContentLoaded, open: complete at the end: 
+at DOMContentLoaded, stop: document: interactive, DOMContentLoaded, stop, complete (at once), done, ends complete "first after"
+at DOMContentLoaded, stop: image: nothing
+at DOMContentLoaded, stop: detached image: nothing
+at DOMContentLoaded, stop: script: nothing
+at DOMContentLoaded, stop: stylesheet: nothing
+at DOMContentLoaded, stop: preload: nothing
+at DOMContentLoaded, stop: import: nothing
+at DOMContentLoaded, stop: fetch: nothing
+at DOMContentLoaded, stop: xhr: nothing
+at DOMContentLoaded, stop: frame's page: nothing
+at DOMContentLoaded, stop: frame's xhr: nothing
+at DOMContentLoaded, stop: frame's image: nothing
+at DOMContentLoaded, stop: frame's document: nothing
+at DOMContentLoaded, stop: parser script: nothing
+at DOMContentLoaded, stop: complete: 
+at DOMContentLoaded, stop: complete at the end: 
+done
+== loaded
+after the load event, open: document: open, interactive (at once), done, complete, load, ends complete "written"
+after the load event, open: image: load
+after the load event, open: detached image: load
+after the load event, open: script: runs
+after the load event, open: stylesheet: nothing
+after the load event, open: preload: nothing
+after the load event, open: import: runs, resolved
+after the load event, open: fetch: resolved
+after the load event, open: xhr: 2 200, 3 200, 4 200, load, loadend
+after the load event, open: frame's page: nothing
+after the load event, open: frame's xhr: nothing
+after the load event, open: frame's image: nothing
+after the load event, open: frame's document: nothing
+after the load event, open: parser script: nothing
+after the load event, open: complete: image false, detached image false
+after the load event, open: complete at the end: image true, detached image true
+after the load event, stop: document: stop, done, ends complete "first after"
+after the load event, stop: image: nothing
+after the load event, stop: detached image: nothing
+after the load event, stop: script: error
+after the load event, stop: stylesheet: error
+after the load event, stop: preload: load
+after the load event, stop: import: rejected TypeError
+after the load event, stop: fetch: rejected TypeError
+after the load event, stop: xhr: 4 0, abort, loadend
+after the load event, stop: frame's page: nothing
+after the load event, stop: frame's xhr: abort, loadend
+after the load event, stop: frame's image: nothing
+after the load event, stop: frame's document: nothing
+after the load event, stop: parser script: nothing
+after the load event, stop: complete: image false, detached image false
+after the load event, stop: complete at the end: image true, detached image true
+after the load event, write only: document: write only, interactive (at once), done, complete, load, ends complete "written"
+after the load event, write only: image: load
+after the load event, write only: detached image: load
+after the load event, write only: script: runs
+after the load event, write only: stylesheet: nothing
+after the load event, write only: preload: nothing
+after the load event, write only: import: runs, resolved
+after the load event, write only: fetch: resolved
+after the load event, write only: xhr: 2 200, 3 200, 4 200, load, loadend
+after the load event, write only: frame's page: nothing
+after the load event, write only: frame's xhr: nothing
+after the load event, write only: frame's image: nothing
+after the load event, write only: frame's document: nothing
+after the load event, write only: parser script: nothing
+after the load event, write only: complete: image false, detached image false
+after the load event, write only: complete at the end: image true, detached image true
+after the load event, stop, load: document: stop, load, done, ends complete "first after"
+after the load event, stop, load: image: load
+after the load event, stop, load: detached image: load
+after the load event, stop, load: script: error, runs, load
+after the load event, stop, load: stylesheet: error, load
+after the load event, stop, load: preload: load, load
+after the load event, stop, load: import: rejected TypeError, runs, resolved
+after the load event, stop, load: fetch: rejected TypeError, resolved
+after the load event, stop, load: xhr: 4 0, abort, loadend, 2 200, 3 200, 4 200, load, loadend
+after the load event, stop, load: frame's page: runs, load
+after the load event, stop, load: frame's xhr: abort, loadend, load, loadend
+after the load event, stop, load: frame's image: load
+after the load event, stop, load: frame's document: load
+after the load event, stop, load: parser script: nothing
+after the load event, stop, load: complete: image false, detached image false
+after the load event, stop, load: complete at the end: image true, detached image true
+done
+== written
+written, open: document: interactive, open, interactive (at once), done, complete, load, ends complete "written"
+written, open: image: load
+written, open: detached image: load
+written, open: script: runs
+written, open: stylesheet: nothing
+written, open: preload: nothing
+written, open: import: runs, resolved
+written, open: fetch: resolved
+written, open: xhr: 2 200, 3 200, 4 200, load, loadend
+written, open: frame's page: nothing
+written, open: frame's xhr: nothing
+written, open: frame's image: nothing
+written, open: frame's document: nothing
+written, open: parser script: nothing
+written, open: complete: image false, detached image false
+written, open: complete at the end: image true, detached image true
+written, stop: document: interactive, stop, done, ends interactive "text"
+written, stop: image: nothing
+written, stop: detached image: nothing
+written, stop: script: error
+written, stop: stylesheet: error
+written, stop: preload: load
+written, stop: import: rejected TypeError
+written, stop: fetch: rejected TypeError
+written, stop: xhr: 4 0, abort, loadend
+written, stop: frame's page: nothing
+written, stop: frame's xhr: abort, loadend
+written, stop: frame's image: nothing
+written, stop: frame's document: nothing
+written, stop: parser script: nothing
+written, stop: complete: image false, detached image false
+written, stop: complete at the end: image true, detached image true
+written, not closed, open: document: open, interactive (at once), done, complete, load, ends complete "written"
+written, not closed, open: image: load
+written, not closed, open: detached image: load
+written, not closed, open: script: nothing
+written, not closed, open: stylesheet: nothing
+written, not closed, open: preload: nothing
+written, not closed, open: import: nothing
+written, not closed, open: fetch: resolved
+written, not closed, open: xhr: 2 200, 3 200, 4 200, load, loadend
+written, not closed, open: frame's page: nothing
+written, not closed, open: frame's xhr: nothing
+written, not closed, open: frame's image: nothing
+written, not closed, open: frame's document: nothing
+written, not closed, open: parser script: nothing
+written, not closed, open: complete: image false, detached image false
+written, not closed, open: complete at the end: image true, detached image true
+written, not closed, stop: document: stop, interactive (at once), done, ends interactive "text"
+written, not closed, stop: image: nothing
+written, not closed, stop: detached image: nothing
+written, not closed, stop: script: nothing
+written, not closed, stop: stylesheet: error
+written, not closed, stop: preload: load
+written, not closed, stop: import: nothing
+written, not closed, stop: fetch: rejected TypeError
+written, not closed, stop: xhr: 4 0, abort, loadend
+written, not closed, stop: frame's page: nothing
+written, not closed, stop: frame's xhr: abort, loadend
+written, not closed, stop: frame's image: nothing
+written, not closed, stop: frame's document: nothing
+written, not closed, stop: parser script: nothing
+written, not closed, stop: complete: image false, detached image false
+written, not closed, stop: complete at the end: image true, detached image true
+done
+== moved
+location set, open: document: open, interactive (at once), done, complete, load, ends complete "written"
+location set, open: image: nothing
+location set, open: detached image: nothing
+location set, open: script: nothing
+location set, open: stylesheet: nothing
+location set, open: preload: nothing
+location set, open: import: rejected TypeError
+location set, open: fetch: rejected TypeError
+location set, open: xhr: 4 0, loadend
+location set, open: frame's page: nothing
+location set, open: frame's xhr: nothing
+location set, open: frame's image: nothing
+location set, open: frame's document: nothing
+location set, open: parser script: nothing
+location set, open: complete: image false, detached image false
+location set, open: complete at the end: image true, detached image true
+location set, stop: document: stop, done, ends complete "first after"
+location set, stop: image: nothing
+location set, stop: detached image: nothing
+location set, stop: script: error
+location set, stop: stylesheet: error
+location set, stop: preload: load
+location set, stop: import: rejected TypeError
+location set, stop: fetch: rejected TypeError
+location set, stop: xhr: 4 0, loadend
+location set, stop: frame's page: nothing
+location set, stop: frame's xhr: abort, loadend
+location set, stop: frame's image: nothing
+location set, stop: frame's document: nothing
+location set, stop: parser script: nothing
+location set, stop: complete: image false, detached image false
+location set, stop: complete at the end: image true, detached image true
+location set while loading, open: document: interactive, DOMContentLoaded, open, interactive (at once), done, load, ends complete "written"
+location set while loading, open: image: nothing
+location set while loading, open: detached image: nothing
+location set while loading, open: script: nothing
+location set while loading, open: stylesheet: nothing
+location set while loading, open: preload: nothing
+location set while loading, open: import: rejected TypeError
+location set while loading, open: fetch: rejected TypeError
+location set while loading, open: xhr: 4 0, loadend
+location set while loading, open: frame's page: nothing
+location set while loading, open: frame's xhr: nothing
+location set while loading, open: frame's image: nothing
+location set while loading, open: frame's document: nothing
+location set while loading, open: parser script: nothing
+location set while loading, open: complete: image false, detached image false
+location set while loading, open: complete at the end: image true, detached image true
+location set while loading, stop: document: interactive, DOMContentLoaded, stop, done, ends complete "first after"
+location set while loading, stop: image: nothing
+location set while loading, stop: detached image: nothing
+location set while loading, stop: script: error
+location set while loading, stop: stylesheet: error
+location set while loading, stop: preload: load
+location set while loading, stop: import: rejected TypeError
+location set while loading, stop: fetch: rejected TypeError
+location set while loading, stop: xhr: 4 0, loadend
+location set while loading, stop: frame's page: nothing
+location set while loading, stop: frame's xhr: abort, loadend
+location set while loading, stop: frame's image: nothing
+location set while loading, stop: frame's document: nothing
+location set while loading, stop: parser script: nothing
+location set while loading, stop: complete: image false, detached image false
+location set while loading, stop: complete at the end: image true, detached image true
+done
+== form
+form submitted, stop: document: stop, done, ends complete "first after"
+form submitted, stop: image: nothing
+form submitted, stop: detached image: nothing
+form submitted, stop: script: error
+form submitted, stop: stylesheet: error
+form submitted, stop: preload: load
+form submitted, stop: import: rejected TypeError
+form submitted, stop: fetch: rejected TypeError
+form submitted, stop: xhr: 4 0, abort, loadend
+form submitted, stop: frame's page: nothing
+form submitted, stop: frame's xhr: abort, loadend
+form submitted, stop: frame's image: nothing
+form submitted, stop: frame's document: nothing
+form submitted, stop: parser script: nothing
+form submitted, stop: complete: image false, detached image false
+form submitted, stop: complete at the end: image true, detached image true
+reloading, stop: document: stop, done, ends complete "first after"
+reloading, stop: image: nothing
+reloading, stop: detached image: nothing
+reloading, stop: script: error
+reloading, stop: stylesheet: error
+reloading, stop: preload: load
+reloading, stop: import: rejected TypeError
+reloading, stop: fetch: rejected TypeError
+reloading, stop: xhr: 4 0, abort, loadend
+reloading, stop: frame's page: nothing
+reloading, stop: frame's xhr: abort, loadend
+reloading, stop: frame's image: nothing
+reloading, stop: frame's document: nothing
+reloading, stop: parser script: nothing
+reloading, stop: complete: image false, detached image false
+reloading, stop: complete at the end: image true, detached image true
+done

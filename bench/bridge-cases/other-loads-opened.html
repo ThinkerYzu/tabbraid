@@ -1,6 +1,6 @@
 <!doctype html>
-<!-- What a frame's document is still loading when the page calls document.open on it, against release
-     Firefox: bench/compare_bridge.py other-loads-opened (GAPS B565). As other-loads-navigated, which has
+<!-- What a frame's document is still loading when the page calls document.open or stop() on it, against release
+     Firefox: bench/compare_bridge.py other-loads-opened (GAPS B565, B689). As other-loads-navigated, which has
      the navigations: each case runs in a written and in a loaded (srcdoc) frame at once, has a host of its
      own and needs at most 6 connections. Each frame keeps its own log. document.open removes the listeners
      of the document's elements, so an image in the document gets its own afterwards. -->
@@ -58,6 +58,8 @@ const acts = {
   // module runs after the load event in either case)
   "open, then wait": f => { open(f); setTimeout(() => f.log.push("150 ms later"), 150); },
   "open twice": f => { open(f); open(f); },
+  stop: f => { f.el.contentWindow.stop(); f.log.push(`stopped ${f.el.contentDocument.readyState}`); complete(f); },
+  "location, stop": f => { f.el.contentWindow.location.href = url(300, "text/html", "<i id=other></i>").replace("HOST", ""); f.log.push("location set"); f.el.contentWindow.stop(); f.log.push("stopped"); },
   "write only": f => { f.el.contentDocument.write("<i id=next></i>"); f.log.push("written"); f.el.contentWindow.tellAgain(); complete(f); f.el.contentDocument.close(); },
   "location, open": f => { f.el.contentWindow.location.href = url(300, "text/html", "<i id=other></i>").replace("HOST", ""); f.log.push("location set"); open(f); },
   "src, open": f => { f.el.src = url(300, "text/html", "<i id=other></i>").replace("HOST", ""); f.el.removeAttribute("srcdoc"); f.log.push("src set"); open(f); },
@@ -123,6 +125,10 @@ addEventListener("load", async () => {
   for (const what of ["write only", "src, open", "link, open"]) one("xhr", own, what);
   one("image", after, "write only");
   one("detached image", after, "open twice");
+  for (const name of Object.keys(loads)) for (const first of [own, after]) one(name, first, "stop");
+  one("image", "", "stop");
+  one("xhr", own, "location, stop");
+  one("xhr", "", "stop", { kinds: ["written"], close: false });
   // (a written document has this page's URL, so that its reload would load this page)
   one("xhr", own, "reload, open", { kinds: ["loaded"] });
   one("xhr", after, "location, open");

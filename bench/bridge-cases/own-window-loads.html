@@ -1,0 +1,142 @@
+<!doctype html>
+<!-- What the page's own window still loads when the page calls document.open or stop() (GAPS B689). In each
+     case the document starts one load of every kind, and a moment later does something to itself. The log
+     has a line for each load, with what the page got from it, and one for the document.
+
+     The page loads itself again for every case: the case it is at and the log are in sessionStorage.
+     It runs one part of the cases (PARTS), the query's name. test_mcp.py runs each in the viewer, against Firefox's log in own-window-loads.firefox.txt. The
+     project's tools/own-window-open-firefox.py makes that log. ?only=REGEXP: just the cases whose names match. -->
+<html><head><meta charset="utf-8"><title>own-window-loads</title></head><body><p>first</p>
+<script>
+  const query = new URLSearchParams(location.search), only = query.get("only") || "";
+  const PARTS = { loading: /^loading,/, parsing: /^parser|^while|^at DOM/, loaded: /^after/, written: /^written/, moved: /^location set/, form: /^form|^reloading/ };
+  const part = Object.keys(PARTS).find(name => query.has(name));
+  const again = `${location.origin}${location.pathname}?${part}&longer=${query.get("longer") || ""}&only=${encodeURIComponent(only)}`;
+  const state = JSON.parse(sessionStorage.getItem("state") || '{"at": 0, "log": []}');
+  const save = () => sessionStorage.setItem("state", JSON.stringify(state));
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+
+  // What each load told the page, by its name
+  let told = {}, acting = false;
+  // (marked when it comes before document.open or stop() returns)
+  window.ran = (name, what) => { (told[name] ||= []).push(what + (acting ? " (at once)" : "")); };
+  // (four hosts, as Firefox opens at most six connections to one)
+  let urls = 0;
+  const url = (delay, type, body) => `http://h${++urls % 4}.localhost:${location.port}/h?acao=*&id=${Math.random()}&delay=${delay}&type=${type}&body=${encodeURIComponent(body)}`;
+  const tell = (o, name, types = ["load", "error"]) => { for (const t of types) o.addEventListener(t, () => ran(name, t)); return o; };
+  const settled = (name, promise) => { promise.then(() => ran(name, "resolved"), e => ran(name, `rejected ${e.name}`)); };
+  // document.open removes the listeners of the document, its elements and the window. TabBraid keeps them
+  // (GAPS B342), so here those from before it tell nothing.
+  let opens = 0;
+  const heard = (o, name, types, say = t => t) => { const at = opens; for (const t of types) o.addEventListener(t, () => { if (at === opens) ran(name, say(t)); }); };
+  const put = (name, tag, set) => {
+    const el = Object.assign(document.createElement(tag), set);
+    heard(el, name, ["load", "error"]);
+    document.documentElement.append(el);
+  };
+  // (a GIF of 1 x 1 pixel, in ASCII)
+  const GIF = "GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+  const LATE = 600;
+  let images = {};
+  const LOADS = {
+    image() { put("image", "img", { src: url(LATE, "image/gif", GIF) }); images.image = document.documentElement.lastChild; },
+    "detached image"() { images["detached image"] = tell(new Image(), "detached image"); images["detached image"].src = url(LATE, "image/gif", GIF); },
+    script() { put("script", "script", { src: url(LATE, "text/javascript", "ran('script','runs')") }); },
+    stylesheet() { put("stylesheet", "link", { rel: "stylesheet", href: url(LATE, "text/css", "i{}") }); },
+    preload() { put("preload", "link", { rel: "preload", as: "script", href: url(LATE, "text/javascript", "1") }); },
+    import() { settled("import", import(url(LATE, "text/javascript", "ran('import','runs')"))); },
+    fetch() { settled("fetch", fetch(url(LATE, "text/plain", "x"))); },
+    xhr() {
+      const x = tell(new XMLHttpRequest(), "xhr", ["load", "error", "abort", "loadend"]);
+      x.addEventListener("readystatechange", () => { if (x.readyState > 1) ran("xhr", `${x.readyState} ${x.status}`); });
+      x.open("GET", url(LATE, "text/plain", "x"));
+      x.send();
+    },
+    // a frame of the page, whose document loads an image and a request
+    frame() {
+      const el = document.createElement("iframe");
+      document.documentElement.append(el);
+      const doc = el.contentDocument;
+      doc.open();
+      doc.write(`<script>const x = new XMLHttpRequest(); for (const t of ["load", "abort", "loadend"]) x.addEventListener(t, () => top.ran("frame's xhr", t));
+        x.open("GET", ${JSON.stringify(url(LATE, "text/plain", "x"))}); x.send();
+        const i = new Image(); i.onload = () => top.ran("frame's image", "load"); i.src = ${JSON.stringify(url(LATE, "image/gif", GIF))};
+        addEventListener("load", () => top.ran("frame's document", "load"));</scr` + `ipt>`);
+      doc.close();
+      window.framed = el.contentWindow;
+    },
+    // a frame that loads its first document
+    "frame's page"() { put("frame's page", "iframe", { src: url(LATE, "text/html", "<script>top.postMessage('page','*')</scr" + "ipt>") }); },
+  };
+  addEventListener("message", e => { if (e.data === "page") ran("frame's page", "runs"); });
+  const start = () => { for (const name in LOADS) LOADS[name](); };
+  // (`written`: without DOMContentLoaded, which a written document does not get in TabBraid)
+  const listen = (written = false) => {
+    heard(window, "document", ["load"]);
+    heard(document, "document", ["readystatechange"], () => document.readyState);
+    if (!written) heard(document, "document", ["DOMContentLoaded"]);
+  };
+  const complete = () => Object.entries(images).map(([name, i]) => `${name} ${i.complete}`).join(", ");
+  const next = () => `/h?delay=300&type=text/html&body=${encodeURIComponent(`<script>location.replace(${JSON.stringify(again)})</scr` + `ipt>`)}`;
+
+  const act = what => {
+    const opened = () => { listen(true); if (images.image) heard(images.image, "image", ["load", "error"]); };
+    ran("document", what);
+    acting = true;
+    if (!what.startsWith("stop")) opens++;
+    if (what === "stop") stop();
+    if (what === "stop twice") { stop(); stop(); }
+    if (what === "open") { document.open(); opened(); document.write("<p>written</p>"); document.close(); }
+    if (what === "write only") { document.write("<p>written</p>"); opened(); document.close(); }
+    if (what === "open only") { document.open(); opened(); }
+    if (what === "stop, load") { stop(); start(); }
+    acting = false;
+    ran("document", "done");
+    ran("complete", complete());
+  };
+  const written = text => { document.open(); listen(true); document.write(text); };
+  const loaded = () => wait(document.readyState === "complete" ? 0 : 50).then(() => document.readyState === "complete" ? wait(50) : loaded());
+  // Each case: when the loads start, then what is done
+  const WHEN = {
+    // during the document's own load
+    async loading(what) { listen(); start(); await wait(200); act(what); },
+    // while the parser waits for a script
+    async "parser waits"(what) { listen(); start(); document.write(`<script src="${url(LATE, "text/javascript", "ran('parser script','runs')")}"></scr` + `ipt>`); await wait(200); act(what); },
+    // in a script of the page's text, which loads nothing
+    async "while parsing"(what) { listen(); act(what); },
+    // (a listener of its own, which loads nothing)
+    async "at DOMContentLoaded"(what) { listen(); await new Promise(r => document.addEventListener("DOMContentLoaded", r, { once: true })); act(what); },
+    async "after the load event"(what) { await loaded(); listen(); start(); await wait(200); act(what); },
+    async written(what) { await loaded(); written("<p>text</p>"); start(); document.close(); await wait(200); act(what); },
+    async "written, not closed"(what) { await loaded(); written("<p>text</p>"); start(); await wait(200); act(what); },
+    async "location set"(what) { await loaded(); listen(); start(); await wait(200); location.href = next(); act(what); },
+    async "location set while loading"(what) { listen(); start(); await wait(200); location.href = next(); act(what); },
+    async "form submitted"(what) { await loaded(); listen(); start(); await wait(200); const f = document.createElement("form"); f.action = next(); f.method = "post"; document.body.append(f); f.submit(); act(what); },
+    async reloading(what) { await loaded(); listen(); start(); await wait(200); location.reload(); act(what); },
+  };
+  let cases = [];
+  for (const when in WHEN) for (const what of ["open", "stop"]) cases.push([when, what]);
+  cases.push(["loading", "write only"], ["loading", "open only"], ["loading", "stop twice"], ["loading", "stop, load"],
+    ["after the load event", "write only"], ["after the load event", "stop, load"]);
+  // (after these the next document loads: what the page gets is not seen)
+  cases = cases.filter(([when, what]) => !(what === "open" && /^form|^reloading/.test(when)) && PARTS[part].test(`${when}, ${what}`) && new RegExp(only).test(`${when}, ${what}`));
+
+  (async () => {
+    if (state.at >= cases.length) { sessionStorage.removeItem("state"); window.__log = [...state.log, "done"]; return; }
+    const [when, what] = cases[state.at], name = `${when}, ${what}`;
+    if (state.begun) { state.log.push(`${name}: the next document loads`); state.at++; state.begun = false; save(); location.replace(again); return; }
+    state.begun = true;
+    save();
+    await WHEN[when](what);
+    await wait(LATE + 700 + (+query.get("longer") || 0));
+    // (in Firefox the document is complete as soon as location is set, in TabBraid at stop())
+    if (when === "location set while loading") told.document = told.document.filter(line => !line.startsWith("complete"));
+    told["complete at the end"] = [complete()];
+    told["document"].push(`ends ${document.readyState} "${[...document.querySelectorAll("p")].map(p => p.textContent).join(" ")}"`);
+    for (const k of ["document", ...Object.keys(LOADS).filter(k => k !== "frame"), "frame's xhr", "frame's image", "frame's document", "parser script", "complete", "complete at the end"]) state.log.push(`${name}: ${k}: ${(told[k] || ["nothing"]).join(", ")}`);
+    state.at++;
+    state.begun = false;
+    save();
+    location.replace(again);
+  })();
+</script><p>after</p></body></html>

@@ -1173,6 +1173,32 @@ class Headless(Service):
         """the same in a frame of another site, which loads other documents in its own window (GAPS B608)"""
         self.check_page_log("own-window-open-loading", part="frame")
 
+    # What document.open, write and stop() end of the loads of the page's own window (GAPS B689,
+    # bridge-cases/own-window-loads.html, whose log in Firefox is beside it)
+    def test_loads_of_its_own_window_loading(self):
+        """during the document's own load"""
+        self.check_page_log("own-window-loads", part="loading")
+
+    def test_loads_of_its_own_window_parsing(self):
+        """while its parser runs or waits for a script, and at DOMContentLoaded"""
+        self.check_page_log("own-window-loads", part="parsing")
+
+    def test_loads_of_its_own_window_loaded(self):
+        """after its load event"""
+        self.check_page_log("own-window-loads", part="loaded")
+
+    def test_loads_of_its_own_window_written(self):
+        """in a written document, closed or not"""
+        self.check_page_log("own-window-loads", part="written")
+
+    def test_loads_of_its_own_window_moved(self):
+        """right after location was set"""
+        self.check_page_log("own-window-loads", part="moved")
+
+    def test_loads_of_its_own_window_form(self):
+        """right after a form was submitted, or a reload started"""
+        self.check_page_log("own-window-loads", part="form")
+
     # Of several navigations a page starts in its own window in one task, the one that loads (GAPS B542,
     # bridge-cases/own-window-navigation-order.html, whose log in Firefox is beside it)
     def test_navigations_of_its_own_window_in_one_task(self):

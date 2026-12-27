@@ -2286,6 +2286,8 @@ bench/bridge-cases/other-loads-opened.case.json
 bench/bridge-cases/other-loads-opened.html
 bench/bridge-cases/own-window-navigation-order.firefox.txt
 bench/bridge-cases/own-window-navigation-order.html
+bench/bridge-cases/own-window-loads.firefox.txt
+bench/bridge-cases/own-window-loads.html
 bench/bridge-cases/own-window-open-loading.firefox.txt
 bench/bridge-cases/own-window-open-loading.html
 bench/bridge-cases/passive-listeners.html

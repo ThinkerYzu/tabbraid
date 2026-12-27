@@ -549,7 +549,7 @@ class Driver(unittest.TestCase):
     def test_pending_import(self):
         """B555: a page is not saved while a module of an import() is being fetched, as with any request
         in flight; once the import has settled it is, and the restored page has the module"""
-        self.pending_module("""onload = () => import("./graph.js").then(m => { value = m.next(); console.log("import " + value); });""")
+        self.pending_module("""onload = () => import("./graph.js").then(m => { value = m.next(); console.log("import " + value); });""", refusal="module, preload or request still loading")
 
     def test_pending_parsed_module(self):
         """B558: the same for a module script in the page's HTML, which holds DOMContentLoaded and load"""
