@@ -3000,7 +3000,7 @@
   // headers, and null as the response of a responseType that is not text
   const resetResponse = xhr => {
     const text = xhr.responseType === "" || xhr.responseType === "text";
-    objectAssign(xhr, { status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, ...(isWorker ? {} : { responseXML: null }),
+    objectAssign(xhr, { status: 0, statusText: "", responseURL: "", _responseText: "", _readText: undefined, response: text ? "" : null, _responseXML: null,
       _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
   };
   // XMLHttpRequestMainThread::RequestErrorSteps: a request under way ends without an answer. The page hears of
@@ -3025,14 +3025,15 @@
   };
   // The end of abort(): a request that is done becomes unsent, without an event, and its answer goes.
   //
-  // As in Firefox, getResponseHeader still finds the headers of an answer that had come, and a worker's request
-  // keeps all but getAllResponseHeaders.
+  // As in Firefox, getResponseHeader still finds the headers of an answer that had come, responseText gives the
+  // text again if the page had read it, and a worker's request keeps all but getAllResponseHeaders.
   const unsendRequest = xhr => {
     if (xhr.readyState !== 4) return;
     xhr.readyState = 0;
-    const headers = xhr._responseHeaders;
+    const headers = xhr._responseHeaders, readText = xhr._readText;
     if (!isWorker) resetResponse(xhr);
     xhr._responseHeaders = headers;
+    xhr._readText = readText;
     xhr._rawHeaders = [];
   };
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
@@ -3041,11 +3042,13 @@
       this.readyState = 0;
       this.status = 0;
       this.statusText = "";
-      this.responseText = "";
+      this._responseText = "";
+      // what responseText gave last, while it is still to give that; else undefined
+      this._readText = undefined;
+      this._responseXML = null;
       this.response = "";
       this.responseType = "";
       this.responseURL = "";
-      if (!isWorker) this.responseXML = null; // [Exposed=Window]
       this.withCredentials = false;
       this.timeout = 0;
       this._headers = headersOf(null, "request");
@@ -3061,6 +3064,21 @@
       this._calls = 0;
       // nothing is sent as a body stream, so it gets no events
       this.upload = new XMLHttpRequestUpload(xhrToken);
+    }
+    // GetResponseText and GetResponseXML: each throws for a responseType it does not fit, whatever the state.
+    //
+    // responseText is [Cached]: a value that was read is given again, without that check, until the request's
+    // answer changes. So after a read, responseType "json" gives "" until then.
+    get responseText() {
+      if (this._readText !== undefined) return this._readText;
+      if (this.responseType !== "" && this.responseType !== "text")
+        throw new DOMException("XMLHttpRequest.responseText getter: responseText is only available if responseType is '' or 'text'.", "InvalidStateError");
+      return this._readText = this._responseText;
+    }
+    get responseXML() {
+      if (this.responseType !== "" && this.responseType !== "document")
+        throw new DOMException("XMLHttpRequest.responseXML getter: responseXML is only available if responseType is '' or 'document'.", "InvalidStateError");
+      return this._responseXML;
     }
     // XMLHttpRequestMainThread::Open: both arguments are converted, then the method and the URL are
     // checked, and only then does the request before this one end, with its headers and its answer; the
@@ -3148,10 +3166,10 @@
       const bytes = this._responseBytes, language = headerValue(this._responseHeaders, "content-language");
       if (essence === "text/html") {
         if (this.responseType !== "document") return null;
-        return bytes ? __mrtResponseDocument(bytes, mime, url, true, false, language) : __mrtParseDocument(this.responseText);
+        return bytes ? __mrtResponseDocument(bytes, mime, url, true, false, language) : __mrtParseDocument(this._responseText);
       }
       if (!(essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml"))) return null;
-      return bytes ? __mrtResponseDocument(bytes, mime, url, false, true, language) : __mrtParseXML(this.responseText, mime, url, true);
+      return bytes ? __mrtResponseDocument(bytes, mime, url, false, true, language) : __mrtParseXML(this._responseText, mime, url, true);
     }
     // A Blob's type (OnStopRequest): the overriding type with its parameters, else the response's
     // without them, "text/xml" when it has none. (A blob: URL's channel may have no type.)
@@ -3194,6 +3212,7 @@
         // readystatechange (XMLHttpRequestMainThread::ChangeState)
         if (r && this._async) {
           this.readyState = 2;
+          this._readText = undefined;
           this.status = r.status;
           this.statusText = r.statusText;
           this.responseURL = r.url;
@@ -3202,11 +3221,13 @@
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
           if (ended()) return;
           this.readyState = 3;
+          this._readText = undefined;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
           if (ended()) return;
         }
         this._sending = false;
         this.readyState = 4;
+        this._readText = undefined;
         if (r) {
           this.status = r.status;
           this.statusText = r.statusText;
@@ -3215,14 +3236,14 @@
           this._rawHeaders = r.rawHeaders || null;
           const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.bytes || null;
           this._responseBytes = bytes;
-          this.responseText = bytes ? this._decodeText(bytes) : r.body == null ? "" : r.body;
-          if (this.responseType === "json") { try { this.response = jsonParse(this.responseText); } catch (e) { this.response = null; } }
-          else if (this.responseType === "arraybuffer") this.response = freshBuffer(bytes || bodyAsBytes(this.responseText));
+          this._responseText = bytes ? this._decodeText(bytes) : r.body == null ? "" : r.body;
+          if (this.responseType === "json") { try { this.response = jsonParse(this._responseText); } catch (e) { this.response = null; } }
+          else if (this.responseType === "arraybuffer") this.response = freshBuffer(bytes || bodyAsBytes(this._responseText));
           // (a blob: URL's own Blob or File, taken when its first bytes come: OnDataAvailable)
-          else if (this.responseType === "blob") this.response = r.blob && bytes.length ? r.blob : bodyBlob(bytes || bodyAsBytes(this.responseText), this._blobType());
-          else if (this.responseType === "document") this.response = this.responseXML = this._documentResponse();
-          else this.response = this.responseText;
-          if (this.responseType === "" && !isWorker) this.responseXML = this._documentResponse();
+          else if (this.responseType === "blob") this.response = r.blob && bytes.length ? r.blob : bodyBlob(bytes || bodyAsBytes(this._responseText), this._blobType());
+          else if (this.responseType === "document") this.response = this._responseXML = this._documentResponse();
+          else this.response = this._responseText;
+          if (this.responseType === "" && !isWorker) this._responseXML = this._documentResponse();
         }
         // (an open() or abort() in a handler stops the others only in a worker, as in failRequest)
         const calls = this._calls;
@@ -3258,6 +3279,7 @@
       }
     }
   }
+  if (isWorker) delete XMLHttpRequest.prototype.responseXML; // [Exposed=Window]
   global.__mrt.defineEventHandlers(XMLHttpRequest.prototype, ["onreadystatechange"]);
   // XMLHttpRequestWorker::SetResponseType: a worker has no documents, so "document" is ignored there
   // and the type stays what it was

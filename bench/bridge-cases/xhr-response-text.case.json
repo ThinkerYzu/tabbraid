@@ -1,0 +1,7 @@
+{
+  "about": "XMLHttpRequest's responseText and responseXML (GAPS B652), in the page and in a worker: what they give or throw for each responseType while a request is new, open, under way, done, failed and aborted, for XML, HTML, plain text and no body, and what kind of properties they are",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 12
+}

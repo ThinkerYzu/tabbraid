@@ -2386,6 +2386,9 @@ bench/bridge-cases/xhr-method.html.in
 bench/bridge-cases/xhr-reopen-worker.js
 bench/bridge-cases/xhr-reopen.case.json
 bench/bridge-cases/xhr-reopen.html.in
+bench/bridge-cases/xhr-response-text-worker.js
+bench/bridge-cases/xhr-response-text.case.json
+bench/bridge-cases/xhr-response-text.html.in
 bench/bridge-cases/xhr-state-worker.js
 bench/bridge-cases/xhr-state.case.json
 bench/bridge-cases/xhr-state.html.in
