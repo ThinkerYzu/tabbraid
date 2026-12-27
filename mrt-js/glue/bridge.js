@@ -25005,8 +25005,8 @@
     const on = k => tokens.has(k) && (["", "yes", "true"].includes(tokens.get(k)) || (parseInt(tokens.get(k), 10) || 0) !== 0);
     const noReferrer = on("noreferrer"), noopener = on("noopener") || noReferrer;
     const t = rawTarget.toLowerCase();
-    const special = t === "_self" || t === "_top" || t === "_parent", own = rawTarget === contextNames.byWindow.get(global);
-    // (noopener finds no window by its name: WindowExists)
+    // (noopener finds no window by its name, not even this one: WindowExists)
+    const special = t === "_self" || t === "_top" || t === "_parent", own = !noopener && rawTarget === contextNames.byWindow.get(global);
     if (!noopener && !special && t !== "_blank") {
       if (own && !isFrameWindow && href === "") return global;
       const frame = !own ? frameTarget(rawTarget, null) : isFrameWindow ? { el: null, mrt: null, ...frameOwner(), window: global } : null;

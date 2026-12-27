@@ -154,17 +154,19 @@ class Windows:
         self.lock = threading.Lock()
         self.telling = threading.Lock()     # (origins are read and sent in one order)
         self.children = {}      # number -> {"link", "proc", "name", "state", "url", "viewer", "disowned", "origin"}
-        self.names = {}         # a window name -> its number, while it is open
+        self.names = {}         # a window name -> its number, while it is open (none without an opener)
         self.next = 1
         self.log = []           # each window's opening and end, for the report
 
     def open(self, rt, req, initiator_site):
         """openWindow from the page's runtime `rt`: the window's number at once (its load goes on in its
         driver); a window this page opened by the same name is navigated instead. One that gave up its
-        opener is found by its name only from its own origin (BrowsingContext::FindWithNameInSubtree)."""
+        opener is found by its name only from its own origin (BrowsingContext::FindWithNameInSubtree), and
+        one opened without an opener never. window.open with noopener looks for none (nsGlobalWindowOuter::
+        WindowExists), but a link or form does: its target is chosen before its rel is read."""
         name, origin = req.get("name") or "", req.get("origin") or rt.origin
         with self.lock:
-            n = self.names.get(name) if name else None
+            n = self.names.get(name) if name and (req.get("opener") or not req.get("script")) else None
             child = self.children.get(n) if n is not None else None
             found = child is not None and (not child["disowned"] or origin == child["origin"] != "null")
             if found and child["state"] in ("opening", "ready"):
@@ -212,7 +214,7 @@ class Windows:
         with self.lock:
             self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False,
                                 "disowned": False, "origin": None}
-            if name:
+            if name and req.get("opener"):
                 self.names[name] = n
             self.log.append({"window": n, "url": req["url"], "name": name, "opener": bool(req.get("opener")), "pid": proc.pid})
         self.tell_origins()     # (one of them may have changed since the request was made)

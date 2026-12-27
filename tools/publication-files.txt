@@ -371,6 +371,7 @@ bench/http-viewer/nav-win-frame.html
 bench/http-viewer/nav-win-history.html
 bench/http-viewer/nav-win-initiator.html
 bench/http-viewer/nav-win-navigate.html
+bench/http-viewer/nav-win-noopener.html
 bench/http-viewer/nav-win-opener.html
 bench/http-viewer/nav-win-start.html
 bench/http-viewer/navigation-api.firefox.txt

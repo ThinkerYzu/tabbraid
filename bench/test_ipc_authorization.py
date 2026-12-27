@@ -743,6 +743,8 @@ class Authorization(unittest.TestCase):
             self.assertIsNone(opens(origin, script=True), origin)
         self.assertEqual((opens("http://a.test"), windows.disowned(1)), (False, (True, "http://a.test")))
         self.assertEqual((opens("http://a.test", script=True), windows.disowned(1)[0]), (True, False))
+        # (task f8536aca) with noopener a link finds it, window.open does not
+        self.assertEqual((opens("http://b.test", opener=False), opens("http://b.test", opener=False, script=True)), (False, None))
         child.update(disowned=True, origin="null")
         self.assertIsNone(opens("null"))
 

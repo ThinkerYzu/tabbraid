@@ -2130,7 +2130,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-history"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-history", "/nav-win-noopener"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2671,6 +2671,8 @@ class Runtime(unittest.TestCase):
             page = "nav-win-far?step=page"
         if self._testMethodName == "test_windows_opener":
             page = "nav-win-opener?step=page"
+        if self._testMethodName == "test_windows_noopener_names":
+            page = "nav-win-noopener?step=page"
         if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
@@ -10686,6 +10688,75 @@ onmessage = e => {{
                          {"at": "page", "by": f"again-{kind}", "same": kind == "own", "done": True},
                          {"at": "moved", "call": f"again-{kind}", "opener": "object"}]
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
+
+    def test_windows_noopener_names(self):
+        """Task f8536aca: window.open with noopener or noreferrer finds no window by its name, the page's own
+        and a frame included, but a link or a form does; a window opened without an opener is not found by its
+        name later. Each document of nav-win-noopener.html reports what it saw; Firefox 162 gives the same reports"""
+        self.maxDiff = None
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(calls):
+            end = time.monotonic() + 40
+            while not calls <= {r["call"] for r in reports() if r["at"] == "doc"}:
+                self.assertLess(time.monotonic(), end, (calls, reports()))
+                time.sleep(0.05)
+
+        def click(*names):
+            """Click the buttons, then wait for the document that each of them loads"""
+            for name in names:
+                a, seq, el = self.document()
+                self.send_input(a, seq, el[name])
+            wait(set(names))
+        end = time.monotonic() + 30
+        while not any(r.get("ready") for r in reports()):
+            self.assertLess(time.monotonic(), end, reports())
+            time.sleep(0.05)
+        ways, rels = ("open", "link", "form"), ("noopener", "noreferrer")
+        # (the cases do not touch each other's windows: one step of all six at a time)
+        for kind, steps in (("named", ("first", "again", "then")), ("fresh", ("again", "then"))):
+            for step in steps:
+                click(*(f"{step}-{kind}-{way}-{rel}" for way in ways for rel in rels))
+        for way in ways:
+            for rel in rels:
+                click(f"again-frame-{way}-{rel}")
+        for case in ("open-noopener", "open-noreferrer", "link-noopener"):      # (the last one replaces the page)
+            click("again-own-" + case)
+
+        def document(call, name, opener, history, referrer="page", top=True):
+            return {"at": "doc", "call": call, "name": name, "opener": opener, "history": history, "referrer": referrer, "top": top}
+        expected, frame_history = [{"at": "page", "ready": True}, document("frame-first", "frame", None, 1, top=False)], 1
+        for way in ways:
+            for rel in rels:
+                case, new = f"{way}-{rel}", way == "open"
+                referrer, returned = "page" if rel == "noopener" else "", {"returned": None} if new else {}
+                named, fresh = "named-" + case, "fresh-" + case
+                frame_history += not new
+                expected += [
+                    document("first-" + named, named, "object", 1),
+                    {"at": "page", "call": named, **returned},
+                    document("again-" + named, named, None if new else "object", 1 if new else 2, referrer),
+                    {"at": "page", "call": named, "firstHas": ("first-" if new else "again-") + named, "thenFindsFirst": True},
+                    document("then-" + named, named, "object", 2 if new else 3),
+                    {"at": "page", "call": fresh, **returned},
+                    document("again-" + fresh, fresh, None, 1, referrer),
+                    {"at": "page", "call": fresh},
+                    document("then-" + fresh, fresh, "object", 1),
+                    {"at": "page", "call": "frame-" + case, **returned},
+                    document("again-frame-" + case, "frame", None, 1 if new else frame_history, referrer, top=new)]
+                if new:
+                    expected += [{"at": "page", "call": "own-" + case, **returned}, document("again-own-" + case, "own", None, 1, referrer)]
+        expected += [{"at": "page", "call": "own-link-noopener"}, document("again-own-link-noopener", "own", None, frame_history + 1)]
+
+        def compared(entry):
+            """`entry` without what differs from Firefox for another reason: a tab's next document has no
+            window.name, and the page's history does not count its frame's entries (B679)"""
+            missing = {"name"} if entry.get("top") and entry["history"] > 1 else set()
+            if entry.get("call") == "again-own-link-noopener" and entry["at"] == "doc":
+                missing.add("history")
+            return {key: value for key, value in entry.items() if key not in missing}
+        order = lambda entries: sorted(json.dumps(compared(e), sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
 
     def test_windows(self):

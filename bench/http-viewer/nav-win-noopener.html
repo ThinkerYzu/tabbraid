@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The name of an open window with noopener and noreferrer</title>
+<body>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// The page has three buttons for each case. "first-*" opens a window by a name. "again-*" uses the name again,
+// by window.open, a link or a form, with noopener or noreferrer. "then-*" asks the first window which document
+// it has now, and calls window.open with the name and no features. In a "fresh" case "first-*" is left out; in
+// a "frame" case the name is that of the page's frame, and in an "own" case that of the page's window.
+// Every document that loads reports to the server what it sees, as a request with step=report.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), call = query.get("call");
+const at = name => `${location.origin}/nav-win-noopener?step=doc&call=${name}`;
+const report = entry => fetch("/nav-win-noopener?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, ...entry })));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+// The call that loaded the document the window `w` has now
+const documentOf = w => new Promise(done => {
+  addEventListener("message", function got(e) {
+    if (e.source !== w || !e.data.here) return;
+    removeEventListener("message", got);
+    done(e.data.here);
+  });
+  w.postMessage("who?", "*");
+});
+
+const steps = {
+  async page() {
+    window.name = "own";
+    const frame = document.createElement("iframe");
+    frame.name = "frame";
+    frame.src = at("frame-first");
+    const loaded = new Promise(done => { frame.onload = done; });
+    document.body.append(frame);
+    await loaded;
+    const ways = {
+      open: (url, name, rel) => { const w = window.open(url, name, rel); return w && typeof w; },
+      link(url, name, rel) {
+        const link = document.createElement("a");
+        Object.assign(link, { href: url, target: name, rel });
+        document.body.append(link);
+        link.click();
+      },
+      form(url, name, rel) {
+        const form = document.createElement("form");
+        Object.assign(form, { action: url, target: name, rel });
+        for (const [key, value] of new URL(url).searchParams) {
+          const input = document.createElement("input");
+          Object.assign(input, { type: "hidden", name: key, value });
+          form.append(input);
+        }
+        document.body.append(form);
+        form.submit();
+      },
+    };
+    for (const kind of ["named", "fresh", "frame", "own"]) for (const way in ways) for (const rel of ["noopener", "noreferrer"]) {
+      const id = `${kind}-${way}-${rel}`, name = kind === "frame" || kind === "own" ? kind : id;
+      let first = null;
+      if (kind === "named") button("first-" + id, () => { first = window.open(at("first-" + id), name); });
+      button("again-" + id, () => { report({ call: id, returned: ways[way](at("again-" + id), name, rel) }); });
+      if (kind === "named" || kind === "fresh") button("then-" + id, async () => {
+        const has = first ? await documentOf(first) : undefined;
+        const then = window.open(at("then-" + id), name);
+        report({ call: id, firstHas: has, thenFindsFirst: first ? then === first : undefined });
+      });
+    }
+    report({ ready: true });
+  },
+  doc() {
+    addEventListener("message", e => { if (e.data === "who?") e.source.postMessage({ here: call }, "*"); });
+    const referrer = document.referrer && new URL(document.referrer).searchParams.get("step");
+    report({ call, name: window.name, top: top === window, opener: opener && typeof opener, referrer, history: history.length });
+  },
+};
+if (steps[step]) steps[step]();
+}
+</script>
