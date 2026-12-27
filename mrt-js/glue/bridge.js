@@ -23988,6 +23988,9 @@
   // a message's source), one object for the frame's lifetime, which forwards to the proxy while the
   // frame's document runs in that runtime (__mrtWindows 16)
   const crossOriginFaces = new Map();
+  // The window behind the face of frame `id`, or undefined. The face of a frame whose initial about:blank
+  // is of an opaque origin (a sandboxed one) is this window's view of it (crossOriginView).
+  const windowOfFace = id => { const face = crossOriginFaces.get(id); return viewTargets.get(face) || face; };
   // each proxy's target (an id, or "parent")
   const crossOriginTargets = new WeakMap();
   // a window of another runtime as this window's script sees it
@@ -24524,9 +24527,20 @@
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
     const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
+    // This window's proxy for the viewed one while it is a frame of this window that runs in another
+    // runtime, or undefined.
+    //
+    // A sandboxed frame begins with an about:blank of an opaque origin, so the page has this view of it and
+    // keeps it when the frame's document comes: from then on the view stands for that document's window.
+    const remoteHere = () => {
+      const remote = remoteFrameOwner(viewedWindow);
+      return remote && remote.mrt === global.__mrt ? crossOriginWindow(remote.id) : undefined;
+    };
     crossView = new Proxy(objectCreate(null), {
       get(_, name) {
         if (reachable()) return Reflect.get(viewedWindow, name);
+        const remote = remoteHere();
+        if (remote) return Reflect.get(remote, name);
         if (name in methods) return methods[name];
         if (name === "closed") return __mrtWindows(5, viewedWindow);
         if (name === "length") return viewedWindow.length;
@@ -24548,11 +24562,15 @@
       },
       set(_, name, value) {
         if (reachable()) return Reflect.set(viewedWindow, name, value);
+        const remote = remoteHere();
+        if (remote) return Reflect.set(remote, name, value);
         if (name === "location") { navigate(String(value), undefined, false); return true; }
         throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
       },
       has(_, name) {
         if (reachable()) return name in viewedWindow;
+        const remote = remoteHere();
+        if (remote) return name in remote;
         return CROSS_ORIGIN_ALLOWED.has(name) || (typeof name === "string" && viewedWindow.__mrt.namedFrame(name) !== undefined);
       },
     });
@@ -25075,7 +25093,7 @@
     for (let i = 1; i < elements.length; i += 2) {
       if (elements[i + 1] !== m.toFrame) continue;
       const win = frameWindowOf(elements[i]);
-      if (win && !crossOriginWindowsHeld.has(win)) win.__mrt.deliverFromSibling(m, crossOriginFaces.get(m.from));
+      if (win && !crossOriginWindowsHeld.has(win)) win.__mrt.deliverFromSibling(m, windowOfFace(m.from));
       return;
     }
   }
@@ -25188,7 +25206,7 @@
       if (m.targetOrigin !== "*" && (m.targetOrigin !== global.origin || m.targetOrigin === "null")) return;
       dispatchRemoteMessage(m, face === undefined ? null : __mrtWindows(12, face));
     },
-    isRemoteFrame: (id, win) => crossOriginFaces.get(id) === win,
+    isRemoteFrame: (id, win) => windowOfFace(id) === win,
     postToRemoteFrame: postToRemoteWindow,
     // This window's script posts `message` to a window of another runtime; `route` says to which
     // (frameMessage's `to`, `frame` and `sibling`)

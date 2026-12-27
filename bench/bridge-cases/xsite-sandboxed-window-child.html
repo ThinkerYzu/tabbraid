@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>a frame of xsite-sandboxed-window.html</title>
+<body><iframe name="inner" srcdoc="x"></iframe><script>
+addEventListener("message", e => e.source.postMessage({ answer: location.search + location.hash }, "*"));
+</script>

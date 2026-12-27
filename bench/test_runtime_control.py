@@ -1416,19 +1416,21 @@ class Evaluate(Service):
     def test_sandboxed_frames(self):
         """A frame whose sandbox attribute lacks allow-same-origin has an opaque origin, and so have the
         frames in it (task 4771f7a6): bridge-cases/frame-sandbox*.html give Firefox's logs, for a src of the
-        page's origin, of its site and of another site, for srcdoc, and for the attribute and the document changed."""
+        page's origin, of its site and of another site, for srcdoc, and for the attribute and the document changed. The page has one window for a frame of
+        another site, before and after its document comes, and its messages reach it (xsite-sandboxed-window,
+        task 050fb21f)."""
         other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.RequestHandlerClass)
         threading.Thread(target=other.serve_forever, daemon=True).start()
         self.addCleanup(other.server_close)
         self.addCleanup(other.shutdown)
-        for path in (HERE / "bridge-cases").glob("frame-sandbox*"):
+        for path in [*(HERE / "bridge-cases").glob("frame-sandbox*"), *(HERE / "bridge-cases").glob("xsite-sandboxed-window*")]:
             (self.root / "site" / path.name.removesuffix(".in")).write_text(path.read_text().replace("@OTHER_PORT@", str(other.server_port)))
         self.maxDiff = None
         self.start()
         # (what differs without a sandbox too: the document.domain of an about:srcdoc document; and the
         # scripts of a frame without allow-scripts, which still run)
         known = re.compile(r"srcdoc \[(null|allow-scripts allow-same-origin)\] domain |scripts \[")
-        for name in ("frame-sandbox", "frame-sandbox-srcdoc", "frame-sandbox-same-site", "frame-sandbox-site", "frame-sandbox-changes"):
+        for name in ("frame-sandbox", "frame-sandbox-srcdoc", "frame-sandbox-same-site", "frame-sandbox-site", "frame-sandbox-changes", "xsite-sandboxed-window"):
             with self.subTest(name):
                 info = self.ok("runtime.open", {"url": f"http://localhost:{self.server.server_port}/{name}.html"})
                 end, log = time.monotonic() + 60, None

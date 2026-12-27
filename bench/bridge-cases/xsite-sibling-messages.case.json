@@ -1,4 +1,4 @@
 {
-  "about": "sibling frames of different sites exchange messages: parent[n].postMessage and e.source.postMessage between every two of four frames, with targetOrigin, source, origin and a port (049ebce7)",
+  "about": "sibling frames of different sites exchange messages: parent[n].postMessage and e.source.postMessage between every two of five frames, one of them sandboxed, with targetOrigin, source, origin and a port (049ebce7, 050fb21f)",
   "url_suffix": "?other={other}"
 }

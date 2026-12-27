@@ -1,0 +1,50 @@
+boxed 0 in: true
+boxed [0]: object
+boxed [1]: SecurityError true
+boxed bad origin: SyntaxError true
+boxed closed: false
+boxed document: SecurityError true
+boxed exact: undefined
+boxed function: DataCloneError true
+boxed href: SecurityError true
+boxed index: true
+boxed inner in: true
+boxed inner: object
+boxed kept: true
+boxed length: 1
+boxed named: true
+boxed nothing in: SecurityError true
+boxed null origin: SyntaxError true
+boxed own origin: undefined
+boxed parent: true
+boxed post: undefined
+boxed self: true
+boxed set x: SecurityError true
+boxed top: true
+got {"answer":"?boxed"} same false,true
+got {"answer":"?plain"} same true,false
+got {"answer":"?plain"} same true,false
+plain 0 in: true
+plain [0]: object
+plain [1]: SecurityError true
+plain bad origin: SyntaxError true
+plain closed: false
+plain document: SecurityError true
+plain exact: undefined
+plain function: DataCloneError true
+plain href: SecurityError true
+plain index: true
+plain inner in: true
+plain inner: object
+plain kept: true
+plain length: 1
+plain named: true
+plain nothing in: SecurityError true
+plain null origin: SyntaxError true
+plain own origin: undefined
+plain parent: true
+plain post: undefined
+plain self: true
+plain set x: SecurityError true
+plain top: true
+done

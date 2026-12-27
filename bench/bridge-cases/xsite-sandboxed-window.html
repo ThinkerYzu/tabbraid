@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>The window of a sandboxed frame of another site</title>
+<!-- A page with two frames of another site, the second with sandbox="allow-scripts": what the page reads of
+     each one's window, which it had before the document came, and the messages it posts to it. -->
+<body><script>
+window.__log = []; const seen = [];
+// (three of the messages reach a frame, and each is answered; a fourth answer would be wrong)
+let answers = 0;
+const answered = Promise.withResolvers();
+addEventListener("message", e => {
+  seen.push("got " + JSON.stringify(e.data) + " same " + fs.map(f => f.contentWindow === e.source));
+  if (++answers === 3) setTimeout(answered.resolve, 500);
+});
+setTimeout(answered.resolve, 8000);
+const loads = [];
+const fs = [false, true].map(boxed => { const f = document.createElement("iframe"); loads.push(new Promise(resolve => { f.onload = resolve; })); if (boxed) f.sandbox = "allow-scripts"; f.name = boxed ? "boxed" : "plain"; f.src = "http://127.0.0.1:" + location.port + "/xsite-sandboxed-window-child.html?" + f.name; document.body.append(f); return f; });
+const before = fs.map(f => f.contentWindow);
+const t = f => { try { const v = f(); return v === null ? "null" : typeof v === "object" ? "object" : String(v); } catch (e) { return e.name + " " + (e instanceof DOMException); } };
+const probe = () => fs.forEach((f, i) => { const w = f.contentWindow, say = (n, g) => seen.push(f.name + " " + n + ": " + t(g));
+  say("kept", () => w === before[i]); say("index", () => w === window[i]); say("named", () => w === window[f.name]);
+  say("length", () => w.length); say("[0]", () => w[0]); say("[1]", () => w[1]); say("inner", () => w.inner); say("0 in", () => 0 in w); say("inner in", () => "inner" in w);
+  say("closed", () => w.closed); say("parent", () => w.parent === window); say("top", () => w.top === window); say("self", () => w.self === w); say("document", () => w.document); say("nothing in", () => "nothing" in w);
+  say("href", () => w.location.href); say("set x", () => { w.x = 1; }); say("bad origin", () => w.postMessage(1, "no url")); say("function", () => w.postMessage(() => 1, "*"));
+  say("null origin", () => w.postMessage("null", "null")); say("own origin", () => w.postMessage("lost")); say("exact", () => w.postMessage("exact", "http://127.0.0.1:" + location.port)); say("post", () => w.postMessage("x", "*")); });
+Promise.all(loads).then(probe).then(() => answered.promise).then(() => { __log.push(...seen.sort(), "done"); });
+</script>
