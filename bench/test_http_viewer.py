@@ -8389,6 +8389,8 @@ onmessage = e => {{
             # scroll range too, and so do the owner's the page
             copy = 'return scrollY + " " + document.getElementById("plain").scrollTop'
             for name in ("part", "end"):
+                # (the copy has the last offset before the viewer takes input again: a click in between is lost)
+                self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
                 browser.find_element("id", name).click()
                 self.until(lambda: name.upper() + " " in log.read_text())
                 at = log.read_text().split(name.upper() + " ")[1].splitlines()[0].strip()
