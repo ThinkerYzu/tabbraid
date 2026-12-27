@@ -3,7 +3,7 @@
 <link rel="stylesheet" href="xsite-child.css">
 <p id="child-state">child</p>
 <p id="child-name"></p>
-<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html?next">Next</a> <a id="child-same" href="">Same</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output> <output id="child-siblings"></output>
+<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html?next">Next</a> <a id="child-same" href="">Same</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output> <output id="child-siblings"></output> <output id="child-asked"></output> <output id="child-answered"></output>
 <script>
 document.getElementById("child-state").textContent = "child " + location.origin + " top " + (window.top === window.parent) + " " + (function () {
   try { parent.document; return "open"; } catch (e) { return e.name; }
@@ -19,7 +19,14 @@ scheme.textContent = dark.matches ? "dark" : "light";
 dark.onchange = e => { scheme.textContent += e.matches ? " to dark" : " to light"; };
 let clicks = 0;
 document.getElementById("child-send").addEventListener("click", e => parent.postMessage({clicks: ++clicks, trusted: e.isTrusted, own: e.view === window}, "*"));
+// (task 049ebce7) a message of the page's other frame, which is answered to its source
+const sibling = e => {
+  const same = e.source === parent[1] && e.source !== parent;
+  document.getElementById(e.data.ask ? "child-asked" : "child-answered").textContent = `${e.origin} ${same} ${e.data.ask || e.data.answer}`;
+  if (e.data.ask) e.source.postMessage({answer: e.data.ask}, e.origin);
+};
 addEventListener("message", e => {
+  if (e.data.ask || e.data.answer) return sibling(e);
   document.getElementById("child-got").textContent = e.origin + " " + JSON.stringify(e.data);
   if (e.data.ping !== 1) return;
   // (task 7f4cfbed) the page's frames as this one sees them: which is itself, and what the others deny
@@ -27,6 +34,8 @@ addEventListener("message", e => {
     try { return parent[i] === window ? "me" : typeof parent[i].document; }
     catch (err) { return err.name + (parent[i] === parent[i] && parent[i].parent === parent && !parent[i].closed); }
   }).join(" ");
+  parent[1].postMessage({ask: "from child"}, "http://elsewhere.test");
+  parent[1].postMessage({ask: "from child"}, "http://localhost:@PORT2@");
   const channel = new MessageChannel();
   channel.port1.onmessage = request => {
     if (request.data === "show") channel.port1.postMessage("creative ready");

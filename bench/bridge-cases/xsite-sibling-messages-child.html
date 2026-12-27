@@ -1,0 +1,56 @@
+<!doctype html><meta charset="utf-8"><title>a frame that posts to its siblings</title>
+<body><script>
+// A frame of xsite-sibling-messages.html (`?who`).
+const who = location.search.slice(1);
+const lines = [];
+let names, me, answers = 0;
+const nameOf = win => { for (let i = 0; i < names.length; i++) if (parent[i] === win) return names[i]; return win === parent ? "parent" : String(win); };
+const early = [];
+addEventListener("message", ev => {
+  if (ev.data.start) {
+    names = ev.data.names;
+    me = names.indexOf(who);
+    start(ev.data.origins);
+    for (const e of early) take(e);
+  } else if (names) take(ev);
+  else early.push(ev);    // (a sibling was told to start before this frame)
+});
+function start(origins) {
+  setTimeout(report, 4000);    // (so that a missing answer is one missing line)
+  for (let i = 0; i < names.length; i++) {
+    if (i === me) continue;
+    try { parent[i].postMessage({ wrong: "of origin" }, "http://elsewhere.test"); } catch (e) { lines.push("wrong origin " + e.name); }
+    parent[i].postMessage({ wrong: "of my origin", from: who });
+    parent[i].postMessage({ ask: "to its origin", from: who }, origins[i]);
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = ev => { lines.push(`port to ${names[i]}: ${ev.data}`); answered(); };
+    parent[i].postMessage({ ask: "to any", from: who }, "*", [port2]);
+    // (an error is of this frame's realm; not looked at between frames of one site)
+    const mine = e => new URL(origins[i]).hostname === location.hostname ? "" : e instanceof DOMException;
+    try { parent[i].postMessage(() => {}, "*"); } catch (e) { lines.push(`a function to ${names[i]}: ${e.name} ${mine(e)}`); }
+    try { parent[i].postMessage(1, "no url"); } catch (e) { lines.push(`a bad origin to ${names[i]}: ${e.name} ${mine(e)}`); }
+  }
+}
+function take(ev) {
+  const { ask, answer, wrong, from } = ev.data, i = names.indexOf(from);
+  const seen = `${from}: source ${nameOf(ev.source)}, origin ${ev.origin.replace(/:\d+$/, "")}, ports ${ev.ports.length}`;
+  if (wrong) lines.push(`got ${wrong} from ${seen}`);
+  if (ask) {
+    lines.push(`asked ${ask} by ${seen}`);
+    ev.source.postMessage({ answer: ask, from: who }, "*");
+    if (ev.ports.length) ev.ports[0].postMessage("hello from " + who);
+  }
+  if (answer) { lines.push(`answered ${answer} by ${seen}, same object ${ev.source === parent[i]}`); answered(); }
+}
+// Three answers from each sibling: to each of the two messages that reach it, and one over the port
+function answered() {
+  answers++;
+  const siblings = names.length - 1;
+  if (answers === siblings * 3) setTimeout(report, 500);
+}
+let reported = false;
+function report() {
+  if (!reported) parent.postMessage({ report: who, lines: lines.sort() }, "*");
+  reported = true;
+}
+</script>

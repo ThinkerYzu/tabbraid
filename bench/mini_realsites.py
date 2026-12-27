@@ -4476,6 +4476,9 @@ class Frames:
             that embeds it (by the id it had before it navigated itself, too: current_frame); a
             message or location change for "parent" goes to the embedder the
             driver recorded, if any;
+          - a message to a sibling names it by its number among the frames of the sender's embedder
+            (sibling_number), so it reaches no other window; one that a runtime sends for a frame of its
+            own (`sibling`) must name a frame that runs in it and is the target's sibling;
           - frameContext opens a window of the requesting window's own site only;
           - frameList tells of frames that `rt` embeds only (frame_list); frameSiblings and
             frameEmbedder ask about the embedder of a frame that runs in `rt`;
@@ -4510,7 +4513,11 @@ class Frames:
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
-        if op_ in ("frameMessage", "frameNavigate") and req.get("to") != "parent" and self.frame_parent.get(req.get("to")) is not rt:
+        to_sibling = op_ == "frameMessage" and self.sibling_number(req.get("to")) is not None
+        if op_ == "frameMessage" and req.get("sibling") is not None and (
+                to_sibling or [req["sibling"], None] not in self.frame_lists.get(req.get("to"), ([],))[0]):
+            return f"frame number {req['sibling']!r} is not a sibling that runs in this runtime"
+        if op_ in ("frameMessage", "frameNavigate") and req.get("to") != "parent" and not to_sibling and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
         if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
@@ -4645,6 +4652,26 @@ class Frames:
             return reply
         return self.handle_rest(rt, req)
 
+    @staticmethod
+    def sibling_number(to):
+        """The N of a message's target "sibling:N", the embedder's frame of that number, or None."""
+        match = re.fullmatch("sibling:([0-9]{1,15})", to) if isinstance(to, str) else None
+        return int(match[1]) if match else None
+
+    def sibling_message(self, sender, number, target_origin, message):
+        """The receiving runtime, its window's origin and the message, when frame `sender` posts `message`
+        to frame `number` of its embedder. A frame that runs in the embedder's own runtime is known to that
+        runtime only: the embedder gets the message with `toFrame`, checks targetOrigin and hands it on."""
+        frames, own, _ = self.frame_lists.get(sender, ([], None, None))
+        embedder = self.frame_parent.get(sender)
+        for n, fid in frames:
+            if n == number:
+                fid = sender if n == own else self.current_frame(embedder, fid)
+                if fid is None:
+                    return embedder, target_origin, {**message, "from": sender, "toFrame": number, "targetOrigin": target_origin}
+                return self.frame_host.get(fid), self.frame_origin.get(fid), {**message, "from": "parent", "to": fid, "sibling": own}
+        return None, None, None
+
     def frame_list(self, rt, req):
         """frameList: a window of `rt` tells the frames it has (`frames`, frame_lists' form), for those that
         run in other runtimes (`askers`: [frame id, its number or None]). Only `rt`'s own frames count."""
@@ -4734,7 +4761,11 @@ class Frames:
             sender = req.get("frame") if req.get("frame") is not None else rt.id
             origin = req.get("origin") or rt.origin
             time_ = float(req.get("time") or rt.time)
-            if req["to"] == "parent":
+            number = self.sibling_number(req["to"])
+            if number is not None:
+                target, target_origin, message = self.sibling_message(
+                    sender, number, req.get("targetOrigin"), {"kind": "message", "origin": origin, "data": req["data"], "time": time_})
+            elif req["to"] == "parent":
                 # from a frame to its embedder: the window that opened it gets it (takeStep's owners)
                 target, target_origin = self.frame_parent.get(sender), self.frame_opener_origin.get(sender)
                 message = {"kind": "message", "from": sender, "origin": origin, "data": req["data"], "time": time_}
@@ -4743,8 +4774,12 @@ class Frames:
                 req["to"] = self.current_frame(rt, req["to"])
                 target, target_origin = self.frame_host.get(req["to"]), self.frame_origin.get(req["to"])
                 message = {"kind": "message", "from": "parent", "to": req["to"], "origin": origin, "data": req["data"], "time": time_}
-            # postMessage's targetOrigin: "*", or the target's origin; else dropped (Window::PostMessage)
-            if (target and not target.done and req.get("targetOrigin") in ("*", target_origin)
+                if req.get("sibling") is not None:
+                    message["sibling"] = req["sibling"]
+            # postMessage's targetOrigin: "*", or the target's origin; else dropped (Window::PostMessage).
+            # (an opaque origin, "null", is only its own window's)
+            wanted = req.get("targetOrigin")
+            if (target and not target.done and (wanted == "*" or (wanted == target_origin and wanted != "null"))
                     and self.move_frame_ports(rt, target, req["data"])):
                 target.queue.append(message)
             return {"ok": None}

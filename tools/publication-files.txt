@@ -2593,6 +2593,9 @@ bench/bridge-cases/platform-object-clone.case.json
 bench/bridge-cases/platform-object-clone.html
 bench/bridge-cases/timers-navigated.case.json
 bench/bridge-cases/timers-navigated.html
+bench/bridge-cases/xsite-sibling-messages-child.html
+bench/bridge-cases/xsite-sibling-messages.case.json
+bench/bridge-cases/xsite-sibling-messages.html
 bench/bridge-cases/xsite-siblings-child.html
 bench/bridge-cases/xsite-siblings.case.json
 bench/bridge-cases/xsite-siblings.html

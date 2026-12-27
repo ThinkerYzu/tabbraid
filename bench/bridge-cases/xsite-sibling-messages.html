@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>Messages between sibling frames of different sites</title>
+<!-- A page on localhost with four frames: two of the site 127.0.0.1, at two ports, one of the page's
+     origin and one of its site at the other port. Each posts to every other one by
+     parent[n].postMessage and gets an answer by e.source.postMessage (xsite-sibling-messages-child.html).
+     What each frame saw is logged by frame and sibling, as the order between frames is not fixed. -->
+<body><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const frames = [["far", `http://127.0.0.1:${port}`], ["own", `http://localhost:${port}`], ["farther", `http://127.0.0.1:${other}`],
+  ["near", `http://localhost:${other}`]];
+const loads = [], reports = new Map();
+let direct = 0;
+addEventListener("message", ev => {
+  if (ev.data.report) reports.get(ev.data.report).resolve(ev.data.lines);
+  else direct++;    // (a message between siblings must not come here)
+});
+for (const [who, origin] of frames) {
+  const frame = document.createElement("iframe");
+  loads.push(new Promise(resolve => { frame.onload = resolve; }));
+  reports.set(who, Promise.withResolvers());
+  frame.src = `${origin}/xsite-sibling-messages-child.html?${who}`;
+  document.body.append(frame);
+}
+(async () => {
+  await Promise.all(loads);
+  const names = frames.map(([who]) => who), origins = frames.map(([who, origin]) => origin);
+  for (let i = 0; i < frames.length; i++) window[i].postMessage({ start: true, names, origins }, "*");
+  for (const who of names) __log.push(...(await reports.get(who).promise).map(line => who + ": " + line));
+  __log.push("messages between siblings that came to the page: " + direct);
+  __log.push("done");
+})();
+</script>

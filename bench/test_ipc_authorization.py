@@ -155,6 +155,57 @@ class Authorization(unittest.TestCase):
         self.assertEqual(self.siblings(new), [[11, 5, True], [12, None, False], [13, None, False]])
         self.assertEqual(self.siblings(self.c)[0], [11, None, False])
 
+    # -- messages between the frames of one embedder (task 049ebce7) ------------------------------
+
+    def test_message_to_a_sibling_of_another_runtime(self):
+        self.tell_frames()
+        self.frames.handle(self.b, self.message("sibling:13", targetOrigin="http://b.test"))
+        self.assertEqual(self.c.queue, [])
+        self.frames.handle(self.b, self.message("sibling:13", targetOrigin="http://c.test"))
+        [got] = self.c.queue
+        self.assertEqual((got["from"], got["to"], got["sibling"], got["origin"]), ("parent", 2, 11, "http://b.test"))
+        self.assertEqual(self.page.queue, [])
+
+    def test_message_to_a_frame_of_the_embedders_runtime(self):
+        self.tell_frames()
+        self.frames.handle(self.b, self.message("sibling:12", targetOrigin="http://a.test"))
+        [got] = self.page.queue
+        # (the page knows that frame's origin, so it checks the target's)
+        self.assertEqual((got["from"], got["toFrame"], got["targetOrigin"], got["origin"]), (1, 12, "http://a.test", "http://b.test"))
+
+    def test_message_from_a_frame_of_the_embedders_runtime(self):
+        self.tell_frames()
+        self.frames.handle(self.page, self.message(1, sibling=12))
+        self.assertEqual([m["sibling"] for m in self.b.queue], [12])
+        # C's frame does not run in the page's runtime, and 99 is no frame
+        self.refused(self.page, self.message(1, sibling=13))
+        self.refused(self.page, self.message(1, sibling=99))
+        self.refused(self.b, self.message("sibling:13", sibling=12))
+
+    def test_message_to_no_sibling_goes_nowhere(self):
+        before = self.state()
+        self.frames.handle(self.b, self.message("sibling:13"))       # (no list yet)
+        self.tell_frames()
+        self.frames.handle(self.b, self.message("sibling:99"))
+        self.assertEqual(self.state(), before)
+        # (one frame speaks for another, and a target of another form)
+        self.refused(self.b, self.message("sibling:13", frame=2))
+        self.refused(self.b, self.message("sibling:-1"))
+        self.refused(self.b, self.message(2))
+
+    def test_message_to_a_sibling_that_navigated_itself(self):
+        self.tell_frames()
+        new = self.navigated()
+        self.frames.handle(self.c, self.message("sibling:11"))
+        self.assertEqual([(m["to"], m["sibling"]) for m in new.queue], [(5, 13)])
+        self.assertEqual(self.b.queue, [])
+
+    def test_an_opaque_origin_is_no_target(self):
+        self.tell_frames()
+        self.frames.frame_origin[2] = "null"
+        self.frames.handle(self.b, self.message("sibling:13", targetOrigin="null"))
+        self.assertEqual(self.c.queue, [])
+
     # -- a frame that navigated itself (GAPS B608) --------------------------------------------
 
     def test_old_frame_id_reaches_the_new_document(self):

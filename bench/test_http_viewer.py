@@ -4873,6 +4873,12 @@ onmessage = e => {{
         self.assertEqual(elements["port-result"]["text"], "creative ready")
         # (task 7f4cfbed) the page's frames by index: itself, and the one that runs in the page's runtime
         self.assertEqual(elements["child-siblings"]["text"], "me SecurityErrortrue")
+        # (task 049ebce7) the two frames, in different runtimes, post to each other by parent[n] and answer e.source
+        asked = ("child-asked", "child-answered", "same-asked", "same-answered")
+        batches, elements = self.collect(a, lambda e: all(e.get(k, {}).get("text") for k in asked), batches)
+        far, near = f"http://127.0.0.1:{port}", f"http://localhost:{port2}"
+        self.assertEqual([elements[k].get("text") for k in asked],
+                         [f"{near} true from same", f"{near} true from child", f"{far} true from child", f"{far} true from same"])
         # the frame laid out at a new size resizes its runtime's viewport (its content box: 420x150, then 500x180)
         self.assertEqual((elements["child-size"]["text"], elements["child-scheme"]["text"]), ("420x150", "light"))
         self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [click("grow", 4, "grow")]})

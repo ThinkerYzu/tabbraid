@@ -23962,26 +23962,30 @@
     const mrt = caller && caller.__mrt;
     return (mrt && typeof mrt.embedderAccess === "function" && mrt.embedderAccess()) || global.__mrt.embedderAccess();
   }
+  // The number of the frame of this window that has window `win`, or undefined
+  function numberOfFrame(win) {
+    const elements = __mrtWindows(21);
+    for (let i = 1; i < elements.length; i += 2) if (frameWindowOf(elements[i]) === win) return elements[i + 1];
+    return undefined;
+  }
+  // postMessage of the proxy of `remoteTarget` (crossOriginWindow), called by the script of window
+  // `caller` (undefined when not known: this window).
+  //
+  // The message is sent by the calling window, whose origin it has. A frame of this window that posts to
+  // its sibling in another runtime is named by its number, as the receiver's `source` is that frame.
+  // Any other window than this one and its frames is seen as this one: a proxy cannot name it.
+  function postToRemoteWindow(remoteTarget, caller, message, options, transfer) {
+    const sender = caller && caller !== global && caller.__mrt && typeof caller.__mrt.sendFrameMessage === "function" ? caller : global;
+    const sibling = sender !== global && typeof remoteTarget === "number" ? numberOfFrame(sender) : undefined;
+    sender.__mrt.sendFrameMessage({ to: remoteTarget, frame: rootFrameId, sibling }, message, options, transfer);
+  }
   function crossOriginWindow(remoteTarget) {
     if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
     const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && !isEmbedder;
     const methods = {
-      postMessage(message, options = "/", transfer) {
-        // targetOrigin parsed as a URL and compared by origin (Window::GetPrincipalForPostMessage), so
-        // "https://www.reddit.com:443" is "https://www.reddit.com"
-        let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
-        if (targetOrigin === "/") targetOrigin = global.origin;
-        else if (targetOrigin !== "*") {
-          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
-        }
-        const list = transferList("Window.postMessage", typeof options === "string" ? transfer : options);
-        const data = encodeMessage(message, list, "local");
-        // (the driver passes messages only between a frame and its embedder)
-        if (isSibling) { report("console", "warn", ["message to a sibling frame in another runtime not delivered"]); return; }
-        bridge("frameMessage", { to: remoteTarget, frame: rootFrameId, origin: global.origin, data,
-          targetOrigin, time: performance.now() });
-        portsSentToRuntime(data);
-      },
+      postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {
+        postToRemoteWindow(remoteTarget, caller, message, options, transfer);
+      }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
     // (the embedder, "parent", navigates its document: it stands for the frame's top, as `top`
@@ -24322,6 +24326,13 @@
     viewRefs.length = kept;
     return live;
   }
+  // The window whose frame `viewedWindow` runs in another runtime, as its `__mrt` with the driver's id of
+  // the frame, or undefined for a window of this runtime
+  function remoteFrameOwner(viewedWindow) {
+    let found;
+    if (shared.crossFrameOwners) shared.crossFrameOwners.forEach(({ mrt }, id) => { if (mrt.isRemoteFrame(id, viewedWindow)) found = { mrt, id }; });
+    return found;
+  }
   function crossOriginView(viewedWindow) {
     const inProcessViews = viewsHere();
     let crossView = inProcessViews.get(viewedWindow);
@@ -24330,6 +24341,8 @@
       // (the message's source is the window whose script called it, which may be another window of
       // this origin than the one that made the view)
       postMessage: __mrtWithIncumbent((caller, message, options = "/", transfer = []) => {
+        const remote = remoteFrameOwner(viewedWindow);
+        if (remote) { remote.mrt.postToRemoteFrame(remote.id, caller || global, message, options, transfer); return; }
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
         const list = windowTransferList(options, transfer);
         const from = caller && caller !== global && caller.__mrt && typeof caller.__mrt.receiveMessage === "function" ? caller : global;
@@ -24874,7 +24887,25 @@
       if (unblock) unblock();
       return;
     }
-    const source = m.from === "parent" ? crossOriginWindow("parent") : faceOf(crossOriginWindow(m.from));
+    if (m.toFrame !== undefined) { deliverToOwnFrame(m); return; }
+    // (`sibling`: the number of the embedder's frame that sent it, null for one that it has in a shadow
+    // tree, which no script here can reach)
+    dispatchRemoteMessage(m, m.sibling === null ? null : m.sibling !== undefined ? crossOriginWindow(SIBLING + m.sibling)
+      : m.from === "parent" ? crossOriginWindow("parent") : faceOf(crossOriginWindow(m.from)));
+  }
+  // A message from this window's frame `m.from`, in another runtime, to its frame of number `m.toFrame`,
+  // which runs in this one: the driver does not know that frame, so this window hands it on.
+  function deliverToOwnFrame(m) {
+    const elements = __mrtWindows(21);
+    for (let i = 1; i < elements.length; i += 2) {
+      if (elements[i + 1] !== m.toFrame) continue;
+      const win = frameWindowOf(elements[i]);
+      if (win && !crossOriginWindowsHeld.has(win)) win.__mrt.deliverFromSibling(m, crossOriginFaces.get(m.from));
+      return;
+    }
+  }
+  // The message `m` of another runtime, dispatched at this window
+  function dispatchRemoteMessage(m, source) {
     portsFromRuntime(m.data);
     let message;
     try { message = decodeEnvelope(m.data); } catch (e) {
@@ -24976,6 +25007,29 @@
     foreignAncestor: () => foreignAncestor,
     sandboxOrigin() { sandboxedOrigin = true; },
     deliverFromEmbedder: m => deliverFrameMessage(m),
+    // a message that a sibling in another runtime posted to this window, from the embedder of both.
+    // `face` is the sibling's window as the embedder has it. (an opaque origin is only its own window's)
+    deliverFromSibling(m, face) {
+      if (m.targetOrigin !== "*" && (m.targetOrigin !== global.origin || m.targetOrigin === "null")) return;
+      dispatchRemoteMessage(m, face === undefined ? null : __mrtWindows(12, face));
+    },
+    isRemoteFrame: (id, win) => crossOriginFaces.get(id) === win,
+    postToRemoteFrame: postToRemoteWindow,
+    // This window's script posts `message` to a window of another runtime; `route` says to which
+    // (frameMessage's `to`, `frame` and `sibling`)
+    sendFrameMessage(route, message, options = "/", transfer) {
+      // targetOrigin parsed as a URL and compared by origin (Window::GetPrincipalForPostMessage), so
+      // "https://www.reddit.com:443" is "https://www.reddit.com"
+      let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
+      if (targetOrigin === "/") targetOrigin = global.origin;
+      else if (targetOrigin !== "*") {
+        try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+      }
+      const list = transferList("Window.postMessage", typeof options === "string" ? transfer : options);
+      const data = encodeMessage(message, list, "local");
+      bridge("frameMessage", { to: route.to, frame: route.frame, sibling: route.sibling, origin: global.origin, data, targetOrigin, time: performance.now() });
+      portsSentToRuntime(data);
+    },
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its
     // requests are served in its frame's <iframe> in the bridge tab
     becomeRootFrame(frameId, context) {

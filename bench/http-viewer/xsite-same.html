@@ -1,10 +1,19 @@
 <!doctype html>
 <meta charset="utf-8"><title>Same-site child of another origin</title>
 <p id="same-state">same</p>
-<button id="same-send">Send</button>
+<button id="same-send">Send</button> <output id="same-asked"></output> <output id="same-answered"></output>
 <script>
 document.getElementById("same-state").textContent = "same " + location.origin + " " + (function () {
   try { parent.document; return "open"; } catch (e) { return e.name; }
 })();
-document.getElementById("same-send").addEventListener("click", e => parent.postMessage({same: 1, trusted: e.isTrusted}, "*"));
+document.getElementById("same-send").addEventListener("click", e => {
+  parent.postMessage({same: 1, trusted: e.isTrusted}, "*");
+  parent[0].postMessage({ask: "from same"}, "http://127.0.0.1:@PORT@");
+});
+// (task 049ebce7) a message of the page's other frame, in another runtime, which is answered to its source
+addEventListener("message", e => {
+  const same = e.source === parent[0] && e.source !== parent;
+  document.getElementById(e.data.ask ? "same-asked" : "same-answered").textContent = `${e.origin} ${same} ${e.data.ask || e.data.answer}`;
+  if (e.data.ask) e.source.postMessage({answer: e.data.ask}, e.origin);
+});
 </script>
