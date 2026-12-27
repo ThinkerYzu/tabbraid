@@ -6765,6 +6765,11 @@ def run(name, url, app=None):
             return {"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"), "targetOrigin": req.get("targetOrigin"),
                     **source, **({} if req.get("place") is None else {"frame": req["place"]})}
 
+        def location_change(req):
+            """The message of windowNavigate `req`, of a page's window, for the other driver."""
+            return {"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or "",
+                    "replace": bool(req.get("replace")), "activated": bool(req.get("activated"))}
+
         def window_op(rt, req):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
             page opened) "opener" or "self". A location change that is not allowed answers
@@ -6812,7 +6817,7 @@ def run(name, url, app=None):
                         # (a javascript: URL is dropped by the other driver, without an exception)
                         if not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], *opener_origins, frames.site):
                             return {"ok": {"refused": True}}
-                        OPENER_LINK.send({"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
+                        OPENER_LINK.send(location_change(req))
                 return {"ok": None}
             if windows is not None and isinstance(to, int):
                 if kind == "windowMessage":
@@ -6821,7 +6826,7 @@ def run(name, url, app=None):
                     gone, origin = windows.disowned(to)
                     if gone and not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], origin, None, frames.site):
                         return {"ok": {"refused": True}}
-                    windows.send(to, {"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
+                    windows.send(to, location_change(req))
                 elif kind == "windowClose":
                     windows.send(to, {"kind": "close"})
             return {"ok": None}
@@ -6861,7 +6866,9 @@ def run(name, url, app=None):
                         if windows is not None:
                             windows.tell_origins()
                     deliver_window({"kind": "windowNavigate", "from": "opener", "origin": msg.get("origin"), "url": msg.get("url"),
-                                    "referrer": msg.get("referrer") or ""})
+                                    "referrer": msg.get("referrer") or "", "replace": bool(msg.get("replace")),
+                                    # (window.open by the window's name says nothing of it: always a new entry)
+                                    "activated": bool(msg.get("activated", True))})
                 elif kind == "origins":
                     if WINDOW.get("opener"):
                         opener_origins = msg["origins"]

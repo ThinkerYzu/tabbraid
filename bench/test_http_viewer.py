@@ -1977,6 +1977,7 @@ class Runtime(unittest.TestCase):
         self.transitions = page_transition.Log("navigation-api" if "navigation_api" in self._testMethodName else "page-transition")
         # the navigation test's document requests, as its server saw them
         self.nav_requests = []
+        self.release_held = threading.Event()
         self.slow_requested = threading.Event()
         self.slow_cookies = []
         # (B218) the runtime's requests for slow-image.gif wait for image_release
@@ -2129,7 +2130,12 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-history"):
+                    if query.get("step") == ["hold"]:
+                        # (an image that keeps its document loading, until the test ends)
+                        runtime.release_held.wait()
+                        self.close_connection = True
+                        return True
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2665,7 +2671,7 @@ class Runtime(unittest.TestCase):
             page = "nav-win-far?step=page"
         if self._testMethodName == "test_windows_opener":
             page = "nav-win-opener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
@@ -2674,6 +2680,8 @@ class Runtime(unittest.TestCase):
                 page = f"nav-win-initiator?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_windows_navigated_history":
+                page = f"nav-win-history?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -10570,6 +10578,52 @@ onmessage = e => {{
             cookies = set((r["Cookie"] or "").split("; ")) & both
             got[call] = (r["Sec-Fetch-Site"], None if call.startswith("frame") else cookies, r["Referer"])
         self.assertEqual(got, expected)
+
+    def test_windows_navigated_history(self):
+        """Task 7e24cb52: a window of another tab that sets the location of the page, or of a window that it
+        opened, replaces the history entry with replace(), and with href while the document there loads,
+        unless it has user activation. The drivers of nav-win-history.html report by how much history.length
+        grew; Firefox 162 gives the same reports"""
+        self.addCleanup(self.release_held.set)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        threading.Thread(target=self.second.serve_forever, daemon=True).start()
+        self.addCleanup(self.second.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(test):
+            end = time.monotonic() + 30
+            while not any(test(r) for r in reports()):
+                self.assertLess(time.monotonic(), end, reports())
+                time.sleep(0.05)
+
+        def click(name):
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+            return a, seq
+        wait(lambda r: r.get("page"))
+        grew = {"href": 1, "replace": 0, "href again": 1, "same URL": 0, "fragment": 1, "replace fragment": 0,
+                "to a slow one": 1, "while it loads": 0, "replace by a slow one": 0, "replace while it loads": 0,
+                "last slow one": 1, "while it loads, activated": 1, "slow, activated": 1, "replace while it loads, activated": 0}
+        opened = {"open": 1, "open while it loads": 1}
+        for by, button in (("page-own", "own"), ("page-port", "port"), ("window-own", "from-own"), ("window-port", "from-port")):
+            with self.subTest(by):
+                a, seq = click(button)
+                old = None
+                if by.startswith("window-"):
+                    # (before the window moves the page, which ends this session)
+                    driver = lambda ws: [w for w in ws.values() if w["state"] == "ready" and "drives=" + by[7:] in (w.get("url") or "")]
+                    old = self.in_window(driver(self.window_states(a, seq, driver))[0]["viewer"])
+                try:
+                    wait(lambda r: r.get("ready") and r["by"] == by)
+                    click("active")
+                    wait(lambda r: r.get("done") and r["by"] == by)
+                finally:
+                    if old:
+                        self.origin, self.token = old
+                for done in () if old else ("slow", "opened"):
+                    click("open")
+                    wait(lambda r: r.get(done) and r["by"] == by)
+                self.assertEqual([r["grew"] for r in reports() if r.get("by") == by and "grew" in r][-1], grew | ({} if old else opened))
 
     def test_windows_navigate_disowned(self):
         """Task 4204a9f2: once a window set opener = null, the page that opened it and the frames there

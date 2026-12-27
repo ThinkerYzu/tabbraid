@@ -24806,7 +24806,7 @@
     const navigate = (u, caller, replace) => {
       const { mrt, source, url } = urlFrom(caller, u);
       const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, place, url, referrer: source.referrer,
-        ...(place === undefined ? {} : { replace: !!replace, activated: !!source.activated }) });
+        replace: !!replace, activated: !!source.activated });
       if (reply && reply.refused) throw mrt.makeException("Property access denied.", "SecurityError");
     };
     const methods = {
@@ -24960,7 +24960,10 @@
   // runtime's first window.
   function deliverWindowEvent(m) {
     if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
-    if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) { navigateTo(m.url, { referrer: m.referrer || "", sent: m.sent }); return; }
+    if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) {
+      navigateTo(m.url, { referrer: m.referrer || "", sent: m.sent, location: true, replace: m.replace, activated: m.activated });
+      return;
+    }
     const win = m.toFrame !== undefined ? windowNumbered(m.toFrame)
       : (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
     if (!win) return;

@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The history entries of windows that another tab navigates</title>
+<body>
+<script>
+// (in a block: a window's next document of the same origin may have the same global scope)
+{
+// The page and the windows it opens all have this document. One of them, the driver, sets the location of
+// another tab's window, the target, and reports by how much that one's history.length grew each time.
+//   button "own", "port"             the page opens a window of its origin, or of its site on another port
+//                                    (`port2`), and drives it
+//   button "from-own", "from-port"   it opens such a window, which drives the page
+//   button "active"                  the last three steps, whose click gives the driver user activation
+//   button "open"                    window.open with the window's name, twice: a slow document, then another
+// The target tells its history.length when it is asked (`tell`). A document with `hold` has an image that the
+// server does not answer, so its load goes on until it is left.
+const query = new URL(location.href).searchParams;
+const port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const token = Math.random();
+let last = 0;
+const at = (port, id, more = "") => `http://localhost:${port}/nav-win-history?step=document&port1=${port1}&port2=${port2}&id=${id}${more}`;
+const report = entry => fetch("/nav-win-history?step=report&entry=" + encodeURIComponent(JSON.stringify(entry)));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+let loaded = false, heard = null;
+addEventListener("load", () => setTimeout(() => { loaded = true; }, 0));
+addEventListener("message", e => {
+  if (e.data.tell) e.source.postMessage({ told: { token, loaded, hold: query.has("hold"), length: history.length, hash: location.hash } }, "*");
+  if (e.data.told && heard) heard(e.data.told);
+});
+
+// What the target tells, once `ready(told)` holds
+const ask = async (target, ready) => {
+  for (;;) {
+    const told = await new Promise(done => {
+      heard = done;
+      target.postMessage({ tell: true }, "*");
+      setTimeout(done, 50, null);
+    });
+    if (told && ready(told)) return told;
+    if (told) await new Promise(done => setTimeout(done, 20));
+  }
+};
+
+const drive = async (by, target, port, name) => {
+  let now = await ask(target, told => told.loaded);
+  const grew = {};
+  // Runs `change` and waits for the document it loads, up to its load event or, with `hold`, during its load
+  const step = async (what, change) => {
+    const before = now;
+    change();
+    now = await ask(target, told => told.token !== before.token && (told.hold || told.loaded));
+    grew[what] = now.length - before.length;
+    if (!what.startsWith("open") && navigator.userActivation.isActive !== what.endsWith("activated")) grew[what] += " with activation " + navigator.userActivation.isActive;
+  };
+  const within = async (what, hash, change) => {
+    const before = now;
+    change();
+    now = await ask(target, told => told.hash === hash);
+    grew[what] = now.length - before.length;
+  };
+  const next = (more = "") => at(port, `${by}-${++last}`, more);
+  await step("href", () => { target.location = next(); });
+  await step("replace", () => { target.location.replace(next()); });
+  const url = next();
+  await step("href again", () => { target.location.href = url; });
+  await step("same URL", () => { target.location.href = url; });
+  await within("fragment", "#a", () => { target.location.href = url + "#a"; });
+  await within("replace fragment", "#b", () => { target.location.replace(url + "#b"); });
+  await step("to a slow one", () => { target.location.href = next("&hold=1"); });
+  await step("while it loads", () => { target.location.href = next(); });
+  await step("replace by a slow one", () => { target.location.replace(next("&hold=1")); });
+  await step("replace while it loads", () => { target.location.replace(next()); });
+  await step("last slow one", () => { target.location.href = next("&hold=1"); });
+  button("active", async () => {
+    await step("while it loads, activated", () => { target.location.href = next(); });
+    await step("slow, activated", () => { target.location.href = next("&hold=1"); });
+    await step("replace while it loads, activated", () => { target.location.replace(next()); });
+    document.getElementById("active").remove();
+    report({ by, grew, done: true });
+  });
+  // (a click each: TabBraid asks for user activation, and uses it up, also when the window is there already)
+  if (name) button("open", async () => {
+    const slow = !("open" in grew);
+    await step(slow ? "open" : "open while it loads", () => { window.open(next(slow ? "&hold=1" : ""), name); });
+    if (!slow) document.getElementById("open").remove();
+    report({ by, grew, [slow ? "slow" : "opened"]: true });
+  });
+  report({ by, ready: true });
+};
+for (const [name, port] of [["own", port1], ["port", port2]]) {
+  button(name, () => { drive("page-" + name, window.open(at(port, "window"), "w-" + name), port, "w-" + name); });
+  button("from-" + name, () => { window.open(at(port, "driver", "&drives=" + name), "_blank"); });
+}
+if (query.has("drives")) drive("window-" + query.get("drives"), opener, port1);
+if (query.has("hold")) document.body.append(Object.assign(new Image(), { src: `/nav-win-history?step=hold&at=${token}` }));
+if (query.get("step") === "page") report({ page: true });
+}
+</script>

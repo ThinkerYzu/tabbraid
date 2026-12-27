@@ -8,8 +8,9 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
   opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage; also "source", the
                     place of the frame that sent it (null: one that no script reaches), and "frame",
                     the place of the frame it is for, unless that is the page's window
-                    {"kind": "navigate", "origin", "url", "referrer"}        location set; also "opener": true for
-                    window.open with its name, which makes the page its opener again
+                    {"kind": "navigate", "origin", "url", "referrer", "replace", "activated"}
+                    location set: by replace(), and whether its caller had user activation. Neither for
+                    window.open with its name; that has "opener": true if it makes the page its opener again
                     {"kind": "origins", "origins": [page, its opener]}       where the opener's page is now
                     {"kind": "close"}                                        close()
   child -> opener   {"kind": "ready", "viewer", "url", "pid"}               its listener is up
