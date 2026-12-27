@@ -869,6 +869,29 @@ class Authorization(unittest.TestCase):
         for bad in (req("mrt-frame-1"), req("mrt-ctx-9"), req(None, frame=False), req(None, op="cookie")):
             self.assertIsNotNone(f.authorize(self.page, bad), bad)
 
+    def test_location_of_an_embedded_frame(self):
+        # (task 1225d030) the embedder loads the document that it sets its frame's location to; only a change of
+        # the fragment goes to the frame, with the origin of the window that asked
+        f = self.frames
+        f.frame_url.update({1: "http://b.test/p#x", 2: "http://c.test/p"})
+        ask = lambda rt, to, url, **more: f.handle(rt, {"op": "frameNavigate", "to": to, "url": url, "referrer": "http://a.test/", "replace": True, **more})
+        self.assertEqual([ask(self.page, 1, url) for url in ("http://b.test/q", "http://b.test/p", "http://b.test/q#y", "about:blank")], [{"ok": 1}] * 4)
+        self.assertEqual(ask(self.page, 1, "javascript:1#"), {"ok": None})
+        self.assertEqual(self.b.queue, [])
+        for claimed in ({}, {"ctx": "mrt-ctx-0"}):
+            self.assertEqual(ask(self.page, 1, "http://b.test/p#y", **claimed), {"ok": None})
+        self.assertEqual([(m["kind"], m["to"], m["origin"], m["url"], m["replace"]) for m in self.b.queue],
+                         [("windowNavigate", 1, origin, "http://b.test/p#y", True) for origin in ("http://a.test", "http://x.a.test")])
+        self.b.queue.clear()
+        # not a frame of another runtime, nor with another origin
+        for rt, to, more in ((self.c, 1, {}), (self.b, 2, {}), (self.page, 9, {}), (self.page, 1, {"origin": "http://b.test"})):
+            self.assertEqual(ask(rt, to, "http://b.test/p#y", **more), {"ok": None})
+        self.assertEqual((self.b.queue, self.c.queue), ([], []))
+        # a frame that navigated itself is known by its earlier id too
+        self.navigated()
+        f.frame_url[5] = "http://b.test/next"
+        self.assertEqual(ask(self.page, 1, "http://b.test/q"), {"ok": 5})
+
     def test_navigation_of_another_tab(self):
         # (task 896cb634) the request for a location change that another tab's window made carries the origin
         # recorded with the change: once, for the runtime that got it. Any other token gives no origin.

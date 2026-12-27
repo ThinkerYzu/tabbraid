@@ -2195,6 +2195,10 @@ bench/bridge-cases/frame-identity-child.html
 bench/bridge-cases/frame-identity.html
 bench/bridge-cases/frame-loading-child.html
 bench/bridge-cases/frame-loading.html.in
+bench/bridge-cases/frame-location-sites-child.html
+bench/bridge-cases/frame-location-sites.case.json
+bench/bridge-cases/frame-location-sites.firefox.txt
+bench/bridge-cases/frame-location-sites.html
 bench/bridge-cases/frame-no-content-child.html
 bench/bridge-cases/frame-no-content.case.json
 bench/bridge-cases/frame-no-content.firefox.txt

@@ -1,0 +1,9 @@
+<!doctype html>
+<!-- frame-location-sites.html's frame: tells the page what its document is and hears -->
+<meta charset="utf-8"><title>frame-location-sites-child</title>
+<body><script>
+const tell = what => top.postMessage({ what, name: window.name, query: location.search + location.hash, referrer: document.referrer }, "*");
+addEventListener("hashchange", () => tell("hashchange"));
+addEventListener("message", () => { location.href = "?own"; });
+tell("document");
+</script></body>

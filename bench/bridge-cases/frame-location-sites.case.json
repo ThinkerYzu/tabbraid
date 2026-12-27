@@ -1,0 +1,9 @@
+{
+  "about": "a page changes the location of its frame of another origin: fragments, referrers, replace(), javascript: and bad URLs",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

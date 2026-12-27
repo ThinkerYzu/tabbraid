@@ -14489,9 +14489,8 @@
     // (a parent this window cannot reach has no frameElement here, or throws: nothing to cancel)
     if (isFrameWindow && !newWindow && target !== "_top" && target !== "_parent" && !opts.reload) {
       try {
-        const el = ownFrame();
-        const parentMrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
-        if (parentMrt && parentMrt.frameWindowNavigates) parentMrt.frameWindowNavigates(el);
+        const { el, mrt } = opts.frame || frameOwner() || {};
+        if (mrt && mrt.frameWindowNavigates) mrt.frameWindowNavigates(el);
       } catch (e) {}
     }
     // a javascript: URL: its script runs in a task, in this window (DESIGN "javascript: URLs", B296)
@@ -14816,7 +14815,8 @@
         if (mrt.behindFrameLinks(el, load)) return;
         // (about:blank is a new empty document of the parent's origin, as in startNavigation)
         const blank = /^about:blank([?#]|$)/i.test(url.href);
-        mrt.loadFrame(el, blank ? "" : null, url.href, unblock, frameRequest(opts, initiator, submission), blank ? opts.blankBase : null);
+        mrt.loadFrame(el, blank ? "" : null, url.href, unblock, frameRequest(opts, initiator, submission), blank ? opts.blankBase : null,
+          opts.location && opts.replace ? 255 : 0, false, !!opts.replace);
       };
       global.__mrt.queueTask(load);
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -14829,6 +14829,12 @@
       const el = ownFrame(), mrt = el && el.ownerDocument.defaultView && el.ownerDocument.defaultView.__mrt;
       return mrt ? { el, mrt } : null;
     } catch (e) { return null; }
+  }
+  // The same for a navigation that a window of another origin asked for: also when this window's own script
+  // may not reach the element. undefined for a window that is no frame's in this runtime
+  function foreignFrameOwner() {
+    const el = isFrameWindow ? __mrtWindows(20) : null, mrt = el && mrtOf(el.ownerDocument.defaultView);
+    return mrt ? { el, mrt } : undefined;
   }
   // Whether this frame's element gets its load event now: the frame's document has not completely loaded then
   function inFrameLoadEvent() {
@@ -14885,12 +14891,18 @@
   // document's URL is the referrer. A javascript: URL is not run: its origin is not this document's
   // (HTML's navigate, step "javascript: URL and initiator origin not same origin-domain").
   // navigationSource is the other window's side: its base and referrer.
+  //
+  // `initiator`: that window's locationInitiator, if it is in this runtime. A frame's window needs it to load
+  // another document, as the request comes from that window; without it, one whose parent is of another
+  // origin does not navigate (GAPS B52).
   if (!isWorker) {
-    global.__mrt.navigateFromElsewhere = (url, referrer, replace, activated) => {
+    global.__mrt.navigateFromElsewhere = (url, referrer, replace, activated, initiator) => {
       url = String(url);
       if (/^\s*javascript:/i.test(url)) return;
-      navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated, elsewhere: true });
+      navigateTo(url, { referrer: String(referrer ?? ""), blankBase: null, replace: !!replace, location: true, activated: !!activated, elsewhere: true,
+        ...(initiator ? { initiator, frame: foreignFrameOwner() } : {}) });
     };
+    global.__mrt.locationInitiator = () => navigationInitiator({});
     global.__mrt.navigationSource = () => ({ base: documentBase(), spec: documentSpec, referrer: referrerURL(), origin: global.origin,
       activated: navigation.input > 0 || userActive() });
     // (whether this window is its tab's top: not a frame's, here or as the root of a frame runtime)
@@ -24693,10 +24705,22 @@
     sender.__mrt.sendFrameMessage({ to: remoteTarget, frame: rootFrameId }, message, options, transfer);
   }
   // The script of window `caller` navigates this window's embedder ("parent") or its frame `remoteTarget`
-  // to `u`: throws for a bad URL, and as navigationFrom does for the embedder
+  // to `u`: throws for a bad URL, and as navigationFrom does for the embedder.
+  //
+  // The driver makes a frame's navigation within its document, whose URL this runtime does not know. For
+  // another document it answers with the frame's id now, and the frame element here loads it, as for a link
+  // that targets the frame: so its place among the element's other navigations is known (frameTurn).
   function navigateRemoteWindow(remoteTarget, u, caller, replace) {
     const nav = navigationFrom(caller, u, remoteTarget === "parent" ? null : false);
-    if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
+    if (!nav) return;
+    const asking = hereFor(caller);
+    const id = asking.askAuxiliary("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace: !!replace, activated: nav.activated });
+    if (typeof id !== "number") return;
+    // (this window may not have heard yet that the frame navigated itself: moveRemoteFrame)
+    const el = crossFrames.get(id) || crossFrames.get(remoteTarget);
+    if (!el || !el.isConnected) return;
+    startFrameTarget({ el, mrt: global.__mrt, window: null }, parseURL(nav.url), { location: true, replace: !!replace, blankBase: asking.navigationSource().base },
+      asking.locationInitiator(), global.__mrt.blockOnload("frame " + nav.url));
   }
   // Throws unless the script of window `caller` may navigate this window, which is not the top, or a frame
   // of it: `caller` is this window or one above it, or of the origin of one (nsContentUtils::CanNavigate).
@@ -24745,8 +24769,7 @@
       close() {}, focus() {}, blur() {},
     };
     // (the embedder, "parent", navigates its document: it stands for the frame's top, as `top`
-    // below does; a frame of this window does not navigate yet, GAPS B52. The embedder is in
-    // another runtime, so of another site: no same-site exemption)
+    // below does. It is in another runtime, so of another site: no same-site exemption)
     const navigate = (u, caller, replace) => {
       // (a bad URL is refused first, as Location::SetHref does)
       if (isSibling || isFar) navigationFrom(caller, u, false);
@@ -25022,9 +25045,8 @@
   function navigateFromTab(m) {
     // (this window may have another document since the driver's check, and a script runs in the one there is)
     if (/^\s*javascript:/i.test(m.url) && (m.origin !== global.origin || m.origin === "null")) return;
-    const el = isFrameWindow ? __mrtWindows(20) : null, mrt = el && mrtOf(el.ownerDocument.defaultView);
     navigateTo(m.url, { referrer: m.referrer, blankBase: null, location: true, replace: m.replace, activated: m.activated, elsewhere: m.origin !== global.origin, sent: m.sent,
-      frame: mrt ? { el, mrt } : undefined,
+      frame: foreignFrameOwner(),
       initiator: { sent: m.sent, origin: m.origin, referrer: m.referrer, referrerPolicy: "", metaReferrer: "" } });
   }
   // The `__mrt` of the window whose proxies of other tabs' windows this window's script gets: that of `first`,
@@ -25198,7 +25220,7 @@
       const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
       // (a removed frame's window navigates nothing and refuses nobody: LocationBase::Navigate)
       if (nav && !top && !__mrtWindows(5, viewedWindow)) viewedWindow.__mrt.checkMayNavigate(caller || global);
-      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated);
+      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated, hereFor(caller || global).locationInitiator());
     };
     const location = crossOriginLocation(navigate);
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
@@ -25843,7 +25865,9 @@
         }
         // (another top-level window's message, end or location change: a task of the page's window)
         if (m.kind === "windowMessage" || m.kind === "windowClosed" || m.kind === "windowNavigate") {
-          global.__mrt.queueAt(() => global.__mrt.queueTask(() => deliverWindowEvent(m)), m.time);
+          // (or of the frame's window it is for: the first window can have closed before that one)
+          const { __mrt: mrt } = (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
+          mrt.queueAt(() => mrt.queueTask(() => deliverWindowEvent(m)), m.time);
           continue;
         }
         const { mrt } = frameMessageRoute(m);

@@ -1,0 +1,64 @@
+<!doctype html>
+<!-- bench/compare_bridge.py frame-location-sites (task 1225d030): what a page's change of the location of its
+     frame of another origin does, for an origin of its site and for another site. For each step: what the
+     frame's documents told, and the load events of its element.
+
+     test_mcp.py runs it in the viewer, against Firefox's log in frame-location-sites.firefox.txt. In the
+     Firefox bridge a frame of another site has no referrer and does not navigate itself. -->
+<html><head><meta charset="utf-8"><title>frame-location-sites</title></head><body><p>frame-location-sites</p>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const port2 = new URLSearchParams(location.search).get("ws2");
+  const origins = { site: `http://localhost:${port2}/doc`, other: `http://127.0.0.1:${location.port}/doc` };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const ports = s => s.replaceAll(port2, "P2").replaceAll(location.port, "P1");
+  await new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
+  await Promise.all(Object.keys(origins).map(async name => {
+    const child = origins[name] + "/frame-location-sites-child.html", lines = [];
+    const el = document.createElement("iframe");
+    let told = [], loads = 0, idle = 0;
+    addEventListener("message", e => {
+      if (e.data.name !== name) return;
+      told.push(`${e.data.what} ${e.data.query} from ${e.data.referrer.replace(location.search, "")}`);
+      idle = 0;
+    });
+    el.addEventListener("load", () => { loads++; idle = 0; });
+    el.name = name;
+    el.src = child + "?first";
+    document.body.append(el);
+    // (read anew each time: a frame of the site gets another window object with its next document, B379)
+    const set = url => { el.contentWindow.location.href = url; };
+    // `some`: the step makes a document or an event, so wait for it
+    const step = async (title, act, some = true) => {
+      told = []; loads = idle = 0;
+      let threw = "";
+      try { act(); } catch (e) { threw = "; threw " + e.name; }
+      for (let k = 0; k < 40 && (idle < 4 || (some && !told.length && !loads)); k++, idle++) await sleep(100);
+      let at;
+      try { at = el.isConnected ? el.contentWindow.location.href : "none"; } catch (e) { at = e.name; }
+      lines.push(ports(`${name}: ${title}: ${told.join(" | ") || "-"}; loads ${loads}; at ${at}${threw}`));
+    };
+    await step("first", () => {});
+    await step("href", () => set(child + "?a"));
+    await step("fragment", () => set(child + "?a#one"));
+    await step("fragment, replace", () => { el.contentWindow.location.replace(child + "?a#two"); });
+    await step("another query and a fragment", () => { el.contentWindow.location = child + "?b#three"; });
+    await step("replace", () => { el.contentWindow.location.replace(child + "?c"); });
+    await step("javascript:", () => set("javascript:void top.postMessage({what: 'ran', name}, '*')"), false);
+    await step("a bad URL", () => set("http://["), false);
+    await step("src, fragment", () => { el.src = child + "?d"; set(child + "?c#four"); });
+    // (one of the site does not here: B52)
+    if (name === "other") await step("the frame goes itself", () => { el.contentWindow.postMessage("go", "*"); });
+    await step("href after that", () => set(child + "?e"));
+    await step("this origin", () => set("frame-location-sites-child.html?own"));
+    await step("back to the other", () => set(child + "?f"));
+    await step("about:blank", () => set("about:blank"));
+    await step("the other again", () => set(child + "?g"));
+    await step("removed", () => { set(child + "?h"); el.remove(); }, false);
+    log.push(...lines);
+  }));
+  log.sort((a, b) => (a.split(":")[0] < b.split(":")[0] ? -1 : a.split(":")[0] > b.split(":")[0] ? 1 : 0));
+  log.push("done");
+})();
+</script></body></html>

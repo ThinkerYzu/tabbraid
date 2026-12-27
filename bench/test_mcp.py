@@ -1221,6 +1221,12 @@ class Headless(Service):
         a link, forms, a reload, a redirect, no content, and a removal meanwhile (GAPS B608)"""
         self.check_page_log("remote-frame-navigates")
 
+    def test_page_sets_the_location_of_a_frame_of_another_origin(self):
+        """A page sets the location of its frame of another origin, of its site and of another site: documents,
+        fragments, replace(), URLs that do nothing, and a src set in the same task (bridge-cases/
+        frame-location-sites.html, whose log in Firefox is beside it)"""
+        self.check_page_log("frame-location-sites")
+
     # The tab's history when a frame of another site loads other documents itself (GAPS B616): the parts of
     # one page, each in a test of its own so that they run at the same time.
     def test_history_of_a_frame_of_another_site_walk(self):

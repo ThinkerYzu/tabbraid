@@ -1,0 +1,32 @@
+other: first: document ?first from http://localhost:P1/; loads 1; at SecurityError
+other: href: document ?a from http://localhost:P1/; loads 1; at SecurityError
+other: fragment: hashchange ?a#one from http://localhost:P1/; loads 0; at SecurityError
+other: fragment, replace: hashchange ?a#two from http://localhost:P1/; loads 0; at SecurityError
+other: another query and a fragment: document ?b#three from http://localhost:P1/; loads 1; at SecurityError
+other: replace: document ?c from http://localhost:P1/; loads 1; at SecurityError
+other: javascript:: -; loads 0; at SecurityError
+other: a bad URL: -; loads 0; at SecurityError; threw SyntaxError
+other: src, fragment: hashchange ?c#four from http://localhost:P1/ | document ?d from http://localhost:P1/; loads 1; at SecurityError
+other: the frame goes itself: document ?own from http://127.0.0.1:P1/doc/frame-location-sites-child.html?d; loads 1; at SecurityError
+other: href after that: document ?e from http://localhost:P1/; loads 1; at SecurityError
+other: this origin: document ?own from http://localhost:P1/doc/frame-location-sites.html; loads 1; at http://localhost:P1/doc/frame-location-sites-child.html?own
+other: back to the other: document ?f from http://localhost:P1/; loads 1; at SecurityError
+other: about:blank: -; loads 1; at about:blank
+other: the other again: document ?g from http://localhost:P1/; loads 1; at SecurityError
+other: removed: -; loads 0; at none
+site: first: document ?first from http://localhost:P1/; loads 1; at SecurityError
+site: href: document ?a from http://localhost:P1/; loads 1; at SecurityError
+site: fragment: hashchange ?a#one from http://localhost:P1/; loads 0; at SecurityError
+site: fragment, replace: hashchange ?a#two from http://localhost:P1/; loads 0; at SecurityError
+site: another query and a fragment: document ?b#three from http://localhost:P1/; loads 1; at SecurityError
+site: replace: document ?c from http://localhost:P1/; loads 1; at SecurityError
+site: javascript:: -; loads 0; at SecurityError
+site: a bad URL: -; loads 0; at SecurityError; threw SyntaxError
+site: src, fragment: hashchange ?c#four from http://localhost:P1/ | document ?d from http://localhost:P1/; loads 1; at SecurityError
+site: href after that: document ?e from http://localhost:P1/; loads 1; at SecurityError
+site: this origin: document ?own from http://localhost:P1/doc/frame-location-sites.html; loads 1; at http://localhost:P1/doc/frame-location-sites-child.html?own
+site: back to the other: document ?f from http://localhost:P1/; loads 1; at SecurityError
+site: about:blank: -; loads 1; at about:blank
+site: the other again: document ?g from http://localhost:P1/; loads 1; at SecurityError
+site: removed: -; loads 0; at none
+done

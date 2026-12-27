@@ -4538,7 +4538,7 @@ class Frames:
         claimed = req.get("origin")
         if claimed is not None and claimed != origin and claimed != "null":
             return f"origin {claimed!r} is not its window's"
-        if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate", "userActivation"):
+        if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate", "frameNavigate", "userActivation"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
         if op_ in ("frameMessage", "frameNavigate", "frameResize", "frameChildren", "frameParent", "frameName"):
@@ -5146,8 +5146,11 @@ class Frames:
             # a frame's script set its embedder's location (its top as the frame runtime has it,
             # GAPS B443): the window that opened the frame navigates, as a task. The URL is resolved
             # and the referrer is the frame's document; `activated`, whether the frame's script had
-            # user activation (unactivated, it is a replace while the top loads, GAPS B444). A location change of a frame of this runtime
-            # is not made yet (GAPS B52).
+            # user activation (unactivated, it is a replace while the top loads, GAPS B444).
+            #
+            # For a frame that this runtime embeds, only a navigation within the frame's document is made
+            # here, by the frame's window, as a location change from another tab is. The answer to any other
+            # is the frame's id, and the embedder loads the document (bridge.js navigateRemoteWindow).
             if req.get("to") == "parent":
                 sender = req.get("frame") if req.get("frame") is not None else rt.id
                 target = self.frame_parent.get(sender)
@@ -5156,6 +5159,16 @@ class Frames:
                                          "referrer": req.get("referrer") if isinstance(req.get("referrer"), str) else "",
                                          "replace": bool(req.get("replace")), "activated": bool(req.get("activated")),
                                          "time": rt.time})
+                return {"ok": None}
+            url, target, now = req.get("url"), self.frame_host.get(req["to"]), self.frame_url.get(req["to"])
+            if not isinstance(url, str) or is_javascript_url(url) or target is None or target.done:
+                return {"ok": None}
+            if "#" not in url or not now or url.split("#")[0] != now.split("#")[0]:
+                return {"ok": req["to"]}
+            target.queue.append({**self.sent_navigation(target, {
+                "kind": "windowNavigate", "to": req["to"], "origin": req["origin"], "url": url,
+                "referrer": req.get("referrer") if isinstance(req.get("referrer"), str) else "",
+                "replace": bool(req.get("replace")), "activated": bool(req.get("activated"))}), "time": rt.time})
             return {"ok": None}
         if req["op"] == "frameLoaded":
             fid = req.get("frame") if req.get("frame") is not None else rt.id
