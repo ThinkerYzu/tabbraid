@@ -475,6 +475,11 @@ impl RestyleRecorder {
         if !self.styled.contains(&element) {
             return;
         }
+        // (the color of every link of the document: AttributeStyles::ImplLinkColorSetter)
+        if name == "link" && dom.is_html_element(element, "body") {
+            self.post_restyle_event(dom.node(element).parent, RestyleHint::restyle_subtree());
+            return;
+        }
         match name {
             "id" | "class" => {}
             "style" => self.post_restyle_event(element, RestyleHint::RESTYLE_STYLE_ATTRIBUTE),

@@ -76,8 +76,7 @@ for (const [tag, prop, values] of [["td", "scope", "row COL RowGroup colgroup ce
   L.push("marquee: " + ["start", "stop"].map(n => `${n} ${typeof m[n]} ${P[n].length} ${P[n].name} ${m[n]()} ${attempt(() => P[n].call(root))}`).join(", "));
   m.remove();
 }
-// Setting one makes a mutation record, and the attribute's style applies (not compared: the color of body.text and the
-// vertical-align of td.vAlign, which differ from Firefox for the attributes too)
+// Setting one makes a mutation record, and the attribute's style applies
 {
   root.innerHTML = "<table><tr><td>a</td></tr></table><hr>";
   const table = root.querySelector("table"), tr = root.querySelector("tr"), td = root.querySelector("td"), hr = root.querySelector("hr");
@@ -89,7 +88,54 @@ for (const [tag, prop, values] of [["td", "scope", "row COL RowGroup colgroup ce
   const s = getComputedStyle(td), t = getComputedStyle(table);
   L.push(`style: ${s.backgroundColor} ${getComputedStyle(tr).backgroundColor} ${t.backgroundColor} ${getComputedStyle(document.body).backgroundColor}`);
   L.push(`style: ${s.paddingLeft} ${s.paddingTop} ${t.borderSpacing} ${s.whiteSpace} ${getComputedStyle(hr).color}`);
+  L.push(`style: ${getComputedStyle(document.body).color} ${getComputedStyle(root).color} ${s.verticalAlign} ${s.baselineShift} ${s.alignmentBaseline}`);
   L.push("markup: " + root.innerHTML);
+}
+// The style of body's colors, br's clear and valign (GAPS B637)
+{
+  root.innerHTML = "<a href=x>a <b>b</b></a><a>c</a><map><area href=x></map><font color=#111111><a href=x>d</a></font><a href=x style='color: #121212'>e</a><svg><a href=x></a></svg>";
+  const host = document.createElement("div");
+  host.attachShadow({ mode: "open" }).innerHTML = "<a href=x>s</a>";
+  root.append(host);
+  const body = document.body, links = [...root.querySelectorAll("a, b, area"), host.shadowRoot.firstChild];
+  const colors = () => `${getComputedStyle(body).color} ${links.map(e => getComputedStyle(e).color.replace(/^rgb/, "")).join(" ")}`;
+  L.push(`colors: ${colors()}`);
+  for (const [name, values] of Object.entries({ text: ["#010101", " Red ", "", "transparent", "xyz"], link: ["#020202", "00f", "transparent"], vlink: ["#030303"], alink: ["#040404"] }))
+    for (const v of values) {
+      body.setAttribute(name, v);
+      L.push(`colors, ${name}=${show(v)}: ${colors()}`);
+    }
+  links[2].href = "x";
+  links[0].removeAttribute("href");
+  L.push(`colors, other links: ${colors()}`);
+  body.style.color = "#050505";
+  L.push(`colors, with a style: ${colors()}`);
+  body.removeAttribute("style");
+  body.removeAttribute("text");
+  L.push(`colors, without text: ${colors()}`);
+  root.innerHTML = "<br><p>p</p>";
+  const br = root.querySelector("br"), p = root.querySelector("p");
+  for (const v of ["left", "RIGHT", "all", "Both", "none", "", " left", "inline-start"]) {
+    br.setAttribute("clear", v);
+    p.setAttribute("clear", v);
+    L.push(`clear=${show(v)}: ${getComputedStyle(br).clear} ${getComputedStyle(p).clear}`);
+  }
+  root.innerHTML = "<div style='float: left; width: 9px; height: 70px'></div><div style='float: right; width: 9px; height: 90px'></div>a<br>b<i>i</i>";
+  const first = root.firstChild, i = root.querySelector("i");
+  for (const v of ["none", "left", "right", "all"]) {
+    root.querySelector("br").clear = v;
+    L.push(`br.clear = ${v}: ${Math.round((i.getBoundingClientRect().top - first.getBoundingClientRect().top) / 10)}`);
+  }
+  root.innerHTML = "<table><tr><td>a</td><td style='height: 90px'>b</td></tr></table>";
+  const row = root.querySelector("tr"), cell = root.querySelector("td");
+  cell.innerHTML = "<i>i</i>";
+  const align = e => { const s = getComputedStyle(e); return `${s.verticalAlign}/${s.baselineShift}/${s.alignmentBaseline}`; };
+  for (const [r, c] of [["", ""], ["top", ""], ["", "TOP"], ["", "middle"], ["", "bottom"], ["", "baseline"], ["top", "middle"], ["top", "baseline"], ["baseline", "bottom"], ["bottom", "center"]]) {
+    row.vAlign = r;
+    cell.vAlign = c;
+    L.push(`valign ${show(r)} ${show(c)}: ${align(row)} ${align(cell)} ${Math.round((cell.firstChild.getBoundingClientRect().top - cell.getBoundingClientRect().top) / 10)}`);
+  }
+  root.textContent = "";
 }
 // The document's members that reflect its body's colors and its root element's dir (GAPS B636)
 {
@@ -136,7 +182,7 @@ for (const [tag, prop, values] of [["td", "scope", "row COL RowGroup colgroup ce
   o.observe(document, { attributes: true, subtree: true, attributeOldValue: true });
   document.bgColor = "#0a0b0c"; document.fgColor = "red"; document.linkColor = "blue"; document.dir = "rtl";
   L.push("document records: " + o.takeRecords().map(r => `${r.target.localName}.${r.attributeName} ${show(r.oldValue)}`).join(", "));
-  L.push(`document style: ${getComputedStyle(document.body).backgroundColor} ${getComputedStyle(document.body).direction}`);
+  L.push(`document style: ${getComputedStyle(document.body).backgroundColor} ${getComputedStyle(document.body).direction} ${getComputedStyle(document.body).color}`);
 }
 L.push("end");
 </script>

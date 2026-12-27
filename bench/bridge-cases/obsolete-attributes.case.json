@@ -1,3 +1,3 @@
 {
-  "about": "the plain reflected attributes, most of them obsolete, of body, table, hr, marquee, object and others (GAPS B547): the accessors, their initial values, what null, strings, numbers and booleans set, the enumerated ones and codeBase, and the style that bgColor and cellPadding give"
+  "about": "the plain reflected attributes, most of them obsolete, of body, table, hr, marquee, object and others (GAPS B547): the accessors, their initial values, what null, strings, numbers and booleans set, the enumerated ones and codeBase, and the style that bgColor, cellPadding, the colors of body, br's clear and valign give (GAPS B637)"
 }

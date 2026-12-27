@@ -78,6 +78,27 @@ fn an_attribute_change_restyles_the_element() {
     });
 }
 
+// The body's `text` and `link` attributes (GAPS B637): a changed `link` restyles the links of the document.
+#[test]
+fn the_colors_of_the_body_are_restyled() {
+    let html = "<!DOCTYPE html><body text=#010101 link=#020202><b>x</b><a href=x>y</a><a>z</a><map><area href=x></map></body>";
+    let mut sd = StyleDom::new(Dom::parse(html), (800.0, 600.0));
+    sd.resolve();
+    let colors = |sd: &StyleDom| ["b", "a", "area"].map(|tag| elements(&sd.tree.dom, tag).iter().map(|&e| color(sd, e)).collect::<Vec<_>>().join(" ")).join(" ");
+    assert_eq!(colors(&sd), "rgb(1, 1, 1) rgb(2, 2, 2) rgb(1, 1, 1) rgb(2, 2, 2)");
+    for (name, value) in [("text", Some("red")), ("link", Some("red")), ("link", Some("")), ("text", None), ("link", None), ("vlink", Some("red")), ("alink", Some("red"))] {
+        check_dom(Dom::parse(html), |dom, r| {
+            let body = elements(dom, "body")[0];
+            r.attribute_will_change(dom, body, name);
+            match value {
+                Some(value) => dom.set_attribute(body, name, value),
+                None => dom.remove_attribute(body, name),
+            }
+            r.attribute_changed(dom, body, name);
+        });
+    }
+}
+
 // ::part() rules (GAPS B476) follow the part's names, and the exportparts of the hosts around it, also
 // when a class that the rule starts with changes at the same time.
 #[test]

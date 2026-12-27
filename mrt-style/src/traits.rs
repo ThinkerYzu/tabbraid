@@ -11,6 +11,7 @@ use selectors::matching::{ElementSelectorFlags, MatchingContext, QuirksMode, Vis
 use selectors::sink::Push;
 use selectors::{Element, OpaqueElement};
 use style::applicable_declarations::ApplicableDeclarationBlock;
+use style::color::AbsoluteColor;
 use style::context::SharedStyleContext;
 use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
 use style::properties::{ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock};
@@ -68,6 +69,18 @@ impl<'a> H<'a> {
 
     fn is_link_element(&self) -> bool {
         (self.has_tag(&local_name!("a")) || self.has_tag(&local_name!("area"))) && self.attr(&local_name!("href")).is_some()
+    }
+
+    /// The color that links get from the `link` attribute of their document's body, read from the
+    /// attribute as it is now.
+    // Gecko: AttributeStyles::GetServoUnvisitedLinkDecl. Gecko's keeps the last color when the attribute or
+    // the body goes; here the link then has its default color again, as HTML has it.
+    fn body_link_color(&self) -> Option<AbsoluteColor> {
+        let child = |parent: H<'a>, name: LocalName| {
+            std::iter::successors(parent.first_element_child(), |e| e.next_sibling_element()).find(|e| e.is_html_element() && e.has_tag(&name))
+        };
+        let root = child(H::new(self.t().dom.node_document(self.id)), local_name!("html"))?;
+        child(root, local_name!("body"))?.attr(&LocalName::from("link")).and_then(crate::color_attribute::parse)
     }
 
     /// The `<html>` element: the document's first element child.
@@ -738,11 +751,20 @@ impl<'a> TElement for H<'a> {
                     }
                 }
             }
-            // Gecko: nsGenericHTMLElement::MapTableVAlignAttributeInto (here as `vertical-align`, which
-            // is what Gecko's baseline-shift and alignment-baseline stand for in a table cell)
+            // Gecko: nsGenericHTMLElement::MapTableVAlignAttributeInto. Each value sets one of the two
+            // longhands of `vertical-align` and leaves the other as it is.
             if *name == local_name!("valign") && [local_name!("td"), local_name!("th"), local_name!("tr"), local_name!("thead"), local_name!("tbody"), local_name!("tfoot")].contains(tag) {
                 match value.to_ascii_lowercase().as_str() {
-                    v @ ("top" | "middle" | "bottom" | "baseline") => push_css(&format!("vertical-align:{v}")),
+                    v @ ("top" | "bottom") => push_css(&format!("baseline-shift:{v}")),
+                    v @ ("middle" | "baseline") => push_css(&format!("alignment-baseline:{v}")),
+                    _ => {}
+                }
+            }
+            // Gecko: HTMLBRElement::MapAttributesIntoRule
+            if is_html && a.ns == 0 && &**tag == "br" && &**name == "clear" {
+                match value.to_ascii_lowercase().as_str() {
+                    v @ ("left" | "right") => push_css(&format!("clear:{v}")),
+                    "all" | "both" => push_css("clear:both"),
                     _ => {}
                 }
             }
@@ -853,6 +875,25 @@ impl<'a> TElement for H<'a> {
             }
         }
 
+        let push_color = |color: AbsoluteColor| {
+            push(PropertyDeclaration::Color(style::values::specified::ColorPropertyValue(style::values::specified::Color::from_absolute_color(color))));
+        };
+
+        // Gecko: HTMLBodyElement::MapAttributesIntoRule (text)
+        if is_html && *tag == local_name!("body") {
+            if let Some(color) = self.attr(&LocalName::from("text")).and_then(crate::color_attribute::parse) {
+                push_color(color);
+            }
+        }
+
+        // Gecko: GeckoElement::synthesize_presentational_hints_for_legacy_attributes (the hints of a link).
+        // The body's `vlink` and `alink` give nothing: no link is visited or active here (`state`).
+        if self.is_link_element() {
+            if let Some(color) = self.body_link_color() {
+                push_color(color);
+            }
+        }
+
         // Gecko: HTMLHRElement::MapAttributesIntoRule (size, color, noshade)
         //
         // A plain rule has its size as height, inside the inset border of html.css. One with a color or
@@ -870,7 +911,7 @@ impl<'a> TElement for H<'a> {
                 push_css(&format!("height:{n}px"));
             }
             if let Some(color) = color {
-                push(PropertyDeclaration::Color(style::values::specified::ColorPropertyValue(style::values::specified::Color::from_absolute_color(color))));
+                push_color(color);
             }
         }
 
@@ -885,7 +926,7 @@ impl<'a> TElement for H<'a> {
                 push(PropertyDeclaration::FontSize(style::values::specified::FontSize::from_html_size(size)));
             }
             if let Some(color) = self.attr(&local_name!("color")).and_then(crate::color_attribute::parse) {
-                push(PropertyDeclaration::Color(style::values::specified::ColorPropertyValue(style::values::specified::Color::from_absolute_color(color))));
+                push_color(color);
                 if quirks == QuirksMode::Quirks {
                     push(PropertyDeclaration::TextDecorationLine(style::values::specified::TextDecorationLine::COLOR_OVERRIDE));
                 }
