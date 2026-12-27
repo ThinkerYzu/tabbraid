@@ -3688,19 +3688,16 @@
   // the module's run: Firefox fires load first, so an import() that the module's code makes then
   // delays it no more. After the load, `task` runs in the task that saw the last answer.
   global.__mrt.startImport = (url, moduleType, task, closure, withCredentials) => {
-    const loading = !isWorker && !loadFired;
-    let unblock = null, load = null;
+    let load = null;
     if (env.fetchAsync && loadModuleGraph(url, null, closure.failures, () => runLoadedScript(() => {
       load();
       if (load.dropped()) return;
-      if (!loading) { task(closure); return; }
-      unblock();
+      if (!load.blocked) { task(closure); return; }
       // (queued a task later: other imports that end with this answer unblock the load first)
       global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
     }), moduleType, withCredentials)) {
-      if (loading) unblock = blockOnload("import " + url);
       // (a navigation of the frame rejects it with the error of a module that does not load; B562)
-      load = trackOtherLoad(() => task(closure, true), () => { if (load.dropped() && loading) unblock(); });
+      load = trackOtherLoad(() => task(closure, true), "import " + url);
       return;
     }
     if (env.fetchAsync) { global.__mrt.queueTask(task, closure); return; }
@@ -6418,14 +6415,17 @@
   const blockingSheets = new Set();
   // what scripts inserted, and the async module scripts of the document's own text: as writtenLoads
   const insertedLoads = new Set();
-  // Adds the load of `element` to `loads`; `unblock` lets the load events go on. The function returned
-  // ends it. It has `dropped`: whether the load is no longer wanted; `element`, null once it has loaded;
+  // Adds the load of `element` to `loads`; `block` holds the load events back and returns what lets them go
+  // on. The function returned ends the load. It has `dropped`: whether the load is no longer wanted;
+  // `blocked`: whether it holds, or held, the load events back; `blockAgain`: makes one that does not, as
+  // it started after them, hold back the next ones; `element`, null once it has loaded;
   // `sheet`: for a stylesheet "blocks" or "defers", whether its media matches, else null; `turn`: the
   // frame's navigation (frameTurn) under way or done when it started; `inTurn`: whether the script
   // has its place in orderedScripts or writtenDeferred; `loading`: whether it is a stylesheet without an
   // answer yet; and `held`: for one that has not started (startSheet), { el, media, start }, else null.
-  function trackLoad(loads, unblock, element, sheet) {
-    let dropped = false;
+  function trackLoad(loads, block, element, sheet) {
+    let dropped = false, unblock = null;
+    const hold = () => { unblock = block(); end.blocked = unblock !== unblockNothing; };
     const end = () => {
       if (!loads.delete(end)) return;
       // (in a task: when all loads are dropped, the held ones go too)
@@ -6441,6 +6441,8 @@
     end.turn = ownFrameTurn();
     end.dropped = () => dropped;
     end.drop = () => { dropped = true; end(); };
+    end.blockAgain = () => { if (!end.blocked) hold(); };
+    hold();
     loads.add(end);
     return end;
   }
@@ -6488,10 +6490,11 @@
   const otherLoads = new Set();
   // Adds a load to otherLoads, as trackLoad does. `cancelled` tells the page that it was cancelled, given
   // whether an XMLHttpRequest gets an abort event (in a frame of the navigated one, or by document.open);
-  // `unblock` lets the load event go on. The function returned may get `stopped`, called when it is
-  // cancelled, before any event, and `last`, whether its event comes after the others'.
-  function trackOtherLoad(cancelled, unblock = () => {}) {
-    const end = trackLoad(isFrameWindow ? otherLoads : new Set(), unblock, null, null);
+  // `what`: its name as a blocker of the load event, null when it blocks none. The function returned may get
+  // `stopped`, called when it is cancelled, before any event, and `last`, whether its event comes after the
+  // others'.
+  function trackOtherLoad(cancelled, what = null) {
+    const end = trackLoad(isFrameWindow ? otherLoads : new Set(), () => (what === null ? unblockNothing : blockOnload(what)), null, null);
     end.cancelled = cancelled;
     return end;
   }
@@ -6506,8 +6509,8 @@
       return el ? el.ownerDocument.defaultView.__mrt.frameTurn(el) : 0;
     } catch (e) { return 0; }
   }
-  const blockWrittenLoads = (what, element, sheet = null) => trackLoad(writtenLoads, blockLoads(what), element, sheet);
-  const blockInsertedLoad = (what, element, sheet = null) => trackLoad(insertedLoads, blockOnload(what), element, sheet);
+  const blockWrittenLoads = (what, element, sheet = null) => trackLoad(writtenLoads, () => blockLoads(what), element, sheet);
+  const blockInsertedLoad = (what, element, sheet = null) => trackLoad(insertedLoads, () => blockOnload(what), element, sheet);
   // The parser was stopped before its end, or the document or its window goes: nothing the parser met
   // runs or applies any more (ScriptLoader::ParsingComplete(aTerminated)).
   function dropWrittenLoads() {
@@ -18165,7 +18168,7 @@
     }
     // (a navigation of the frame ends it without an event: the request then counts as broken, and what
     // decode() returned stays pending; B562)
-    const unblock = trackOtherLoad(() => {}, blockOnload("image " + url));
+    const unblock = trackOtherLoad(() => {}, "image " + url);
     unblock.stopped = () => { imageRequest.status = "broken"; tellImageLayout(el); };
     let r;
     try {
@@ -23163,8 +23166,12 @@
       readyState = "loading";
       writtenParsing = true;
       writtenEnded = false;
-      // (after the load event, what loads now blocks the written document's)
-      if (loadFired) loadArmed = loadFired = false;
+      // (after the load event, what loads now blocks the written document's, and so does what goes on
+      // loading: B688)
+      if (loadFired) {
+        loadArmed = loadFired = false;
+        for (const end of [...insertedLoads, ...otherLoads]) end.blockAgain();
+      }
     },
     // A script-created parser finished document `doc` (document.close): readyState "interactive", then
     // the deferred scripts it met (HTML's "the end" step 3), each once it has loaded, then the load

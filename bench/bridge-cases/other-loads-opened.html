@@ -30,6 +30,7 @@ const loads = {
   image: d => `window.kept = put("img", { src: "${url(d, "image/gif", gif)}" }); `,
   "detached image": d => `window.image = tell(new Image(), "detached image"); image.src = "${url(d, "image/gif", gif)}"; `,
   "inserted script": d => `put("script", { src: ${JSON.stringify(url(d, "text/javascript", `top.ran(INDEX,window,"inserted script runs")`))} });`,
+  "inserted sheet": d => `put("link", { rel: "stylesheet", href: "${url(d, "text/css", "i{color:red}")}" });`,
   preload: d => `put("link", { rel: "preload", as: "script", href: "${url(d, "text/javascript", "1")}" });`,
   import: d => `import(${JSON.stringify(url(d, "text/javascript", `top.ran(INDEX,window,"import runs")`))})${settled("import")}`,
   xhr: d => `{ const x = window.x = tell(new XMLHttpRequest(), "xhr", ["load", "error", "abort", "loadend"]); x.addEventListener("readystatechange", () => { if (x.readyState > 1) top.ran(INDEX, window, "xhr state " + x.readyState + " " + x.status); }); x.open("GET", "${url(d, "text/plain", "x")}"); x.send(); }`,
@@ -53,6 +54,10 @@ const open = f => {
 };
 const acts = {
   open,
+  // (whether the load event waits for an answer: a stylesheet whose link is gone tells the page nothing, and a
+  // module runs after the load event in either case)
+  "open, then wait": f => { open(f); setTimeout(() => f.log.push("150 ms later"), 150); },
+  "open twice": f => { open(f); open(f); },
   "write only": f => { f.el.contentDocument.write("<i id=next></i>"); f.log.push("written"); f.el.contentWindow.tellAgain(); complete(f); f.el.contentDocument.close(); },
   "location, open": f => { f.el.contentWindow.location.href = url(300, "text/html", "<i id=other></i>").replace("HOST", ""); f.log.push("location set"); open(f); },
   "src, open": f => { f.el.src = url(300, "text/html", "<i id=other></i>").replace("HOST", ""); f.el.removeAttribute("srcdoc"); f.log.push("src set"); open(f); },
@@ -107,14 +112,17 @@ addEventListener("load", async () => {
     : what.startsWith("location before") ? `window.start = () => { ${loads[name](400)} };`
     : loads[name](400) + (first === own ? hold(550) : "")), acts[what], first === after ? late : more);
   for (const name of Object.keys(loads)) {
+    one(name, after, name === "inserted sheet" || name === "import" ? "open, then wait" : "open");
+    if (name === "inserted sheet") continue;
     one(name, own, "open");
-    one(name, after, "open");
     one(name, own, "location, open");
     one(name, "", "location before the loads, open", { settle: 800 });
   }
   // (an image holds the load event back by itself, and so does an import())
   for (const name of ["image", "detached image", "import"]) if (loads[name]) one(name, "", "open");
   for (const what of ["write only", "src, open", "link, open"]) one("xhr", own, what);
+  one("image", after, "write only");
+  one("detached image", after, "open twice");
   // (a written document has this page's URL, so that its reload would load this page)
   one("xhr", own, "reload, open", { kinds: ["loaded"] });
   one("xhr", after, "location, open");
@@ -124,9 +132,9 @@ addEventListener("load", async () => {
   // (what document.open ends tells the page before or after the written document's load event, in no fixed
   // order in Firefox: here after it)
   for (const { name, log } of frames) {
-    // (not compared: whether the written document's load event waits for what loaded after the first one, and
-    // whether it still comes when a clicked link loads another document)
-    if (name.includes(`${after}open`) || name.includes("link, open")) log.splice(0, log.length, ...log.filter(line => !line.startsWith("frame load, written")));
+    // (not compared: whether the written document's load event still comes when a clicked link loads another
+    // document)
+    if (name.includes("link, open")) log.splice(0, log.length, ...log.filter(line => !line.startsWith("frame load, written")));
     const ended = line => /rejected|^xhr (state 4 0|abort|loadend)/.test(line), from = log.indexOf("closed");
     const load = log.findIndex((line, i) => i > from && line.startsWith("frame load")), first = log.findIndex((line, i) => i > from && ended(line));
     if (load < 0 || first < load || !/rejected|state 4 0/.test(log[first])) continue;

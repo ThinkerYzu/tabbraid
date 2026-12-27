@@ -2389,7 +2389,8 @@ class Headless(Service):
     def test_document_open_ends_other_loads(self):
         """B565: document.open ends the images, import()s, XMLHttpRequests and fetch()es of a frame's document
         that is still in its own load (own), or whose frame is navigated (moved: before the loads' answers,
-        flight: before the loads start). Those of a document past its load event (late) or written go on"""
+        flight: before the loads start). Those of a document past its load event (late) or written go on,
+        and the images and import()s hold back the load event of what the page writes (B688)"""
         names = ["image", "import", "xhr", "fetch", "next"]
         held = {name: threading.Event() for name in names}
         page = """<!doctype html><title>opened loads</title><body><script>
@@ -2399,7 +2400,7 @@ class Headless(Service):
             const script = name => `<script>const tell = (o, name, types) => { for (const t of types) o.addEventListener(t, () => top.ran(window, name + ' ' + t)); return o; };
               window.start = () => {
                 window.image = tell(new Image(), 'image', ['load', 'error']); image.src = '/s/image.gif?${name}';
-                import('/s/import.js?${name}').then(() => top.ran(window, 'import resolved'), e => top.ran(window, 'import ' + e.name));
+                import('/s/import.js?${name}').then(() => top.ran(window, 'import resolved, ' + document.readyState), e => top.ran(window, 'import ' + e.name));
                 window.x = tell(new XMLHttpRequest(), 'xhr', ['load', 'error', 'abort', 'loadend']); x.open('GET', '/s/xhr.txt?${name}'); x.send();
                 fetch('/s/fetch.txt?${name}').then(() => top.ran(window, 'fetch resolved'), e => top.ran(window, 'fetch ' + e.name));
               };${close}`;
@@ -2428,7 +2429,7 @@ class Headless(Service):
         types = {"next": ("text/html", "<i id=next></i>"), "image": ("image/gif", "GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;")}
         self.held_page(page, held.get, lambda name: types.get(name) or ("text/javascript", ""))
         ended = ["fetch TypeError", "import TypeError", "xhr loadend"]
-        went_on = ["fetch resolved", "image load", "import resolved", "xhr load", "xhr loadend"]
+        went_on = ["fetch resolved", "image load", "import resolved, complete", "xhr load", "xhr loadend"]
 
         async def flow():
             async with self.client() as client:
@@ -2451,8 +2452,17 @@ class Headless(Service):
                 await logged([aborted, [], [], ended, aborted])
                 self.assertEqual(await self.value_of(client, rid, doc, "() => ['own', 'late', 'written', 'moved', 'flight'].map(name => frames[name].contentWindow.image.complete)"),
                                  [True, False, False, True, True])
-                for event in held.values():
-                    event.set()
+                # (an XMLHttpRequest and a fetch() hold no load event back)
+                states = ["complete text", "interactive text", "interactive text", "complete text", "complete text"]
+                await until(states)
+                for name, event in held.items():
+                    if name != "import":
+                        event.set()
+                waits = [line for line in went_on if not line.startswith("import")]
+                await logged([aborted, waits, waits, ended, aborted])
+                await until(states)
+                # (the import() resolves after the load event, as Firefox's does)
+                held["import"].set()
                 await logged([aborted, went_on, went_on, ended, aborted])
                 await until(["complete text"] * 5)
         self.run_async(flow())
