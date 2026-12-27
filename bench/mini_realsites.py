@@ -2554,7 +2554,7 @@ def may_navigate_opener(sender, opener, above, site_of):
     `opener`; `above` is the origin of the opener's own opener, or None. Firefox allows an opener of
     the window's site, which is in its process, and one whose own opener is of the window's origin
     (nsContentUtils::CanNavigate). User activation does not matter. A window may always navigate the
-    windows it opened."""
+    windows it opened, until one sets opener = null: then this rule holds for that one, with no `above`."""
     if sender in (None, "null"):
         return False
     if sender in (opener, above):
@@ -6664,8 +6664,15 @@ def run(name, url, app=None):
             if rt is window_page:
                 return
             window_page = rt
+            tell_disowned()
             if windows is not None:
                 windows.tell_origins()
+
+        def tell_disowned():
+            """Tell the opener's driver that this window gave up its opener, and the origin by which that
+            page may still navigate it."""
+            if disowned and OPENER_LINK is not None:
+                OPENER_LINK.send({"kind": "disowned", "origin": window_page.origin})
 
         def deliver_window(msg):
             """A message about another top-level window for the document here, a task of its window. A
@@ -6686,7 +6693,10 @@ def run(name, url, app=None):
             if msg["kind"] == "windowNavigate":
                 if not may_navigate(msg.get("origin"), target.origin, msg.get("url")):
                     return
-                if msg["from"] != "opener" and not may_navigate_opener(msg.get("origin"), target.origin, opener_origins[0], frames.site):
+                # (its opener may always navigate this window, and one it opened by the opener's origin,
+                # but not once it gave that up)
+                if (msg["from"] != "opener" or disowned) and not may_navigate_opener(
+                        msg.get("origin"), target.origin, None if disowned else opener_origins[0], frames.site):
                     return
             with frames.serving:
                 # Every runtime of the tab may use the window that closed. The page's is one of them while
@@ -6718,7 +6728,7 @@ def run(name, url, app=None):
 
         def window_op(rt, req):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
-            page opened) "opener" or "self". A location change the opener refuses answers
+            page opened) "opener" or "self". A location change that is not allowed answers
             {"refused": True}, a SecurityError in the page. `place`: a frame of that window (windowMessage,
             windowFrames, windowNavigate: the other driver decides about that one)."""
             nonlocal windows, closed_itself, disowned
@@ -6726,12 +6736,15 @@ def run(name, url, app=None):
             if kind == "windowDisown":
                 # (a proxy of the opener that script kept still works, as in Firefox)
                 disowned = True
+                tell_disowned()
+                if windows is not None:
+                    windows.tell_origins()
                 return {"ok": None}
             if kind == "openWindow":
                 if windows is None:
                     import viewer_windows
                     windows = viewer_windows.Windows(OUT_DIR, os.path.abspath(__file__), name, os.path.abspath(api.store), deliver_window, lambda: frames.viewer,
-                                                     lambda: [window_page.origin, opener_origins[0]], frames_here)
+                                                     lambda: [window_page.origin, None if disowned else opener_origins[0]], frames_here)
                 return windows.open(rt, req, api_site(rt))
             if kind == "windowFrames" or (kind == "windowNavigate" and req.get("place") is not None):
                 # (no lock is held: the other driver may ask this one meanwhile)
@@ -6763,6 +6776,9 @@ def run(name, url, app=None):
                 if kind == "windowMessage":
                     windows.send(to, message_between_tabs(rt, req))
                 elif kind == "windowNavigate":
+                    gone, origin = windows.disowned(to)
+                    if gone and not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], origin, None, frames.site):
+                        return {"ok": {"refused": True}}
                     windows.send(to, {"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or ""})
                 elif kind == "windowClose":
                     windows.send(to, {"kind": "close"})
@@ -6793,11 +6809,15 @@ def run(name, url, app=None):
             frames.running_windows = lambda: windows.running() if windows is not None else []
         if OPENER_LINK is not None:
             def from_opener(msg):
-                nonlocal opener_origins
+                nonlocal opener_origins, disowned
                 kind = msg.get("kind")
                 if kind == "message":
                     deliver_window(dict(msg, kind="windowMessage", **{"from": "opener"}))
                 elif kind == "navigate":
+                    if msg.get("opener") and disowned:
+                        disowned = False
+                        if windows is not None:
+                            windows.tell_origins()
                     deliver_window({"kind": "windowNavigate", "from": "opener", "origin": msg.get("origin"), "url": msg.get("url"),
                                     "referrer": msg.get("referrer") or ""})
                 elif kind == "origins":

@@ -8,12 +8,15 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
   opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage; also "source", the
                     place of the frame that sent it (null: one that no script reaches), and "frame",
                     the place of the frame it is for, unless that is the page's window
-                    {"kind": "navigate", "origin", "url", "referrer"}        location set
+                    {"kind": "navigate", "origin", "url", "referrer"}        location set; also "opener": true for
+                    window.open with its name, which makes the page its opener again
                     {"kind": "origins", "origins": [page, its opener]}       where the opener's page is now
                     {"kind": "close"}                                        close()
   child -> opener   {"kind": "ready", "viewer", "url", "pid"}               its listener is up
                     {"kind": "failed", "why"}                                its document did not load
                     {"kind": "message" | "navigate", ...}                    to window.opener
+                    {"kind": "disowned", "origin"}                           its page set opener = null; again with the
+                    origin of each later document
                     {"kind": "closed"}                                       it ended
   either way        {"kind": "ask", "id", "place"}                          the frames of the page's window
                     {"kind": "answer", "id", "answer"}                       or of its frame at "place"
@@ -26,7 +29,8 @@ A frame's place is "window:R:N", as within a tab (mini_realsites.py window_name)
 `origin` is the sending window's, as its driver knows it: a javascript: URL runs only in a document of
 that origin (mini_realsites.py may_navigate). A window may navigate its opener only by the origins in
 "origins" (may_navigate_opener), which are sent when it opens and at each navigation of either page,
-before the new document's scripts run.
+before the new document's scripts run. The opener may navigate the window until that is "disowned", then
+only by its origin.
 A closed link ends the child, so the tree of drivers ends with the launcher's.
 """
 import json
@@ -148,26 +152,32 @@ class Windows:
         self.deliver, self.viewer, self.origins, self.frames = deliver, viewer, origins, frames
         self.lock = threading.Lock()
         self.telling = threading.Lock()     # (origins are read and sent in one order)
-        self.children = {}      # number -> {"link", "proc", "name", "state", "url", "viewer"}
+        self.children = {}      # number -> {"link", "proc", "name", "state", "url", "viewer", "disowned", "origin"}
         self.names = {}         # a window name -> its number, while it is open
         self.next = 1
         self.log = []           # each window's opening and end, for the report
 
     def open(self, rt, req, initiator_site):
         """openWindow from the page's runtime `rt`: the window's number at once (its load goes on in its
-        driver); a window this page opened by the same name is navigated instead."""
-        name = req.get("name") or ""
+        driver); a window this page opened by the same name is navigated instead. One that gave up its
+        opener is found by its name only from its own origin (BrowsingContext::FindWithNameInSubtree)."""
+        name, origin = req.get("name") or "", req.get("origin") or rt.origin
         with self.lock:
             n = self.names.get(name) if name else None
             child = self.children.get(n) if n is not None else None
-            if child is not None and child["state"] in ("opening", "ready"):
-                child["link"].send({"kind": "navigate", "origin": req.get("origin") or rt.origin, "url": req["url"], "referrer": req.get("referrer") or ""})
+            found = child is not None and (not child["disowned"] or origin == child["origin"] != "null")
+            if found and child["state"] in ("opening", "ready"):
+                # (window.open sets the opener again, a link does not: nsWindowWatcher::OpenWindowInternal)
+                again = bool(req.get("script") and req.get("opener"))
+                if again:
+                    child["disowned"] = False
+                child["link"].send({"kind": "navigate", "origin": origin, "url": req["url"], "referrer": req.get("referrer") or "", "opener": again})
                 return {"ok": {"id": n, "reused": True}}
             n = self.next
             self.next += 1
         ss = req.get("sessionStorage") or {}
         request = {"url": req["url"], "method": req.get("method") or "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
-                   "contentType": req.get("contentType"), "origin": req.get("origin") or rt.origin,
+                   "contentType": req.get("contentType"), "origin": origin,
                    "referrer": req.get("referrer") or "", "referrerPolicy": req.get("referrerPolicy") or "",
                    "metaReferrer": req.get("metaReferrer") or "", "initiatorSite": initiator_site, "user": bool(req.get("user")),
                    "name": name, "opener": bool(req.get("opener")), "openerOrigins": self.origins(), "doc": rt.doc,
@@ -199,7 +209,8 @@ class Windows:
         log.close()
         link = Link(mine, self.frames if req.get("opener") else lambda place, navigation: None)
         with self.lock:
-            self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False}
+            self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False,
+                                "disowned": False, "origin": None}
             if name:
                 self.names[name] = n
             self.log.append({"window": n, "url": req["url"], "name": name, "opener": bool(req.get("opener")), "pid": proc.pid})
@@ -218,6 +229,9 @@ class Windows:
                 self._state(n, "ready", viewer=msg.get("viewer"), url=msg.get("url"))
             elif kind == "failed":
                 self._state(n, "failed", why=str(msg.get("why") or "")[:500])
+            elif kind == "disowned":
+                with self.lock:
+                    self.children[n].update(disowned=True, origin=msg.get("origin"))
             elif kind == "closed":
                 break
             elif kind in ("message", "navigate"):
@@ -263,6 +277,12 @@ class Windows:
             child = self.children.get(n)
         if child is not None and child["state"] in ("opening", "ready"):
             child["link"].send(msg)
+
+    def disowned(self, n):
+        """Whether window n gave up its opener, and the origin of its document if it did"""
+        with self.lock:
+            child = self.children.get(n)
+        return (child["disowned"], child["origin"]) if child is not None else (False, None)
 
     def ask(self, n, place, navigation=None):
         """The frames of window n, or of its frame at `place`, or whether it refuses `navigation` of that

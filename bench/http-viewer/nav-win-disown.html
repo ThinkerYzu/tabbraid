@@ -1,0 +1,126 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Setting the location of a window that gave up its opener</title>
+<body>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// A page (localhost) has frames of a third site (127.0.0.2), of another site (127.0.0.1) and of its own site
+// on another port (`port2`). Its first three buttons open a window (step=window), `by`: of the page's origin,
+// of its site on the other port, or of the other site. The window sets opener = null; then the page and its
+// frames set the window's location one after the other, and again once the window moved to another site.
+// "named-*" and "again-*" call window.open twice with one name; the window gave up its opener in between.
+// "nest" opens a window that gives up its opener and has a button for a window of its own, which then sets
+// the location of that one. Each reports to the server what it saw, as a request with step=report.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), by = query.get("by"), port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const hosts = { own: `localhost:${port1}`, port: `localhost:${port2}`, third: `127.0.0.2:${port1}`, other: `127.0.0.1:${port1}` };
+const at = (name, next, more = "") => `http://${hosts[name]}/nav-win-disown?step=${next}&port1=${port1}&port2=${port2}${more}`;
+var report = entry => fetch("/nav-win-disown?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, ...entry })));
+const outcome = f => { try { f(); return "no error"; } catch (e) { return e instanceof DOMException ? e.name : "not a DOMException: " + e; } };
+const loaded = () => new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", () => setTimeout(done)); });
+const message = test => new Promise(done => addEventListener("message", function got(e) {
+  if (test(e.data)) { removeEventListener("message", got); done(e); }
+}));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+// Waits until the window `w` has the document of `call`; its referrer
+async function arrived(w, call) {
+  const answer = message(data => data.here === call), timer = setInterval(() => w.postMessage("who?", "*"), 50);
+  const { data } = await answer;
+  clearInterval(timer);
+  return data.referrer;
+}
+// The window's documents say which one they are, and move away when told
+const answerWho = () => addEventListener("message", e => {
+  if (e.data === "who?") e.source.postMessage({ here: query.get("call"), referrer: document.referrer }, "*");
+  if (e.data.go) location = e.data.go;
+});
+
+const steps = {
+  async page() {
+    const senders = ["third", "other", "port"];
+    for (const name of senders) {
+      const el = document.createElement("iframe");
+      el.src = at(name, "frame");
+      const done = new Promise(done => { el.onload = done; });
+      document.body.append(el);
+      await done;
+    }
+    await loaded();
+    let w = null;
+    // The page or one of its frames sets the location of `w` to a document of site `name`
+    async function navigate(from, name, call, how) {
+      const url = at(name, "moved", `&call=${call}`);
+      let result;
+      if (from === "page") result = outcome(() => { if (how === "replace") w.location.replace(url); else w.location = url; });
+      else {
+        const answer = message(data => data.tried === call);
+        frames[senders.indexOf(from)].postMessage({ navigate: url, call }, "*");
+        result = (await answer).data.result;
+      }
+      const referrer = result === "no error" ? await arrived(w, call) : undefined;
+      report({ call, result, referrer });
+    }
+    for (const name of ["own", "port", "other"]) {
+      button(name, async () => {
+        const disowned = message(data => data.disowned);
+        w = window.open(at(name, "window", `&by=${name}`), "_blank");
+        await disowned;
+        for (const from of ["page", ...senders, "page"]) await navigate(from, name, `${name}-${from}`, "href");
+        await navigate("page", name, `${name}-page-replace`, "replace");
+        report({ by: name, javascript: outcome(() => { w.location = "javascript:void 0"; }) });
+        // (the window moves to another site by itself: its origin now counts)
+        const next = name === "other" ? "own" : "other", call = `${name}-moves`;
+        w.postMessage({ go: at(next, "moved", `&call=${call}`) }, "*");
+        await arrived(w, call);
+        for (const from of ["page", ...senders]) await navigate(from, next, `${name}-moved-${from}`, "href");
+        report({ by: name, done: true });
+      });
+      let named = null;
+      button("named-" + name, async () => {
+        const disowned = message(data => data.disowned);
+        named = window.open(at(name, "window", `&by=named-${name}`), "name-" + name);
+        await disowned;
+        report({ by: "named-" + name, done: true });
+      });
+      button("again-" + name, async () => {
+        const again = window.open(at(name, "moved", `&call=again-${name}`), "name-" + name);
+        await arrived(again, "again-" + name);
+        report({ by: "again-" + name, same: again === named, done: true });
+      });
+    }
+    button("nest", () => window.open(at("other", "window", "&by=nest"), "_blank"));
+    report({ ready: true });
+  },
+  frame() {
+    let w = null;
+    addEventListener("message", e => {
+      if (e.data.disowned) w = e.source;
+      if (e.data.navigate) parent.postMessage({ tried: e.data.call, result: outcome(() => { w.location = e.data.navigate; }) }, "*");
+    });
+  },
+  window() {
+    const saved = opener;
+    opener = null;
+    answerWho();
+    if (by === "nest") button("inner", () => window.open(at("own", "inner"), "_blank"));
+    for (const win of [saved[0], saved[1], saved[2], saved]) win.postMessage({ disowned: by }, "*");
+    if (by === "nest") report({ by, opener, done: true });
+  },
+  moved() {
+    answerWho();
+    report({ call: query.get("call"), opener: opener && typeof opener });
+  },
+  // (its opener was opened by a page of this origin, but gave that up)
+  inner() {
+    report({ by: "inner", navigates: outcome(() => { opener.location = at("other", "moved", "&call=inner"); }), done: true });
+  },
+};
+if (steps[step]) steps[step]();
+}
+</script>

@@ -24889,9 +24889,9 @@
     remoteWindows.add(proxy);
     return proxy;
   }
-  // A new window for a link, form or window.open (`opts`: navigateTo's, with noopener): its
-  // WindowProxy, or null with noopener and when Firefox's popup blocker would refuse it (no
-  // transient user activation; the window consumes it)
+  // A new window for a link, form or window.open (`opts`: navigateTo's, with noopener; `script`: it is
+  // for window.open): its WindowProxy, or null with noopener and when Firefox's popup blocker would
+  // refuse it (no transient user activation; the window consumes it)
   function openAuxiliary(href, rawTarget, opts) {
     if (!(navigation.input > 0 || userActive())) {
       refuseNavigation(href, "pop-up blocked");
@@ -24907,7 +24907,7 @@
     try {
       reply = bridge("openWindow", { url: href, method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType,
         origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(), referrerPolicy: opts.referrerPolicy || "",
-        metaReferrer: docMetaReferrer(), user: true, name: blank ? "" : rawTarget, opener: !noopener,
+        metaReferrer: docMetaReferrer(), user: true, name: blank ? "" : rawTarget, opener: !noopener, script: !!opts.script,
         sessionStorage: { origin: pageURL.origin, items } });
     } catch (e) {
       report("console", "warn", ["window not opened:", href, String(e.message).replace(/^openWindow: /, "")]);
@@ -24970,7 +24970,7 @@
       refuseNavigation(resolved.href, "a new " + resolved.protocol + " window is not supported");
       return null;
     }
-    return openAuxiliary(resolved.href, rawTarget, { noopener, noReferrer });
+    return openAuxiliary(resolved.href, rawTarget, { noopener, noReferrer, script: true });
   }
   // window.close() of a window opened by a link, form or script (Gecko lets script close a window it
   // opened, or one with a single history entry); the original page's stays a no-op

@@ -16,6 +16,7 @@ import ast
 import base64
 import concurrent.futures
 import copy
+import json
 import os
 import re
 import socket
@@ -718,6 +719,32 @@ class Authorization(unittest.TestCase):
             self.assertFalse(reader.is_alive())
         self.assertEqual(got, [{"kind": "message", "data": 1}])
         self.assertEqual((a.asked, b.asked), ({}, {}))
+
+    def test_window_found_by_its_name(self):
+        """Task 4204a9f2: a window that gave up its opener is found by its name only from its own origin, and
+        window.open makes the caller its opener again, which a link does not"""
+        mine, theirs = socket.socketpair()
+        self.addCleanup(mine.close)
+        self.addCleanup(theirs.close)
+        got = theirs.makefile("r")
+        self.addCleanup(got.close)
+        windows = viewer_windows.Windows(None, None, "demo", None, None, lambda: None, lambda: [None, None], None)
+        child = {"link": viewer_windows.Link(mine, None), "state": "ready", "disowned": False, "origin": None}
+        windows.children[1], windows.names["w"], windows.next = child, 1, 2
+
+        def opens(origin, **fields):
+            """What reached the window: its opener is set again or not, or None: another window is made"""
+            with patch.object(viewer_windows, "child_env", side_effect=OSError("no other window here")):
+                reply = windows.open(self.page, {"url": "http://z.test/", "name": "w", "origin": origin, "opener": True, **fields}, None)
+            return json.loads(got.readline())["opener"] if "ok" in reply else None
+        self.assertEqual((opens("http://b.test"), windows.disowned(1)), (False, (False, None)))
+        child.update(disowned=True, origin="http://a.test")
+        for origin in ("http://b.test", "http://x.a.test", "null"):
+            self.assertIsNone(opens(origin, script=True), origin)
+        self.assertEqual((opens("http://a.test"), windows.disowned(1)), (False, (True, "http://a.test")))
+        self.assertEqual((opens("http://a.test", script=True), windows.disowned(1)[0]), (True, False))
+        child.update(disowned=True, origin="null")
+        self.assertIsNone(opens("null"))
 
     def test_window_navigations(self):
         # a location change of another top-level window carries the window's origin, claimed or not

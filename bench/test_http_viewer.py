@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-disown"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2663,11 +2663,13 @@ class Runtime(unittest.TestCase):
             page = "nav-win-start"
         if self._testMethodName == "test_windows_of_far_frames":
             page = "nav-win-far?step=page"
-        if self._testMethodName == "test_windows_navigate_frames":
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigate_disowned"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
             page = f"nav-win-navigate?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_windows_navigate_disowned":
+                page = f"nav-win-disown?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -10485,6 +10487,69 @@ onmessage = e => {{
             moved("own-0", "localhost", window(local, "own")), moved("own-1", "127.0.0.2", local + "/"), moved("third-1", "127.0.0.2", window(third, "third")),
             moved("page-own", "localhost", page), moved("page-third", "localhost", page),
             *({"at": "page", "by": by, "navigates": result, "done": True} for by, result in (("own", yes), ("port", no), ("third", yes), ("other", no)))]
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
+
+    def test_windows_navigate_disowned(self):
+        """Task 4204a9f2: once a window set opener = null, the page that opened it and the frames there
+        navigate it only if they are of its origin or site, and find it by its name only from its origin; a
+        window that it opened can no longer navigate it by the opener's origin. window.open by its name makes
+        the caller its opener again. Each document of
+        nav-win-disown.html reports what it saw; Firefox 162 gives the same reports"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(test):
+            end = time.monotonic() + 30
+            while not any(test(r) for r in reports()):
+                self.assertLess(time.monotonic(), end, reports())
+                time.sleep(0.05)
+
+        def click(name):
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+            wait(lambda r: r.get("done") and r["by"] == name)
+            return a, seq
+        wait(lambda r: r.get("ready"))
+        kinds = ("own", "port", "other")
+        for name in (*kinds, *(f"{step}-{kind}" for kind in kinds for step in ("named", "again"))):
+            click(name)
+        nest = lambda ws: [w for w in ws.values() if w["state"] == "ready" and "by=nest" in (w.get("url") or "")]
+        a, seq = click("nest")
+        old = self.in_window(nest(self.window_states(a, seq, lambda ws: bool(nest(ws))))[0]["viewer"])
+        try:
+            click("inner")
+        finally:
+            self.origin, self.token = old
+        local, local2, other = f"http://localhost:{port}", f"http://localhost:{port2}", f"http://127.0.0.1:{port}"
+        document = lambda origin, step: f"{origin}/nav-win-disown?step={step}&port1={port}&port2={port2}"
+        page, frame, frame2 = f"{local}/nav-win-disown?step=page&port2={port2}", document(other, "frame"), document(local2, "frame")
+        # (call, the referrer of the window's new document, or None: a SecurityError)
+        tried = [
+            ("own-page", page), ("own-third", None), ("own-other", None), ("own-port", local2 + "/"), ("own-page", page), ("own-page-replace", page),
+            ("own-moved-page", None), ("own-moved-third", None), ("own-moved-other", frame), ("own-moved-port", None),
+            ("port-page", local + "/"), ("port-third", None), ("port-other", None), ("port-port", frame2), ("port-page", local + "/"), ("port-page-replace", local + "/"),
+            ("port-moved-page", None), ("port-moved-third", None), ("port-moved-other", frame), ("port-moved-port", None),
+            ("other-page", None), ("other-third", None), ("other-other", frame), ("other-port", None), ("other-page", None), ("other-page-replace", None),
+            ("other-moved-page", page), ("other-moved-third", None), ("other-moved-other", None), ("other-moved-port", local2 + "/")]
+        expected = [
+            {"at": "page", "ready": True}, {"at": "window", "by": "nest", "opener": None, "done": True},
+            {"at": "inner", "by": "inner", "navigates": "SecurityError", "done": True}]
+        for call, referrer in tried:
+            expected.append({"at": "page", "call": call, **({"result": "SecurityError"} if referrer is None else {"result": "no error", "referrer": referrer})})
+            if referrer is not None:
+                expected.append({"at": "moved", "call": call, "opener": None})
+        for kind in kinds:
+            expected += [{"at": "page", "by": kind, "javascript": "no error"}, {"at": "page", "by": kind, "done": True},
+                         {"at": "moved", "call": f"{kind}-moves", "opener": None}, {"at": "page", "by": f"named-{kind}", "done": True},
+                         {"at": "page", "by": f"again-{kind}", "same": kind == "own", "done": True},
+                         {"at": "moved", "call": f"again-{kind}", "opener": "object"}]
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
 
