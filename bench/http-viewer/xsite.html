@@ -3,7 +3,7 @@
 <style>body{font:15px system-ui;margin:16px}iframe{display:block;width:420px;height:150px;margin:8px 0;border:1px solid #888}</style>
 <p id="state">parent</p>
 <p>Got <output id="got">none</output> <button id="ping">Ping</button> <button id="grow">Grow</button></p>
-<output id="port-result" hidden>none</output> <output id="remote-frames"></output>
+<output id="port-result" hidden>none</output> <output id="remote-frames"></output> <output id="far-answer"></output>
 <iframe id="remote" name="1-0-46;5;hello{}" src="http://127.0.0.1:@PORT@/xsite-child.html"></iframe>
 <iframe id="same" src="http://localhost:@PORT2@/xsite-same.html"></iframe>
 <script>
@@ -14,6 +14,10 @@ const remote = document.getElementById("remote"), same = document.getElementById
 let loads = 0;
 for (const f of [remote, same]) f.addEventListener("load", () => { document.getElementById("state").textContent = "parent loads " + ++loads; });
 addEventListener("message", e => {
+  if (e.data.tip !== undefined) {
+    document.getElementById("far-answer").textContent = [e.origin, e.source === remote.contentWindow[0], e.data.tip, e.data.from, e.data.up].join(" ");
+    return;
+  }
   const from = e.source === remote.contentWindow ? "remote" : e.source === same.contentWindow ? "same" : "other";
   if (from === "remote" && e.data.portOffer) {
     const [port] = e.ports;
@@ -25,6 +29,8 @@ addEventListener("message", e => {
       // (task b99e8b26) the frame that the cross-site one has by now
       const far = remote.contentWindow;
       document.getElementById("remote-frames").textContent = [far.length, far[0] === far.inner, far.inner.parent === far, far.inner.top === top, "inner" in far].join(" ");
+      far[0].postMessage({far: "wrong"}, "http://elsewhere.test");
+      far[0].postMessage({far: far[0].length}, "http://127.0.0.1:@PORT@");
     };
     port.postMessage("show");
     return;

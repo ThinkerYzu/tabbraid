@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>Windows two and more steps away, in other runtimes</title>
+<!-- A page on localhost with a frame "one" of the site 127.0.0.1, a frame "own" of its own origin and a
+     frame "two" of the site b.localhost. "one" and "own" have frames of their own, of the same and of other
+     sites, which have frames too. The page, "one" and "two" say what they see of the windows that are
+     neither their parent nor their own frames, and exchange messages with them. -->
+<body><script src="xsite-far-windows.js"></script><script>
+window.__log = [];
+const port = location.port;
+let step = null;
+addEventListener("message", ev => { if (ev.data.done) step.resolve(ev.data.done); });
+async function tell(who, win, message) {
+  step = Promise.withResolvers();
+  win.postMessage(message, "*");
+  for (const line of await step.promise) __log.push(`${who}, ${message.step}: ${line}`);
+}
+const child = (name, host, frames) => add(name, `http://${host}:${port}/xsite-far-windows-child.html?${port}&${encodeURIComponent(frames)}`);
+const site = host => `http://${host}:${port}`;
+(async () => {
+  const one = (await child("one", "127.0.0.1", "leaf*a.localhost[tip*a.localhost],near*127.0.0.1[deep*a.localhost,tip*127.0.0.1]")).contentWindow;
+  const own = (await child("own", "localhost", "near*localhost,leaf*127.0.0.1[tip*b.localhost]")).contentWindow;
+  const two = (await child("two", "b.localhost", "")).contentWindow;
+  const look = async round => {
+    __log.push("-- " + round);
+    const lines = [];
+    walk(lines, "one", one);
+    __log.push(...lines);
+    await tell("one", one, { step: "look" });
+    await tell("two", two, { step: "look" });
+  };
+  await look("first");
+  __log.push("-- messages");
+  const lines = [];
+  await ask(lines, "one[0]", one[0], site("a.localhost"));
+  await ask(lines, "one[0][0]", one[0][0], site("a.localhost"));
+  await ask(lines, "one[1]", one[1], site("127.0.0.1"));
+  await ask(lines, "one[1][0]", one[1][0], site("a.localhost"));
+  await ask(lines, "one[1][1]", one[1][1], "*");
+  __log.push(...lines);
+  await tell("two", two, { step: "post", targets: [[[0, 0], site("a.localhost")], [[0, 0, 0], "*"], [[0, 1], site("127.0.0.1")], [[0, 1, 0], "*"], [[1, 0], site("localhost")], [[1, 1], site("127.0.0.1")]] });
+  await tell("one", one, { step: "post", targets: [[[1, 0], site("localhost")]] });
+  await tell("two", two, { step: "navigate", path: [0, 0] });
+  await tell("own", own, { step: "add" });
+  await tell("near", one[1], { step: "add" });
+  await tell("one", one, { step: "rename", name: "leaf" });
+  await look("added and renamed");
+  await tell("near", one[1], { step: "remove", name: "deep" });
+  await tell("own", own, { step: "remove", name: "near" });
+  await look("removed");
+  __log.push("done");
+})();
+</script>

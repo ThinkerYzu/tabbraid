@@ -2610,6 +2610,10 @@ bench/bridge-cases/xsite-sandboxed-window.html
 bench/bridge-cases/xsite-sibling-messages-child.html
 bench/bridge-cases/xsite-sibling-messages.case.json
 bench/bridge-cases/xsite-sibling-messages.html
+bench/bridge-cases/xsite-far-windows-child.html
+bench/bridge-cases/xsite-far-windows.case.json
+bench/bridge-cases/xsite-far-windows.html
+bench/bridge-cases/xsite-far-windows.js
 bench/bridge-cases/xsite-frame-names-child.html
 bench/bridge-cases/xsite-frame-names-inner.html
 bench/bridge-cases/xsite-frame-names.case.json

@@ -41,6 +41,9 @@ addEventListener("message", e => {
     (function () { try { return "1-0-46;5;hello{}" in parent; } catch (err) { return err.name; } })();
   const inner = document.createElement("iframe");
   inner.name = "inner";
+  // (task 3514e5bf) that frame answers the page, which is two steps away
+  inner.srcdoc = "<script>onmessage = e => e.source.postMessage({ tip: e.data.far, from: e.origin, up: e.source === parent }, e.origin)<\/script>";
+  const loaded = new Promise(resolve => { inner.onload = resolve; });
   document.body.append(inner);
   parent[1].postMessage({ask: "from child"}, "http://elsewhere.test");
   parent[1].postMessage({ask: "from child"}, "http://localhost:@PORT2@");
@@ -49,6 +52,6 @@ addEventListener("message", e => {
     if (request.data === "show") channel.port1.postMessage("creative ready");
     channel.port1.close();
   };
-  parent.postMessage({portOffer: true}, e.origin, [channel.port2]);
+  loaded.then(() => parent.postMessage({portOffer: true}, e.origin, [channel.port2]));
 });
 </script>

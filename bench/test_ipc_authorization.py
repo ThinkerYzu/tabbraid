@@ -125,12 +125,12 @@ class Authorization(unittest.TestCase):
     def test_siblings_name_only_the_askers_own_frames(self):
         self.assertEqual(self.siblings(self.b), [])
         self.tell_frames()
-        self.assertEqual(self.siblings(self.b), [[11, 1, True, ""], [12, None, False, "own"], [13, None, False, ""]])
-        self.assertEqual(self.siblings(self.c, frame=2), [[11, None, False, ""], [12, None, False, "own"], [13, 2, True, ""]])
+        self.assertEqual(self.siblings(self.b), [[11, 1, True, "", "sibling:11"], [12, None, False, "own", "sibling:12"], [13, None, False, "", "sibling:13"]])
+        self.assertEqual([e[:4] for e in self.siblings(self.c, frame=2)], [[11, None, False, ""], [12, None, False, "own"], [13, 2, True, ""]])
         # a root window of B's runtime beside B's first
         self.frames.frame_host[6], self.frames.frame_parent[6] = self.b, self.page
         self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1, ""], [14, 6, ""]], "askers": [[1, 11], [6, 14]]})
-        self.assertEqual(self.siblings(self.b, frame=6), [[11, 1, True, ""], [14, 6, False, ""]])
+        self.assertEqual([e[:4] for e in self.siblings(self.b, frame=6)], [[11, 1, True, ""], [14, 6, False, ""]])
         ask = {"op": "frameEmbedder", "frame": 6, "others": [None]}
         self.assertEqual(self.frames.handle(self.b, dict(ask))["ok"], 0)
         # another window of the page embeds that frame
@@ -152,8 +152,8 @@ class Authorization(unittest.TestCase):
     def test_siblings_after_a_frame_navigated_itself(self):
         self.tell_frames()
         new = self.navigated()
-        self.assertEqual(self.siblings(new), [[11, 5, True, ""], [12, None, False, "own"], [13, None, False, ""]])
-        self.assertEqual(self.siblings(self.c)[0], [11, None, False, ""])
+        self.assertEqual([e[:4] for e in self.siblings(new)], [[11, 5, True, ""], [12, None, False, "own"], [13, None, False, ""]])
+        self.assertEqual(self.siblings(self.c)[0][:4], [11, None, False, ""])
 
     # -- messages between the frames of one embedder (task 049ebce7) ------------------------------
 
@@ -175,12 +175,14 @@ class Authorization(unittest.TestCase):
 
     def test_message_from_a_frame_of_the_embedders_runtime(self):
         self.tell_frames()
-        self.frames.handle(self.page, self.message(1, sibling=12))
+        self.frames.handle(self.page, self.message(1, window=12))
         self.assertEqual([m["sibling"] for m in self.b.queue], [12])
-        # C's frame does not run in the page's runtime, and 99 is no frame
-        self.refused(self.page, self.message(1, sibling=13))
-        self.refused(self.page, self.message(1, sibling=99))
-        self.refused(self.b, self.message("sibling:13", sibling=12))
+        # C's frame does not run in the page's runtime
+        self.refused(self.page, self.message(1, window=13))
+        # the page itself, and a window that is no frame the driver knows, are seen as the embedder
+        self.frames.handle(self.page, self.message(1, window=0))
+        self.frames.handle(self.page, self.message(1, window=99))
+        self.assertEqual([(m["from"], "sibling" in m, "source" in m) for m in self.b.queue[1:]], [("parent", False, False)] * 2)
 
     def test_message_to_no_sibling_goes_nowhere(self):
         before = self.state()
@@ -192,6 +194,7 @@ class Authorization(unittest.TestCase):
         self.refused(self.b, self.message("sibling:13", frame=2))
         self.refused(self.b, self.message("sibling:-1"))
         self.refused(self.b, self.message(2))
+        self.refused(self.b, self.message("window:1"))
 
     def test_message_to_a_sibling_that_navigated_itself(self):
         self.tell_frames()
@@ -219,7 +222,7 @@ class Authorization(unittest.TestCase):
     def test_embedder_reads_its_frames_frames(self):
         self.assertEqual(self.children(self.page, 1), [])
         self.tell_own_frames()
-        self.assertEqual(self.children(self.page, 1), [[21, None, False, "inner"], [22, 6, False, ""]])
+        self.assertEqual(self.children(self.page, 1), [[21, None, False, "inner", "window:1:21"], [22, 6, False, "", "window:1:22"]])
         # only the embedder may, and only of a frame that is its own
         for rt, to in ((self.c, 1), (self.b, 1), (self.page, 6), (self.page, None), (self.page, "parent")):
             self.assertIsNone(self.refused(rt, {"op": "frameChildren", "to": to})["ok"])
@@ -245,8 +248,74 @@ class Authorization(unittest.TestCase):
         self.tell_own_frames()
         self.frames.handle(self.b, {"op": "frameName", "name": "kept"})
         self.navigated()
-        self.assertEqual(self.siblings(self.c)[0], [11, None, False, "kept"])
+        self.assertEqual(self.siblings(self.c)[0][:4], [11, None, False, "kept"])
         self.assertEqual(self.children(self.page, 1), [])
+
+    # -- windows two and more steps away (task 3514e5bf) ------------------------------------------
+
+    def tell_far_frames(self):
+        """The page's own frame (12) has a frame of its own (15); B's window has one of its own (21) and
+        one in a third runtime, D (frame 7, number 22)."""
+        self.tell_frames()
+        self.frames.handle(self.page, {"op": "frameList", "window": 12, "frames": [[15, None, "deep"]], "askers": []})
+        d = self.d = runtime(7, "http://d.test", self.b)
+        self.frames.runtimes.append(d)
+        self.frames.frame_host[7], self.frames.frame_parent[7], self.frames.frame_origin[7] = d, self.b, d.origin
+        d.frames.append((7, "http://d.test/"))
+        self.frames.handle(self.b, {"op": "frameList", "own": True, "window": 0, "frames": [[21, None, "inner"], [22, 7, ""]], "askers": [[7, 22]]})
+        self.frames.handle(d, {"op": "frameList", "own": True, "window": 0, "frames": [[31, None, "tip"]], "askers": []})
+
+    def names(self, rt, to, **fields):
+        return [e[4] for e in self.frames.handle(rt, {"op": "frameChildren", "to": to, **fields})["ok"]]
+
+    def test_frames_of_windows_further_away(self):
+        self.tell_far_frames()
+        self.assertEqual(self.names(self.page, 1, window=0), ["window:1:21", "window:1:22"])
+        self.assertEqual(self.names(self.page, "window:1:22", window=0), ["window:7:31"])
+        self.assertEqual(self.names(self.c, "sibling:12"), ["window:0:15"])
+        self.assertEqual(self.names(self.c, "sibling:11"), ["window:1:21", "window:1:22"])
+        # D reads the page's frames: its own embedder is one of them
+        self.assertEqual(self.names(self.d, "window:0:0"), ["parent", "window:0:12", "window:0:13"])
+        for unknown in ("sibling:99", "window:0:99", "window:99:1", "window:7:0"):
+            self.assertEqual(self.names(self.c, unknown), [] if unknown != "window:7:0" else ["window:7:31"])
+        self.refused(self.c, {"op": "frameChildren", "to": "sibling:12", "frame": 1})
+
+    def test_parent_of_a_window_further_away(self):
+        self.tell_far_frames()
+        up = lambda rt, to, **fields: self.frames.handle(rt, {"op": "frameParent", "to": to, **fields})["ok"]
+        self.assertEqual(up(self.page, "window:1:22", window=0), [None, False, 1])
+        self.assertEqual(up(self.page, "window:7:31", window=0), [None, False, "window:1:22"])
+        self.assertEqual(up(self.c, "window:0:15"), [None, False, "sibling:12"])
+        self.assertEqual(up(self.c, "sibling:12"), [None, False, "parent"])
+        self.assertIsNone(up(self.d, "window:0:0"))
+        self.refused(self.c, {"op": "frameParent", "to": 1})
+
+    def test_messages_between_windows_further_away(self):
+        self.tell_far_frames()
+        self.frames.handle(self.page, self.message("window:1:22", window=0, targetOrigin="http://b.test"))
+        self.assertEqual(self.d.queue, [])
+        self.frames.handle(self.page, self.message("window:1:22", window=0, targetOrigin="http://d.test"))
+        [got] = self.d.queue
+        self.assertEqual((got["from"], got["to"], got["source"], got["origin"]), ("parent", 7, "window:0:0", "http://a.test"))
+        # the answer: the page's runtime checks the target's origin
+        self.frames.handle(self.d, self.message(got["source"], window=0, targetOrigin="http://a.test"))
+        [got] = self.page.queue
+        self.assertEqual((got["from"], got["toFrame"], got["source"], got["targetOrigin"]), (None, 0, "window:1:22", "http://a.test"))
+        # C to a frame of the page's own frame, and to one that runs in B's runtime
+        self.frames.handle(self.c, self.message("window:0:15", window=0))
+        self.assertEqual((self.page.queue[1]["from"], self.page.queue[1]["toFrame"]), (2, 15))
+        self.frames.handle(self.c, self.message("window:1:21", window=0))
+        self.assertEqual((self.b.queue[0]["toFrame"], self.b.queue[0]["source"]), (21, "window:0:13"))
+        # a window that is not there gets none, and one of another runtime sends none
+        before = self.state()
+        self.frames.handle(self.c, self.message("window:0:99", window=0))
+        self.assertEqual(self.state(), before)
+
+    def test_frames_of_a_removed_window_are_forgotten(self):
+        self.tell_far_frames()
+        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1, ""], [13, 2, ""]], "askers": [[1, 11], [2, 13]]})
+        self.assertEqual(self.names(self.c, "window:0:12"), [])
+        self.assertNotIn(12, self.page.window_frames)
 
     # -- a frame that navigated itself (GAPS B608) --------------------------------------------
 

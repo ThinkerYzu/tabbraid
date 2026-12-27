@@ -4875,6 +4875,9 @@ onmessage = e => {{
         self.assertEqual(elements["child-siblings"]["text"], "me SecurityErrortrue true true SecurityError")
         # (task b99e8b26) and the page reads the frames of the cross-site one
         self.assertEqual(elements["remote-frames"]["text"], "1 true true true true")
+        # (task 3514e5bf) and posts to the frame in it, which answers e.source
+        batches, elements = self.collect(a, lambda e: e.get("far-answer", {}).get("text"), batches)
+        self.assertEqual(elements["far-answer"]["text"], f"http://127.0.0.1:{port} true 0 http://localhost:{port} false")
         # (task 049ebce7) the two frames, in different runtimes, post to each other by parent[n] and answer e.source
         asked = ("child-asked", "child-answered", "same-asked", "same-answered")
         batches, elements = self.collect(a, lambda e: all(e.get(k, {}).get("text") for k in asked), batches)

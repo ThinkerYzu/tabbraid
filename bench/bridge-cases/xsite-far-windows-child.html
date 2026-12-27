@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>a frame of xsite-far-windows.html</title>
+<body><script src="xsite-far-windows.js"></script><script>
+// `?page's port&its frames`: NAME*HOST[*FRAMES], comma-separated, and those of a frame in brackets
+const [port, spec = ""] = decodeURIComponent(location.search.slice(1)).split("&");
+function framesOf(text) {
+  const list = [];
+  let depth = 0, from = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (text[i] === "[") depth++;
+    if (text[i] === "]") depth--;
+    if ((i === text.length || (text[i] === "," && !depth)) && i > from) { list.push(text.slice(from, i)); from = i + 1; }
+  }
+  return list.map(item => { const [, name, host, inner = ""] = /^(\w+)\*([\w.]+)(?:\[(.*)\])?$/.exec(item); return { name, host, inner }; });
+}
+const child = ({ name, host, inner }) => add(name, `http://${host}:${port}/xsite-far-windows-child.html?${port}&${encodeURIComponent(inner)}`);
+// (in order, as the load event waits for frames that are added before it)
+framesOf(spec).forEach(child);
+const steps = {
+  look(lines) { for (let i = 0; i < parent.length; i++) if (parent[i] !== window) walk(lines, `parent[${i}]`, parent[i]); },
+  async post(lines, { targets }) { for (const [path, origin] of targets) await ask(lines, path, path.reduce((win, i) => win[i], parent), origin); },
+  navigate(lines, { path }) {
+    const win = path.reduce((w, i) => w[i], parent);
+    lines.push("location " + result(() => { win.location = "blank-frame.html"; }) + " " + result(() => { win.location.replace("blank-frame.html"); }));
+  },
+  async add() { await child({ name: "late", host: location.hostname, inner: "" }); },
+  remove(lines, { name }) { document.querySelector(`[name=${name}]`).remove(); },
+  rename(lines, { name }) { document.querySelector(`[name=${name}]`).name = "renamed"; },
+};
+addEventListener("message", async ev => {
+  if (!ev.data.step) return;
+  const lines = [];
+  await steps[ev.data.step](lines, ev.data);
+  ev.source.postMessage({ done: lines }, "*");
+});
+</script>

@@ -1398,8 +1398,8 @@ pub mod types {
     pub const CROSS_ORIGIN_VIEW: u16 = 75;
     /// (task 64af4) A window's proxy of a window of another runtime (bridge.js's crossOriginWindow):
     /// `target` the driver's id of the frame, "parent" (a frame runtime's embedder), "sibling:N"
-    /// (the embedder's frame of number N, when it runs in another runtime too) or "child:ID:N" (that of
-    /// the window's own frame ID). Made again by
+    /// (the embedder's frame of number N, when it runs in another runtime too) or "window:R:N" (the frame of
+    /// number N that the runtime of the driver's id R embeds, 0 the page's). Made again by
     /// the record realm's bridge.js (remoteWindow).
     pub const REMOTE_WINDOW: u16 = 76;
     /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
@@ -4346,10 +4346,10 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     return Err(invalid());
                 }
             }
-            // (task 64af4) a window of another runtime: the driver's id of its frame, "parent", "sibling:N" or "child:ID:N"
+            // (task 64af4) a window of another runtime: the driver's id of its frame, "parent", "sibling:N" or "window:R:N"
             types::REMOTE_WINDOW => {
                 let digits = |n: &str| (1..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
-                let frame_of_remote = record["target"].as_str().is_some_and(|t| match t.strip_prefix("child:") {
+                let frame_of_remote = record["target"].as_str().is_some_and(|t| match t.strip_prefix("window:") {
                     Some(rest) => rest.split_once(':').is_some_and(|(id, n)| digits(id) && id.parse().is_ok_and(|id: u64| id <= MAX_FRAME_ID) && digits(n)),
                     None => t.strip_prefix("sibling:").is_some_and(digits),
                 });

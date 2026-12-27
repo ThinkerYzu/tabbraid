@@ -120,7 +120,7 @@ class Runtime:
                     self.posted.append(request)
                 elif op == "frameSiblings":
                     # (the embedder's frames: this one, which runs here, and another one, which does not)
-                    reply = {"ok": [[3, 1, True, ""], [5, None, False, ""]]}
+                    reply = {"ok": [[3, 1, True, "", "sibling:3"], [5, None, False, "", "sibling:5"]]}
                 elif op == "fetch" and request.get("frame"):
                     self.fetched.append(request)
                     reply = {"ok": {"status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": "<p>answer",
