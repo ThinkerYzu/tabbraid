@@ -329,6 +329,7 @@ bench/firefox_textruns.py
 bench/firefox_worker_census.py
 bench/heap_compress.py
 bench/heaptrack_owners.py
+bench/http-viewer/activation-sites.html
 bench/http-viewer/adopted.js
 bench/http-viewer/canceled-keys.html
 bench/http-viewer/canvas-images.html

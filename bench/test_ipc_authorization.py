@@ -268,6 +268,60 @@ class Authorization(unittest.TestCase):
         self.frames.handle(self.b, {"op": "frameList", "own": True, "window": 0, "frames": [[21, None, "inner"], [22, 7, ""]], "askers": [[7, 22]]})
         self.frames.handle(d, {"op": "frameList", "own": True, "window": 0, "frames": [[31, None, "tip"]], "askers": []})
 
+    # -- user activation across runtimes (GAPS B645) --------------------------------------------
+
+    def activate(self, rt, **fields):
+        """The driver's answer to a click in a window of `rt` (`fields`: which, or that script used it up),
+        and what it queued, by the runtime's id"""
+        for r in self.frames.runtimes:
+            r.queue = []
+        answer = self.frames.handle(rt, {"op": "userActivation", "isNew": True, **fields})["ok"]
+        return answer, {r.id: [{k: v for k, v in m.items() if k not in ("kind", "time")} for m in r.queue] for r in self.frames.runtimes if r.queue}
+
+    def tell_frame_in_far_frame(self):
+        """tell_far_frames, and B also has a frame of the page's site, which runs in the page's runtime
+        (frame 4, B's number 23, its window's number there 5), with a frame of its own (41)"""
+        self.tell_far_frames()
+        self.frames.handle(self.b, {"op": "frameList", "own": True, "window": 0, "frames": [[21, None, "inner"], [22, 7, ""], [23, 4, ""]], "askers": [[7, 22], [4, 23]]})
+        self.frames.handle(self.page, {"op": "frameList", "own": True, "frame": 4, "window": 5, "frames": [[41, None, ""]], "askers": []})
+
+    def test_activation_reaches_the_windows_around(self):
+        self.tell_frame_in_far_frame()
+        around = lambda origin, isNew, *above: {"above": list(above), "below": [], "origin": origin, "isNew": isNew}
+        # D's window, or a frame in it: B's and the page's, whose sites are others
+        for number in (0, 31):
+            self.assertEqual(self.activate(self.d, window=number), (None, {
+                1: [around("http://d.test", False, {"frame": None})], None: [around("http://d.test", False, {"window": 0})]}))
+        # the page's site in B's frame, or a frame in that: the page runs in the runtime that asks
+        for number in (5, 41):
+            self.assertEqual(self.activate(self.page, ctx="mrt-frame-4", frame=4, window=number), (
+                around("http://a.test", True, {"window": 0}), {1: [around("http://a.test", False, {"frame": None})]}))
+
+    def test_activation_reaches_the_frames_of_its_origin(self):
+        self.tell_frame_in_far_frame()
+        inside = {"above": [], "below": [4], "origin": "http://a.test", "isNew": True}
+        self.assertEqual(self.activate(self.page, window=0), (inside, {}))
+        # in a runtime of its own, as in the HTTP viewer
+        own = runtime(4, "http://a.test", self.b)
+        self.frames.runtimes.append(own)
+        self.frames.frame_host[4] = own
+        self.assertEqual(self.activate(self.page, window=0), (None, {4: [{**inside, "below": [None]}]}))
+        # not from the page's frame beside B's, nor for an opaque origin
+        self.assertEqual(self.activate(self.page, window=12), (None, {}))
+        self.assertEqual(self.activate(self.page, window=0, origin="null"), (None, {}))
+
+    def test_used_activation_is_taken_from_the_whole_tab(self):
+        self.tell_far_frames()
+        used = [{"used": True}]
+        self.assertEqual(self.activate(self.c, used=True), (None, {None: used, 1: used, 7: used}))
+        self.b.done = True
+        self.assertEqual(self.activate(self.page, used=True), (None, {2: used, 7: used}))
+
+    def test_activation_of_another_runtimes_window_is_refused(self):
+        self.tell_far_frames()
+        for rt, fields in ((self.b, {"frame": 2}), (self.page, {"window": 11}), (self.b, {"origin": "http://a.test"}), (self.b, {"ctx": "mrt-frame-2"})):
+            self.assertIsNone(self.refused(rt, {"op": "userActivation", "window": 0, **fields})["ok"])
+
     def names(self, rt, to, **fields):
         return [e[4] for e in self.frames.handle(rt, {"op": "frameChildren", "to": to, **fields})["ok"]]
 

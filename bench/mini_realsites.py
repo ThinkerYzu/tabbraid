@@ -2531,7 +2531,7 @@ def frame_submission(req, headers=()):
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession",
-             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName")
+             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation")
 
 
 def is_javascript_url(url):
@@ -4501,7 +4501,7 @@ class Frames:
             sender's embedder or in the runtime that embeds it (window_called): script reaches every
             window of its tab, and targetOrigin says who may read the message. The window that a
             message says it comes from (`window`) must be one that runs in `rt`, also for a message
-            to another top-level window (windowMessage);
+            to another top-level window (windowMessage), and so must the one that userActivation is about;
           - frameContext opens a window of the requesting window's own site only;
           - frameList tells of frames that `rt` embeds only (frame_list), as the frames of a window
             that runs in `rt`; frameSiblings, frameEmbedder and frameAncestors ask about the windows
@@ -4521,7 +4521,7 @@ class Frames:
         claimed = req.get("origin")
         if claimed is not None and claimed != origin and claimed != "null":
             return f"origin {claimed!r} is not its window's"
-        if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
+        if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate", "userActivation"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
         if op_ in ("frameMessage", "frameNavigate", "frameResize", "frameChildren", "frameParent", "frameName"):
@@ -4536,12 +4536,12 @@ class Frames:
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
         by_number = op_ in ("frameMessage", "frameChildren", "frameParent") and self.window_numbers(req.get("to")) is not None
-        if op_ in ("frameMessage", "windowMessage") and req.get("window") is not None:
+        if op_ in ("frameMessage", "windowMessage", "userActivation") and req.get("window") is not None:
             source = self.window_in(rt, req["window"])
             if source is not None and not isinstance(source, tuple) and self.frame_host.get(source) is not rt:
                 return f"window number {req['window']!r} does not run in this runtime"
@@ -4609,7 +4609,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
@@ -4650,6 +4650,12 @@ class Frames:
         if answer:
             with self.serving:
                 return {"ok": answer(rt, req)}
+        if req["op"] == "userActivation":
+            with self.serving:
+                notice = self.user_activation(rt, req)
+            if self.viewer:
+                self.viewer.wake()
+            return {"ok": notice}
         if req["op"] == "frameOpen":
             return self.open(rt, req)
         if req["op"] == "frameClose":
@@ -4723,14 +4729,66 @@ class Frames:
             return None
         return (rt, 0) if rt.id is None else rt.id if self.frame_host.get(rt.id) is rt else None
 
-    def window_parent(self, window):
-        """The window that embeds `window`, or None for the page's."""
+    def window_embedder(self, window):
+        """Where the window that embeds `window` runs: (its runtime, its number there); None in either if
+        it is not known, or `window` is the page's."""
         if isinstance(window, tuple):
             rt, number = window
-            up = next((up for up, frames in rt.window_frames.items() if any(e[0] == number for e in frames)), None)
-        else:
-            rt, up = self.frame_parent.get(window), self.frame_places.get(window, (None, None))[1]
+            return rt, next((up for up, frames in rt.window_frames.items() if any(e[0] == number for e in frames)), None)
+        return self.frame_parent.get(window), self.frame_places.get(window, (None, None))[1]
+
+    def window_parent(self, window):
+        """The window that embeds `window`, or None for the page's."""
+        rt, up = self.window_embedder(window)
         return None if rt is None or up is None else self.window_in(rt, up)
+
+    def is_window_inside(self, window, rt, number):
+        """Whether `window` is a frame, at any depth, of the window of `number` in runtime `rt`."""
+        while window is not None:
+            embedder, up = self.window_embedder(window)
+            if embedder is None or up is None:
+                return False
+            if (embedder, up) == (rt, number):
+                return True
+            window = self.window_in(embedder, up)
+        return False
+
+    def user_activation(self, rt, req):
+        """userActivation: the owner's input activated the window of number `window` in `rt`, or script there
+        used the activation up (`used`). `frame`: the frame of `rt` that it is in, at any depth (None: the
+        one `rt` was started for). `isNew`: the input counts for the close watchers too.
+
+        Queues for each other runtime of the tab what concerns its windows (bridge.js applyActivation), and
+        returns the same for `rt`, or None. As in Gecko an activation reaches the windows around that one
+        and the frames of its origin in it (Document::NotifyUserGestureActivation), and a use every window
+        (WindowContext::ConsumeTransientUserGestureActivation). Only the windows of its site hear that it is
+        new: Gecko tells the close watchers of its own process only."""
+        page = self.page_of(rt)
+        tab = [r for r in (page, *self.frames_of(page)) if not r.done]
+        if req.get("used"):
+            for r in tab:
+                if r is not rt:
+                    r.queue.append({"kind": "userActivation", "used": True, "time": r.time})
+            return None
+        origin, notices = req["origin"], {}
+        def notice(r):
+            return notices.setdefault(r, {"above": [], "below": [], "origin": origin, "isNew": bool(req.get("isNew")) and r.site == rt.site})
+        above = self.window_parent(req["frame"] if req.get("frame") is not None else rt.id)
+        while above is not None:
+            if isinstance(above, tuple):
+                notice(above[0])["above"].append({"window": above[1]})
+            elif self.frame_host.get(above) is not None:
+                host = self.frame_host[above]
+                notice(host)["above"].append({"frame": None if above == host.id else above})
+            above = self.window_parent(above)
+        for fid, host in self.frame_host.items():
+            # (the windows of an origin are all in runtimes of its site)
+            if origin != "null" and host.site == rt.site and self.is_window_inside(fid, rt, req.get("window")):
+                notice(host)["below"].append(None if fid == host.id else fid)
+        for r, found in notices.items():
+            if r in tab and r is not rt:
+                r.queue.append({"kind": "userActivation", **found, "time": r.time})
+        return notices.get(rt)
 
     def window_called(self, rt, asker, to):
         """The window that frame `asker`, which runs in `rt`, calls `to`: an id, "sibling:N" or "window:R:N"."""

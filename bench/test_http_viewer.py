@@ -2550,6 +2550,8 @@ class Runtime(unittest.TestCase):
             page = "blob-loads.html"
         if self._testMethodName == "test_browser_color_scheme_meta":
             source, page = HERE / "bridge-cases", "color-scheme-meta-child.html"
+        if self._testMethodName == "test_user_activation_sites":
+            page = "activation-sites.html"
         if self._testMethodName == "test_browser_canvas2d":
             page = "canvas2d-demo.html"
         if self._testMethodName == "test_browser_editable":
@@ -3927,6 +3929,39 @@ onmessage = e => {{
         send(len(steps) + 1, "click", "in-deep", "far")
         batches, el = self.collect(session, lambda e: self.text(e["far-out"]), batches)
         self.assertEqual(self.text(el["far-out"]), "AH AH")
+
+    def test_user_activation_sites(self):
+        """Which windows an input activates, and which lose the activation once it is used, when frames of
+        another site are among them, each in a runtime of its own (GAPS B645). The lines are what Firefox
+        162 logged for the same clicks: the clicked window's state in its listener, then those of the page,
+        its frame, another site's, the two frames in that one (the page's site, its own), and one more of
+        the other site."""
+        session, batches = self.snapshot()
+        lines = ["loaded -- -- -- -- -- --",
+                 "act same AH: AH AH -- -- -- --",
+                 "use top -H: -H -H -- -H -- --",
+                 "act far AH: AH -H AH -H AH --",
+                 "use far -H: -H -H -H -H -H --",
+                 "act back AH: AH -H AH AH -H --",
+                 "use top -H: -H -H -H -H -H --",
+                 "act top AH: AH AH -H AH -H --",
+                 "use far -H: -H -H -H -H -H --",
+                 "act deep AH: AH -H AH -H AH --",
+                 "act beside AH: AH -H -H -H -H AH"]
+        outer = {"same": "frame-same", "far": "frame-far", "back": "frame-far", "deep": "frame-far", "beside": "frame-beside"}
+        for task, line in enumerate(lines):
+            if task:
+                kind, role = line.split()[:2]
+                if role == "beside":
+                    # (the activation before it runs out; a session that does not poll ends)
+                    batches, el = self.collect(session, lambda e: False, batches, limit=5.3)
+                i = el[f"{kind}-{role}"]["i"]
+                self.call("input", {"session": session, "ack": batches[-1]["seq"], "events": [{
+                    "type": "click", "iface": "MouseEvent", "target": i, "active": i, "task": task, "bubbles": True, "cancelable": True,
+                    "composed": True, "scroll": [0, 0], "fields": {"button": 0}, **({"outerActive": el[outer[role]]["i"]} if role in outer else {})}]})
+            wanted = "".join(f"{l};" for l in lines[:task + 1])
+            batches, el = self.collect(session, lambda e: "act-deep" in e and len(self.text(e["out"])) >= len(wanted), batches, limit=30)
+            self.assertEqual(self.text(el["out"]).split(";")[-2:-1], [line])
 
     def frame_top_navigation(self, outer="f"):
         """GAPS B443: wait until the frame's unactivated top navigation was refused, click its

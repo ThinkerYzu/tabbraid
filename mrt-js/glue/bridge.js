@@ -14169,7 +14169,7 @@
   // Gives the window user activation for an input in it, and with it the windows around it and the
   // frames below it of its origin (Document::NotifyUserGestureActivation).
   //
-  // Only the windows of this runtime: a frame of another site runs in another one (GAPS B645).
+  // The driver finds those that run in other runtimes, where frames of other sites do (GAPS B645).
   // Each window notes the time by its own clock.
   //
   // `event`: a click counts for navigator.userActivation, but it is no new activation for the close
@@ -14182,11 +14182,49 @@
       const mrt = win === global ? null : mrtOf(win);
       if (mrt && (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global)))) mrt.activateWindow(isNew);
     }
+    shareActivation({ isNew });
   }
-  // Takes the transient user activation from every window of the tab in this runtime
+  // Takes the transient user activation from every window of the tab
   // (WindowContext::ConsumeTransientUserGestureActivation). Without one it does nothing.
   function consumeActivation() {
-    if (userActive()) for (const win of openWindows()) mrtOf(win)?.deactivateWindow();
+    if (!userActive()) return;
+    applyActivation({ used: true });
+    shareActivation({ used: true });
+  }
+  // Passes on to the tab's other runtimes that this window was activated, or used its activation up (`used`).
+  //
+  // The driver knows how the windows of the tab are nested. It queues a notice for each runtime
+  // (applyActivation), ahead of any message that this input's listeners post there. Its answer is the
+  // notice for this runtime, for windows that have one of another runtime between them and this one.
+  function shareActivation(change) {
+    if (!shared.crossFrames && !shared.frameProcess) return;
+    let root = global.__mrt;
+    for (let up; (up = root.embedderHere()); ) root = up;
+    let notice = null;
+    try { notice = bridge("userActivation", { origin: global.origin, frame: root.rootFrame(), window: __mrtWindows(21)[0], ...change }); } catch (e) {}
+    if (notice) applyActivation(notice);
+  }
+  // Applies the driver's notice of an activation in another runtime.
+  //
+  // `used`: it was used up, in every window of the tab. Else `above` has the windows around the activated
+  // one, each { window: its number here } or { frame: its frame's id, null for the runtime's first window },
+  // and `below` the ids of frames under it: those windows and the ones in them are activated if they are of
+  // `origin`. `isNew` is activateWindow's.
+  function applyActivation({ used, above, below, origin, isNew }) {
+    if (used) {
+      for (const win of openWindows()) mrtOf(win)?.deactivateWindow();
+      return;
+    }
+    const windowOfFrame = id => (id === null ? shared.firstFrameWindow : share("rootWindows", () => new Map()).get(id));
+    for (const { window, frame } of above) mrtOf(window === undefined ? windowOfFrame(frame) : windowNumbered(window))?.activateWindow(isNew);
+    for (const id of below) {
+      const outer = windowOfFrame(id);
+      if (!mrtOf(outer)) continue;
+      for (const win of openWindows()) {
+        const mrt = mrtOf(win);
+        if (mrt && win.origin === origin && (win === outer || isInside(win, outer))) mrt.activateWindow(isNew);
+      }
+    }
   }
   // The __mrt of a window of this runtime, or null when `win` is or leads to a window of another one: an
   // embedder's proxy, or what openWindows still has of a frame whose document went there. Those throw.
@@ -25755,6 +25793,11 @@
           bridge("frameControls", { ask: m.ask, states: jsonParse(global.__mrt.windowStates()) });
           continue;
         }
+        // (at once: Gecko's processes hear of it outside their event loops, before a message posted after it)
+        if (m.kind === "userActivation") {
+          applyActivation(m);
+          continue;
+        }
         // (another top-level window's message, end or location change: a task of the page's window)
         if (m.kind === "windowMessage" || m.kind === "windowClosed" || m.kind === "windowNavigate") {
           global.__mrt.queueAt(() => global.__mrt.queueTask(() => deliverWindowEvent(m)), m.time);
@@ -25831,6 +25874,8 @@
       navigateRemoteWindow(id, u, caller, replace);
     },
     checkMayNavigate,
+    // the driver's id of this window's frame if its embedder is in another runtime (null: the runtime's first window)
+    rootFrame: () => rootFrameId,
     // the numbers of the windows of this runtime above this one, whose embedder is in another runtime;
     // none for the page's window
     windowsAboveRoot() {

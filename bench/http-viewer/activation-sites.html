@@ -1,0 +1,59 @@
+<!doctype html>
+<!-- User activation across frames of two sites (GAPS B645): test_http_viewer's test_user_activation_sites,
+     and Firefox with tools/user-activation-firefox.py of the documents repository.
+     The page (top) has a frame of its origin (same) and two of another site (far, beside). far has a frame of
+     the page's origin (back) and one of its own (deep). After a click in any window each says what its
+     navigator.userActivation has, A: isActive, H: hasBeenActive, and the page logs them in #out.
+     "act" is a click only; "use" also uses the activation up: with the picker of a date
+     input in the page, and of a color input in far, which another site's frame may show. -->
+<html><head><meta charset="utf-8"><title>activation-sites</title>
+<style>iframe { width: 300px; height: 40px; } #frame-far { height: 160px; } button { width: 60px; height: 24px; }</style></head><body>
+<script>
+const role = new URLSearchParams(location.search).get("role") || "top";
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+const add = (tag, props) => document.body.append(Object.assign(document.createElement(tag), props));
+const state = () => (navigator.userActivation.isActive ? "A" : "-") + (navigator.userActivation.hasBeenActive ? "H" : "-");
+const frame = (name, host) => add("iframe", { id: "frame-" + name, src: `http://${host}:${location.port}/activation-sites.html?role=${name}` });
+const input = Object.assign(document.createElement("input"), { type: role === "top" ? "date" : "color" });
+// the page: a frame in a frame knows it from its messages
+let page = window;
+add("button", { id: "act-" + role, textContent: "act", onclick: () => page.postMessage({ clicked: "act " + role, now: state() }, "*") });
+if (role === "top" || role === "far") add("button", { id: "use-" + role, textContent: "use", onclick: () => {
+  input.showPicker();
+  page.postMessage({ clicked: "use " + role, now: state() }, "*");
+} });
+document.body.append(input, document.createElement("br"));
+if (role === "far") { frame("back", other); frame("deep", location.hostname); }
+if (role !== "top") {
+  onmessage = e => { page = e.source; page.postMessage({ role, state: state() }, "*"); };
+} else {
+  const roles = ["top", "same", "far", "back", "deep", "beside"];
+  let states = {}, label = "loaded";
+  add("p", { id: "out" });
+  const ask = () => { for (const w of [frames[0], frames[1], frames[1]?.[0], frames[1]?.[1], frames[2]]) w?.postMessage("", "*"); };
+  // until every frame has loaded
+  const asking = setInterval(ask, 200);
+  onmessage = ({ data }) => {
+    if (data.clicked) {
+      // the page's own state is what it has when the click's message comes
+      label = `${data.clicked} ${data.now}:`;
+      states = { top: state() };
+      ask();
+      return;
+    }
+    if (label === "loaded") states.top = state();
+    // (answers to the last questions of the interval)
+    if (label === null) return;
+    states[data.role] = data.state;
+    if (roles.every(r => states[r])) {
+      out.textContent += `${label} ${roles.map(r => states[r]).join(" ")};`;
+      states = {};
+      clearInterval(asking);
+      label = null;
+    }
+  };
+  frame("same", location.hostname);
+  frame("far", other);
+  frame("beside", other);
+}
+</script></body></html>
