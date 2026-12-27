@@ -52,6 +52,8 @@ replace, link: link2
 link, open _self: link1
 open _self, link: link2
 back, fragment, location: location3
+back, reload, fragment: here
+reload, back, fragment: here
 done
 == scripts
 javascript void, location: location2
@@ -74,7 +76,6 @@ link, javascript string: link1
 javascript string, form: form2
 form, javascript string: form1
 javascript string, reload: string1; ran 1
-reload, javascript string: here
 javascript string, back: before; ran 1
 back, javascript string: before; ran 2
 javascript string, fragment: string1; ran 1
@@ -87,8 +88,6 @@ javascript link, link: link2
 link, javascript link: link1; ran 2
 javascript link, form: form2
 form, javascript link: form1; ran 2
-javascript link, reload: here
-reload, javascript link: here
 javascript link, back: before; ran 1
 javascript link, fragment: stays; ran 1; at #f2
 fragment, javascript link: stays; ran 2; at #f1
@@ -132,4 +131,33 @@ form, link, form: link2
 form, form, location: location3
 form, form, link: link3
 form, form, form: form3
+done
+== entries
+location, fragment: location1; entries: 0 in the task (push, push, entry replace), 1 at the end
+location, push: location1; entries: 0 in the task (push, replace, entry replace), 1 at the end
+replace, fragment: replace1; entries: 0 in the task (replace, push, entry replace), 0 at the end
+replace, push: replace1; entries: 0 in the task (replace, replace, entry replace), 0 at the end
+open _self, fragment: open1; entries: 0 in the task (push, push, entry replace), 1 at the end
+open _self, push: open1; entries: 0 in the task (push, replace, entry replace), 1 at the end
+form, fragment: form1; entries: 1 in the task (push, entry push), 2 at the end
+form, push: form1; entries: 1 in the task (push, entry push), 2 at the end
+link, fragment: link1; entries: 1 in the task (push, entry push), 2 at the end
+link, push: link1; entries: 1 in the task (push, entry push), 2 at the end
+javascript void, fragment: stays; ran 1; at #f2; entries: 1 in the task (push, entry push), 1 at the end
+javascript void, push: stays; ran 1; at #p2; entries: 1 in the task (push, entry push), 1 at the end
+location, fragment link: location1; entries: 0 in the task (push, push, entry replace), 1 at the end
+location, fragment, fragment: location1; entries: 0 in the task (push, push, entry replace, push, entry replace), 1 at the end
+location, stop, fragment: stays; at #f3; entries: 1 in the task (push, push, entry push), 1 at the end
+location, form, fragment: form2; entries: 0 in the task (push, push, entry replace), 1 at the end
+back, location, fragment: before; entries: 0 in the task (push, push, entry replace), 0 at the end
+location, back, fragment: before; entries: 0 in the task (push, push, entry replace), 0 at the end
+back, form, fragment: form2; entries: 1 in the task (push, entry push), 1 at the end
+form, back, fragment: form1; entries: 1 in the task (push, entry push), 1 at the end
+back, link, fragment: link2; entries: 1 in the task (push, entry push), 1 at the end
+link, back, fragment: link1; entries: 1 in the task (push, entry push), 1 at the end
+back, location, push: before; entries: 0 in the task (push, replace, entry replace), 0 at the end
+location, back, push: before; entries: 0 in the task (push, replace, entry replace), 0 at the end
+back, location, stop, fragment: stays; entries: 1 in the task (push, push, entry push), 1 at the end
+fragment, location, back: location2; entries: 1 in the task (push, entry push, push), 1 at the end
+back, fragment: stays; entries: 1 in the task (push, entry push), 1 at the end
 done

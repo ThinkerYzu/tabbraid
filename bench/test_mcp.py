@@ -1186,6 +1186,10 @@ class Headless(Service):
     def test_three_navigations_of_its_own_window(self):
         self.check_page_log("own-window-navigation-order", part="triples")
 
+    def test_entries_of_fragments_while_a_document_starts_to_load(self):
+        """fragments and pushState after location and the others: whether they add a history entry (GAPS B625)"""
+        self.check_page_log("own-window-navigation-order", part="entries")
+
     def test_frame_of_another_site_navigates_itself(self):
         """What a frame's next document and the page around it see when the frame's own script loads it: location,
         a link, forms, a reload, a redirect, no content, and a removal meanwhile (GAPS B608)"""

@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 43;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 55;
+pub const REGISTRY_VERSION: u64 = 56;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -874,9 +874,11 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // "navigate", which puts these back); when the owner's last activating input was
     ("bridge.js navigation.pending", "timers"),
     ("bridge.js navigation.queued", "timers"),
-    // (task 0ae2a) the links and javascript: URLs that wait for their own tasks, which put them back
+    // (tasks 0ae2a, d7ad9) the links, javascript: URLs and traversal that wait for their own tasks, which
+    // put them back
     ("bridge.js navigation.links", "timers"),
     ("bridge.js navigation.scripts", "timers"),
+    ("bridge.js navigation.traversal", "timers"),
     ("bridge.js navigationStepData", "timers"),
     ("bridge.js navigation.activatedAt", "save"),
     ("bridge.js navigation.everActivated", "save"),

@@ -3152,6 +3152,10 @@ mod linux {
             return [0; 4];
         }
         if page.eval_number("typeof historyFixture === 'object' ? 1 : 0", "checkpoint-kind") == 1.0 {
+            if page.eval_number("historyFixture.waits ? 1 : 0", "checkpoint-kind") == 1.0 {
+                run_queued(page);
+                return [0; 4];
+            }
             verify_history(page, false);
             // The census runs a minor collection; the shrinking full GC compacts.
             page.checkpoint_fixture_census().expect("minor GC census");
@@ -4254,6 +4258,18 @@ mod linux {
             assert_eq!(changed("/graph/focus/0", call_callback.clone()), "invalid graph");
             assert_eq!(changed("/graph/focus", json!([["z"], -1])), "invalid graph");
             assert_eq!(changed(&format!("/graph/tables/{cache}/2/0/2/0/1"), call_callback), "invalid graph");
+        }
+        // (task d7ad9) A location and a history traversal of the page's window that wait for their tasks: the
+        // restored page makes the traversal alone, as the page itself would have.
+        {
+            let path = dir.0.join("history-waits.json");
+            run_logged("capture-bridge-history-waits", &path, None, None);
+            let image: Value = read_image(&path);
+            let waiting = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter(|t| t[1]["kind"] == "navigate").count();
+            assert_eq!(waiting, 2, "{}", image["graph"]["timers"]);
+            let (_, logged) = run_logged("restore", &path, None, None);
+            let asked: Vec<_> = logged.iter().filter(|r| r["op"] == "navigate").map(|r| (&r["url"], &r["traverse"])).collect();
+            assert_eq!(asked, [(&json!(HISTORY_EARLIER), &json!(0))], "{logged:?}");
         }
         if interfaces_only {
             return;
@@ -5476,9 +5492,14 @@ mod linux {
                 mrt_js::shutdown();
                 println!("{}", json!([report.records, report.bytes, 0, 0]));
             }
-            Some("capture-bridge-history") => {
+            Some(mode @ ("capture-bridge-history" | "capture-bridge-history-waits")) => {
                 let mut page = history_fixture();
-                verify_history(&mut page, false);
+                if mode == "capture-bridge-history-waits" {
+                    // (task d7ad9) a location and a traversal to the earlier document, whose tasks have not come
+                    assert!(page.eval("historyFixture.waits = true; location.href = '/other'; history.go(-4);", "history.js"));
+                } else {
+                    verify_history(&mut page, false);
+                }
                 let path = PathBuf::from(args.next().unwrap());
                 let report = checkpoint::save(&mut page, &path, &config(Fault::None)).expect("history save");
                 drop(page);

@@ -4,7 +4,11 @@
      the page stayed; then the scripts of javascript: URLs that ran, and the fragment at the end.
 
      The page loads itself again for every case: the case it is at and the log are in sessionStorage.
-     `by` in a document's query is what loaded it. ?pairs, ?scripts and ?triples are the parts.
+     `by` in a document's query is what loaded it. ?pairs, ?scripts, ?triples and ?entries are the parts.
+     ?entries (GAPS B625) has fragments and pushState after another navigation. Its log also says how many
+     entries history.length gained, at the end of the task and at the end of the case, and the types of the
+     Navigation API's navigate and currententrychange events in the task. (No reload there: Firefox's
+     history.length is one too high for a moment after a reload and a fragment.)
 
      test_mcp.py runs it in the viewer, against Firefox's log in own-window-navigation-order.firefox.txt.
      The project's tools/own-window-open-firefox.py makes that log. -->
@@ -28,6 +32,8 @@
     form(n) { form.elements.part.value = part; form.elements.by.value = "form" + n; form.submit(); },
     reload() { location.reload(); },
     back() { history.back(); },
+    stop() { stop(); },
+    push(n) { history.pushState(n, "", "#p" + n); },
     fragment(n) { location.hash = "f" + n; },
     "fragment link"(n) { click("#f" + n); },
     replace(n) { location.replace(url("replace" + n)); },
@@ -38,8 +44,8 @@
   };
   const cases = [];
   // (not here, as Firefox gives now one result and now the other: a form or a javascript: URL after a
-  // reload, a link to a javascript: URL after history.back())
-  const VARIES = ["reload, form", "reload, javascript void", "back, javascript link"];
+  // reload, a link to a javascript: URL before a reload or after history.back())
+  const VARIES = ["reload, form", "reload, javascript void", "reload, javascript string", "reload, javascript link", "javascript link, reload", "back, javascript link"];
   const add = (...navs) => { if (!VARIES.includes(navs.join(", "))) cases.push(navs); };
   const pairs = (as, bs) => { for (const a of as) for (const b of bs) add(a, b); };
   const documents = ["location", "link", "form", "reload", "back", "fragment", "fragment link"];
@@ -48,23 +54,43 @@
     pairs(documents, documents);
     for (const a of ["replace", "open _self"]) { add("link", a); add(a, "link"); }
     add("back", "fragment", "location");
+    add("back", "reload", "fragment");
+    add("reload", "back", "fragment");
   } else if (part === "scripts") {
     for (const a of scripts) for (const b of documents) { add(a, b); add(b, a); }
     pairs(scripts, scripts);
+  } else if (part === "entries") {
+    for (const a of ["location", "replace", "open _self", "form", "link", "javascript void"])
+      for (const b of ["fragment", "push"]) add(a, b);
+    add("location", "fragment link");
+    add("location", "fragment", "fragment");
+    add("location", "stop", "fragment");
+    add("location", "form", "fragment");
+    // (last: such a case can leave an entry after the current one, which the next case's first would remove.
+    // Not here: history.back() and then pushState alone)
+    for (const a of ["location", "form", "link"]) { add("back", a, "fragment"); add(a, "back", "fragment"); }
+    add("back", "location", "push");
+    add("location", "back", "push");
+    add("back", "location", "stop", "fragment");
+    add("fragment", "location", "back");
+    add("back", "fragment");
   } else {
     const three = ["location", "link", "form"];
     for (const a of three) for (const b of three) for (const c of three) add(a, b, c);
   }
 
   function begin() {
-    Object.assign(state, { begun: true, docs: [], ran: [] });
+    Object.assign(state, { begun: true, docs: [], ran: [], length: history.length });
     save();
+    const types = [], note = e => types.push(`${e.type === "navigate" ? "" : "entry "}${e.navigationType}`);
+    if (part === "entries") for (const type of ["navigate", "currententrychange"]) navigation.addEventListener(type, note);
     cases[state.at].forEach((nav, i) => NAV[nav](i + 1));
+    if (part === "entries") { state.task = `${history.length - state.length} in the task (${types.join(", ")})`; save(); }
     setTimeout(finish, state.at ? 1000 : 4000);   // (the first load can be slow)
   }
   function finish() {
     const { docs, ran } = state;
-    state.log.push(`${cases[state.at].join(", ")}: ${docs.join(" | ") || "stays"}${ran.length ? `; ran ${ran.join(" ")}` : ""}${location.hash ? "; at " + location.hash : ""}`);
+    state.log.push(`${cases[state.at].join(", ")}: ${docs.join(" | ") || "stays"}${ran.length ? `; ran ${ran.join(" ")}` : ""}${location.hash ? "; at " + location.hash : ""}${part === "entries" ? `; entries: ${state.task}, ${history.length - state.length} at the end` : ""}`);
     state.at++;
     state.begun = false;
     save();
