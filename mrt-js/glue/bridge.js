@@ -24367,6 +24367,8 @@
   const hereFor = caller => (caller && caller.__mrt && typeof caller.__mrt.frameOfRemoteFrame === "function" ? caller.__mrt : global.__mrt);
   // The error for a property that a window or location of another origin does not show to window `caller`
   const deniedProperty = (caller, name) => hereFor(caller).makeException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
+  // The `methods` of the three proxies below have no prototype: `name in methods` would else find toString,
+  // constructor and the rest of Object.prototype, which such a window denies.
   function crossOriginWindow(remoteTarget) {
     if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
     const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && remoteTarget.startsWith(SIBLING);
@@ -24374,6 +24376,7 @@
     // the window that embeds the one the driver calls `target`, as windowFromDriver's arguments, or null for the page's
     const parentOf = target => { try { return bridge("frameParent", { to: target, ...askingWindow() }) || null; } catch (e) { return null; } };
     const methods = {
+      __proto__: null,
       postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {
         postToRemoteWindow(remoteTarget, caller, message, options, transfer);
       }, "postMessage", 1),
@@ -24475,6 +24478,7 @@
       if (reply && reply.refused) throw new DOMException("Property access denied.", "SecurityError");
     };
     const methods = {
+      __proto__: null,
       postMessage(message, options = "/") {
         let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
         if (targetOrigin === "/") targetOrigin = global.origin;
@@ -24508,7 +24512,10 @@
         if (name === "location") { navigate(value); return true; }
         throw deny(name);
       },
-      has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name); },
+      has(_, name) {
+        if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name)) return true;
+        throw deny(name);
+      },
     });
     w.proxy = proxy;
     remoteWindows.add(proxy);
@@ -24743,6 +24750,7 @@
     let crossView = inProcessViews.get(viewedWindow);
     if (crossView) return crossView;
     const methods = {
+      __proto__: null,
       // (the calling window sends it, which may be another window of this origin than the one that made
       // the view: it is the message's source, and an error is of its realm)
       postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {

@@ -12,6 +12,11 @@ function look(lines, who, win) {
   say("foo in", () => "foo" in win);
   say("document in", () => "document" in win);
   say("99 in", () => 99 in win);
+  // (what every ordinary object inherits)
+  for (const name of ["toString", "valueOf", "constructor", "hasOwnProperty", "__proto__"]) {
+    say("get " + name, () => win[name]);
+    say(name + " in", () => name in win);
+  }
   lines.push(`${who} allowed: ${["postMessage", "closed", "location", "then", Symbol.toStringTag].map(name => name in win)}`);
   const where = win.location;
   say("get location.href", () => where.href);
@@ -20,6 +25,8 @@ function look(lines, who, win) {
   say("set location.hash", () => { where.hash = "a"; });
   say("foo in location", () => "foo" in where);
   say("hash in location", () => "hash" in where);
+  say("get location.toString", () => where.toString);
+  say("toString in location", () => "toString" in where);
   lines.push(`${who} location allowed: ${["href", "replace", "then", Symbol.toStringTag].map(name => name in where)}`);
   // (an invalid URL navigates nothing)
   say("set location.href to a bad URL", () => { where.href = "http://a b/"; });

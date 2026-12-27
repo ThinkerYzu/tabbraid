@@ -2653,7 +2653,7 @@ class Runtime(unittest.TestCase):
             page = "nav-post-start"
         if self._testMethodName in self.TRANSITION_CASES:
             page = self.transitions.path[1:] + "?cases=" + ",".join(self.TRANSITION_CASES[self._testMethodName])
-        if self._testMethodName in ("test_windows", "test_browser_windows"):
+        if self._testMethodName in ("test_windows", "test_windows_denied", "test_browser_windows"):
             page = "nav-win-start"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
@@ -10192,6 +10192,22 @@ onmessage = e => {{
         one, two = [c.strip().split(" ")[0] for c in attrs["set"]["srcset"].split(",")]
         self.assertEqual([self.proxied(u)["u"] for u in (attrs["sheet"]["href"], attrs["img"]["src"], one, two)],
                          [page + "sheet=%E9", page + "img=%E9", page + "one=%E9", page + "two=%E9"])
+
+    def test_windows_denied(self):
+        """Task 8302b467: a window of another site that window.open opened denies its opener all but the
+        cross-origin properties, by get and `in`: also what an ordinary object inherits, and symbols"""
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["denied"])
+        log = self.opener_log(lambda log: any("denied" in e for e in log))
+        found = [e for e in log if "denied" in e]
+        self.assertEqual(len(found), 1, log)
+        self.assertEqual(found[0]["denied"], {name: ["SecurityError", "SecurityError"] for name in (
+            "foo", "document", "toString", "valueOf", "constructor", "hasOwnProperty",
+            "Symbol(Symbol.iterator)", "Symbol(Symbol.toPrimitive)", "Symbol(own)")})
+        self.assertEqual(found[0]["allowed"], {
+            "postMessage": ["function", "true"], "closed": ["boolean", "true"], "location": ["object", "true"],
+            "then": ["undefined", "true"], "Symbol(Symbol.toStringTag)": ["undefined", "true"],
+            "Symbol(Symbol.hasInstance)": ["undefined", "true"]})
 
     def test_windows(self):
         port = self.server.server_port

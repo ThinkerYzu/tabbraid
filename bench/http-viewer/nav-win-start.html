@@ -12,7 +12,8 @@
 <form id="post" method="post" action="/nav-win-child?step=post" target="_blank"><input name="a" value="1"><button id="submit">Post</button></form>
 <p><button id="open">window.open</button> <button id="noopener">window.open noopener</button>
 <button id="post-child">Post to the child</button> <button id="close-child">Close the child</button>
-<button id="report">Report</button> <button id="later">Open later</button></p>
+<button id="report">Report</button> <button id="later">Open later</button>
+<button id="denied">window.open of another site</button></p>
 <script>
 sessionStorage.setItem("k", "opener");
 document.cookie = "shared=opener; Path=/";
@@ -32,6 +33,17 @@ on("noopener", () => show({ noopener: window.open("/nav-win-child?step=noopener"
 on("post-child", () => w.postMessage({ n: 1 }, "*"));
 on("close-child", () => w.close());
 on("report", () => show({ closed: w && w.closed }));
+// (what a window of another site, in a runtime of its own, denies its opener)
+on("denied", () => {
+  const far = window.open(`http://127.0.0.1:${location.port}/nav-win-child?step=denied`, "_blank");
+  const outcome = f => { try { return String(f()); } catch (e) { return e instanceof DOMException ? e.name : "not a DOMException: " + e; } };
+  const denied = {}, allowed = {};
+  for (const name of ["foo", "document", "toString", "valueOf", "constructor", "hasOwnProperty", Symbol.iterator, Symbol.toPrimitive, Symbol("own")])
+    denied[String(name)] = [outcome(() => typeof far[name]), outcome(() => name in far)];
+  for (const name of ["postMessage", "closed", "location", "then", Symbol.toStringTag, Symbol.hasInstance])
+    allowed[String(name)] = [outcome(() => typeof far[name]), outcome(() => name in far)];
+  show({ denied, allowed });
+});
 // (an await after the click: the activation is still valid, as in Firefox)
 on("later", () => { setTimeout(() => show({ later: window.open("/nav-win-child?step=later", "_blank", "noopener") === null }), 300); });
 </script>
