@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- Headers, against release Firefox: bench/compare_bridge.py fetch-headers. The cases are in
+     fetch-headers-worker.js, which runs them in the page and in a worker. -->
+<html><head><meta charset="utf-8"><title>fetch-headers</title></head><body><p>fetch headers</p>
+<script src="fetch-headers-worker.js"></script>
+<script>
+(async function () {
+  const log = [];
+  try {
+    await fetchHeadersCases(log);
+    const worker = new Worker("fetch-headers-worker.js");
+    const lines = await new Promise((resolve, reject) => { worker.onmessage = e => resolve(e.data); worker.onerror = e => reject(e.message); worker.postMessage(""); });
+    log.push(...lines.map(l => "worker " + l));
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

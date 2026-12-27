@@ -1,0 +1,6 @@
+{
+  "about": "Headers in the page and in a worker: its members' arguments, names and values that are none, sequences and records, Set-Cookie and getSetCookie, the headers that a Request, a Response and fetch's answer refuse, XMLHttpRequest.setRequestHeader's errors",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

@@ -63,6 +63,9 @@ bench/bridge-cases/fetch-coep-cl.html
 bench/bridge-cases/fetch-coep-cl.html.headers
 bench/bridge-cases/fetch-coep.html
 bench/bridge-cases/fetch-coep.html.headers
+bench/bridge-cases/fetch-headers-worker.js
+bench/bridge-cases/fetch-headers.case.json
+bench/bridge-cases/fetch-headers.html
 bench/bridge-cases/fetch-integrity-worker.js
 bench/bridge-cases/fetch-integrity.html.in
 bench/bridge-cases/fetch-keepalive-worker.js

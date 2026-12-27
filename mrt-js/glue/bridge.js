@@ -506,7 +506,7 @@
       values() { const it = objectCreate(proto); states.set(it, { target: this, kind: "value", index: 0 }); return it; },
       // (the pairs read again at each step: Web IDL #es-forEach)
       forEach(callback, thisArg = undefined) {
-        if (typeof callback !== "function") throw new TypeError(`${iface}.forEach: Argument 1 is not callable.`);
+        if (typeof callback !== "function") throw new TypeError(`${iface}.forEach: Argument 1 is not ${callback !== null && typeof callback === "object" ? "callable" : "an object"}.`);
         for (let i = 0; i < pairsOf(this).length; i++) {
           const pair = pairsOf(this)[i];
           reflectApply(callback, thisArg, [pair[1], pair[0], this]);
@@ -531,7 +531,7 @@
       // step 11; null is one that is not callable, as in Gecko), each element a sequence of exactly
       // two; any other object is the record
       const method = init[iteratorSymbol];
-      if (method === undefined) { this._list = recordEntries(init); return; }
+      if (method === undefined) { this._list = recordEntries(init, toUSVString, toUSVString); return; }
       const fail = what => () => new TypeError(`URLSearchParams constructor: ${what} can't be converted to a sequence.`);
       const pairs = webidlSequence(init, pair => webidlSequence(pair, toUSVString, fail("Element of sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)")), fail("sequence<sequence<USVString>> branch of (sequence<sequence<USVString>> or record<USVString, USVString> or USVString)"), method);
       for (let i = 0; i < pairs.length; i++) {
@@ -611,15 +611,15 @@
     }
     return left;
   };
-  // The entries of the object `init` as a record<USVString, USVString> (#js-record): its own
-  // enumerable properties, a symbol among them an error. Of names that are equal once converted,
-  // the first gives the place and the last the value.
-  const recordEntries = init => {
+  // The entries of the object `init` as a record (#js-record), whose keys and values `toKey` and
+  // `toValue` convert: its own enumerable properties, a symbol among them an error. Of names that are
+  // equal once converted, the first gives the place and the last the value.
+  const recordEntries = (init, toKey, toValue) => {
     const list = [], keys = reflectOwnKeys(init);
     for (let i = 0; i < keys.length; i++) {
       const desc = reflectGetOwnPropertyDescriptor(init, keys[i]);
       if (desc === undefined || !desc.enumerable) continue;
-      const name = toUSVString(keys[i]), value = toUSVString(init[keys[i]]), at = entryIndex(list, name);
+      const name = toKey(keys[i]), value = toValue(init[keys[i]]), at = entryIndex(list, name);
       if (at < 0) appendOwn(list, [name, value]);
       else list[at][1] = value;
     }
@@ -1083,7 +1083,7 @@
     const branch = ArrayBuffer.isView(data) ? "ArrayBufferView" : "ArrayBuffer";
     const bytes = form ? form.bytes : bytesOf(data, `Navigator.sendBeacon: ${branch} branch of (ReadableStream or (Blob or (ArrayBufferView or ArrayBuffer) or FormData or URLSearchParams or USVString))`);
     const body = bytes || (data == null || data instanceof URLSearchParams ? bodyText(data) : `${data}`);
-    if (form) headers.set("content-type", form.contentType);
+    if (form) setHeader(headers, "content-type", form.contentType);
     else setBlobContentType(headers, data);
     let target;
     try { target = resolveInDocument(url, pageURL.href); } catch (e) { throw new TypeError(`Navigator.sendBeacon: ${url} is not a valid URL.`); }
@@ -1628,24 +1628,173 @@
 
   // ---- fetch and XMLHttpRequest ----
 
+  // Headers (dom/fetch/Headers.cpp and InternalHeaders.cpp): `_list` has its entries, each a
+  // [lower-case name, value], and `_guard` says which of them it refuses (HeadersGuardEnum).
+  //
+  // The runtime reads and changes the headers it uses with the functions below, not with the members,
+  // which the page can replace.
   class Headers {
     constructor(init = undefined) {
       brand(this, Headers);
-      this._map = new Map();
-      if (init instanceof Headers) init.forEach((v, k) => this.append(k, v));
-      else if (arrayIsArray(init)) for (const [k, v] of init) this.append(k, v);
-      else if (init && typeof init === "object") for (const k of objectKeys(init)) this.append(k, init[k]);
+      this._list = [];
+      this._guard = "none";
+      if (init !== undefined) fillHeaders(this, headersInit(init, "Headers constructor: Argument 1"), "Headers constructor");
     }
-    append(k, v) { k = String(k).toLowerCase(); this._map.set(k, this._map.has(k) ? this._map.get(k) + ", " + v : String(v)); }
-    set(k, v) { this._map.set(String(k).toLowerCase(), String(v)); }
-    get(k) { const v = this._map.get(String(k).toLowerCase()); return v === undefined ? null : v; }
-    has(k) { return this._map.has(String(k).toLowerCase()); }
-    delete(k) { this._map.delete(String(k).toLowerCase()); }
-    forEach(f, self) { for (const [k, v] of this._map) f.call(self, v, k, this); }
-    keys() { return this._map.keys(); }
-    values() { return this._map.values(); }
-    entries() { return this._map.entries(); }
-    [Symbol.iterator]() { return this._map.entries(); }
+    append(name, value) {
+      requireArgs(2, arguments.length, "Headers.append");
+      name = byteString(name, "Headers.append: Cannot convert argument 1");
+      value = byteString(value, "Headers.append: Cannot convert argument 2");
+      appendHeader(this, name, value, "Headers.append");
+    }
+    delete(name) {
+      requireArgs(1, arguments.length, "Headers.delete");
+      deleteHeader(this, byteString(name, "Headers.delete: Cannot convert argument 1"));
+    }
+    get(name) {
+      requireArgs(1, arguments.length, "Headers.get");
+      return headerValue(this, checkedHeaderName(byteString(name, "Headers.get: Cannot convert argument 1"), "Headers.get"));
+    }
+    getSetCookie() {
+      const values = [];
+      for (let i = 0; i < this._list.length; i++) if (this._list[i][0] === "set-cookie") appendOwn(values, this._list[i][1]);
+      return values;
+    }
+    has(name) {
+      requireArgs(1, arguments.length, "Headers.has");
+      return headerValue(this, checkedHeaderName(byteString(name, "Headers.has: Cannot convert argument 1"), "Headers.has")) !== null;
+    }
+    set(name, value) {
+      requireArgs(2, arguments.length, "Headers.set");
+      name = byteString(name, "Headers.set: Cannot convert argument 1");
+      value = byteString(value, "Headers.set: Cannot convert argument 2");
+      setHeader(this, name, value, "Headers.set");
+    }
+    // (pairIterable makes these four; they are here for the order of the prototype's members)
+    entries() {}
+    keys() {}
+    values() {}
+    forEach() {}
+  }
+  const asciiLowerCase = text => text.replace(/[A-Z]+/g, c => c.toLowerCase());
+  const trimHTTPWhitespace = text => text.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+  // A page's HeadersInit, `(sequence<sequence<ByteString>> or record<ByteString, ByteString>)`, as a
+  // list of [name, value]; `what` names it in the errors. The names and values are not checked yet.
+  function headersInit(init, what) {
+    const union = "(sequence<sequence<ByteString>> or record<ByteString, ByteString>)", member = what.slice(0, what.indexOf(":"));
+    if (init === null || (typeof init !== "object" && typeof init !== "function"))
+      throw new TypeError(`${what} could not be converted to any of: sequence<sequence<ByteString>>, record<ByteString, ByteString>.`);
+    const method = init[iteratorSymbol];
+    if (method === undefined)
+      return recordEntries(init, key => byteString(key, `${member}: Cannot convert key of record<ByteString, ByteString> branch of ${union}`),
+        value => byteString(value, `${member}: Cannot convert value in record<ByteString, ByteString> branch of ${union}`));
+    const fail = part => () => new TypeError(`${member}: ${part} can't be converted to a sequence.`);
+    const branch = `sequence<sequence<ByteString>> branch of ${union}`, element = `Element of ${branch}`;
+    return webidlSequence(init, pair => webidlSequence(pair, v => byteString(v, `${member}: Cannot convert element of element of ${branch}`), fail(element)), fail(branch), method);
+  }
+  // Appends the entries of `list`, which headersInit made, to `headers`
+  function fillHeaders(headers, list, member) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].length !== 2) throw new TypeError(`${member}: Headers require name/value tuples when being initialized by a sequence.`);
+      appendHeader(headers, list[i][0], list[i][1], member);
+    }
+  }
+  // A ByteString as an error shows it: its bytes read as UTF-8, up to a null
+  const shownBytes = text => upToNul(utf8OfByteString(text));
+  // `name` in lower case, once it is known to be a header's name; `member` names the caller in the error
+  function checkedHeaderName(name, member) {
+    name = asciiLowerCase(name);
+    if (!HTTP_TOKEN.test(name)) throw new TypeError(`${member}: ${shownBytes(name)} is an invalid header name.`);
+    return name;
+  }
+  const validHeaderValue = value => !/[\0\r\n]/.test(value);
+  const checkMutable = (headers, member) => {
+    if (headers._guard === "immutable") throw new TypeError(`${member}: Headers are immutable and cannot be modified.`);
+  };
+  // Whether `headers` takes an entry (InternalHeaders::IsValidHeaderValue): throws for a name or value
+  // that is none and for immutable headers; false for an entry that the guard drops without an error.
+  function takesHeader(headers, name, value, member) {
+    if (!validHeaderValue(value)) throw new TypeError(`${member}: ${shownBytes(value)} is an invalid header value.`);
+    checkMutable(headers, member);
+    if (headers._guard === "request") return !isForbiddenRequestHeader(name, value);
+    if (headers._guard === "request-no-cors") {
+      const before = headerValue(headers, name);
+      return isSafelistedRequestHeader(name, before === null ? value : `${before}, ${value}`);
+    }
+    return headers._guard !== "response" || (name !== "set-cookie" && name !== "set-cookie2");
+  }
+  function appendHeader(headers, name, value, member) {
+    value = trimHTTPWhitespace(value);
+    name = checkedHeaderName(name, member);
+    if (takesHeader(headers, name, value, member)) appendOwn(headers._list, [name, value]);
+  }
+  // (the first entry of the name takes the value, in its place; the others go)
+  function setHeader(headers, name, value, member) {
+    value = trimHTTPWhitespace(value);
+    name = checkedHeaderName(name, member);
+    if (!takesHeader(headers, name, value, member)) return;
+    const at = entryIndex(headers._list, name);
+    if (at < 0) { appendOwn(headers._list, [name, value]); return; }
+    headers._list = entriesWithout(headers._list, at + 1, name);
+    headers._list[at] = [name, value];
+  }
+  function deleteHeader(headers, name) {
+    const guard = headers._guard;
+    name = checkedHeaderName(name, "Headers.delete");
+    checkMutable(headers, "Headers.delete");
+    if (guard === "request" && isForbiddenRequestHeader(name, headerValue(headers, name) ?? "")) return;
+    if (guard === "request-no-cors" && !["accept", "accept-language", "content-language", "content-type", "range"].includes(name)) return;
+    if (guard === "response" && (name === "set-cookie" || name === "set-cookie2")) return;
+    headers._list = entriesWithout(headers._list, 0, name);
+  }
+  // The value of `headers` for the lower-case `name`, those of several entries joined; null if there is none
+  function headerValue(headers, name) {
+    let value = null;
+    for (let i = 0; i < headers._list.length; i++) {
+      const entry = headers._list[i];
+      if (entry[0] === name) value = value === null ? entry[1] : `${value}, ${entry[1]}`;
+    }
+    return value;
+  }
+  // The entries in the order the page iterates them (InternalHeaders::MaybeSortList): by name, those of
+  // one name joined, except Set-Cookie's
+  function sortedHeaders(headers) {
+    const sorted = [], places = { __proto__: null };
+    for (let i = 0; i < headers._list.length; i++) {
+      const name = headers._list[i][0], value = headers._list[i][1], at = name === "set-cookie" ? undefined : places[name];
+      if (at !== undefined) { sorted[at][1] += `, ${value}`; continue; }
+      places[name] = sorted.length;
+      appendOwn(sorted, [name, value]);
+    }
+    return reflectApply(arraySort, sorted, [(a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)]);
+  }
+  // New headers with the entries `list` that the runtime itself has, such as an answer's. An entry that
+  // is no header is left out, as InternalHeaders::FillResponseHeaders does.
+  function headersOf(list, guard) {
+    const headers = new Headers();
+    for (let i = 0; list && i < list.length; i++) {
+      const name = asciiLowerCase(`${list[i][0]}`), value = trimHTTPWhitespace(`${list[i][1]}`);
+      if (HTTP_TOKEN.test(name) && validHeaderValue(value)) appendOwn(headers._list, [name, value]);
+    }
+    headers._guard = guard;
+    return headers;
+  }
+  const copyHeaders = headers => headersOf(headers._list, headers._guard);
+  // nsContentUtils::IsForbiddenRequestHeader
+  const FORBIDDEN_REQUEST_HEADERS = ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+    "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie",
+    "te", "trailer", "transfer-encoding", "upgrade", "via"];
+  const isForbiddenRequestHeader = (name, value) => FORBIDDEN_REQUEST_HEADERS.includes(name) || /^(?:proxy|sec)-/.test(name)
+    || (/^x-(?:http-method|http-method-override|method-override)$/.test(name) && /(?:^|,)[\t\n\r ]*(?:connect|trace|track)[\t\n\r ]*(?:,|$)/i.test(value));
+  // nsContentUtils::IsCORSSafelistedRequestHeader, without Range: headers with the guard
+  // request-no-cors, the only ones that ask, never keep one (RemovePrivilegedNoCorsRequestHeaders)
+  function isSafelistedRequestHeader(name, value) {
+    if (value.length > 128) return false;
+    if (name === "accept-language" || name === "content-language") return /^[0-9A-Za-z *,\-.;=]*$/.test(value);
+    if (name !== "accept" && name !== "content-type") return false;
+    // (Gecko compares signed chars: a byte above 0x7f counts as unsafe too)
+    if (/[^\t -~]|["():<>?@[\\\]{}]/.test(value)) return false;
+    return name === "accept" || (!value.includes(",")
+      && /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)$/i.test(trimHTTPWhitespace(value.split(";")[0])));
   }
   const bodyText = body => (body == null ? null : typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : String(body));
   // Bodies keep their bytes (Gecko's BodyExtractor): an ArrayBuffer or a view is copied, text stays
@@ -1663,12 +1812,12 @@
   // (task 33941) and a string's or URLSearchParams' type, as Fetch's "extract a body" gives them
   // (`made`: the page made it; fetch's Responses keep the network's headers)
   const setBlobContentType = (headers, body, made = true) => {
-    if (headers.has("content-type")) return;
+    if (headerValue(headers, "content-type") !== null) return;
     if (!made) body = blobImplOf(body) ? body : null;
-    if (typeof body === "string") { headers.set("content-type", "text/plain;charset=UTF-8"); return; }
-    if (body instanceof URLSearchParams) { headers.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8"); return; }
+    if (typeof body === "string") { setHeader(headers, "content-type", "text/plain;charset=UTF-8"); return; }
+    if (body instanceof URLSearchParams) { setHeader(headers, "content-type", "application/x-www-form-urlencoded;charset=UTF-8"); return; }
     const impl = blobImplOf(body);
-    if (impl && impl.contentType) headers.set("content-type", impl.contentType);
+    if (impl && impl.contentType) setHeader(headers, "content-type", impl.contentType);
   };
   // A FormData as a body (FormData::GetSendInfo): its multipart bytes and their content type; null
   // for anything else
@@ -1782,7 +1931,7 @@
   // Content-Type's comma-separated values, "*/*" aside, or null. One without a charset takes that
   // of the types before it, as long as they have the same essence.
   const headersMimeType = headers => {
-    const value = headers.get("content-type");
+    const value = headerValue(headers, "content-type");
     if (value === null) return null;
     let found = null, charset = "", start = 0, quoted = false;
     for (let i = 0; i <= value.length; i++) {
@@ -1979,8 +2128,9 @@
       this._nullBody = body == null && !this._fromStream && init.bodyBase64 == null;
       this.status = init.status === undefined ? 200 : init.status;
       this.statusText = init.statusText || "";
-      this.headers = new Headers(init.headers);
-      if (form && !this.headers.has("content-type")) this.headers.set("content-type", form.contentType);
+      this.headers = headersOf(null, "response");
+      if (init.headers !== undefined) fillHeaders(this.headers, headersInit(init.headers, "Response constructor: 'headers' member of ResponseInit"), "Response constructor");
+      if (form && headerValue(this.headers, "content-type") === null) setHeader(this.headers, "content-type", form.contentType);
       setBlobContentType(this.headers, body, init.type === undefined);
       this.url = init.url || "";
       this.redirected = !!init.redirected;
@@ -2020,11 +2170,19 @@
       if (bodyUnusable(this)) throw bodyConsumed("Response.clone");
       let body = this._nullBody ? null : this._body;
       if (this._fromStream) [this._stream, body] = this._stream.tee();
-      return new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type, redirected: this.redirected });
+      return responseWith(body, { status: this.status, statusText: this.statusText, url: this.url, type: this.type, redirected: this.redirected }, copyHeaders(this.headers));
     }
     // (B416) a network error (Fetch #concept-network-error): type "error", status 0, no body
-    static error() { return new Response(null, { status: 0, type: "error" }); }
+    static error() { return responseWith(null, { status: 0, type: "error" }, headersOf(null, "immutable")); }
   }
+  // A Response that the runtime makes from `init`, with `headers`, a Headers object of its own
+  const responseWith = (body, init, headers) => {
+    const response = new Response(body, { ...init, headers: undefined });
+    response.headers = headers;
+    return response;
+  };
+  // fetch's Response for the answer `r`, whose headers the page cannot change
+  const answerResponse = (body, r) => responseWith(body, r, headersOf(r.headers, "immutable"));
   // The checks FetchUtil::StreamResponseToJS makes, in its order, on the value a
   // WebAssembly.compileStreaming or instantiateStreaming call resolved to (for mrt_js.cpp's
   // ConsumeStream): the failed check's name ("value", ["mime", type], "cors", "status", "used",
@@ -2035,7 +2193,7 @@
   // "stream".
   global.__mrt.wasmStreamBody = r => {
     if (!implementsInterface(r, "Response")) return "value";
-    const type = String(r.headers.get("content-type") ?? "").replace(/[A-Z]+/g, c => c.toLowerCase());
+    const type = (headerValue(r.headers, "content-type") ?? "").replace(/[A-Z]+/g, c => c.toLowerCase());
     if (type !== "application/wasm") return ["mime", type];
     if (r.type !== "basic" && r.type !== "cors" && r.type !== "default") return "cors";
     if (!(r.status >= 200 && r.status < 300)) return "status";
@@ -2043,7 +2201,7 @@
     const queued = r._fromStream ? global.__mrt.takeQueuedBytes(r._stream) : null;
     if (r._fromStream && queued === null) return "stream";
     const held = hasNoBody(r) ? r._body : takeBody(r), bytes = queued || bodyAsBytes(held);
-    return [bytes, r.url, r.headers.get("sourcemap")];
+    return [bytes, r.url, headerValue(r.headers, "sourcemap")];
   };
   function requestBaseURL() {
     return isWorker ? pageURL.href : documentBase();
@@ -2163,11 +2321,7 @@
       cache: enumeration("cache"),
       credentials: enumeration("credentials"),
       duplex: enumeration("duplex"),
-      headers: read("headers", value => {
-        if (!isObject(value))
-          throw new TypeError(`${member}: 'headers' member of RequestInit could not be converted to any of: sequence<sequence<ByteString>>, record<ByteString, ByteString>.`);
-        return new Headers(value);
-      }),
+      headers: read("headers", value => headersInit(value, `${member}: 'headers' member of RequestInit`)),
       integrity: read("integrity", value => `${value}`),
       keepalive: read("keepalive", value => !!value),
       method: read("method", value => byteString(value, `${member}: Cannot convert 'method' member of RequestInit`)),
@@ -2212,7 +2366,8 @@
       throw new TypeError(`${member}: Request mode '${mode}' was used, but request cache mode 'only-if-cached' can only be used with request mode 'same-origin'.`);
     const method = given.method !== undefined ? requestMethod(given.method, member) : inputReq ? inputReq.method : "GET";
     if (mode === "no-cors" && !["GET", "HEAD", "POST"].includes(method)) throw invalidMethod(member, method);
-    const headers = given.headers ?? new Headers(inputReq ? inputReq.headers : undefined);
+    const headers = headersOf(null, mode === "no-cors" ? "request-no-cors" : "request");
+    fillHeaders(headers, given.headers ?? (inputReq ? inputReq.headers._list : []), member);
     let body = taken ? taken.body : initBody;
     const streaming = taken ? !!taken.streaming : isStream(initBody);
     if ((body !== null || taken?.fromStream) && (method === "GET" || method === "HEAD")) throw new TypeError(`${member}: HEAD or GET Request cannot have a body.`);
@@ -2232,7 +2387,7 @@
     const form = formDataBody(body);
     if (form) {
       body = form.bytes;
-      if (!headers.has("content-type")) headers.set("content-type", form.contentType);
+      if (headerValue(headers, "content-type") === null) setHeader(headers, "content-type", form.contentType);
     }
     // (a taken body had its type set when its own Request was made, and the page may have deleted it)
     if (!taken && !streaming) {
@@ -2302,7 +2457,7 @@
     clone() {
       const request = this.#request;
       if (requestBodyUnusable(request)) throw bodyConsumed("Request.clone");
-      const copy = new Request("about:blank"), state = { ...request, headers: new Headers(request.headers), stream: null, lengthUnknown: true };
+      const copy = new Request("about:blank"), state = { ...request, headers: copyHeaders(request.headers), stream: null, lengthUnknown: true };
       // a page's stream is split in two; bytes are shared, and each side makes its own stream of them
       if (request.fromStream) [request.stream, state.stream] = global.__mrt.teeStream(request.stream);
       copy.#request = state;
@@ -2400,8 +2555,9 @@
     const sent = pieces ? { bodyFollows: true } : bytes ? { body: null, bodyBase64: toBase64(bytes) } : { body: whole };
     // BodyExtractor's type for URLSearchParams and FormData, when the page set none
     const type = form ? form.contentType : body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : null;
-    const typed = type !== null && !headers.has("content-type") ? [["content-type", type]] : [];
-    const request = objectAssign({ url, method, headers: [...headers, ...typed], credentials }, sent, options);
+    const sentHeaders = sortedHeaders(headers);
+    if (type !== null && headerValue(headers, "content-type") === null) appendOwn(sentHeaders, ["content-type", type]);
+    const request = objectAssign({ url, method, headers: sentHeaders, credentials }, sent, options);
     if (options.async && env.fetchAsync) request.call = "start";
     const answer = options.async ? bridge("fetch", request) : fetchBlocking(request);
     return pieces && answer?.job ? { job: answer.job, pending: true, unsent: whole } : answer;
@@ -2588,7 +2744,7 @@
         const matches = req.integrity === "" || integrityMatches(req.integrity, r.bytes);
         return new Promise((resolve, reject) => afterNetwork(r, () => {
           if (!matches) { reject(networkError()); return; }
-          const response = new Response(r.bytes, r);
+          const response = answerResponse(r.bytes, r);
           response._bodyBlob = r.blob;
           resolve(response);
         }));
@@ -2608,17 +2764,17 @@
         // (a keepalive request is still sent then, so its job is not canceled: task 2d53b32c)
         receiveResponse(r, req.keepalive ? undefined : load.dropped).then(response => {
           load();
-          if (!load.dropped()) resolve(new Response(response.body, response));
+          if (!load.dropped()) resolve(answerResponse(response.body, response));
         }, () => { throw networkError(); }).catch(reject);
       });
-      if (r.job) return receiveResponse(r).then(response => new Response(response.body, response), () => { throw networkError(); });
-      return new Promise(resolve => afterNetwork(r, () => resolve(new Response(r.body, r))));
+      if (r.job) return receiveResponse(r).then(response => answerResponse(response.body, response), () => { throw networkError(); });
+      return new Promise(resolve => afterNetwork(r, () => resolve(answerResponse(r.body, r))));
     } catch (e) {
       return promiseReject(e);
     }
   }
   // (Fetch #concept-header-list-sort-and-combine: by name)
-  pairIterable(Headers, "Headers", o => [...o._map].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)));
+  pairIterable(Headers, "Headers", sortedHeaders);
   // (task 33941) their class strings, "[object Response]" as in Firefox
   for (const C of [Headers, Response, Request]) defineOwn(C.prototype, Symbol.toStringTag, { __proto__: null, value: C.name, configurable: true });
   define(global, "Headers", Headers);
@@ -2648,7 +2804,6 @@
     const toRequest = r => internalRequest(r instanceof Request ? r : new Request(String(r)));
     const withoutFragment = u => u.replace(/#[^]*$/, "");
     const withoutQuery = u => u.replace(/\?[^]*$/, "");
-    const headerPairs = h => [...h].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     const headerOf = (pairs, name) => { const p = pairs.find(([k]) => k === name); return p ? p[1] : null; };
     // Cache's "request matches cached item" (Service Workers #request-matches-cached-item), with Vary
     const entryMatches = (req, entry, options = {}) => {
@@ -2661,7 +2816,7 @@
       if (vary === null) return true;
       for (const name of vary.split(",").map(n => n.trim().toLowerCase()).filter(Boolean)) {
         if (name === "*") return false;
-        if (headerOf(entry.reqHeaders, name) !== req.headers.get(name)) return false;
+        if (headerOf(entry.reqHeaders, name) !== headerValue(req.headers, name)) return false;
       }
       return true;
     };
@@ -2669,14 +2824,15 @@
     // the Response a cached entry gives (each call a new object, as Gecko's)
     const cachedResponse = (cache, entry) => {
       const [body] = cacheCall("bodies", { cache, ids: [entry.id] });
-      return new Response(entry.nullBody ? null : fromBase64(body || ""), { status: entry.status, statusText: entry.statusText,
-        headers: entry.respHeaders, url: entry.respUrl, type: entry.type, redirected: entry.redirected });
+      // (the guard is that of the response that was put: one the page made, or fetch's)
+      return responseWith(entry.nullBody ? null : fromBase64(body || ""), { status: entry.status, statusText: entry.statusText,
+        url: entry.respUrl, type: entry.type, redirected: entry.redirected }, headersOf(entry.respHeaders, entry.type === "default" ? "response" : "immutable"));
     };
     const cachedRequest = entry => new Request(entry.url, { method: entry.method, headers: entry.reqHeaders });
     // the entry `put` stores for a request and a response whose bytes are `bytes`
-    const newEntry = (req, response, bytes) => ({ url: withoutFragment(req.url), method: req.method, reqHeaders: headerPairs(req.headers),
+    const newEntry = (req, response, bytes) => ({ url: withoutFragment(req.url), method: req.method, reqHeaders: sortedHeaders(req.headers),
       status: response.status, statusText: response.statusText, type: response.type, respUrl: response.url,
-      redirected: response.redirected, respHeaders: headerPairs(response.headers), nullBody: !!response._nullBody, body: toBase64(bytes) });
+      redirected: response.redirected, respHeaders: sortedHeaders(response.headers), nullBody: !!response._nullBody, body: toBase64(bytes) });
     const badStatus = (prefix, response) =>
       new TypeError(`${prefix}Cache got ${response.type} response with bad status ${response.status} while trying to add request ${response.url}`);
     // Cache.put's and addAll's checks of a request (method, then scheme)
@@ -2685,7 +2841,7 @@
       if (!/^https?:/i.test(req.url)) throw new TypeError(`${member}: Request URL ${withoutFragment(req.url)} must be either http:// or https://.`);
     };
     const hasVaryStar = response => response.type !== "opaque" &&
-      String(response.headers.get("vary") ?? "").split(",").some(n => n.trim() === "*");
+      (headerValue(response.headers, "vary") ?? "").split(",").some(n => n.trim() === "*");
     // stores [request, response] pairs at once: each replaces the entries it matches (with Vary)
     const putAll = (cache, pairs) => {
       const entries = cacheCall("entries", { cache });
@@ -2859,7 +3015,7 @@
       if (!isWorker) this.responseXML = null; // [Exposed=Window]
       this.withCredentials = false;
       this.timeout = 0;
-      this._headers = new Headers();
+      this._headers = headersOf(null, "request");
       this._responseHeaders = new Headers();
       // nothing is sent as a body stream, so it gets no events
       this.upload = new XMLHttpRequestUpload(xhrToken);
@@ -2893,14 +3049,26 @@
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
       this._aborted = false;
-      this._headers = new Headers();
+      this._headers = headersOf(null, "request");
       resetResponse(this);
       this.readyState = 1;
     }
     _checkUsable() { if (this._released) throw unusableRequest(); }
-    setRequestHeader(k, v) { this._checkUsable(); this._headers.append(k, v); }
-    getResponseHeader(k) { this._checkUsable(); return this._responseHeaders.get(k); }
-    getAllResponseHeaders() { this._checkUsable(); return (this._rawHeaders || [...this._responseHeaders]).map(([k, v]) => `${k}: ${v}\r\n`).join(""); }
+    setRequestHeader(name, value) {
+      requireArgs(2, arguments.length, "XMLHttpRequest.setRequestHeader");
+      name = byteString(name, "XMLHttpRequest.setRequestHeader: Cannot convert argument 1");
+      value = trimHTTPWhitespace(byteString(value, "XMLHttpRequest.setRequestHeader: Cannot convert argument 2"));
+      this._checkUsable();
+      if (!HTTP_TOKEN.test(name) || !validHeaderValue(value)) throw new DOMException("Invalid header name.", "SyntaxError");
+      appendHeader(this._headers, name, value, "XMLHttpRequest.setRequestHeader");
+    }
+    getResponseHeader(name) {
+      requireArgs(1, arguments.length, "XMLHttpRequest.getResponseHeader");
+      name = byteString(name, "XMLHttpRequest.getResponseHeader: Cannot convert argument 1");
+      this._checkUsable();
+      return headerValue(this._responseHeaders, asciiLowerCase(name));
+    }
+    getAllResponseHeaders() { this._checkUsable(); return (this._rawHeaders || sortedHeaders(this._responseHeaders)).map(([k, v]) => `${k}: ${v}\r\n`).join(""); }
     // XMLHttpRequestMainThread::OverrideMimeType: kept parsed, for the text's charset (DetectCharset),
     // a document and a Blob's type. One that is no MIME type counts as application/octet-stream.
     overrideMimeType(mime) {
@@ -2915,18 +3083,18 @@
     // it is unknown; "json" is always UTF-8 and only its own BOM is dropped
     _decodeText(bytes) {
       if (this.responseType === "json") return decodeBody(bytes, "utf-8", false);
-      const label = charsetOf(this._overrideMimeType) ?? charsetOf(this._responseHeaders.get("content-type"));
+      const label = charsetOf(this._overrideMimeType) ?? charsetOf(headerValue(this._responseHeaders, "content-type"));
       return decodeBody(bytes, encodingOfLabel.get(String(label ?? "").trim().toLowerCase()) || "utf-8", true);
     }
     // XHR #document-response: an XML MIME type's text as an XML document (null when it is not
     // well-formed), text/html's as an HTML one for responseType "document" only, else null. Its
     // final MIME type is the overriding one's, if any (scripts are not run, as DOMParser's).
     _documentResponse() {
-      const mime = this._overrideMimeType || this._responseHeaders.get("content-type") || "text/xml";
+      const mime = this._overrideMimeType || headerValue(this._responseHeaders, "content-type") || "text/xml";
       const essence = mime.split(";")[0].trim().toLowerCase();
       const url = this.responseURL || this._url;
       // from the response's bytes, decoded by XHR's rules (B282); from its text when there are none
-      const bytes = this._responseBytes, language = this._responseHeaders.get("content-language");
+      const bytes = this._responseBytes, language = headerValue(this._responseHeaders, "content-language");
       if (essence === "text/html") {
         if (this.responseType !== "document") return null;
         return bytes ? __mrtResponseDocument(bytes, mime, url, true, false, language) : __mrtParseDocument(this.responseText);
@@ -2939,7 +3107,7 @@
     _blobType() {
       const headers = this._responseHeaders;
       if (this._overrideMimeType) return this._overrideMimeType;
-      if (isBlobURL(this._url)) return headers.get("content-type").split(";")[0];
+      if (isBlobURL(this._url)) return headerValue(headers, "content-type").split(";")[0];
       return headersMimeType(headers)?.essence || "text/xml";
     }
     abort() { this._aborted = true; }
@@ -2968,7 +3136,7 @@
           this.status = r.status;
           this.statusText = r.statusText;
           this.responseURL = r.url;
-          this._responseHeaders = new Headers(r.headers);
+          this._responseHeaders = headersOf(r.headers, "none");
           this._rawHeaders = r.rawHeaders || null;
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
           if (ended()) return;
@@ -2981,7 +3149,7 @@
           this.status = r.status;
           this.statusText = r.statusText;
           this.responseURL = r.url;
-          this._responseHeaders = new Headers(r.headers);
+          this._responseHeaders = headersOf(r.headers, "none");
           this._rawHeaders = r.rawHeaders || null;
           const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.bytes || null;
           this._responseBytes = bytes;
@@ -6017,7 +6185,7 @@
   };
   const sheetLoadFailed = (url, r) => {
     if (!r || r.status < 200 || r.status > 299) return true;
-    const ct = new Headers(r.headers).get("content-type");
+    const ct = headerValue(headersOf(r.headers, "none"), "content-type");
     const contentType = ct === null ? "" : ct.split(";")[0].trim().toLowerCase();
     if (contentType === "text/css" || contentType === "application/x-unknown-content-type" || contentType === "") return false;
     // quirks mode accepts any type from the document's own origin, with a warning
