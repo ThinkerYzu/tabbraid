@@ -32,8 +32,7 @@ self.xhrAbortCases = async (log, server) => {
   // with no request under way
   {
     const x = new XMLHttpRequest(), events = record(x);
-    // (a worker's new request throws for its headers: B651)
-    log.push(`new: returns ${show(x.abort())}, ${list(events)}, ${inPage ? held(x) : `state ${x.readyState}`}`);
+    log.push(`new: returns ${show(x.abort())}, ${list(events)}, ${held(x)}`);
     x.open("GET", URL_); x.abort();
     log.push(`opened: ${list(events)}, ${held(x)}`);
     // In a worker, Firefox drops the events of a request that is opened while it is open (see xhr-reopen-worker.js).

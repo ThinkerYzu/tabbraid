@@ -3052,6 +3052,11 @@
       this._responseHeaders = new Headers();
       // whether send() was called and the request has not ended (mFlagSend)
       this._sending = false;
+      // whether only an open() that succeeds makes it usable: a worker's request that is new, or whose last open()
+      // failed (it has no mProxy)
+      this._released = isWorker;
+      // whether send() is running (a worker's mFlagSendActive)
+      this._inSend = false;
       // how many times open() and abort() were called (a worker's mEventStreamId)
       this._calls = 0;
       // nothing is sent as a body stream, so it gets no events
@@ -3092,11 +3097,19 @@
       this.readyState = 1;
     }
     _checkUsable() { if (this._released) throw unusableRequest(); }
+    // XMLHttpRequestMainThread::CanSend and SetRequestHeader, XMLHttpRequestWorker::Send: `method` needs a request
+    // that is open and not sent yet. A worker names the reason only for the state, and only in send().
+    _checkUnsent(method) {
+      const opened = this.readyState === 1;
+      if (opened && !this._sending && !this._released) return;
+      if (isWorker && (opened || method !== "send")) throw unusableRequest();
+      throw new DOMException(`XMLHttpRequest.${method}: XMLHttpRequest ${opened ? "must not be sending." : "state must be OPENED."}`, "InvalidStateError");
+    }
     setRequestHeader(name, value) {
       requireArgs(2, arguments.length, "XMLHttpRequest.setRequestHeader");
       name = byteString(name, "XMLHttpRequest.setRequestHeader: Cannot convert argument 1");
       value = trimHTTPWhitespace(byteString(value, "XMLHttpRequest.setRequestHeader: Cannot convert argument 2"));
-      this._checkUsable();
+      this._checkUnsent("setRequestHeader");
       if (!HTTP_TOKEN.test(name) || !validHeaderValue(value)) throw new DOMException("Invalid header name.", "SyntaxError");
       appendHeader(this._headers, name, value, "XMLHttpRequest.setRequestHeader");
     }
@@ -3160,7 +3173,9 @@
     send(body = null) {
       // (converted first: a body's toString may call open() or abort())
       body = bodyInit(body);
-      this._checkUsable();
+      // (a handler of a sync request's events runs inside its send())
+      if (isWorker && this._inSend) throw new DOMException("XMLHttpRequest has an invalid context.", "InvalidStateError");
+      this._checkUnsent("send");
       // the request goes out at send(), as in Firefox; an async one completes when its answer arrives
       // (afterNetwork), a sync one at once
       const request = () => {
@@ -3236,7 +3251,11 @@
             report("console", "error", ["XMLHttpRequest:", error]); complete(null);
           }).finally(load);
         } else if (!(r && r.pending)) afterNetwork(r, () => { load(); complete(r); });
-      } else { load(); complete(request()); }
+      } else {
+        load();
+        this._inSend = true;
+        try { complete(request()); } finally { this._inSend = false; }
+      }
     }
   }
   global.__mrt.defineEventHandlers(XMLHttpRequest.prototype, ["onreadystatechange"]);

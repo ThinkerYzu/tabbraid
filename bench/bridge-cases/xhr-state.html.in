@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- The state that XMLHttpRequest.send and setRequestHeader need, against release Firefox:
+     bench/compare_bridge.py xhr-state (GAPS B651). The cases are in xhr-state-worker.js, which runs them in the
+     page and in a worker; ws_echo.py's /h answers with the headers it got, after the delay it is given. -->
+<html><head><meta charset="utf-8"><title>xhr-state</title></head><body><p>xhr state</p>
+<script src="xhr-state-worker.js"></script>
+<script>
+(async function () {
+  const log = [], fromWorker = [], server = "http://localhost:@WS_PORT@";
+  try {
+    // (the worker sends each line by itself, so that one that stops still shows where)
+    const worker = new Worker("xhr-state-worker.js");
+    const workerDone = new Promise((resolve, reject) => {
+      worker.onmessage = e => { if (e.data === null) resolve(); else fromWorker.push("worker " + e.data); };
+      worker.onerror = reject;
+      setTimeout(() => { fromWorker.push("failed: the worker did not finish"); resolve(); }, 15000);
+    });
+    worker.postMessage(server);
+    await xhrStateCases(log, server);
+    await workerDone;
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = [...log, ...fromWorker];
+})();
+</script></body></html>

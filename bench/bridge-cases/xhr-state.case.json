@@ -1,0 +1,7 @@
+{
+  "about": "XMLHttpRequest.send and setRequestHeader (GAPS B651), in the page and in a worker: what they throw for a request that is new, under way, done, failed, aborted or sync, in handlers of its events and after an open() that failed, and that a refused call changes nothing",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 10
+}
