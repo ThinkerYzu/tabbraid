@@ -5017,6 +5017,9 @@ extern "C" fn mrt_dom_assigned_nodes(h: *mut c_void, slot: u32) -> i32 {
 /// `slot.assign(...nodes)` (`Dom::assign_slot`; `nodes` are elements and text): the slots to signal
 /// a slot change for go to the result list (`mrt_dom_result`); returns their count. The hosts of
 /// those slots' shadow trees are restyled and reframed: their flattened children changed.
+///
+/// The style data of the nodes that the slot had or gets is cleared too: clearing the host's subtree
+/// stops at a slot inserted since the last layout, which has none yet (GAPS B649).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_slot_assign(h: *mut c_void, slot: u32, nodes: *const u32, n: usize) -> i32 {
     let h = unsafe { host(h) };
@@ -5025,6 +5028,8 @@ extern "C" fn mrt_dom_slot_assign(h: *mut c_void, slot: u32, nodes: *const u32, 
         h.results = Vec::new();
         return 0;
     }
+    let mut moved = h.dom.assigned_nodes(slot);
+    moved.extend_from_slice(nodes);
     let changed = h.dom.assign_slot(slot, nodes);
     let mut hosts: Vec<NodeId> = Vec::new();
     for &s in &changed {
@@ -5034,7 +5039,8 @@ extern "C" fn mrt_dom_slot_assign(h: *mut c_void, slot: u32, nodes: *const u32, 
         }
     }
     for &host_el in &hosts {
-        h.restyle(host_el, |r, _| r.slot_assignment_changed(host_el));
+        let children: Vec<NodeId> = moved.iter().copied().filter(|&n| h.dom.node(n).parent == host_el).collect();
+        h.restyle(host_el, |r, _| r.nodes_change_slot(host_el, &children));
         h.frame_op(host_el, FrameOp::Reframe(host_el));
         h.mirror_touch(host_el);
     }

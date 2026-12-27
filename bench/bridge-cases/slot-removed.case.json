@@ -1,3 +1,3 @@
 {
-  "about": "the boxes of slotted nodes and of what follows them when their slot leaves the shadow tree (GAPS B530): remove(), innerHTML, textContent, replaceChildren, a move, in a removed display: contents parent, with a second slot of the same name, manual slots, nested hosts, slots that come back, and slots put before another of the same name, which then shows its fallback content (B582)"
+  "about": "the boxes of slotted nodes and of what follows them when their slot leaves the shadow tree (GAPS B530): remove(), innerHTML, textContent, replaceChildren, a move, in a removed display: contents parent, with a second slot of the same name, manual slots, nested hosts, slots that come back, slots put before another of the same name, which then shows its fallback content (B582), and slot.assign() to a slot just inserted (B649)"
 }

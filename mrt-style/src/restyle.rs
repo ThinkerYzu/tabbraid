@@ -598,17 +598,17 @@ impl RestyleRecorder {
         }
     }
 
-    /// Call after `slot.assign()` changed the slots of `host`'s shadow tree: the host's children move
-    /// in the flattened tree, as when the root was attached.
+    /// Call after what the slots of `host`'s shadow tree show changed: the host's children move in the
+    /// flattened tree, as when the root was attached.
     pub fn slot_assignment_changed(&mut self, host: NodeId) {
         self.shadow_attached(host);
     }
 
     /// Call when `nodes`, children of `host`, lose, get or change their slot, because an attribute
-    /// changed or because the slot is about to leave `host`'s shadow tree: as
-    /// `slot_assignment_changed`, and the nodes' own style data goes too. The next style build
-    /// clears over the flattened tree of then, which no longer has those without a slot (Gecko:
-    /// ShadowRoot::RemoveSlot, PresShell::SlotAssignmentWillChange).
+    /// changed, because of `slot.assign()`, or because a slot came into `host`'s shadow tree or is
+    /// about to leave it: as `slot_assignment_changed`, and the nodes' own style data goes too. The
+    /// next style build clears over the flattened tree of then, which no longer has those without a
+    /// slot (Gecko: ShadowRoot::RemoveSlot, PresShell::SlotAssignmentWillChange).
     pub fn nodes_change_slot(&mut self, host: NodeId, nodes: &[NodeId]) {
         for &n in nodes {
             if self.styled.contains(&n) {

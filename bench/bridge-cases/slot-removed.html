@@ -4,7 +4,8 @@
 <!-- B530 (task b7c78): when a slot leaves its shadow tree, the nodes it held have no boxes, and what follows
      moves up; with another slot of that name, they are there instead (Gecko's ShadowRoot::RemoveSlot).
      B582 (task 49be5): a slot put before another of its name takes the nodes, and the other shows its
-     fallback content (ShadowRoot::AddSlot). -->
+     fallback content (ShadowRoot::AddSlot).
+     B649 (task 8f940): a node that slot.assign() gives to a slot just inserted gets that slot's style. -->
 <style>
   body { margin: 0; font: 16px/20px monospace; }
   .host { width: 200px; }
@@ -200,6 +201,65 @@ for (const style of ["", "display:contents"]) {
   show("manual, first is last", h);
   r.innerHTML = "";
   show("manual, empty", h);
+}
+
+// ---- slot.assign() to a slot inserted since the last layout: the nodes get its ::slotted() rules (B649) ----
+{
+  const HTML = '<style>.a { color: rgb(1, 2, 3) } .b { color: rgb(4, 5, 6) } .a::slotted(b) { height: 25px !important } .b::slotted(b) { height: 30px !important }</style><slot class=a><u id=fb style="display:block;height:9px"></u></slot>';
+  const GIVES = {
+    "appended": (r, s, k) => { r.append(s); s.assign(k); },
+    "put first": (r, s, k) => { r.prepend(s); s.assign(k); },
+    "assigned, then appended": (r, s, k) => { s.assign(k); r.append(s); },
+    "in a new element": (r, s, k) => { const d = make("div", { id: "in" }); d.append(s); r.append(d); s.assign(k); },
+    "in a new display: contents element": (r, s, k) => { const d = make("div", { id: "in", style: "display:contents" }); d.append(s); r.append(d); s.assign(k); },
+    "display: none": (r, s, k) => { s.style.display = "none"; r.append(s); s.assign(k); },
+    "both nodes": (r, s, k, n) => { r.append(s); s.assign(n, k); },
+    "a node that had no slot": (r, s, k, n) => { r.append(s); s.assign(n); },
+    "through a third slot": (r, s, k) => { const t = make("slot", { className: "a" }); r.append(t, s); t.assign(k); s.assign(k); },
+    "and back to the old one": (r, s, k) => { r.append(s); s.assign(k); r.querySelector(".a").assign(k); },
+    "and taken away": (r, s, k) => { r.append(s); s.assign(k); s.assign(); },
+    "the old one removed": (r, s, k) => { r.append(s); s.assign(k); r.querySelector(".a").remove(); },
+  };
+  for (const style of ["", "display:contents"]) {
+    for (const [way, give] of Object.entries(GIVES)) {
+      const { h, r, slot } = setup(HTML, { slotAssignment: "manual" }, "<b id=k><i id=i>k</i></b><b id=n>n</b>");
+      const [k, n] = h.children, s = make("slot", { className: "b" });
+      h.style.cssText = style;
+      slot.assign(k);
+      show(`assign [${style}] before, ${way}`, h);
+      give(r, s, k, n);
+      show(`assign [${style}] after, ${way}`, h);
+      s.assign(n);
+      show(`assign [${style}] then the other, ${way}`, h);
+      slot.assign(k); s.assign();
+      show(`assign [${style}] then the first back, ${way}`, h);
+    }
+  }
+}
+{
+  // a node without a slot for one layout, then given to a new slot
+  const { h, r, slot } = setup('<style>.b { color: rgb(4, 5, 6) } .b::slotted(b) { height: 30px !important }</style><slot></slot>', { slotAssignment: "manual" }, "<b id=k>k</b>");
+  const k = h.firstChild, s = make("slot", { className: "b" });
+  slot.assign(k);
+  show("assign, one slot", h);
+  slot.assign();
+  show("assign, no node", h);
+  r.append(s); s.assign(k);
+  show("assign, a new slot", h);
+}
+{
+  // a node of one host given to a new slot of another one, before and after it moves there
+  const { h, r, slot } = setup('<slot></slot>', { slotAssignment: "manual" }, "<b id=k>k</b>");
+  const k = h.firstChild, h2 = make("div", { className: "host" }), r2 = h2.attachShadow({ mode: "open", slotAssignment: "manual" });
+  r2.innerHTML = "<style>.b { color: rgb(4, 5, 6) } .b::slotted(b) { height: 30px !important }</style>";
+  area.append(h2);
+  slot.assign(k);
+  show("assign, two hosts", h);
+  const s = make("slot", { className: "b" });
+  r2.append(s); s.assign(k);
+  show("assign, to the other host's slot", h);
+  h2.append(k);
+  show("assign, moved to the other host", h2);
 }
 
 // ---- a slot in the light tree of an inner host, and an inner host with its slot in a removed element ----
