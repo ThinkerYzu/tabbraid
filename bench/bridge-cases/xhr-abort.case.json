@@ -1,0 +1,7 @@
+{
+  "about": "XMLHttpRequest.abort (GAPS B650), in the page and in a worker: its events, the state and what is left of the answer, for a request that is new, open, under way, done, failed or sync, and in handlers of the request's own events and of abort()'s",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 10
+}

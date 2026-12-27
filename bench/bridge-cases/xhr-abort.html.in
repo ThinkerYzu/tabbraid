@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- The events of XMLHttpRequest.abort and what it leaves of the request, against release Firefox:
+     bench/compare_bridge.py xhr-abort (GAPS B650). The cases are in xhr-abort-worker.js, which runs them in the
+     page and in a worker; ws_echo.py's /h answers after the delay it is given. -->
+<html><head><meta charset="utf-8"><title>xhr-abort</title></head><body><p>xhr abort</p>
+<script src="xhr-abort-worker.js"></script>
+<script>
+(async function () {
+  const log = [], fromWorker = [], server = "http://localhost:@WS_PORT@";
+  try {
+    // (the worker sends each line by itself, so that one that stops still shows where)
+    const worker = new Worker("xhr-abort-worker.js");
+    const workerDone = new Promise((resolve, reject) => {
+      worker.onmessage = e => { if (e.data === null) resolve(); else fromWorker.push("worker " + e.data); };
+      worker.onerror = reject;
+      setTimeout(() => { fromWorker.push("failed: the worker did not finish"); resolve(); }, 15000);
+    });
+    worker.postMessage(server);
+    await xhrAbortCases(log, server);
+    await workerDone;
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = [...log, ...fromWorker];
+})();
+</script></body></html>

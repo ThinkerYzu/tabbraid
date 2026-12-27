@@ -3003,6 +3003,38 @@
     objectAssign(xhr, { status: 0, statusText: "", responseURL: "", responseText: "", response: text ? "" : null, ...(isWorker ? {} : { responseXML: null }),
       _responseHeaders: new Headers(), _rawHeaders: null, _responseBytes: null });
   };
+  // XMLHttpRequestMainThread::RequestErrorSteps: a request under way ends without an answer. The page hears of
+  // it at once: readystatechange with state 4, then `types`.
+  //
+  // - responseType "arraybuffer" gives an empty buffer until the state is 0.
+  // - A worker's request (XMLHttpRequestWorker's) loses only its status, and the events after one whose handler
+  //   calls open() or abort().
+  const failRequest = (xhr, types) => {
+    xhr._fetchGeneration = null;
+    xhr._sending = false;
+    xhr.readyState = 4;
+    if (isWorker) objectAssign(xhr, { status: 0, statusText: "", _rawHeaders: [] });
+    else resetResponse(xhr);
+    if (xhr.responseType === "arraybuffer") xhr.response = new ArrayBuffer(0);
+    const calls = xhr._calls;
+    xhr.dispatchEvent(trustEvent(new Event("readystatechange")));
+    for (const type of types) {
+      if (isWorker && xhr._calls !== calls) return;
+      xhr.dispatchEvent(trustEvent(new global.ProgressEvent(type)));
+    }
+  };
+  // The end of abort(): a request that is done becomes unsent, without an event, and its answer goes.
+  //
+  // As in Firefox, getResponseHeader still finds the headers of an answer that had come, and a worker's request
+  // keeps all but getAllResponseHeaders.
+  const unsendRequest = xhr => {
+    if (xhr.readyState !== 4) return;
+    xhr.readyState = 0;
+    const headers = xhr._responseHeaders;
+    if (!isWorker) resetResponse(xhr);
+    xhr._responseHeaders = headers;
+    xhr._rawHeaders = [];
+  };
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
     constructor() {
       super(xhrToken);
@@ -3018,6 +3050,10 @@
       this.timeout = 0;
       this._headers = headersOf(null, "request");
       this._responseHeaders = new Headers();
+      // whether send() was called and the request has not ended (mFlagSend)
+      this._sending = false;
+      // how many times open() and abort() were called (a worker's mEventStreamId)
+      this._calls = 0;
       // nothing is sent as a body stream, so it gets no events
       this.upload = new XMLHttpRequestUpload(xhrToken);
     }
@@ -3044,12 +3080,13 @@
         throw e;
       }
       this._fetchGeneration = null;
+      this._sending = false;
+      this._calls++;
       this._released = false;
       this._method = method;
       this._url = resolved;
       this._blobLive = isBlobURL(this._url) && __mrtBlobURL(3, this._url);
       this._async = async !== false;
-      this._aborted = false;
       this._headers = headersOf(null, "request");
       resetResponse(this);
       this.readyState = 1;
@@ -3111,7 +3148,15 @@
       if (isBlobURL(this._url)) return headerValue(headers, "content-type").split(";")[0];
       return headersMimeType(headers)?.essence || "text/xml";
     }
-    abort() { this._aborted = true; }
+    // XMLHttpRequestMainThread::AbortInternal, XMLHttpRequestWorker::Abort. A handler of its events may open the
+    // request again: then the state stays 1.
+    abort() {
+      if (this._released) return;
+      this._calls++;
+      const state = this.readyState;
+      if ((state === 1 && this._sending) || state === 2 || state === 3) failRequest(this, ["abort", "loadend"]);
+      unsendRequest(this);
+    }
     send(body = null) {
       // (converted first: a body's toString may call open() or abort())
       body = bodyInit(body);
@@ -3125,7 +3170,7 @@
         catch (e) { report("console", "error", ["XMLHttpRequest:", e]); return null; }
       };
       // aborted, navigated away, or opened again since
-      const ended = () => this._aborted || load.dropped() || this._fetchGeneration !== generation;
+      const ended = () => load.dropped() || this._fetchGeneration !== generation;
       const complete = r => {
         if (ended()) return;
         // a long poll Firefox has not answered: the request stays in flight, no events
@@ -3145,6 +3190,7 @@
           this.dispatchEvent(trustEvent(new Event("readystatechange")));
           if (ended()) return;
         }
+        this._sending = false;
         this.readyState = 4;
         if (r) {
           this.status = r.status;
@@ -3163,7 +3209,10 @@
           else this.response = this.responseText;
           if (this.responseType === "" && !isWorker) this.responseXML = this._documentResponse();
         }
+        // (an open() or abort() in a handler stops the others only in a worker, as in failRequest)
+        const calls = this._calls;
         for (const type of ["readystatechange", r ? "load" : "error", "loadend"]) {
+          if (isWorker && this._calls !== calls) return;
           this.dispatchEvent(trustEvent(new Event(type)));
         }
       };
@@ -3172,22 +3221,18 @@
       // and when document.open ends it (B565).
       const generation = this._fetchGeneration = {};
       const load = trackOtherLoad(aborts => {
-        if (this._aborted || this._fetchGeneration !== generation) return;
-        this._fetchGeneration = null;
-        this.readyState = 4;
-        resetResponse(this);
-        for (const type of aborts ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
-          this.dispatchEvent(trustEvent(new Event(type)));
-        }
+        if (this._fetchGeneration !== generation) return;
+        failRequest(this, aborts ? ["abort", "loadend"] : ["loadend"]);
+        unsendRequest(this);
       });
+      this._sending = true;
       if (this._async) {
         const r = request();
         if (r?.job) {
-          this._aborted = false;
           receiveResponse(r, ended).then(response => {
             if (this._fetchGeneration === generation) complete(response);
           }, error => {
-            if (this._fetchGeneration !== generation || this._aborted) return;
+            if (this._fetchGeneration !== generation) return;
             report("console", "error", ["XMLHttpRequest:", error]); complete(null);
           }).finally(load);
         } else if (!(r && r.pending)) afterNetwork(r, () => { load(); complete(r); });

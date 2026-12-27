@@ -293,6 +293,9 @@ bench/bridge-cases/worker-timer-dispatch.html
 bench/bridge-cases/worker.html
 bench/bridge-cases/xframes-child.html
 bench/bridge-cases/xframes.html
+bench/bridge-cases/xhr-abort-worker.js
+bench/bridge-cases/xhr-abort.case.json
+bench/bridge-cases/xhr-abort.html.in
 bench/bridge-cases/xhr-charset.html
 bench/bridge-cases/xsite-child.html
 bench/bridge-cases/xsite.html
