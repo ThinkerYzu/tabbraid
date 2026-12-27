@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Setting the location of a frame of another tab</title>
+<body>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// A page (localhost) has a frame of its origin and one of a third site (127.0.0.2). Each of its buttons opens
+// a window (step=window), `by`: of the page's origin, of its site on another port (`port2`), of the third
+// site's origin, or of another site (127.0.0.1). It sets the location of the page's two frames; then the
+// page sets that of the window's frame. Each reports to the server what it saw, as a request with step=report.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), by = query.get("by"), port2 = query.get("port2");
+const hosts = { own: `localhost:${location.port}`, port: `localhost:${port2}`, third: `127.0.0.2:${location.port}`, other: `127.0.0.1:${location.port}` };
+// (the documents of another port are asked for the same way: every host here has that name for them)
+if (location.port === port2) for (const name of ["own", "third", "other"]) hosts[name] = hosts[name].replace(port2, query.get("port1"));
+const port1 = location.port === port2 ? query.get("port1") : location.port;
+const at = (name, next, more = "") => `http://${hosts[name]}/nav-win-navigate?step=${next}&port1=${port1}&port2=${port2}${more}`;
+var report = entry => fetch("/nav-win-navigate?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, ...entry })));
+const outcome = f => { try { f(); return "no error"; } catch (e) { return e instanceof DOMException ? e.name : "not a DOMException: " + e; } };
+const frame = src => new Promise(done => { const el = document.createElement("iframe"); el.src = src; el.onload = done; document.body.append(el); });
+const loaded = () => new Promise(done => { if (document.readyState === "complete") done(); else addEventListener("load", () => setTimeout(done)); });
+const message = test => new Promise(done => addEventListener("message", function got(e) {
+  if (test(e.data)) { removeEventListener("message", got); done(e.data); }
+}));
+// Sets the location of `win`, and waits for its new document if that is allowed
+async function navigate(win, name, how, call) {
+  const moved = message(data => data.moved === call), url = at(name, "moved", `&by=${call}`);
+  const result = outcome(() => { if (how === "replace") win.location.replace(url); else win.location = url; });
+  if (result === "no error") await moved;
+  return result;
+}
+
+const steps = {
+  async page() {
+    await frame(at("own", "frame"));
+    await frame(at("third", "frame"));
+    await loaded();
+    let w = null;
+    for (const name of ["own", "port", "third", "other"]) {
+      const button = document.createElement("button");
+      button.id = button.textContent = name;
+      document.body.append(button);
+      button.addEventListener("click", () => { w = window.open(at(name, "window", `&by=${name}`), "_blank"); });
+    }
+    // (what a frame here tells its top is for the window that navigated it)
+    addEventListener("message", async e => {
+      if (e.data.moved && !e.data.moved.startsWith("page")) w.postMessage(e.data, "*");
+      if (e.data.done) report({ by: e.data.done, navigates: await navigate(w[0], "own", "href", `page-${e.data.done}`), done: true });
+    });
+    report({ ready: true });
+  },
+  async window() {
+    // (of the page's origin in the window of the third site, else of the third site)
+    await frame(at(by === "third" ? "own" : "third", "frame"));
+    await loaded();
+    const own = await navigate(opener[0], "own", "href", `${by}-0`), third = await navigate(opener[1], "third", "replace", `${by}-1`);
+    const script = [0, 1].map(i => outcome(() => { opener[i].location = `javascript:void report({ by: "${by}", script: ${i} })`; }));
+    report({ by, own, third, script });
+    opener.postMessage({ done: by }, "*");
+  },
+  moved() {
+    report({ by, host: location.hostname, referrer: document.referrer });
+    // (its window's page is the one that asked, or passes this on to it)
+    top.postMessage({ moved: by }, "*");
+    if (top.opener) top.opener.postMessage({ moved: by }, "*");
+  },
+};
+if (steps[step]) steps[step]();
+}
+</script>

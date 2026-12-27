@@ -46,7 +46,7 @@ def load(names, **settings):
     return namespace
 
 
-NS = load(("Frames", "FrameSessions", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "hears_closed_window", "answer_at",
+NS = load(("Frames", "FrameSessions", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "may_navigate_frame", "hears_closed_window", "answer_at",
            "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer", "entry_nav", "navigation_entries",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
@@ -651,6 +651,38 @@ class Authorization(unittest.TestCase):
         self.frames.frame_origin[1] = "null"
         self.assertIsNone(to("window:0:11", "null"))
 
+    def test_navigation_of_a_frame_by_another_tab(self):
+        """Task a3eae432: the frame, or a window above it, must be of the sender's origin"""
+        self.tell_frames()
+        self.frames.handle(self.page, {"op": "frameList", "window": 12, "frames": [[15, None, "deep"]], "askers": [], "origins": [[15, "http://y.a.test"]]})
+        tell = lambda origins: self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1, ""], [12, None, "own"], [13, 2, ""]],
+                                                              "askers": [[1, 11], [2, 13]], "origins": origins})
+        # (that of a frame in another runtime is the driver's to know, not the page's to say)
+        tell([[12, "http://x.a.test"], [11, "http://evil.test"], [99, "http://evil.test"]])
+        self.assertEqual(self.page.window_origins, {12: "http://x.a.test", 15: "http://y.a.test"})
+
+        def ask(place, origin, url="http://z.test/"):
+            answer, change = self.frames.navigation_from_tab(self.page, place, {"origin": origin, "url": url, "referrer": "r", "replace": True})
+            return answer, change and (change[0], {k: v for k, v in change[1].items() if k in ("to", "toFrame")})
+        refused, dropped = ({"refused": True}, None), ({}, None)
+        own, far, deep = ({}, (self.page, {"toFrame": 12})), ({}, (self.b, {"to": 1})), ({}, (self.page, {"toFrame": 15}))
+        for place, origin, expected in (
+                ("window:0:12", "http://x.a.test", own), ("window:0:12", "http://a.test", own), ("window:0:12", "http://y.a.test", refused),
+                ("window:0:12", "http://b.test", refused), ("window:0:12", "null", refused), ("window:0:12", None, refused),
+                ("window:0:11", "http://b.test", far), ("window:0:11", "http://a.test", far), ("window:0:11", "http://evil.test", refused),
+                ("window:0:15", "http://y.a.test", deep), ("window:0:15", "http://x.a.test", deep), ("window:0:15", "http://a.test", deep),
+                ("window:0:15", "http://b.test", refused), ("window:0:99", "http://a.test", dropped), ("parent", "http://a.test", dropped)):
+            self.assertEqual(ask(place, origin), expected, (place, origin))
+        # a javascript: URL runs only in a document of the sender's origin, and is never refused
+        self.assertEqual(ask("window:0:12", "http://x.a.test", "javascript:1"), own)
+        self.assertEqual(ask("window:0:12", "http://a.test", "javascript:1"), dropped)
+        self.assertEqual(ask("window:0:12", "http://b.test", "javascript:1"), dropped)
+        # the frame has another document, then it is gone, and with it the frames in it
+        tell([[12, "http://a.test"]])
+        self.assertEqual(ask("window:0:12", "http://x.a.test"), refused)
+        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [], "askers": []})
+        self.assertEqual(self.page.window_origins, {})
+
     def test_message_to_another_tab_names_the_sending_frame(self):
         self.tell_frames()
         self.assertEqual(self.frames.place_of(self.page, 0), {})
@@ -664,7 +696,7 @@ class Authorization(unittest.TestCase):
 
     def test_drivers_ask_each_other(self):
         ends = socket.socketpair()
-        a, b = (viewer_windows.Link(sock, lambda place, name=name: [name, place]) for sock, name in zip(ends, "ab"))
+        a, b = (viewer_windows.Link(sock, lambda place, navigation, name=name: [name, place]) for sock, name in zip(ends, "ab"))
         got = []
         readers = [threading.Thread(target=lambda link=link: got.extend(link.messages())) for link in (a, b)]
         for reader in readers:
@@ -675,7 +707,7 @@ class Authorization(unittest.TestCase):
                 self.assertEqual(answer.result(), ["b" if link is a else "a", n])
         a.send({"kind": "message", "data": 1})
         # an ask that is waiting when the other end goes ends at once, and so does a later one
-        b.answer = lambda place: b.close()
+        b.answer = lambda place, navigation: b.close()
         start = time.monotonic()
         self.assertIsNone(a.ask(None))
         self.assertIsNone(a.ask(None))

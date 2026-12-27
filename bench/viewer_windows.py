@@ -17,6 +17,8 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
                     {"kind": "closed"}                                       it ended
   either way        {"kind": "ask", "id", "place"}                          the frames of the page's window
                     {"kind": "answer", "id", "answer"}                       or of its frame at "place"
+                    {"kind": "ask", "id", "place", "navigation"}             location set of that frame; the answer
+                    says whether it is refused. "navigation": {"origin", "url", "referrer", "replace", "activated"}
 
 A frame's place is "window:R:N", as within a tab (mini_realsites.py window_name).
 
@@ -41,8 +43,8 @@ ANSWER_TIMEOUT = 2      # seconds; the page's script waits meanwhile
 
 
 class Link:
-    """One end of a socketpair: JSON lines out (thread-safe), JSON lines in. `answer(place)`: what an
-    `ask` of the other end gets; it runs in the thread that reads the messages."""
+    """One end of a socketpair: JSON lines out (thread-safe), JSON lines in. `answer(place, navigation)`:
+    what an `ask` of the other end gets; it runs in the thread that reads the messages."""
 
     def __init__(self, sock, answer):
         self.sock = sock
@@ -53,9 +55,10 @@ class Link:
         self.last_ask = 0
         self.ended = False
 
-    def ask(self, place):
-        """The other end's answer about `place`, or None if it ended or took too long. The caller must
-        hold no lock that this end's `answer` needs: both ends may ask at once."""
+    def ask(self, place, navigation=None):
+        """The other end's answer about `place`, or None if it ended or took too long: the frames there, or
+        whether it refuses to make the location change `navigation`. The caller must hold no lock that this
+        end's `answer` needs: both ends may ask at once."""
         with self.lock:
             if self.ended:
                 return None
@@ -63,7 +66,7 @@ class Link:
             number, got = self.last_ask, queue.SimpleQueue()
             self.asked[number] = got
         try:
-            return got.get(timeout=ANSWER_TIMEOUT) if self.send({"kind": "ask", "id": number, "place": place}) else None
+            return got.get(timeout=ANSWER_TIMEOUT) if self.send({"kind": "ask", "id": number, "place": place, "navigation": navigation}) else None
         except queue.Empty:
             return None
         finally:
@@ -91,7 +94,7 @@ class Link:
                 if not isinstance(msg, dict):
                     continue
                 if msg.get("kind") == "ask":
-                    self.send({"kind": "answer", "id": msg.get("id"), "answer": self.answer(msg.get("place"))})
+                    self.send({"kind": "answer", "id": msg.get("id"), "answer": self.answer(msg.get("place"), msg.get("navigation"))})
                 elif msg.get("kind") == "answer":
                     with self.lock:
                         got = self.asked.get(msg.get("id"))
@@ -137,8 +140,8 @@ class Windows:
     each window's viewer lists (the opener's), `store` the profile store they share; `deliver(msg)` queues a message for the driver's
     current document, one still loading included (windowMessage, windowClosed, windowNavigate); `viewer()` is the current viewer,
     told of each window's state for the browser tab it shows it in; `origins()` the origins of the
-    driver's current document and of its opener's page (None: no opener); `frames(place)` what a window
-    may know of this page's frames (Link's `answer`)."""
+    driver's current document and of its opener's page (None: no opener); `frames(place, navigation)` what a
+    window may know of this page's frames, or its location change of one (Link's `answer`)."""
 
     def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins, frames):
         self.out_dir, self.script, self.runtime, self.store = out_dir, script, runtime, store
@@ -194,7 +197,7 @@ class Windows:
         theirs.close()
         request_file.close()
         log.close()
-        link = Link(mine, self.frames if req.get("opener") else lambda place: None)
+        link = Link(mine, self.frames if req.get("opener") else lambda place, navigation: None)
         with self.lock:
             self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False}
             if name:
@@ -261,12 +264,12 @@ class Windows:
         if child is not None and child["state"] in ("opening", "ready"):
             child["link"].send(msg)
 
-    def ask(self, n, place):
-        """The frames of window n, or of its frame at `place`; None until its document is there, and once
-        it ended."""
+    def ask(self, n, place, navigation=None):
+        """The frames of window n, or of its frame at `place`, or whether it refuses `navigation` of that
+        frame (Link.ask); None until its document is there, and once it ended."""
         with self.lock:
             child = self.children.get(n)
-        return child["link"].ask(place) if child is not None and child["state"] == "ready" else None
+        return child["link"].ask(place, navigation) if child is not None and child["state"] == "ready" else None
 
     def tell_origins(self):
         """Tell every open window the origins its navigations of its opener are checked against."""
@@ -317,12 +320,12 @@ def opening_request(fd):
 
 class ChildLink:
     """The child's side: its link to the opener's driver (MRT_WINDOW_FD) and the request that opened
-    it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages, `on_ask(place)` answers its
-    asks; `on_end()` runs when the link closes (the opener's driver ended): this window ends too."""
+    it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages, `on_ask(place, navigation)`
+    answers its asks; `on_end()` runs when the link closes (the opener's driver ended): this window ends too."""
 
     def __init__(self, request, fd):
         self.request = request
-        self.link = Link(socket.socket(fileno=fd), lambda place: self.on_ask(place))
+        self.link = Link(socket.socket(fileno=fd), lambda place, navigation: self.on_ask(place, navigation))
         self.on_message = None
         self.on_ask = None
         self.on_end = None
@@ -345,5 +348,5 @@ class ChildLink:
             self.ready_sent = True
         return self.link.send(msg)
 
-    def ask(self, place):
-        return self.link.ask(place)
+    def ask(self, place, navigation=None):
+        return self.link.ask(place, navigation)

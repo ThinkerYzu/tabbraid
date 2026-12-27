@@ -23570,6 +23570,8 @@
       // (the old document's frames of other sites end with it, as its other frames have: CloseFramesOf)
       for (const el of [...crossFrames.values()]) if (el.ownerDocument !== document) replaceCrossOriginFrame(el);
       framesChanged();
+      // (this window's origin is in its embedder's list)
+      embedderFramesChanged();
       // (a new document has no user activation; the first one keeps the initial about:blank's, whose
       // window Gecko reuses)
       if (principalURL !== null) {
@@ -24807,7 +24809,7 @@
   // frame's: also for a window of this origin, whose document is in another process (no synchronous
   // access). Messages, location changes and close go through the drivers' link; "windowClosed" says
   // the window ended. The driver knows the opener's current origin, so it decides whether this window
-  // may navigate it (nsContentUtils::CanNavigate).
+  // may navigate it (nsContentUtils::CanNavigate); for a frame of the window, the other driver does.
   //
   // A frame of such a window has a proxy too (opener[0], a message's source). The driver there names it by
   // its place ("window:R:N", as within a tab: FAR), and is asked for the frames each time.
@@ -24834,14 +24836,10 @@
     }
     const isClosed = () => closedWindows().has(id);
     // (a javascript: URL goes to the other driver too, which knows whether both windows are of one origin)
-    const navigate = (u, caller) => {
+    const navigate = (u, caller, replace) => {
       const { mrt, source, url } = urlFrom(caller, u);
-      if (place !== undefined) {
-        // (its driver does not say who may navigate it: refused, as Firefox does for a window of another origin)
-        if (/^javascript:/i.test(url)) return;
-        throw mrt.makeException("Property access denied.", "SecurityError");
-      }
-      const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, url, referrer: source.referrer });
+      const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, place, url, referrer: source.referrer,
+        ...(place === undefined ? {} : { replace: !!replace, activated: !!source.activated }) });
       if (reply && reply.refused) throw mrt.makeException("Property access denied.", "SecurityError");
     };
     const methods = {
@@ -24879,7 +24877,7 @@
         throw deniedProperty(caller, name);
       }, "get", 3),
       set: __mrtWithIncumbent((caller, _, name, value) => {
-        if (name === "location") { navigate(String(value), caller); return true; }
+        if (name === "location") { navigate(String(value), caller, false); return true; }
         throw deniedProperty(caller, name);
       }, "set", 4),
       has: __mrtWithIncumbent((caller, _, name) => {
@@ -24983,14 +24981,33 @@
   // A driver message about another top-level window: a message, its end, or (from the opener) a
   // location change of this window.
   //
-  // A message can be for a frame: `toFrame`, the window of that number here, whose origin the driver does not
-  // know, or `to`, the driver's id of a frame that runs in this runtime. This runs in the runtime's first window.
+  // A message or location change can be for a frame: `toFrame`, the window of that number here, whose origin
+  // the driver does not know, or `to`, the driver's id of a frame that runs in this runtime. This runs in the
+  // runtime's first window.
   function deliverWindowEvent(m) {
     if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
-    if (m.kind === "windowNavigate") { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
+    if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
     const win = m.toFrame !== undefined ? windowNumbered(m.toFrame)
       : (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
-    if (win) win.__mrt.receiveWindowMessage(m, global);
+    if (!win) return;
+    if (m.kind === "windowNavigate") win.__mrt.navigateFromTab(m);
+    else win.__mrt.receiveWindowMessage(m, global);
+  }
+  // Another tab's window set the location of this window, a frame's (`m`, a windowNavigate). The driver has
+  // checked that it may.
+  //
+  // The document's request comes from the window that set it. The driver takes a request only from a window of
+  // this runtime: the nearest one here that is of the same origin stands for it, else this one does.
+  function navigateFromTab(m) {
+    // (this window may have another document since the driver's check, and a script runs in the one there is)
+    if (/^\s*javascript:/i.test(m.url) && (m.origin !== global.origin || m.origin === "null")) return;
+    const el = isFrameWindow ? __mrtWindows(20) : null, mrt = el && mrtOf(el.ownerDocument.defaultView);
+    let from = global.__mrt;
+    while (from && from.navigationSource().origin !== m.origin) from = from.embedderHere();
+    from = from || global.__mrt;
+    navigateTo(m.url, { referrer: m.referrer, blankBase: null, location: true, replace: m.replace, activated: m.activated, elsewhere: m.origin !== global.origin,
+      frame: mrt ? { el, mrt } : undefined,
+      initiator: { ctx: from.bridgeContext(), origin: from.navigationSource().origin, referrer: m.referrer, referrerPolicy: "", metaReferrer: "" } });
   }
   // The `__mrt` of the window whose proxies of other tabs' windows this window's script gets: that of `first`,
   // the runtime's first window, if it is of this window's origin, so that both have one object (e.source ===
@@ -25441,7 +25458,7 @@
   // Whether windows of another runtime may read this window's frames: those of the tab, or a top-level window
   // that this runtime's page opened or was opened by
   const framesAreRead = () => shared.crossFrames || shared.frameProcess || shared.hasAuxiliaryWindow;
-  // The frames of this window (window.frames) go to the driver when they or their names change, while
+  // The frames of this window (window.frames) go to the driver when they, their names or origins change, while
   // another runtime has windows that may read them (framesOfRemote, auxiliaryFrames).
   //
   // They go when the script that changed them ends, and before any other request, as the changes of
@@ -25457,18 +25474,22 @@
     if (!frameListChanged) return;
     frameListChanged = false;
     if (!framesAreRead()) return;
-    const elements = __mrtWindows(21), frames = [], numbers = new Map();
+    const elements = __mrtWindows(21), frames = [], origins = [], numbers = new Map();
     for (let i = 1; i < elements.length; i += 2) {
       const id = crossFrameOf.get(elements[i]) ?? null;
       // (the driver knows the name of a frame in another runtime: frameOpen, frameName)
       appendOwn(frames, [elements[i + 1], id, id === null ? contextNames.byWindow.get(frameWindowOf(elements[i])) ?? "" : ""]);
+      // (by these the driver decides which windows of another tab may navigate the frame; it knows the origin of
+      // one in another runtime)
+      const mrt = id === null ? mrtOf(frameWindowOf(elements[i])) : undefined;
+      if (mrt) appendOwn(origins, [elements[i + 1], mrt.navigationSource().origin]);
       numbers.set(elements[i], elements[i + 1]);
     }
     // (every frame that asks for them, also one whose document has not come, and one in a shadow tree,
     // which is not among them)
     const askers = [];
     crossFrames.forEach((el, id) => { appendOwn(askers, [id, numbers.get(el) ?? null]); });
-    try { bridge("frameList", { window: elements[0], frames, askers, own: isFrameRuntime, frame: rootFrameId }); } catch (e) {}
+    try { bridge("frameList", { window: elements[0], frames, origins, askers, own: isFrameRuntime, frame: rootFrameId }); } catch (e) {}
   }
   // This window's script gave it another name, by which the windows of another runtime may look for it:
   // the driver is told of a frame whose embedder is there, else the embedder has it in its list.
@@ -25477,8 +25498,12 @@
       try { bridge("frameName", { frame: rootFrameId, name: contextNames.byWindow.get(global) }); } catch (e) {}
       return;
     }
+    embedderFramesChanged();
+  }
+  // What the list of frames of the window that embeds this one says of this one is no longer true
+  function embedderFramesChanged() {
     const el = __mrtWindows(20);
-    if (el) el.ownerDocument.defaultView.__mrt.framesChanged();
+    if (el) mrtOf(el.ownerDocument.defaultView)?.framesChanged?.();
   }
   const crossFrameOf = new WeakMap();
   global.__mrt.controlRead.frame = el => listLengthOf(crossFrameOf, el);
@@ -25927,6 +25952,7 @@
     },
     auxiliaryWindow,
     receiveWindowMessage,
+    navigateFromTab,
     // whether this window is the page's and has an opener in another tab, and that window for this window's
     // script when it is a frame's
     hasPageOpener: () => hasPageOpener,

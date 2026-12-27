@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2663,6 +2663,11 @@ class Runtime(unittest.TestCase):
             page = "nav-win-start"
         if self._testMethodName == "test_windows_of_far_frames":
             page = "nav-win-far?step=page"
+        if self._testMethodName == "test_windows_navigate_frames":
+            # (the other port of the page's host; the test serves it)
+            self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
+            self.addCleanup(self.second.server_close)
+            page = f"nav-win-navigate?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -10441,6 +10446,47 @@ onmessage = e => {{
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
         self.assertEqual(self.requests_for("refused"), [])
+
+    def test_windows_navigate_frames(self):
+        """Task a3eae432: a window sets the location of a frame of another tab if it is of the origin of the
+        frame or of a window above it. Each document of nav-win-navigate.html reports what it saw; Firefox 162
+        gives the same reports"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(test):
+            end = time.monotonic() + 20
+            while not any(test(r) for r in reports()):
+                self.assertLess(time.monotonic(), end, [r["path"] for r in self.nav_requests])
+                time.sleep(0.1)
+        wait(lambda r: r.get("ready"))
+        for name in ("own", "port", "third", "other"):
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+            wait(lambda r: r.get("done") and r["by"] == name)
+        local, third = f"http://localhost:{port}", f"http://127.0.0.2:{port}"
+        window = lambda origin, by: f"{origin}/nav-win-navigate?step=window&port1={port}&port2={port2}&by={by}"
+        page = f"{local}/nav-win-navigate?step=page&port2={port2}"
+        yes, no, ran = "no error", "SecurityError", ["no error", "no error"]
+        moved = lambda by, host, referrer: {"at": "moved", "by": by, "host": host, "referrer": referrer}
+        expected = [
+            {"at": "page", "ready": True},
+            {"at": "window", "by": "own", "own": yes, "third": yes, "script": ran},
+            {"at": "window", "by": "port", "own": no, "third": no, "script": ran},
+            {"at": "window", "by": "third", "own": no, "third": yes, "script": ran},
+            {"at": "window", "by": "other", "own": no, "third": no, "script": ran},
+            {"at": "moved", "by": "own", "script": 0}, {"at": "moved", "by": "third", "script": 1},
+            moved("own-0", "localhost", window(local, "own")), moved("own-1", "127.0.0.2", local + "/"), moved("third-1", "127.0.0.2", window(third, "third")),
+            moved("page-own", "localhost", page), moved("page-third", "localhost", page),
+            *({"at": "page", "by": by, "navigates": result, "done": True} for by, result in (("own", yes), ("port", no), ("third", yes), ("other", no)))]
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
 
     def test_windows(self):
         port = self.server.server_port

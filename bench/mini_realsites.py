@@ -2563,6 +2563,13 @@ def may_navigate_opener(sender, opener, above, site_of):
     return site is not None and opener not in (None, "null") and site_of(opener + "/") == site
 
 
+def may_navigate_frame(sender, origins):
+    """Whether a window of another tab, whose document is of origin `sender`, may navigate a frame.
+    `origins`: those of the frame's document and of each window above it. One must be the sender's
+    (nsContentUtils::CanNavigate); in Firefox one of its site is not enough, unlike for an opener."""
+    return sender not in (None, "null") and sender in origins
+
+
 def hears_closed_window(sender, opener, site_of):
     """Whether an opener whose document is of origin `opener` gets a message that a window of origin
     `sender` posts after its own close(). In Firefox a message to another process goes through the
@@ -2604,6 +2611,9 @@ class Runtime:
         # the frames of each of its windows, by the window's number in it (Frames.frame_list): in the order
         # of their indexes, each [its number, the frame's id or None, its name if it has no id]
         self.window_frames = {}
+        # the number of each of those frames that runs in this runtime too -> its document's origin, as the
+        # runtime says: it decides only who may navigate that frame (Frames.navigation_from_tab)
+        self.window_origins = {}
         self.viewport = None        # its first window's inner size, [width, height] (env in the API process)
         self.prefers_dark = False   # whether its first window prefers a dark color scheme (its frame element's)
         self.csp = []               # its document's Trusted Types directives (env in the API process)
@@ -3951,7 +3961,8 @@ class Frames:
             e = {"id": rt.id, "image": image(rt), "url": rt.url, "origin": rt.origin, "site": rt.site, "viewport": rt.viewport, "prefersDark": rt.prefers_dark,
                  "secure": getattr(rt, "secure", False), "isolated": getattr(rt, "isolated", False),
                  "partition": rt.ckpt_partition, "queue": rt.queue, "portScope": rt.port_scope, "time": rt.time, "posted": rt.posted,
-                 "referrer": rt.referrer, "windowFrames": [[number, frames] for number, frames in sorted(rt.window_frames.items())]}
+                 "referrer": rt.referrer, "windowFrames": [[number, frames] for number, frames in sorted(rt.window_frames.items())],
+                 "windowOrigins": sorted(rt.window_origins.items())}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
                 e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store, sandboxed=rt.sandboxed,
@@ -4010,6 +4021,7 @@ class Frames:
         self.refused = list(manifest.get("refused") or [])
         self.sessions.restore(manifest.get("frameSessions") or [])
         self.page.window_frames = dict(manifest["page"].get("windowFrames") or [])
+        self.page.window_origins = dict(manifest["page"].get("windowOrigins") or [])
         self.frame_places = {fid: (number, window) for fid, number, window in manifest.get("framePlaces") or []}
         self.frame_windows = dict(manifest.get("frameWindows") or [])
         self.frame_names = dict(manifest.get("frameNames") or [])
@@ -4036,6 +4048,7 @@ class Frames:
             rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
             rt.window_frames = dict(e.get("windowFrames") or [])
+            rt.window_origins = dict(e.get("windowOrigins") or [])
             rt.time = e.get("time", 0.0)
             rt.loaded = e["loaded"]
             # (its ports keep their ids, which carry its scope)
@@ -4843,7 +4856,7 @@ class Frames:
         """frameList: a window of `rt` tells the frames it has (`frames`, Runtime.window_frames' form), and
         which frames that run in other runtimes it embeds (`askers`: [frame id, its number or None]).
         `own`: the window is the one of `rt`'s frame `frame`, None: the one `rt` was started for. Only
-        `rt`'s own frames count."""
+        `rt`'s own frames count. `origins`: [number, origin] of those that run in `rt`."""
         def own(fid):
             fid = self.current_frame(rt, fid) if type(fid) is int else None
             return fid if fid is not None and self.frame_parent.get(fid) is rt else None
@@ -4855,9 +4868,16 @@ class Frames:
         frames = [[number, own(fid), str(name)] for number, fid, name in entries("frames", 3) if type(number) is int]
         # (a removed frame's windows are gone)
         gone = [e[0] for e in rt.window_frames.get(window, []) if all(e[0] != f[0] for f in frames)]
+        for number in [e[0] for e in rt.window_frames.get(window, [])]:
+            rt.window_origins.pop(number, None)
         while gone:
-            gone += [e[0] for e in rt.window_frames.pop(gone.pop(), [])]
+            inner = [e[0] for e in rt.window_frames.pop(gone.pop(), [])]
+            for number in inner:
+                rt.window_origins.pop(number, None)
+            gone += inner
         rt.window_frames[window] = frames
+        here = {number for number, fid, _ in frames if fid is None}
+        rt.window_origins.update((number, str(origin)) for number, origin in entries("origins", 2) if type(number) is int and number in here)
         for fid, number in entries("askers", 2):
             if own(fid) is not None:
                 self.frame_places[own(fid)] = number, window
@@ -4979,6 +4999,28 @@ class Frames:
         if rt is None or rt.done:
             return None
         return rt, {**message, **routed}
+
+    def navigation_from_tab(self, page, place, navigation):
+        """The answer to a window of another tab that sets the location of the frame at `place`, and what
+        makes the change: the runtime and its message. ({"refused": True}, None) is a SecurityError there;
+        ({}, None) a change that is dropped, for a frame that is gone and for a javascript: URL that the
+        frame's document may not run."""
+        window = self.window_called(page, None, place) if self.window_numbers(place) else None
+        rt, routed = (window[0], {"toFrame": window[1]}) if isinstance(window, tuple) else (self.frame_host.get(window), {"to": window})
+        if rt is None or rt.done:
+            return {}, None
+        origins, up = [], window
+        while up is not None:
+            origins.append(self.frame_origin.get(up) if not isinstance(up, tuple) else up[0].origin if up == (page, 0) else up[0].window_origins.get(up[1]))
+            up = self.window_parent(up)
+        sender, url = navigation.get("origin"), navigation.get("url")
+        if is_javascript_url(url):
+            if not may_navigate(sender, origins[0], url):
+                return {}, None
+        elif not may_navigate_frame(sender, origins):
+            return {"refused": True}, None
+        return {}, (rt, {"kind": "windowNavigate", "origin": sender, "url": url, "referrer": navigation.get("referrer") or "",
+                         "replace": bool(navigation.get("replace")), "activated": bool(navigation.get("activated")), **routed})
 
     def move_frame_ports(self, sender, target, envelope):
         """Update ownership before queueing an envelope, including ports in its queued messages."""
@@ -6654,10 +6696,18 @@ def run(name, url, app=None):
                     rt.queue.append(dict(msg, time=0.0))
             frames.viewer.wake()
 
-        def frames_here(place):
-            """The answer to another tab's ask for the frames of the window at `place` here."""
+        def frames_here(place, navigation=None):
+            """The answer to another tab's ask for the frames of the window at `place` here, or to its location
+            change `navigation` of that frame, which is a task of the frame's window."""
             with frames.serving:
-                return frames.frames_at(window_page, place)
+                if navigation is None:
+                    return frames.frames_at(window_page, place)
+                answer, change = frames.navigation_from_tab(window_page, place, navigation)
+                if change:
+                    change[0].queue.append(dict(change[1], time=0.0))
+            if change:
+                frames.viewer.wake()
+            return answer
 
         def message_between_tabs(rt, req):
             """The message of windowMessage `req` for the other driver."""
@@ -6670,7 +6720,7 @@ def run(name, url, app=None):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
             page opened) "opener" or "self". A location change the opener refuses answers
             {"refused": True}, a SecurityError in the page. `place`: a frame of that window (windowMessage,
-            windowFrames)."""
+            windowFrames, windowNavigate: the other driver decides about that one)."""
             nonlocal windows, closed_itself, disowned
             kind, to = req["op"], req.get("to")
             if kind == "windowDisown":
@@ -6683,11 +6733,14 @@ def run(name, url, app=None):
                     windows = viewer_windows.Windows(OUT_DIR, os.path.abspath(__file__), name, os.path.abspath(api.store), deliver_window, lambda: frames.viewer,
                                                      lambda: [window_page.origin, opener_origins[0]], frames_here)
                 return windows.open(rt, req, api_site(rt))
-            if kind == "windowFrames":
+            if kind == "windowFrames" or (kind == "windowNavigate" and req.get("place") is not None):
                 # (no lock is held: the other driver may ask this one meanwhile)
+                asked = [req.get("place")]
+                if kind == "windowNavigate":
+                    asked.append({k: req.get(k) for k in ("origin", "url", "referrer", "replace", "activated")})
                 if to == "opener":
-                    return {"ok": OPENER_LINK.ask(req.get("place")) if OPENER_LINK is not None and WINDOW.get("opener") else None}
-                return {"ok": windows.ask(to, req.get("place")) if windows is not None and isinstance(to, int) else None}
+                    return {"ok": OPENER_LINK.ask(*asked) if OPENER_LINK is not None and WINDOW.get("opener") else None}
+                return {"ok": windows.ask(to, *asked) if windows is not None and isinstance(to, int) else None}
             if to == "self":
                 if kind == "windowClose" and OPENER_LINK is not None:
                     closed_itself = True
