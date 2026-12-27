@@ -54,6 +54,12 @@ body { margin: 8px; font: 16px sans-serif; height: 3000px }
   run("z-index in it", P("a") + P("b"), () => { $("a").style.zIndex = 5; $("b").style.zIndex = -5; open("a", "b"); return at(); });
   run("reopened", P("a") + P("b"), () => { open("a", "b"); const first = at(); $("a").hidePopover(); const second = at(); open("a"); return [first, second, at()].join(" // "); });
   run("two dialogs", D("a") + D("b"), () => { open("a", "b"); const first = at(); $("b").close(); return first + " // " + at(); });
+  run("modal again after its open was removed", D("a") + D("b"), () => {
+    open("a", "b");
+    const seen = [at()], step = act => { try { act(); } catch (e) { seen.push(e.name); } seen.push(at() + " " + [$("a").matches(":modal"), $("b").matches(":modal")]); };
+    step(() => $("a").removeAttribute("open")); step(() => $("a").showModal()); step(() => $("b").close()); step(() => $("a").close());
+    return seen.join(" // ");
+  });
   run("dialog between popovers", P("a") + D("b") + P("c"), () => { open("a", "b", "c"); return at(); });
   run("dialog over popovers", P("a") + P("c") + D("b"), () => { open("a", "c", "b"); return at(); });
   run("nested", P("a", "", "a" + P("b", "", "b" + P("c"))), () => { open("a", "b", "c"); const first = at(); $("a").hidePopover(); return first + " // " + at() + " " + rect($("b")); });

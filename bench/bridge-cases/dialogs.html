@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- Dialogs and close watchers driven by script, against release Firefox: bench/compare_bridge.py dialogs
      (GAPS B642). The first part logs, for each way to open one, where the focus goes and comes back to and
-     what is hit (not the ::backdrop: GAPS B641); then closedBy, requestClose() and CloseWatcher. What the owner's input closes is in
+     what is hit (the ::backdrop is in top-layer); then closedBy, requestClose() and CloseWatcher. What the owner's input closes is in
      dialog-input.html, and the toggle events are in popovers.html. -->
 <html><head><meta charset="utf-8"><title>dialogs</title>
 <style>body { margin: 0; font: 16px/20px sans-serif } dialog { inset: auto; left: 200px; top: 10px; margin: 0; width: 120px; height: 100px; padding: 0; border: 0 }
