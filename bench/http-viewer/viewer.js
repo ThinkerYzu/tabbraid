@@ -901,6 +901,8 @@ function attachFrames() {
       moved = true;
     }
   }
+  // (every node is in its tree now, and a shadow root's own sheets are set)
+  c2d?.place();
 }
 const frameLoads = new WeakSet();
 function watchFrameLoad(el) {

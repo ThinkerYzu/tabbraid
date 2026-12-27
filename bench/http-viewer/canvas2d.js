@@ -12,7 +12,10 @@
 // copy's <canvas> shows this executor's canvas as a -moz-element() background (Gecko paints a
 // canvas's bitmap there without a frame), registered with the copy's mozSetImageElement, and a rule
 // of zero specificity stands in for the replaced element's sizing: inline-block, the width of its
-// width attribute and the aspect ratio of both, which any author rule overrides (show).
+// width attribute and the aspect ratio of both, which any author rule overrides (show). Its fallback
+// content is skipped with content-visibility, which hides text too, and keeps it from changing the
+// element's height and baseline. The rules of a canvas in a shadow tree are in that tree's own sheet
+// (place); its -moz-element() is looked up in the document all the same (Gecko's FindTreeToWatch).
 // Gecko invalidates a canvas only through its own frame (HTMLCanvasElement::InvalidateCanvasContent),
 // so a -moz-element() of it is not repainted when it is drawn: each canvas drawn since the last
 // animation frame is registered again (repaint), which makes its references paint it anew.
@@ -30,7 +33,7 @@
 // <canvas> elements as canvases.
 globalThis.createMrtCanvas2D = function(W, nodeOf, paints) {
 const S = {canvases: new Map(), images: new Map(), queue: Promise.resolve(), disposed: false, sheets: new Map(),
-           shown: new Map(), dirty: new Set(), frame: 0,
+           shown: new Map(), dirty: new Set(), frame: 0,   // shown: by id, {rule, root, doc} (place)
            stats: {batches: 0, commands: 0, throws: 0, images: 0, imageErrors: 0}};
 
 function canvasFor(id, make) {
@@ -138,17 +141,65 @@ function repaint() {
   for (const id of S.dirty) {
     const canvas = S.canvases.get(id);
     if (paints) { paint(id, canvas); continue; }
-    for (const doc of S.shown.get(id) || []) {
-      if (!doc.defaultView || !doc.mozSetImageElement) continue;
-      doc.mozSetImageElement("mrt-c2d-" + id, null);
-      doc.mozSetImageElement("mrt-c2d-" + id, canvas);
-    }
+    const doc = S.shown.get(id)?.doc;
+    if (!doc?.defaultView || !doc.mozSetImageElement) continue;
+    doc.mozSetImageElement("mrt-c2d-" + id, null);
+    doc.mozSetImageElement("mrt-c2d-" + id, canvas);
   }
   S.dirty.clear();
 }
+// Take a canvas's rule out of the tree it was in
+function unplace(id, shown) {
+  const state = S.sheets.get(shown.root);
+  if (state?.rules.delete(id)) state.changed = true;
+  if (shown.doc?.defaultView) shown.doc.mozSetImageElement?.("mrt-c2d-" + id, null);
+  shown.root = shown.doc = null;
+}
+// Put the rule of every shown canvas into the document or shadow root that the canvas is in now.
+//
+// The mirror builds a node before it is in a tree, builds a frame's document before its frame has
+// one, and moves nodes, so this runs once the nodes are where they belong. A sheet works only in the
+// document it was made in, and a shadow root loses its sheets when it moves to another document, or
+// when the page's own are set (adopted.js).
+function place() {
+  if (paints) return;
+  for (const [id, shown] of S.shown) {
+    const node = nodeOf(id), root = node?.getRootNode(), doc = root?.nodeType === 9 ? root : root?.nodeType === 11 && root.host ? root.ownerDocument : null;
+    if (!doc?.defaultView) continue;
+    if (shown.root !== root || shown.doc !== doc) {
+      unplace(id, shown);
+      shown.root = root; shown.doc = doc;
+      doc.mozSetImageElement?.("mrt-c2d-" + id, canvasFor(id, true));
+    }
+    if (node.getAttribute("data-mrt-c2d") !== String(id)) node.setAttribute("data-mrt-c2d", String(id));
+    let state = S.sheets.get(root);
+    if (state?.doc !== doc) S.sheets.set(root, state = {sheet: new doc.defaultView.CSSStyleSheet(), doc, rules: new Map(), changed: true});
+    if (state.rules.get(id) !== shown.rule) { state.rules.set(id, shown.rule); state.changed = true; }
+  }
+  for (const [root, state] of S.sheets) {
+    if (!state.rules.size) { unadopt(root, state); S.sheets.delete(root); continue; }
+    if (!state.doc.defaultView) continue;
+    if (state.changed) {
+      state.sheet.replaceSync(":where(canvas[data-mrt-c2d]) > * { display: none !important; }\n" + Array.from(state.rules.values()).join("\n"));
+      state.changed = false;
+    }
+    if (!Array.from(root.adoptedStyleSheets).includes(state.sheet)) {
+      // (a root that moved to another document with no shown canvas left in it)
+      try { root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet]; } catch (e) { S.sheets.delete(root); }
+    }
+  }
+}
+function unadopt(root, state) {
+  try { root.adoptedStyleSheets = Array.from(root.adoptedStyleSheets).filter(x => x !== state.sheet); } catch (e) {}
+}
 function run(id, cmds) {
   if (id === 0) {
-    for (const [, drop] of cmds) S.canvases.delete(drop);
+    for (const [, drop] of cmds) {
+      S.canvases.delete(drop);
+      const shown = S.shown.get(drop);
+      // (one that is still in the copy keeps its size and its last picture)
+      if (shown && !nodeOf(drop)?.isConnected) { unplace(drop, shown); S.shown.delete(drop); }
+    }
     return;
   }
   // (a canvas another one draws from is not shown itself; its copy into the shown one marks that)
@@ -180,39 +231,23 @@ const imagesOf = (v, out) => {
 return {
   canvases: S.canvases,
   stats: S.stats,
-  // The copy's <canvas> of runtime canvas `id` shows its picture (see the top). Called when the
-  // mirror builds the element and when its attributes change.
+  // The copy's <canvas> of runtime canvas `id` shows its picture (see the top), from the next place()
+  // on. Called when the mirror builds the element and when its attributes change.
   show(id, node) {
     if (paints) { changed(id); return; }
-    const doc = node.ownerDocument, name = "mrt-c2d-" + id;
-    // (a frame document still being built has no window: shown once it is in its frame)
-    if (!doc.defaultView) return;
-    const element = typeof doc.mozSetImageElement === "function";
-    if (element) doc.mozSetImageElement(name, canvasFor(id, true));
-    let docs = S.shown.get(id);
-    if (!docs) S.shown.set(id, docs = new Set());
-    docs.add(doc);
-    if (node.getAttribute("data-mrt-c2d") !== String(id)) node.setAttribute("data-mrt-c2d", String(id));
     const dim = (attr, fallback) => {
       const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(node.getAttribute(attr) || "");
       return m && Number(m[1]) <= 0x7fffffff ? Number(m[1]) : fallback;
     };
     const w = dim("width", 300), h = dim("height", 150), sel = `canvas[data-mrt-c2d="${id}"]`;
-    const rule = `:where(${sel}) { display: inline-block; width: ${w}px; aspect-ratio: ${w} / ${Math.max(h, 0)}; }` + (!element ? "" :
-      `${sel} { background-image: -moz-element(#${name}) !important; background-size: 100% 100% !important;` +
+    const rule = `:where(${sel}) { display: inline-block; width: ${w}px; aspect-ratio: ${w} / ${Math.max(h, 0)}; }` +
+      `${sel} { content-visibility: hidden !important;` + (typeof W.document.mozSetImageElement !== "function" ? " }" :
+      ` background-image: -moz-element(#mrt-c2d-${id}) !important; background-size: 100% 100% !important;` +
       ` background-repeat: no-repeat !important; background-origin: content-box !important; background-clip: content-box !important; }`);
-    let state = S.sheets.get(doc);
-    if (!state) {
-      const sheet = new doc.defaultView.CSSStyleSheet();
-      state = {sheet, rules: new Map(), text: ""};
-      S.sheets.set(doc, state);
-    }
-    if (!Array.from(doc.adoptedStyleSheets).includes(state.sheet)) doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, state.sheet];
-    if (state.rules.get(id) === rule) return;
-    state.rules.set(id, rule);
-    state.text = ":where(canvas[data-mrt-c2d]) > * { display: none !important; }\n" + Array.from(state.rules.values()).join("\n");
-    state.sheet.replaceSync(state.text);
+    const shown = S.shown.get(id);
+    if (shown) shown.rule = rule; else S.shown.set(id, {rule, root: null, doc: null});
   },
+  place,
   image: defineImage,
   // one "c2d" op: [[id, commands], ...], run after the batches before it and the images they draw
   apply(batches) {
@@ -230,9 +265,7 @@ return {
   dispose() {
     S.disposed = true; S.canvases.clear(); S.images.clear(); S.shown.clear(); S.dirty.clear();
     if (S.frame) cancelAnimationFrame(S.frame);
-    for (const [doc, state] of S.sheets) {
-      try { doc.adoptedStyleSheets = Array.from(doc.adoptedStyleSheets).filter(x => x !== state.sheet); } catch (e) {}
-    }
+    for (const [root, state] of S.sheets) unadopt(root, state);
     S.sheets.clear();
   },
 };

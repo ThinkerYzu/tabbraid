@@ -652,6 +652,102 @@ class Protocol(unittest.TestCase):
             service.close()
 
     @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
+    def test_browser_canvas2d_places(self):
+        """B685: 2d canvases of the page, of its frames and of shadow trees, judged from what is on the
+        screen: their pictures without the fallback text, live, after a move and in a new viewer"""
+        from marionette_driver.marionette import Marionette
+        from test_viewer_webkit import FIND, Nodes
+        import firefox_exit
+        RED, GREEN, BLUE, WHITE = "255,0,0", "0,255,0", "0,0,255", "255,255,255"
+        nodes = Nodes()
+        # (the text would be black over the whole canvas and beyond it)
+        text = lambda: nodes.text("\u2588" * 60)
+        canvas = lambda name, *children: nodes.el("canvas", [("id", name), ("width", "80"), ("height", "40")], children or [text(), nodes.el("b", (), [text()])])
+        def host(name, *children):
+            root = nodes.id()
+            nodes.ids[name + "-root"] = root
+            return nodes.el("div", [("id", name)], r={"i": root, "c": list(children), "adopted": [{"text": "i { color: red }", "media": "", "disabled": False}]})
+        line = nodes.el("div", [("id", "line")], [canvas("top"), canvas("plain"), nodes.el("span", [("id", "box"), ("style", "display:inline-block;width:9px;height:40px")])])
+        html = nodes.document(line, host("host", canvas("in-shadow")),
+                              nodes.frame("standards", canvas("in-standards"), host("inner-host", canvas("in-frame-shadow")), nodes.frame("nested", canvas("in-nested"))),
+                              nodes.frame("quirks", canvas("in-quirks"), quirks=True))
+        ids = nodes.ids
+        # where each canvas is: the frames down to it, and its shadow host there
+        places = {"top": ([], None), "in-shadow": ([], "host"), "in-standards": (["standards"], None), "in-frame-shadow": (["standards"], "inner-host"),
+                  "in-nested": (["standards", "nested"], None), "in-quirks": (["quirks"], None)}
+        fill = lambda left, right, width=80: [["$r", width, 40, None], ["=", "fillStyle", left], ["fillRect", 0, 0, width / 2, 40],
+                                              ["=", "fillStyle", right], ["fillRect", width / 2, 0, width / 2, 40]]
+        v = Viewer("demo", "https://example.test/", [800, 600])
+        service = Service("127.0.0.1:0", v).start()
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        def until(check, what):
+            end = time.monotonic() + 10
+            while not check():
+                if time.monotonic() > end: self.fail(what())
+                time.sleep(0.03)
+        def status():
+            return browser.execute_script('return document.getElementById("status").textContent')
+        def look(want):
+            """The size of each canvas, and the colors on the screen in its left and right half"""
+            script = FIND + """const el2 = (arguments[2] ? doc?.getElementById(arguments[2])?.shadowRoot : doc)?.getElementById(arguments[1]);
+                if (!el2) return null;
+                const r = el2.getBoundingClientRect();
+                return [r.width, r.height, x + r.x, y + r.y];"""
+            found = {name: browser.execute_script(script, script_args=[where[0], name, where[1]]) for name, (where, *_) in want.items()}
+            points = {name: [[x + w * a, y + h * b] for a in (0.25, 0.75) for b in (0.2, 0.5, 0.8)] for name, (w, h, x, y) in ((n, f) for n, f in found.items() if f)}
+            colors = browser.execute_async_script("""const [b64, points, done] = arguments;
+                createImageBitmap(new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], {type: "image/png"})).then(i => {
+                  const c = document.createElement("canvas"); c.width = i.width; c.height = i.height;
+                  const g = c.getContext("2d"), k = i.width / innerWidth; g.drawImage(i, 0, 0);
+                  const color = ([x, y]) => Array.from(g.getImageData(Math.floor(x * k), Math.floor(y * k), 1, 1).data.slice(0, 3)).join(",");
+                  done(Object.fromEntries(Object.entries(points).map(([name, at]) => [name, at.map(color)])));
+                }, e => done({error: String(e)}));""", script_args=[browser.screenshot(full=False), points])
+            return {name: f and [*f[:2], sorted(set(colors[name][:3])), sorted(set(colors[name][3:]))] for name, f in found.items()}
+        def shows(what, want):
+            """Wait until all canvases of `want` show their colors: {name: (place, left, right, width)}"""
+            sizes = {name: [width, 40, [left], [right]] for name, (_, left, right, width) in want.items()}
+            seen = {}
+            def check():
+                seen.update(look(want))
+                return seen == sizes
+            until(check, lambda: f"{what}: wrong {({n: seen[n] for n in seen if seen[n] != sizes[n]})}, wanted {sizes}; the viewer: {status()}")
+        everywhere = lambda left, right: {name: (where, left, right, 80) for name, where in places.items()}
+        page, shadow = ([], None), ([], "host")
+        try:
+            browser.start_session()
+            browser.set_context("content")
+            session = None
+            for turn in range(2):
+                browser.navigate(page_url(service.url))
+                until(lambda: v.session not in (None, session), lambda: "the viewer did not attach")
+                session = v.session
+                v.wait({"now": 0, "busy": True})
+                v.publish([["c", 0, [html]], ["c2d", [[ids[name], fill("#f00", "#0f0")] for name in places]]], session)
+                until(lambda: status().startswith("Connected"), status)
+                shows("as published", {**everywhere(RED, GREEN), "plain": (page, WHITE, WHITE, 80)})
+                # as high on the line as a box without text
+                tops = browser.execute_script(FIND + 'return ["top", "plain", "box"].map(id => doc.getElementById(id).getBoundingClientRect().top)', script_args=[[]])
+                self.assertEqual(len(set(tops)), 1, tops)
+                # drawn on top of what is there
+                v.publish([["c2d", [[ids[name], [["=", "fillStyle", "#00f"], ["fillRect", 40, 0, 40, 40]]] for name in places]]])
+                shows("drawn live", everywhere(RED, BLUE))
+                # new sheets of the page in the shadow root, and another size there
+                v.publish([["adopted-root", ids["host-root"], [{"text": "i { color: blue }", "media": "", "disabled": False}]],
+                           ["a", ids["in-shadow"], [["id", "in-shadow"], ["width", "160"], ["height", "40"]]],
+                           ["c2d", [[ids["in-shadow"], fill("#0f0", "#f00", 160)]]]])
+                shows("resized", {"in-shadow": (shadow, GREEN, RED, 160)})
+                # a canvas moves into the shadow tree and the one there out of it
+                v.publish([["c", ids["line"], [ids["in-shadow"], ids["plain"], ids["box"]]], ["c", ids["host-root"], [ids["top"]]]])
+                shows("moved", {"top": (shadow, RED, BLUE, 80), "in-shadow": (page, GREEN, RED, 160)})
+                v.publish([["c2d", [[ids["top"], fill("#0f0", "#00f")], [ids["in-shadow"], fill("#00f", "#0f0", 160)]]]])
+                shows("drawn after the move", {"top": (shadow, GREEN, BLUE, 80), "in-shadow": (page, BLUE, GREEN, 160)})
+                self.assertTrue(status().startswith("Connected"), status())
+        finally:
+            firefox_exit.close(browser)
+            service.close()
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Firefox")
     def test_browser_local_input_burst_and_navigation(self):
         from marionette_driver.marionette import Marionette
         import firefox_exit
