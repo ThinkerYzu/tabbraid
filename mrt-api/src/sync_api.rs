@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{cache, checkpoint_keys, cookie, crypto, idb, permissions, storage, store::Stores};
 
@@ -50,6 +50,25 @@ pub struct Databases(Arc<Mutex<HashMap<(String, String, bool, String), idb::Stat
 pub struct SyncState {
     pub keys: CryptoKeys,
     pub databases: Databases,
+}
+
+impl SyncState {
+    /// The direct channel `channel` ended: its window or worker ended, or its whole runtime was
+    /// killed and could send no `release` (task a3732feb). The IndexedDB clients whose last call came
+    /// over it are released, as when a window goes (idb.rs `release`); otherwise their connections
+    /// would block other windows' upgrades for ever. A client that has called over another route
+    /// since then still lives, its channel only broke, and keeps what it has. The caller holds no lock.
+    pub fn disconnect(&self, channel: &str, stores: &Mutex<Stores>) {
+        let mut stores = stores.lock().unwrap();
+        for ((site, top, ancestor, origin), state) in self.databases.0.lock().unwrap().iter_mut() {
+            for client in state.clients_of(channel) {
+                let req = json!({"op": "idb", "call": "release", "site": site, "top": top, "origin": origin, "client": client});
+                if let Err(e) = stores.get(site, top, *ancestor).and_then(|s| state.handle(&req, s)) {
+                    eprintln!("mrt-api: IndexedDB release of {origin}: {e}");
+                }
+            }
+        }
+    }
 }
 
 /// The answer to `req` for the partition its `site`, `top` and `ancestor` name, or None when its op

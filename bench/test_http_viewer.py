@@ -3654,6 +3654,10 @@ onmessage = e => {{
                                                    [["versionchange", 1, 2], ["closed"]]])
         # a removed frame's connection is closed with its window (task 9a797, on every route)
         self.assertEqual(values["removedFrame"], ["upgradeneeded 1", "success 2"])
+        # and so is one of another site's frame, whose runtime was killed (task a3732feb)
+        self.assertEqual(values["removedCrossFrame"], ["upgradeneeded 1", "success 2"])
+        if direct:
+            self.assertEqual(values["endedWorker"], ["upgradeneeded 1", "success 2"])
         self.assertEqual(values["closed"], "InvalidStateError")
         expected = [2, ["auto", "s", "v2"], [[1, "one"], [2, "two"], [3, "three"], [4, "four"]], ["a", "b", "c"]]
         self.assertEqual(values["records"], expected)
@@ -3692,7 +3696,7 @@ onmessage = e => {{
         self.start_driver()
         self.until(lambda: logged("demo.log", "IDB_RESTART"), timeout=30)
         restart = logged("demo.log", "IDB_RESTART")
-        self.assertEqual(restart, {"records": [3, ["auto", "next", "s", "v2"]] + expected[2:], "names": [["gone", 2], ["t", 3]]})
+        self.assertEqual(restart, {"records": [3, ["auto", "next", "s", "v2"]] + expected[2:], "names": [["gone", 2], ["t", 3], ["worker", 2 if direct else 1]]})
         self.assertIn(f"mrt-idb-rtt {route} open", (logs / "demo.log").read_text())
         if os.environ.get("MRT_IDB_COMPARE") == "1":
             times.sort()

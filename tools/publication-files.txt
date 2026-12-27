@@ -2210,6 +2210,15 @@ bench/bridge-cases/idb-blocked.js
 bench/bridge-cases/idb-long-block.case.json
 bench/bridge-cases/idb-long-block.html
 bench/bridge-cases/idb-release.html
+bench/bridge-cases/idb-removed-frame-bridge.case.json
+bench/bridge-cases/idb-removed-frame-bridge.html
+bench/bridge-cases/idb-removed-frame-child.html
+bench/bridge-cases/idb-removed-frame.case.json
+bench/bridge-cases/idb-removed-frame.html
+bench/bridge-cases/idb-removed-frame.js
+bench/bridge-cases/ws-removed-frame.case.json
+bench/bridge-cases/ws-removed-frame.html
+bench/bridge-cases/ws-removed-frame-child.html
 bench/bridge-cases/image-input.firefox.json
 bench/bridge-cases/image-input.html
 bench/bridge-cases/image-layout.firefox.json

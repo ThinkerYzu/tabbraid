@@ -1,0 +1,5 @@
+{
+  "about": "a removed frame of another site, alone in its runtime, no longer holds its IndexedDB connection or transaction, in the native store (a3732feb)",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 10
+}

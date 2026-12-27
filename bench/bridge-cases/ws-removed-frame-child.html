@@ -1,0 +1,7 @@
+<!doctype html><meta charset="utf-8"><title>an open WebSocket</title>
+<script>
+// A frame of ws-removed-frame.html.
+const [port, tag] = location.search.slice(1).split("&");
+const ws = new WebSocket(`ws://127.0.0.1:${port}/echo?tag=${tag}`);
+ws.onopen = () => parent.postMessage("open", "*");
+</script>

@@ -26,7 +26,18 @@ const records = async db => {
     const auto = await done(tx.objectStore("auto").getAll());
     return [db.version, [...db.objectStoreNames], s.map(r => [r.id, r.name]), auto];
 };
-if (["same", "cross", "ancestor", "gone"].some(mode => query.has(mode))) {
+// what an upgrade to version 2 gets within `ms`, of a database whose version 1 a window or worker held
+async function upgradeTo2(name, ms) {
+    const events = [];
+    const r = indexedDB.open(name, 2);
+    r.onblocked = () => events.push("blocked");
+    r.onupgradeneeded = e => events.push("upgradeneeded " + e.oldVersion);
+    const db = await Promise.race([done(r), tick(ms).then(() => null)]);
+    events.push(db ? "success " + db.version : "timed out");
+    if (db) db.close();
+    return events;
+}
+if (["same", "cross", "crossnext", "ancestor", "gone"].some(mode => query.has(mode))) {
     // (a frame's document: the viewer test finds the page's #result and #next by id)
     result.removeAttribute("id");
     document.querySelector("#next").remove();
@@ -56,11 +67,16 @@ if (query.has("same")) {
         const names = (await indexedDB.databases()).map(d => d.name);
         const db = await open("t", 1, db => db.createObjectStore("cross"));
         db.close();
+        // (held when the page removes this frame, whose runtime ends with it)
+        await open("held", 1);
         const inner = document.createElement("iframe");
         inner.src = "http://localhost:" + location.port + "/direct-idb.html?ancestor";
         document.body.append(inner);
         parent.postMessage({frame: "cross", names, stores: [...db.objectStoreNames]}, "*");
     })();
+} else if (query.has("crossnext")) {
+    // the next frame of the other site, after the page removed the first
+    upgradeTo2("held", 5000).then(events => parent.postMessage({frame: "crossnext", events}, "*"));
 } else if (query.has("ancestor")) {
     // the page's site under another site's frame: the foreign-ancestor partition
     indexedDB.databases().then(list => parent.postMessage({frame: "ancestor", names: list.map(d => d.name).sort()}, "*"));
@@ -94,6 +110,7 @@ if (query.has("same")) {
     async function run() {
         await done(indexedDB.deleteDatabase("t"));
         await done(indexedDB.deleteDatabase("gone"));
+        await done(indexedDB.deleteDatabase("worker"));
         // an upgrade: stores, an index, records written in the versionchange transaction
         const upgrade = [];
         let db = await open("t", 1, (db, tx, oldVersion, newVersion) => {
@@ -206,14 +223,22 @@ if (query.has("same")) {
         // the removed frame's connection does not hold an upgrade back
         document.querySelector("#gone").remove();
         await tick(200);
-        const goneEvents = [];
-        const g = indexedDB.open("gone", 2);
-        g.onblocked = () => goneEvents.push("blocked");
-        g.onupgradeneeded = e => goneEvents.push("upgradeneeded " + e.oldVersion);
-        const gone = await Promise.race([done(g), tick(5000).then(() => null)]);
-        goneEvents.push(gone ? "success " + gone.version : "timed out");
-        if (gone) gone.close();
-        out.removedFrame = goneEvents;
+        out.removedFrame = await upgradeTo2("gone", 5000);
+        // nor does that of a removed frame of another site, for the site's next frame
+        document.querySelector("#cross").remove();
+        const next = document.createElement("iframe");
+        next.src = other + "/direct-idb.html?crossnext";
+        const told = new Promise(resolve => addEventListener("message", e => { if (e.data && e.data.frame === "crossnext") resolve(e.data.events); }));
+        document.body.append(next);
+        out.removedCrossFrame = await told;
+        // a worker ended with its connection open (its channel ends with it; the launcher's route is
+        // not told, GAPS B178)
+        const held = new Worker(URL.createObjectURL(new Blob([`
+            const r = indexedDB.open("worker", 1);
+            r.onsuccess = () => postMessage("open");`], {type: "text/javascript"})));
+        await new Promise(resolve => held.onmessage = resolve);
+        held.terminate();
+        out.endedWorker = await upgradeTo2("worker", 1500);
         // a transaction of a closed connection, and the database the next documents read
         out.closed = errorName(() => { const c = db; c.close(); c.transaction("s"); });
         db = await open("t");

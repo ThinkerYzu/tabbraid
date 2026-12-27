@@ -1,0 +1,6 @@
+{
+  "about": "the WebSockets of two frames of another site close with 1001 when the page removes each frame, in the API process (a3732feb)",
+  "url_suffix": "?ws={ws}",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 8
+}

@@ -1,0 +1,34 @@
+<!doctype html><meta charset="utf-8"><title>holds a connection, or asks</title>
+<script>
+// A frame of idb-removed-frame.js.
+const does = location.search.slice(1), name = "mrt-removed-frame", seen = [];
+const tell = text => parent.postMessage(text, "*");
+if (does === "ask") {
+  const watch = (request, what, then) => {
+    request.onblocked = () => seen.push(what + " blocked");
+    request.onupgradeneeded = ev => seen.push(what + " upgradeneeded " + ev.oldVersion);
+    request.onerror = () => tell(seen.concat(what + " " + request.error.name).join(", "));
+    request.onsuccess = () => { seen.push(what + " success"); then(); };
+  };
+  const open = indexedDB.open(name, 2);
+  watch(open, "open", () => {
+    const count = open.result.transaction("s").objectStore("s").count();
+    count.onsuccess = () => {
+      seen.push("records " + count.result);
+      open.result.close();
+      watch(indexedDB.deleteDatabase(name), "delete", () => tell(seen.join(", ")));
+    };
+  });
+} else {
+  const open = indexedDB.open(name, 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("s");
+  open.onsuccess = () => {
+    if (does === "idle") { tell("connected"); return; }
+    const store = open.result.transaction("s", "readwrite").objectStore("s");
+    let first = true;
+    (function put() {
+      store.put(1, 1).onsuccess = () => { if (first) tell("writing"); first = false; put(); };
+    })();
+  };
+}
+</script>

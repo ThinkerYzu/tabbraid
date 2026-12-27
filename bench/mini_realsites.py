@@ -2603,10 +2603,13 @@ class Runtime:
         self.prefers_dark = False   # whether its first window prefers a dark color scheme (its frame element's)
         self.csp = []               # its document's Trusted Types directives (env in the API process)
         self.doc = None             # its document's policies over its requests (doc_policies, the API process's fetch)
-        # the connections it opened on the launcher's route to an API process, as (bridge generation,
-        # id): closed when the driver ends it as a frame (Frames.close_frame), which nothing else tells
-        # that process (task a02c9)
+        # what its windows hold in an API process through the launcher's route, released when the driver
+        # ends the runtime or closes one of its windows, which nothing else tells that process
+        # (Frames.release, tasks a02c9, a3732feb): its WebSockets, as (bridge generation, id, the
+        # window's bridge context), and its IndexedDB clients, (bridge generation, origin, client,
+        # foreign-ancestor bit) -> the window's bridge context
         self.ws_ids = set()
+        self.idb_clients = {}
         # an HTTP viewer navigation's runtime (Frames.navigate): its own API processes and top-level
         # site, what its env reply adds (`navigation`: referrer, history, sessionStorage, type), and
         # the first wait or startup navigation it sent, answered once it is the page
@@ -2822,8 +2825,9 @@ class Frames:
         self.standalone_doc = None
         # MRT_DIRECT_ENV: set by run(): (runtime, its environment variables) -> env_grant for it
         self.env_grant = None
-        # set by run(): (an ended frame runtime) -> its WebSockets on the launcher's route closed (task a02c9)
-        self.ws_release = None
+        # set by run(): (a frame runtime that ended, or one and the bridge context of its closed window) ->
+        # what it holds in an API process through the launcher's route released (tasks a02c9, a3732feb)
+        self.release = None
         # the frame runtimes on the real clock, each served by its own thread (open_standalone); the
         # lock keeps the frame state (ids, hosts, queues) consistent between those threads
         self.serving = threading.RLock()
@@ -3563,8 +3567,8 @@ class Frames:
             else:
                 documents["want"] = None
         self.viewer.wake()
-        if self.ws_release:
-            self.ws_release(rt)
+        if self.release:
+            self.release(rt)
         return None
 
     def close_later(self, rt, req):
@@ -3617,6 +3621,8 @@ class Frames:
             ended, closed, todo = [], [], [fid]
             # a first window closed in a runtime that goes on: its <iframe> stays (the runtime's own context)
             viewer_only = []
+            # the root windows closed in a runtime that goes on, as (runtime, bridge context)
+            windows = []
             while todo:
                 f = todo.pop()
                 host = self.frame_host.pop(f, None)
@@ -3642,6 +3648,7 @@ class Frames:
                     if host.id != f:
                         closed.append(f)
                         self.closed_contexts.add(f"mrt-frame-{f}")
+                        windows.append((host, f"mrt-frame-{f}"))
                     else:
                         viewer_only.append(f)
             page = self.page_of(rt)
@@ -3657,9 +3664,11 @@ class Frames:
                 self.close_runtime_ports(r)
                 if r.proc and r.proc.poll() is None:
                     r.proc.kill()
-        for r in ended:
-            if self.ws_release:
-                self.ws_release(r)
+        if self.release:
+            for r in ended:
+                self.release(r)
+            for host, ctx in windows:
+                self.release(host, ctx)
         for f in viewer_only:
             if self.viewer:
                 self.viewer.remove_frame(f)
@@ -3899,8 +3908,8 @@ class Frames:
                 elif retire:
                     self.checkpoint_retired = self.stopping = True
                     for rt in live:
-                        if self.ws_release:
-                            self.ws_release(rt)
+                        if self.release:
+                            self.release(rt)
                         if rt.proc.poll() is None:
                             rt.proc.kill()
                 self.ckpt = None
@@ -4530,6 +4539,10 @@ class Frames:
 
     def _handle(self, rt, req):
         """A request other than a step."""
+        if req["op"] in ("idb", "ws") and req.get("call") == "release" and req.get("ctx") in self.closed_contexts:
+            # a closed root window's own release (bridge.js windowClosed): close_frame made it already,
+            # as the frame is no longer the runtime's by now
+            return {"ok": None}
         denied = self.authorize(rt, req)
         if denied is not None:
             self.ipc_denied[req["op"]] = self.ipc_denied.get(req["op"], 0) + 1
@@ -5644,22 +5657,31 @@ def run(name, url, app=None):
 
         frames.report_direct_jobs = report_direct_jobs
 
-        def ws_release(rt):
-            """A frame runtime the driver ended: the connections it opened on the launcher's route
-            close as a discarded window's (1001, ws.rs release; task a02c9). Those of its direct
-            channel closed with the channel; those of an API process the bridge drop ended went with
-            it (an older generation: a new process's ids would name other connections), and a process
-            not running has none."""
-            ids = sorted(i for g, i in rt.ws_ids if g == frames.gen)
-            rt.ws_ids = set()
-            if not ids or "ws" not in API_ROUTED or api_of(rt).procs.get(api_site(rt)) is None:
-                return
-            try:
-                api_of(rt).call(api_site(rt), top_of(rt), {"op": "ws", "call": "release", "ids": ids, "gen": frames.gen})
-            except Exception as e:
-                print(f"  ws release of frame {rt.id}: {e!r}"[:300], file=sys.stderr, flush=True)
+        def release(rt, ctx=None):
+            """What a frame runtime the driver ended, or its closed root window with bridge context
+            `ctx`, holds in its API process through the launcher's route goes as a discarded window's
+            does: its WebSockets close (1001, ws.rs release; task a02c9), and so do its IndexedDB
+            connections, with its transactions and waiting opens (idb.rs release; task a3732feb).
+            Those of a direct channel went with the channel; those of an API process the bridge drop
+            ended went with it (an older generation: a new process's ids would name other
+            connections), and a process not running has none."""
+            ids = sorted(i for g, i, c in list(rt.ws_ids) if g == frames.gen and ctx in (None, c))
+            clients = [k for k, c in list(rt.idb_clients.items()) if ctx in (None, c)]
+            rt.ws_ids.difference_update([w for w in list(rt.ws_ids) if ctx in (None, w[2])])
+            for k in clients:
+                rt.idb_clients.pop(k, None)
+            calls = [{"op": "ws", "call": "release", "ids": ids, "gen": frames.gen}] if ids else []
+            calls += [{"op": "idb", "call": "release", "origin": origin, "client": client, "gen": g, **({"ancestor": True} if ancestor else {})}
+                      for g, origin, client, ancestor in clients if g == frames.gen]
+            for call in calls:
+                if call["op"] not in API_ROUTED or api_of(rt).procs.get(api_site(rt)) is None:
+                    continue
+                try:
+                    api_of(rt).call(api_site(rt), top_of(rt), call)
+                except Exception as e:
+                    print(f"  {call['op']} release of frame {rt.id}: {e!r}"[:300], file=sys.stderr, flush=True)
 
-        frames.ws_release = ws_release
+        frames.release = release
         frames.env_grant = lambda rt, env: env_grant(env, api_of(rt), api_site(rt), top_of(rt), rt, frames.gen)
 
         def serve(rt, req):
@@ -5717,6 +5739,12 @@ def run(name, url, app=None):
                 if req.get("initiator"):
                     # (GAPS B462) a frame's document asked for by a link or form of another window
                     req = dict(req, **req["initiator"])
+                if req["op"] == "idb" and req.get("client"):
+                    client = (frames.gen, req.get("origin"), req["client"], bool(req.get("ancestor")))
+                    if req.get("call") == "release":
+                        rt.idb_clients.pop(client, None)
+                    else:
+                        rt.idb_clients[client] = req.get("ctx")
                 reply = serve_env(rt, req) if req["op"] == "env" else api_of(rt).call(api_site(rt), top_of(rt), req)
                 reply["gen"] = frames.gen
                 if req["op"] == "fetch":
@@ -5725,11 +5753,14 @@ def run(name, url, app=None):
                 elif req["op"] == "ws" and req.get("call") == "open":
                     log_ws(rt, req, reply)
                     if isinstance(reply.get("ok"), dict) and reply["ok"].get("id") is not None:
-                        rt.ws_ids.add((frames.gen, reply["ok"]["id"]))
+                        rt.ws_ids.add((frames.gen, reply["ok"]["id"], req.get("ctx")))
                 elif req["op"] == "ws" and req.get("call") == "poll":
                     log_ws(rt, req, reply)
                 elif req["op"] == "image":
                     log_image(rt, req, reply)
+                # (its frame was closed while the call was under way, after close_frame's release)
+                if req["op"] in ("idb", "ws") and (rt.done or req.get("ctx") in frames.closed_contexts):
+                    release(rt, None if rt.done else req["ctx"])
                 return reply
             if req["op"] == "bridgeDrop":
                 # the page's bridge tab dropped (SPEC decision 14), and the API processes before it; a

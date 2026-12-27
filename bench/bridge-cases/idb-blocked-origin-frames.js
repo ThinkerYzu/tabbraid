@@ -5,11 +5,7 @@
 // first calls its siblings' functions in the one group, and reaches them with storage events in the other.
 // idb-blocked-origin-frames.html runs this with the native store, idb-blocked-origin-frames-bridge.html with
 // the Firefox bridge.
-//
-// In the native store, the connection of a removed frame of another site stays open (found in task
-// bf66fcf2), so that one check runs on the bridge only.
 window.__log = [];
-const bridge = location.pathname.endsWith("-bridge.html");
 const groups = {
   origin: `http://localhost:${new URLSearchParams(location.search).get("other")}`,
   site: `http://127.0.0.1:${location.port}`,
@@ -36,7 +32,7 @@ addEventListener("load", async () => {
   await Promise.all(loads);
   for (const group in groups) {
     const at = [...document.querySelectorAll("iframe")].indexOf(frames[group][0]);
-    frames[group].forEach((frame, i) => frame.contentWindow.postMessage({ me: names[i], removes: bridge || group === "origin",
+    frames[group].forEach((frame, i) => frame.contentWindow.postMessage({ me: names[i],
       siblings: group === "origin" ? { one: at + 1, two: at + 2 } : null }, "*"));
   }
 });

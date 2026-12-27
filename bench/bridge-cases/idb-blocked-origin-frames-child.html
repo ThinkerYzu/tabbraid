@@ -94,7 +94,7 @@ addEventListener("message", async ev => {
       check("all-close", remove, close, ["own", window, true], ["one", one, true], ["two", two, true]),
     ]);
     // the frame that holds the connection is removed: the connection closes with it
-    if (ev.data.removes) await check("removed", upgrade, () => {
+    await check("removed", upgrade, () => {
       two.caughtUp = null; // it answers no more
       parent.postMessage({ remove: true }, "*");
     }, ["two", two, false]);

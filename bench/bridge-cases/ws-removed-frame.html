@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><title>WebSockets of removed frames of another site</title>
+<body>
+<script>
+// Two frames of one other site, which share a runtime, each with an open WebSocket. The page removes the
+// second, then the first: each connection closes with its frame, with code 1001, and the other's stays open
+// (task a3732feb). The server's log says how each ended. The runtime is given the native WebSockets.
+window.__log = [];
+const port = new URLSearchParams(location.search).get("ws");
+// (this load's tags: the server's log has those of earlier loads too)
+const run = "r" + Math.random().toString(36).slice(2, 8);
+const ends = async () => (await (await fetch(`http://localhost:${port}/wslog?tag=${run}`)).json())
+  .map(e => e.tag.slice(run.length + 1) + " " + (e.closeCode ?? "open")).sort().join(", ");
+const settled = async want => {
+  let seen;
+  for (let i = 0; i < 30 && seen !== want; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    seen = await ends();
+  }
+  return seen;
+};
+addEventListener("load", async () => {
+  const frames = [];
+  for (const tag of ["first", "second"]) {
+    const frame = document.createElement("iframe");
+    frame.src = `http://127.0.0.1:${location.port}/ws-removed-frame-child.html?${port}&${run}-${tag}`;
+    const open = new Promise(resolve => addEventListener("message", resolve, { once: true }));
+    document.body.append(frame);
+    await open;
+    frames.push(frame);
+  }
+  __log.push("both: " + await ends());
+  frames[1].remove();
+  __log.push("second removed: " + await settled("first open, second 1001"));
+  frames[0].remove();
+  __log.push("first removed: " + await settled("first 1001, second 1001"));
+  __log.push("done");
+});
+</script>

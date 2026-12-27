@@ -159,6 +159,8 @@ pub struct State {
     /// Their answers, in the order they ran.
     answers: Vec<Answer>,
     events: Vec<Value>,
+    /// The direct channel each client's last call came over; none for the launcher's route.
+    channels: BTreeMap<String, String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -171,6 +173,7 @@ impl Default for State {
             pending: BTreeMap::new(),
             answers: vec![],
             events: vec![],
+            channels: BTreeMap::new(),
         }
     }
 }
@@ -484,8 +487,13 @@ impl State {
         for o in self.opens.values_mut() {
             o.told.retain(|db, _| !dbs.contains(db));
         }
+        self.channels.remove(client);
         self.settle_blocked();
         Ok(json!({"connections":dbs.len(),"aborted":aborted}))
+    }
+    /// The clients whose last call came over the direct channel `channel`.
+    pub fn clients_of(&self, channel: &str) -> Vec<String> {
+        self.channels.iter().filter(|(_, c)| *c == channel).map(|(client, _)| client.clone()).collect()
     }
     fn enqueue(&mut self, req: Value) -> Value {
         let id = self.id();
@@ -533,6 +541,13 @@ impl State {
         if valid {
             profile::seed(store, origin);
         }
+        // (`channel`: set by the direct channel's server, for `clients_of`)
+        let (client, channel) = (text(req, "client"), text(req, "channel"));
+        if channel.is_empty() {
+            self.channels.remove(client);
+        } else if self.channels.get(client).is_none_or(|c| c != channel) {
+            self.channels.insert(client.into(), channel.into());
+        }
         let result = if valid || matches!(text(req, "call"), "cmp" | "keyRange" | "includes") {
             self.run(req, store, origin)
         } else {
@@ -545,7 +560,6 @@ impl State {
             self.pump(store, origin);
         }
         let mut events = vec![];
-        let client = text(req, "client");
         self.events.retain(|event| {
             if text(event, "client") == client {
                 events.push(event.clone());

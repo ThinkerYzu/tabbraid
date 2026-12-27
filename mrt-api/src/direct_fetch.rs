@@ -281,7 +281,7 @@ fn serve(
             Ok(req) if req["op"] == "env" => environment(&req, &scope),
             Ok(req) if req["op"] == "ws" => websocket(req, &scope, stores, sockets, net, &token),
             Ok(req) if req["op"].as_str().is_some_and(|op| sync_api::OPS.contains(&op)) => {
-                (Value::Null, synchronous(req, &scope, stores, sockets, sync))
+                (Value::Null, synchronous(req, &scope, stores, sockets, sync, &token))
             }
             Ok(req) => dispatch(req, &scope, jobs, stores, sockets, &token),
             Err(e) => (
@@ -299,6 +299,7 @@ fn serve(
     }
     jobs.lock().unwrap().disconnect(&token);
     sockets.lock().unwrap().disconnect(&token);
+    sync.disconnect(&token, stores);
 }
 
 /// Why the connection's grant does not cover the window a request names, or None when it does
@@ -392,12 +393,13 @@ fn environment(req: &Value, scope: &Value) -> (Value, Value) {
 /// answers `bridgeNew`, as the launcher does. Only the launcher may copy a jar in (op cookie with a
 /// `call`: sync); a crypto request always names its `call`. localStorage and IndexedDB keep a lone
 /// surrogate, as on the launcher's route; their data are the request's origin's, within the
-/// partition, and an IndexedDB call's events are its `client`'s (the global that made it). A
+/// partition, and an IndexedDB call's events are its `client`'s (the global that made it), which
+/// is released when the channel of its last call ends (`channel`, SyncState::disconnect). A
 /// permissions call's `origin` must be of the grant's site (permissions.rs answers SecurityError
 /// otherwise), and its `secure` is the global's, as the runtime sends it on either route. Each op
 /// locks only its own state for the call: it never waits on the network. No report: the runtime
 /// counts the calls for the launcher.
-fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, sync: &SyncState) -> Value {
+fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &Mutex<Sockets>, sync: &SyncState, token: &str) -> Value {
     if !req["gen"].is_null() && req["gen"] != scope["gen"] {
         return json!({"bridgeNew": scope["gen"]});
     }
@@ -413,6 +415,9 @@ fn synchronous(mut req: Value, scope: &Value, stores: &Mutex<Stores>, sockets: &
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();
     req["ancestor"] = scope["ancestor"].clone();
+    if req["op"] == "idb" {
+        req["channel"] = json!(token);
+    }
     // (the cookies a WebSocket's handshake set since the last request, as the stdin loop takes them;
     // the stores locked before the sockets, the order of every thread)
     {
@@ -1073,6 +1078,83 @@ mod tests {
         let (other, _) = direct("databases", r#","origin":"http://x.a.test""#);
         assert_eq!(other["ok"]["value"], json!([]));
         assert_eq!(direct("databases", r#","gen":1"#).0, json!({"bridgeNew": 2}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexeddb_clients_are_released_when_their_channel_ends() {
+        // (task a3732feb) a killed runtime sends no release: the end of its channel closes its
+        // connections and aborts its transactions, so that another window's upgrade goes on. A client
+        // that went on over the launcher's route keeps its own.
+        let dir = std::env::temp_dir().join(format!("mrt-direct-idb-end-{:032x}", rand::random::<u128>()));
+        let path = dir.join("socket");
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        stores.lock().unwrap().open_in(&dir, "http://a.test", "http://a.test", false);
+        let sockets = Arc::new(Mutex::new(Sockets::default()));
+        let gl = GlThread::spawn(stores.clone(), sockets.clone());
+        let sync = SyncState::default();
+        let server = DirectFetch::listen(&path, Arc::new(Mutex::new(fetch_jobs::Jobs::default())), stores.clone(), sockets, gl, sync.clone(), ws::Network::from_env()).unwrap();
+        let call = |client: &str, call: &str, rest: Value| {
+            let mut req = json!({"op": "idb", "origin": "http://a.test", "client": client, "call": call});
+            req.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            req
+        };
+        let forwarded = |mut req: Value| {
+            req["site"] = json!("http://a.test");
+            req["top"] = json!("http://a.test");
+            sync_api::call(&req, &stores, &sync).unwrap().unwrap()["value"].clone()
+        };
+        let channel = || {
+            let grant = server.grant(&json!({"site": "http://a.test", "top": "http://a.test", "doc": null, "gen": 1})).unwrap();
+            let mut stream = UnixStream::connect(&path).unwrap();
+            writeln!(stream, "{}", grant["token"].as_str().unwrap()).unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            (stream, reader)
+        };
+        let ask = |(stream, reader): &mut (UnixStream, BufReader<UnixStream>), req: Value| {
+            writeln!(stream, "{req}").unwrap();
+            let (mut report, mut reply) = (String::new(), String::new());
+            reader.read_line(&mut report).unwrap();
+            reader.read_line(&mut reply).unwrap();
+            serde_json::from_str::<Value>(&reply).unwrap()["ok"]["value"].clone()
+        };
+        // two databases of version 1 with a store, each held by a client of its own channel
+        let hold = |client: &str, name: &str| {
+            let mut direct = channel();
+            let open = ask(&mut direct, call(client, "open", json!({"name": name, "version": 1})));
+            let tx = open["state"]["tx"].clone();
+            ask(&mut direct, call(client, "schema", json!({"tx": tx, "method": "createObjectStore", "name": "s", "options": {}})));
+            ask(&mut direct, call(client, "commit", json!({"tx": tx})));
+            let done = ask(&mut direct, call(client, "openWait", json!({"req": open["req"]})));
+            assert_eq!(done["state"]["kind"], "success");
+            (direct, done["state"]["db"]["id"].clone())
+        };
+        let (mut killed, db) = hold("killed", "one");
+        let (moved, kept) = hold("moved", "two");
+        let tx = ask(&mut killed, call("killed", "transaction", json!({"db": db, "stores": ["s"], "mode": "readwrite"})))["tx"].clone();
+        ask(&mut killed, call("killed", "request", json!({"tx": tx, "store": "s", "method": "put", "args": [{"v": 1}, {"v": 1}]})));
+        forwarded(call("moved", "poll", json!({})));
+        let upgrades: Vec<Value> = ["one", "two"].iter().map(|name| forwarded(call("asks", "open", json!({"name": name, "version": 2})))).collect();
+        assert!(upgrades.iter().all(|u| u["state"]["kind"] == "pending"), "{upgrades:?}");
+        let kind = |i: usize| forwarded(call("asks", "openWait", json!({"req": upgrades[i]["req"]})))["state"].clone();
+
+        drop(moved);
+        drop(killed);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut state = kind(0);
+        while state["kind"] == "pending" && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            state = kind(0);
+        }
+        assert_eq!(state["kind"], "upgradeneeded");
+        // the write of the transaction that was open is not kept
+        let count = forwarded(call("asks", "request", json!({"tx": state["tx"], "store": "s", "method": "count", "args": []})));
+        assert_eq!(count["result"], 0, "{count}");
+        // (its channel ended first, but may be handled last)
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(kind(1)["kind"], "pending");
+        forwarded(call("moved", "close", json!({"db": kept})));
+        assert_eq!(kind(1)["kind"], "upgradeneeded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
