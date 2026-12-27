@@ -1,0 +1,3 @@
+{
+  "about": "dialogs and close watchers driven by script (GAPS B642): the focusing steps, inertness by a modal dialog and by the inert attribute, closedBy, requestClose(), the CloseWatcher interface"
+}

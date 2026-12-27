@@ -17,8 +17,7 @@
 // is not read); the `clip` property; clip-path and masks as clips;
 // SVG children of an outer <svg> (no SVG layout); the top layer (dialogs, fullscreen, popovers);
 // view transitions; fragmentation (continuations of blocks and their overflow containers); the
-// `inert` attribute (-moz-inert is a Gecko-only property); the dynamic-toolbar and display-port cases
-// of DescendIntoChild; hit testing for visibility (OnlyVisible, opacity thresholds).
+// dynamic-toolbar and display-port cases of DescendIntoChild; hit testing for visibility (OnlyVisible, opacity thresholds).
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -349,11 +348,12 @@ fn IsVisibleForPainting(aFrame: nsIFrame) -> bool {
     aFrame.StyleVisibility().IsVisible()
 }
 
-// Gecko: layout/painting/nsDisplayList.cpp IsFrameReceivingPointerEvents (ComputedStyle::PointerEvents
-// without -moz-inert)
+// Gecko: layout/painting/nsDisplayList.cpp IsFrameReceivingPointerEvents (ComputedStyle::PointerEvents)
 fn IsFrameReceivingPointerEvents(aFrame: nsIFrame) -> bool {
     use mrt_style::style::computed_values::pointer_events;
-    aFrame.Style().get_inherited_ui().pointer_events != pointer_events::T::None
+    let style = aFrame.Style();
+    let ui = style.get_inherited_ui();
+    ui.pointer_events != pointer_events::T::None && ui.clone__moz_inert() != mrt_style::style::values::computed::Inert::Inert
 }
 
 // Gecko: layout/generic/nsIFrame.cpp nsIFrame::ComputeBorderRadii and GetBorderRadii(nsRectCornerRadii&)

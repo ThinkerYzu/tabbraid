@@ -595,13 +595,22 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js commandTargets", "nodes"),
     ("bridge.js shared.commandTargets", "nodes"),
     // (task 56a13) the open popovers and modal dialogs in their order, what is known of each, and of
-    // their documents. (The count of close watcher groups follows user activations, which are not saved.)
+    // their documents; (task 35e9f) the same for the open dialogs and the close watchers. (The count of
+    // close watcher groups follows user activations, which are not saved.)
     ("bridge.js topLayer", "list"),
     ("bridge.js shared.topLayer", "list"),
     ("bridge.js shownElements", "objects"),
     ("bridge.js shared.shownElements", "objects"),
     ("bridge.js popoverDocuments", "objects"),
     ("bridge.js shared.popoverDocuments", "objects"),
+    ("bridge.js openDialogs", "list"),
+    ("bridge.js shared.openDialogs", "list"),
+    ("bridge.js dialogStates", "objects"),
+    ("bridge.js shared.dialogStates", "objects"),
+    ("bridge.js watching", "list"),
+    ("bridge.js shared.watching", "list"),
+    ("bridge.js closeWatcherStates", "objects"),
+    ("bridge.js shared.closeWatcherStates", "objects"),
     ("bridge.js closeWatchers", "rebuild"),
     ("bridge.js fileEntries", "nodes"),
     ("bridge.js shared.fileEntries", "nodes"),
@@ -1082,6 +1091,8 @@ pub const INTERFACE_RULES: &[(&str, &str)] = &[
     ("DataTransferItem", "save"),
     // (task 3395f) its state is in bridge.js's shared.clipboardItems
     ("ClipboardItem", "save"),
+    // (task 35e9f, an EventTarget) its state is in bridge.js's shared.closeWatcherStates
+    ("CloseWatcher", "save"),
     // (task ef9bb084) their state is in bridge.js's shared.fileSystemEntries
     ("FileSystem", "save"),
     ("FileSystemFileEntry", "save"),

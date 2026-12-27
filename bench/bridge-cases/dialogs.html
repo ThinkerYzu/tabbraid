@@ -1,0 +1,144 @@
+<!doctype html>
+<!-- Dialogs and close watchers driven by script, against release Firefox: bench/compare_bridge.py dialogs
+     (GAPS B642). The first part logs, for each way to open one, where the focus goes and comes back to and
+     what is hit (not the ::backdrop: GAPS B641); then closedBy, requestClose() and CloseWatcher. What the owner's input closes is in
+     dialog-input.html, and the toggle events are in popovers.html. -->
+<html><head><meta charset="utf-8"><title>dialogs</title>
+<style>body { margin: 0; font: 16px/20px sans-serif } dialog { inset: auto; left: 200px; top: 10px; margin: 0; width: 120px; height: 100px; padding: 0; border: 0 }
+#before, #inert { position: absolute; left: 10px; width: 100px; height: 20px; margin: 0; padding: 0; border: 0 } #before { top: 10px } #inert { top: 40px }
+dialog::backdrop { pointer-events: none } .scroll { width: 60px; height: 20px; overflow: auto } .scroll p { height: 90px; margin: 0 }</style></head><body>
+<button id="before">before</button>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here"), before = document.getElementById("before");
+  const $ = id => document.getElementById(id);
+  const show = v => v === null ? "null" : v === undefined ? "undefined" : v.id ? "#" + v.id : v.localName || String(v);
+  const error = e => e.name + ": " + e.message;
+  const focused = () => { let el = document.activeElement; const path = [show(el)]; while (el && el.shadowRoot && el.shadowRoot.activeElement) path.push(show(el = el.shadowRoot.activeElement)); return path.join(">"); };
+  const settle = () => new Promise(r => setTimeout(() => requestAnimationFrame(() => setTimeout(r, 0)), 0));
+  let seen = [];
+  const listen = (target, types) => { for (const type of types) target.addEventListener(type, e => seen.push(type + " " + show(e.target) + (e.relatedTarget ? " from " + show(e.relatedTarget) : "")), true); };
+  listen(document, ["focus", "blur"]);
+  for (const type of ["cancel", "close"]) document.addEventListener(type, e => seen.push(`${type} ${show(e.target)} ${e.cancelable} ${e.bubbles} ${e.isTrusted}`), true);
+  // one case: the markup, with the button before it focused; what is done; what is seen at once and later
+  const run = async (title, html, act, first = before) => {
+    here.innerHTML = html;
+    if (first) first.focus(); else if (document.activeElement) document.activeElement.blur();
+    await settle();
+    seen = [];
+    let result;
+    try { result = await act(); } catch (e) { result = "throws " + error(e); }
+    log.push(`${title} | ${result === undefined ? "" : result} | ${focused()}`);
+    await settle();
+    log.push("  " + seen.join("; ") + " | " + focused());
+    for (const d of here.querySelectorAll("dialog")) d.close();
+    here.textContent = "";
+    await settle();
+  };
+  const hit = (x, y) => show(document.elementFromPoint(x, y)) + "/" + document.elementsFromPoint(x, y).map(show).join(",");
+  const contents = {
+    text: "text", button: "<button id=x>x</button><button id=y>y</button>", autofocus: "<button id=x>x</button><button id=y autofocus>y</button>",
+    "negative tabindex": "<div id=x tabindex=-1>x</div><button id=y>y</button>", "only a negative tabindex": "<div id=x tabindex=-1>x</div>",
+    "autofocus, negative tabindex": "<button id=x>x</button><div id=y tabindex=-1 autofocus>y</div>",
+    "disabled": "<button id=x disabled autofocus>x</button><input id=y>", hidden: "<button id=x style='visibility:hidden' autofocus>x</button><button id=y>y</button>",
+    inert: "<div inert><button id=x autofocus>x</button></div><button id=y>y</button>", scroller: "<div id=x class=scroll><p>x</p></div><button id=y>y</button>",
+    link: "<a id=x>x</a><a id=y href='#'>y</a>", "nested dialog": "<dialog id=e><button id=x>x</button></dialog><button id=y>y</button>",
+  };
+  for (const how of ["show", "showModal"]) {
+    for (const [what, html] of Object.entries(contents)) await run(`${how}, ${what}`, `<dialog id=d>${html}</dialog>`, () => { $("d")[how](); });
+    await run(`${how}, autofocus itself`, "<dialog id=d autofocus><button id=x>x</button></dialog>", () => { $("d")[how](); });
+    await run(`${how}, tabindex itself`, "<dialog id=d tabindex=0>d</dialog>", () => { $("d")[how](); });
+    await run(`${how}, inert itself`, "<dialog id=d inert><button id=x>x</button></dialog>", () => { $("d")[how](); });
+    await run(`${how}, not displayed`, "<div style='display:none'><dialog id=d><button id=x>x</button></dialog></div>", () => { $("d")[how](); });
+    await run(`${how}, a shadow root that delegates`, "<dialog id=d><div id=h></div></dialog>", () => {
+      $("h").attachShadow({ mode: "open", delegatesFocus: true }).innerHTML = "<p>p</p><button id=in>in</button>"; $("d")[how](); });
+    await run(`${how}, a shadow root that does not`, "<dialog id=d><div id=h></div><button id=y>y</button></dialog>", () => {
+      $("h").attachShadow({ mode: "open" }).innerHTML = "<button id=in>in</button>"; $("d")[how](); });
+    // the focus comes back
+    await run(`${how}, closed`, "<dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); await settle(); const was = focused(); $("d").close(); return was; });
+    await run(`${how}, closed at once`, "<dialog id=d><button id=x>x</button></dialog>", () => { $("d")[how](); $("d").close(); });
+    await run(`${how}, closed, nothing focused before`, "<dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); await settle(); $("d").close(); }, null);
+    await run(`${how}, closed after the focus left it`, "<button id=z>z</button><dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); $("z").focus(); const was = focused(); $("d").close(); return was; });
+    await run(`${how}, closed after the element went`, "<button id=z>z</button><dialog id=d><button id=x>x</button></dialog>", async () => { $("z").focus(); $("d")[how](); $("z").remove(); await settle(); $("d").close(); });
+    await run(`${how}, open removed`, "<dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); $("d").removeAttribute("open"); });
+    await run(`${how}, removed`, "<dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); $("d").remove(); await settle(); before.focus(); });
+    await run(`${how}, shown again`, "<button id=z>z</button><dialog id=d><button id=x>x</button></dialog>", async () => { $("d")[how](); $("d").close(); $("z").focus(); $("d")[how](); $("d").close(); });
+    if (how === "showModal") await run(`${how}, focus in its blur listener`, "<button id=z>z</button><dialog id=d><button id=x>x</button></dialog>", () => { before.addEventListener("blur", () => $("z").focus(), { once: true }); $("d")[how](); });
+    // what is inert
+    await run(`${how}, the rest`, "<p id=inert>p</p><dialog id=d><button id=x>x</button></dialog>", () => {
+      const rows = [hit(20, 15), hit(20, 45), hit(210, 15), hit(210, 60)];
+      $("d")[how]();
+      rows.push(hit(20, 15), hit(20, 45), hit(210, 15), hit(210, 60));
+      before.focus(); rows.push(focused());
+      before.click();
+      rows.push(getComputedStyle(before).pointerEvents, getComputedStyle($("inert")).userSelect, getComputedStyle($("d")).userSelect);
+      $("d").close(); rows.push(hit(20, 15)); before.focus(); rows.push(focused());
+      return rows.join(" ");
+    });
+  }
+  // several modal dialogs: only the last one is not inert
+  await run("two modal dialogs", "<dialog id=d><button id=x>x</button></dialog><dialog id=e style='left:400px'><button id=y>y</button></dialog>", async () => {
+    const rows = [];
+    const probe = () => { rows.push(hit(210, 15), hit(410, 15), focused()); $("x").focus(); rows.push(focused()); $("y").focus(); rows.push(focused()); };
+    $("d").showModal(); $("e").showModal(); probe();
+    $("e").close(); probe();
+    $("e").showModal(); $("d").close(); probe();
+    $("e").remove(); before.focus(); rows.push(focused());
+    return rows.join(" ");
+  });
+  await run("a modal dialog in a modal dialog", "<dialog id=d><button id=x>x</button><dialog id=e style='left:400px'><button id=y>y</button></dialog></dialog>", () => {
+    $("d").showModal(); $("e").showModal(); const rows = [focused(), hit(210, 15), hit(410, 60)]; $("x").focus(); rows.push(focused()); $("d").close(); rows.push(focused(), hit(20, 15)); return rows.join(" "); });
+  await run("a popover over a modal dialog", "<dialog id=d><div id=p popover=manual style='left:400px;top:10px;inset:10px auto auto 400px;margin:0;border:0;padding:0;width:50px;height:50px'>p</div></dialog><div id=q popover=manual style='inset:10px auto auto 500px;margin:0;border:0;padding:0;width:50px;height:50px'>q</div>", () => {
+    $("d").showModal(); $("p").showPopover(); $("q").showPopover(); return [hit(410, 15), hit(510, 15)].join(" "); });
+  await run("focus() of an element that scrolls", "<div id=x class=scroll><p>x</p></div><div id=y class=scroll>y</div>", () => { $("x").focus(); const was = focused(); $("y").focus(); return was + " " + focused(); });
+  // the inert attribute
+  await run("inert", "<div id=inert><button id=x>x</button></div>", async () => {
+    const rows = [hit(12, 45)]; $("inert").inert = true; rows.push(hit(12, 45)); $("x").focus(); rows.push(focused(), String($("inert").matches("[inert]")));
+    $("inert").inert = false; rows.push(hit(12, 45)); $("x").focus(); rows.push(focused()); $("inert").inert = true; await settle(); rows.push(focused()); return rows.join(" "); });
+  await run("CSS cannot ask", "<div id=inert inert></div>", () => [":-moz-inert", ":-moz-topmost-modal"].map(s => { try { return String($("inert").matches(s)); } catch (e) { return e.name; } }).join() + " " + CSS.supports("-moz-inert", "inert") + " " + getComputedStyle($("inert")).getPropertyValue("-moz-inert"));
+  // closedBy
+  await run("closedBy", "<dialog id=d>d</dialog>", () => {
+    const d = $("d"), rows = [];
+    const all = () => { for (const v of [null, "", "any", "ANY", "closerequest", "none", "auto", "junk"]) { if (v === null) d.removeAttribute("closedby"); else d.setAttribute("closedby", v); rows.push(d.closedBy); } };
+    all(); d.show(); all(); d.close(); d.showModal(); all(); d.closedBy = "Any"; rows.push(d.getAttribute("closedby"), d.closedBy); return rows.join();
+  });
+  log.push("members: " + Object.getOwnPropertyNames(HTMLDialogElement.prototype).sort().join());
+  // requestClose()
+  for (const how of ["show", "showModal", "open"]) for (const by of ["none", "closerequest"]) {
+    const html = `<dialog id=d closedby=${by}><button id=x>x</button></dialog>`, open = () => { if (how === "open") $("d").setAttribute("open", ""); else $("d")[how](); };
+    await run(`${how}, closedby=${by}, requestClose`, html, () => { open(); $("d").requestClose("v"); return $("d").open + " " + $("d").returnValue; });
+    await run(`${how}, closedby=${by}, requestClose canceled`, html, () => { open(); $("d").oncancel = e => e.preventDefault(); $("d").requestClose("v"); const rows = [$("d").open, $("d").returnValue]; $("d").oncancel = null; $("d").requestClose(); return rows.concat($("d").open, $("d").returnValue).join(); });
+    await run(`${how}, closedby=${by}, requestClose in its cancel`, html, () => { open(); let n = 0; $("d").oncancel = () => { if (n++ < 3) $("d").requestClose("in" + n); }; $("d").requestClose("v"); return n + " " + $("d").open + " " + $("d").returnValue; });
+    await run(`${how}, closedby=${by}, closed in its cancel`, html, () => { open(); $("d").oncancel = () => $("d").close("c"); $("d").requestClose("v"); return $("d").open + " " + $("d").returnValue; });
+  }
+  await run("requestClose, closed", "<dialog id=d>d</dialog>", () => { $("d").requestClose("v"); return $("d").returnValue; });
+  await run("requestClose, open in the markup", "<dialog id=d open>d</dialog>", () => { $("d").requestClose(); return $("d").open; });
+  await run("requestClose, not connected", "", () => { const d = document.createElement("dialog"); d.open = true; d.requestClose("v"); return d.open + d.returnValue; });
+  await run("requestClose, a dialog that is a popover", "<dialog id=d popover>d</dialog>", () => { $("d").showPopover(); $("d").setAttribute("open", ""); $("d").requestClose("v"); return [$("d").open, $("d").matches(":popover-open"), $("d").returnValue].join(); });
+  await run("a button with request-close", "<dialog id=d><button id=x value=w commandfor=d command=request-close>x</button></dialog>", () => { $("d").showModal(); $("x").click(); return $("d").returnValue; });
+  // CloseWatcher
+  const makes = (title, make) => { let what; try { what = String(make()); } catch (e) { what = error(e); } log.push(title + ": " + what); };
+  log.push("CloseWatcher: " + [typeof CloseWatcher, CloseWatcher.length, CloseWatcher.name, Object.getOwnPropertyNames(CloseWatcher.prototype).join(), String(CloseWatcher), Object.getPrototypeOf(CloseWatcher) === EventTarget, Object.getOwnPropertyNames(window).includes("CloseWatcher")].join(" | "));
+  makes("called", () => CloseWatcher());
+  for (const [title, options] of Object.entries({ none: undefined, null: null, number: 1, object: {}, "signal null": { signal: null }, "signal undefined": { signal: undefined }, "signal object": { signal: {} }, "signal string": { signal: "s" }, function: () => {} })) makes("options " + title, () => { const w = new CloseWatcher(options); w.destroy(); return w; });
+  makes("another receiver", () => CloseWatcher.prototype.close.call(document));
+  const watcher = (name, options) => { const w = new CloseWatcher(options); w.name = name; for (const type of ["cancel", "close"]) w.addEventListener(type, e => seen.push([type, name, e.cancelable, e.bubbles, e.isTrusted, e.constructor.name, e.target === w].join(" "))); return w; };
+  await run("CloseWatcher requestClose", "", () => { const w = watcher("w"); w.requestClose(); w.requestClose(); w.close(); });
+  await run("CloseWatcher close", "", () => { const w = watcher("w"); w.close(); w.close(); w.requestClose(); });
+  await run("CloseWatcher destroy", "", () => { const w = watcher("w"); w.destroy(); w.close(); w.requestClose(); });
+  await run("CloseWatcher canceled", "", () => { const w = watcher("w"); w.oncancel = e => e.preventDefault(); w.requestClose(); w.requestClose(); w.oncancel = null; w.requestClose(); });
+  await run("CloseWatcher requestClose in its cancel", "", () => { const w = watcher("w"); w.oncancel = () => w.requestClose(); w.requestClose(); });
+  await run("CloseWatcher close in its cancel", "", () => { const w = watcher("w"); w.oncancel = () => w.close(); w.requestClose(); });
+  await run("CloseWatcher destroy in its cancel", "", () => { const w = watcher("w"); w.oncancel = () => w.destroy(); w.requestClose(); });
+  await run("CloseWatcher close in its close", "", () => { const w = watcher("w"); w.onclose = () => { w.close(); w.requestClose(); }; w.close(); });
+  await run("CloseWatcher handlers", "", () => { const w = watcher("w"), f = () => {}; const rows = [w.onclose, w.oncancel]; w.onclose = f; w.oncancel = 3; return rows.concat(w.onclose === f, w.oncancel).join(); });
+  await run("CloseWatcher, aborted before", "", () => { const w = watcher("w", { signal: AbortSignal.abort() }); w.requestClose(); w.close(); });
+  await run("CloseWatcher, aborted after", "", () => { const c = new AbortController(), w = watcher("w", { signal: c.signal }); c.abort(); w.requestClose(); w.close(); });
+  await run("CloseWatcher, aborted in its cancel", "", () => { const c = new AbortController(), w = watcher("w", { signal: c.signal }); w.oncancel = () => c.abort(); w.requestClose(); });
+  await run("CloseWatcher, not aborted", "", () => { const w = watcher("w", { signal: new AbortController().signal }); w.requestClose(); });
+  await run("CloseWatcher of a frame that is gone", "<iframe id=f></iframe>", () => { const C = $("f").contentWindow.CloseWatcher, w = new C(); w.onclose = () => seen.push("closed"); $("f").remove(); w.close(); w.requestClose(); try { new C(); return "made"; } catch (e) { return e.name + ": " + e.message; } });
+  log.push("done");
+})();
+</script></body></html>

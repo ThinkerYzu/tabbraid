@@ -13,13 +13,15 @@
   const here = document.getElementById("here");
   const $ = id => document.getElementById(id);
   const show = v => v === null ? "null" : v === undefined ? "undefined" : v.id ? "#" + v.id : v.localName || String(v);
-  let seen = [], logsFocus = true;
+  let seen = [];
   const events = e => seen.push([e.type, show(e.target), e.oldState, e.newState, show(e.source), e.cancelable ? "cancelable" : "", e.bubbles ? "bubbles" : "", e.isTrusted ? "" : "untrusted"].filter(Boolean).join(" "));
   for (const type of ["beforetoggle", "toggle"]) document.addEventListener(type, events, true);
   for (const type of ["close", "cancel", "command"]) document.addEventListener(type, e => seen.push(e.type + " " + show(e.target)), true);
   const state = () => [...here.querySelectorAll("[popover], dialog")].map(el => el.id + ":" + (el.matches(":popover-open") ? "open" : "-") + (el.matches(":modal") ? " modal" : "") +
-    " " + getComputedStyle(el).display).join(", ") + (logsFocus ? "; focus " + show(document.activeElement) : "");
-  const settle = () => new Promise(r => setTimeout(() => setTimeout(r, 0), 0));
+    " " + getComputedStyle(el).display).join(", ") + "; focus " + show(document.activeElement);
+  // (for a dialog a frame too, at which it loses the focus once it is closed)
+  let withFrame = false;
+  const settle = () => new Promise(r => setTimeout(() => { if (withFrame) requestAnimationFrame(() => setTimeout(r, 0)); else setTimeout(r, 0); }, 0));
   // one case: the markup, what is done, and what is seen at once and later
   const run = async (title, html, act) => {
     here.innerHTML = html;
@@ -116,8 +118,8 @@
   for (const command of ["show-popover", "hide-popover", "toggle-popover"]) for (const open of [false, true])
     await run(`${command}, ${open ? "open" : "closed"}`, `<button id=s commandfor=a command=${command}></button>` + AUTO, () => { if (open) $("a").showPopover(); $("s").click(); });
   await run("a source in a shadow tree", "<div id=h></div>" + AUTO, () => { const root = $("h").attachShadow({ mode: "open" }); root.innerHTML = "<button id=s></button>"; root.firstChild.popoverTargetElement = $("a"); $("a").showPopover({ source: root.firstChild }); });
-  // dialogs (show() and showModal() do not move the focus in the runtime yet, so it is not logged)
-  logsFocus = false;
+  // dialogs
+  withFrame = true;
   const DIALOG = "<dialog id=d>d</dialog>";
   for (const how of ["show", "showModal"]) {
     await run(how, DIALOG, () => { $("d")[how](); });
@@ -128,7 +130,7 @@
     await run(`${how} in a popover`, "<div id=a popover>a" + DIALOG + "</div><div id=b popover>b</div>", () => { $("a").showPopover(); $("d")[how](); });
     await run(`${how} of an open popover`, "<dialog id=d popover>d</dialog>", () => { $("d").showPopover(); $("d")[how](); });
     await run(`${how}, then showPopover`, "<dialog id=d popover>d</dialog>", () => { $("d")[how](); $("d").showPopover(); });
-    await run(`${how}, removed`, DIALOG, () => { const d = $("d"); d[how](); d.remove(); const now = [d.open, d.matches(":modal")].join(); here.append(d); return now; });
+    await run(`${how}, removed`, DIALOG, () => { const d = $("d"); d[how](); d.blur(); d.remove(); const now = [d.open, d.matches(":modal")].join(); here.append(d); return now; });
     await run(`${how}, open removed`, DIALOG, () => { $("d")[how](); $("d").removeAttribute("open"); return $("d").matches(":modal"); });
     await run(`${how}, closed by a listener of its close`, DIALOG, () => { $("d")[how](); $("d").onbeforetoggle = e => { $("d").onbeforetoggle = null; $("d").close("inner"); }; $("d").close("outer"); return $("d").returnValue; });
     await run(`${how}, requestClose`, DIALOG, () => { $("d")[how](); $("d").requestClose("r"); return $("d").returnValue; });

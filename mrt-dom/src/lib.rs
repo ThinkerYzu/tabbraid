@@ -445,6 +445,9 @@ pub struct Dom {
     /// The open popovers and modal dialogs: the elements with `FORM_SHOWN`. Made from
     /// `form_state`; not saved.
     pub shown_elements: Vec<NodeId>,
+    /// The dialogs with `FORM_OPEN_DIALOG`, for `shown_within`; bridge.js has their order. Made from
+    /// `form_state`; not saved.
+    pub open_dialogs: Vec<NodeId>,
     /// The documents that prefer a dark color scheme, as mrt-js's host tells (`keep_color_scheme`). Not
     /// saved: the layout that decides it is made again.
     pub dark_documents: HashSet<NodeId>,
@@ -668,6 +671,7 @@ impl Dom {
             form_state: HashMap::new(),
             dirty_values: HashMap::new(),
             shown_elements: Vec::new(),
+            open_dialogs: Vec::new(),
             dark_documents: HashSet::new(),
             parser_forms: ParserForms::default(),
             custom_states: HashMap::new(),
@@ -3051,6 +3055,7 @@ impl Dom {
         if r.at != b.len() || names.len() != nnames {
             return None;
         }
+        let open_dialogs = form_state.iter().filter(|&(_, &bits)| bits & forms::FORM_OPEN_DIALOG != 0).map(|(&e, _)| e).collect();
         let shown_elements = form_state.iter().filter(|&(_, &bits)| bits & forms::FORM_SHOWN != 0).map(|(&e, _)| e).collect();
         // every link, name and text range must point inside the arrays
         let in_nodes = |id: u32| (id as usize) < nn;
@@ -3100,7 +3105,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, dirty_values, shown_elements, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, dirty_values, shown_elements, open_dialogs, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -4269,6 +4274,26 @@ mod tests {
         assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").shown_elements, [p]);
         d.set_form_state(p, FORM_SHOWN, 0);
         assert!(d.shown_elements.is_empty() && d.form_state.is_empty());
+    }
+
+    #[test]
+    fn open_dialogs_and_the_topmost_modal() {
+        let mut d = Dom::parse("<dialog open></dialog><dialog></dialog><p open></p><template><dialog open></dialog></template>");
+        let dialogs: Vec<_> = (0..d.nodes.len() as NodeId).filter(|&id| d.node(id).kind == Kind::Element && d.tag(id) == "dialog").collect();
+        let (open, closed) = (dialogs[0], dialogs[1]);
+        assert_eq!(d.unlisted_open_dialogs(DOCUMENT), [open]);
+        d.set_form_state(open, FORM_OPEN_DIALOG, FORM_OPEN_DIALOG);
+        assert!(d.unlisted_open_dialogs(DOCUMENT).is_empty() && d.shown_within(open) && !d.shown_within(closed));
+        assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").open_dialogs, [open]);
+        assert_eq!(d.topmost_modal(DOCUMENT), NONE);
+        for e in [open, closed] {
+            d.set_form_state(e, FORM_SHOWN | FORM_MODAL, FORM_SHOWN | FORM_MODAL);
+            assert_eq!(d.topmost_modal(DOCUMENT), e);
+        }
+        d.set_form_state(closed, FORM_SHOWN | FORM_MODAL, 0);
+        assert_eq!(d.topmost_modal(DOCUMENT), open);
+        d.set_form_state(open, FORM_STATE_ALL, 0);
+        assert!(d.open_dialogs.is_empty() && !d.shown_within(open));
     }
 
     #[test]

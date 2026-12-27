@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><title>Dialogs</title>
+<!-- Task 35e9f (B642): a modal dialog of the page is modal in the viewer's copy too, and only the page
+     closes it. #cover has the highest z-index. The page logs its open dialogs and its focus. -->
+<style>body{margin:0;font:16px sans-serif} body>button{position:absolute;left:10px;width:120px;height:24px}
+#cover{position:fixed;left:200px;top:0;width:200px;height:300px;z-index:2147483647;background:#ddd}
+dialog{inset:auto;left:220px;top:20px;margin:0;border:0;padding:0;width:150px;height:60px} #inner{top:100px}
+dialog::backdrop{background:rgb(1,2,3)}</style>
+<button id="modal" style="top:10px">modal</button>
+<button id="any" style="top:40px">any</button>
+<button id="plain" style="top:70px">plain</button>
+<button id="keeps" style="top:100px">keeps</button>
+<button id="moves" style="top:130px">moves</button>
+<button id="unfocused" style="top:160px">unfocused</button>
+<p id="outside" style="position:absolute;top:200px;left:10px;width:120px;height:24px;margin:0">outside</p>
+<div id="cover"></div>
+<dialog id="outer"><input id="field"><button id="more">more</button></dialog>
+<dialog id="inner"><button id="done">done</button></dialog>
+<script>
+const $=id=>document.getElementById(id), outer=$('outer'), inner=$('inner');
+const say=()=>console.log('STATE '+JSON.stringify([[outer,inner].filter(d=>d.open).map(d=>d.id+(d.matches(':modal')?' modal':'')),document.activeElement.id||'body']));
+for(const type of ['toggle','focus','blur'])document.addEventListener(type,()=>setTimeout(say,0),true);
+addEventListener('click',e=>console.log('CLICK '+(e.target.id||e.target.localName)));
+for(const type of ['focus','blur'])document.addEventListener(type,e=>console.log('EVENT '+type+' '+(e.target.id||'document')),true);
+let keep=false;
+const open=(by,how='showModal')=>{keep=false;if(by)outer.setAttribute('closedby',by);else outer.removeAttribute('closedby');outer[how]();};
+$('modal').onclick=()=>open(null);
+$('any').onclick=()=>open('any');
+$('plain').onclick=()=>open('any','show');
+$('keeps').onclick=()=>{open(null);keep=true;};
+addEventListener('keydown',e=>{if(e.key==='Escape'){if(keep)e.preventDefault();console.log('ESCAPE '+keep);keep=false;}});
+$('more').onclick=()=>inner.showModal();
+$('done').onclick=()=>inner.close('done');
+// removed and put back, a modal dialog keeps its open attribute but is not modal; the next click closes it
+// (the focus is taken out first: GAPS B716)
+$('moves').onclick=()=>{if(outer.open){outer.close();return;}open(null);document.activeElement.blur();outer.remove();setTimeout(()=>{document.body.append(outer);say();},50);};
+// the page takes the focus out of the dialog that showModal() focused
+$('unfocused').onclick=()=>{open(null);document.activeElement.blur();};
+say();
+</script>

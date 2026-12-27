@@ -2612,6 +2612,8 @@ class Runtime(unittest.TestCase):
             page = "element-scroll.html"
         if self._testMethodName == "test_browser_page_focus":
             page = "page-focus.html"
+        if self._testMethodName == "test_browser_dialogs":
+            page = "dialogs.html"
         if self._testMethodName == "test_browser_focus_fixup":
             page = "focus-fixup.html"
         if self._testMethodName == "test_browser_label_focus":
@@ -9430,6 +9432,90 @@ onmessage = e => {{
             click("remove"); expect("removed and put back")
             click("open"); expect("opened again", "outer")
             click("open"); expect("closed by its button")
+        except Exception:
+            print("RUNTIME LOG", logged()[-3000:]); raise
+        finally:
+            firefox_exit.close(browser)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_dialogs(self):
+        # Task 35e9f (B642): the page's modal dialogs are modal in the copy too: above all else, with
+        # their ::backdrop, the rest inert. Only the page closes them: at the owner's Escape, at a click
+        # outside with closedby=any, or by script. The focus is the page's, and its events come once.
+        from marionette_driver.marionette import Marionette
+        from marionette_driver.keys import Keys
+        import firefox_exit
+
+        def logged():
+            return "".join(p.read_text() for p in sorted((self.root / "logs").glob("demo*.log")))
+
+        state = """const all = [...document.querySelectorAll("dialog")];
+            const top = y => { const el = document.elementFromPoint(350, y); return el && el.id; };
+            return [[all.filter(d => d.open).map(d => d.id + (d.matches(":modal") ? " modal" : "")).sort().reverse(), document.activeElement.id || "body"],
+                [top(70), top(150)], all.every(d => d.getAttribute("closedby") === "none")]"""
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+
+        def ready():
+            browser.switch_to_frame()
+            if not browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"):
+                return False
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            return browser.execute_script('return window.frameElement.style.pointerEvents === "auto"')
+
+        def expect(name, shown, focus, tops):
+            """Waits until the page and the copy have the dialogs `shown` open and the focus at `focus`, and
+            the copy has `tops` on top at the middle of each dialog's place"""
+            want = [[shown, focus], [[shown, focus], tops, True]]
+            def seen():
+                return [([json.loads(m) for m in re.findall(r"STATE (\[\[.*?\],\".*?\"\])", logged())] or [None])[-1], browser.execute_script(state)]
+            try:
+                self.until(lambda: ready() and seen() == want, 15)
+            except AssertionError:
+                self.assertEqual(seen(), want, name)
+            time.sleep(0.3)
+            self.assertEqual(seen(), want, name + ", a little later")
+
+        def press(x, y):
+            browser.actions.sequence("pointer", "mouse", {"pointerType": "mouse"}).pointer_move(x, y).click().perform()
+        def click(name):
+            press(*{"modal": (70, 22), "any": (70, 52), "plain": (70, 82), "keeps": (70, 112), "moves": (70, 142), "unfocused": (70, 172), "outside": (70, 212)}[name])
+        def escape():
+            before = logged().count("ESCAPE")
+            browser.actions.sequence("key", "keyboard_id").send_keys(Keys.ESCAPE).perform()
+            self.until(lambda: logged().count("ESCAPE") > before)
+        try:
+            browser.set_context("content")
+            browser.navigate(self.viewer_url)
+            covered = ["cover", "cover"]
+            expect("first", [], "body", covered)
+            click("modal"); expect("modal", ["outer modal"], "field", ["outer", "outer"])
+            self.assertEqual(browser.execute_script('return getComputedStyle(document.getElementById("outer"), "::backdrop").backgroundColor'), "rgb(1, 2, 3)")
+            # (the ::backdrop is the dialog's, and the dialog is not closed by a click there)
+            before = logged().count("CLICK")
+            click("any"); self.until(lambda: logged().count("CLICK") > before)
+            self.assertEqual(re.findall(r"CLICK (\w+)", logged())[-1], "outer")
+            expect("a click at an inert button", ["outer modal"], "outer", ["outer", "outer"])
+            browser.navigate(self.viewer_url); expect("a new copy", ["outer modal"], "outer", ["outer", "outer"])
+            browser.find_element("id", "more").click()
+            expect("the inner one", ["outer modal", "inner modal"], "done", ["inner", "inner"])
+            browser.find_element("id", "done").click()
+            expect("closed by its button", ["outer modal"], "more", ["outer", "outer"])
+            events = logged().count("EVENT blur more")
+            escape(); expect("Escape", [], "modal", covered)
+            self.assertEqual(logged().count("EVENT blur more"), events + 1)
+            click("any"); expect("closedby=any", ["outer modal"], "field", ["outer", "outer"])
+            click("outside"); expect("a click outside", [], "any", covered)
+            click("plain"); expect("not modal", ["outer"], "field", covered)
+            click("outside"); expect("a click outside one that is not modal", [], "body", covered)
+            click("keeps"); expect("opened again", ["outer modal"], "field", ["outer", "outer"])
+            escape(); expect("Escape canceled", ["outer modal"], "field", ["outer", "outer"])
+            escape(); expect("Escape", [], "keeps", covered)
+            click("moves"); expect("removed and put back", ["outer"], "body", covered)
+            click("moves"); expect("closed", [], "moves", covered)
+            click("unfocused"); expect("the focus taken away", ["outer modal"], "body", ["outer", "outer"])
+            escape(); expect("Escape at last", [], "unfocused", covered)
         except Exception:
             print("RUNTIME LOG", logged()[-3000:]); raise
         finally:

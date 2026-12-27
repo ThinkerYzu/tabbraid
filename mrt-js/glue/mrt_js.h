@@ -319,6 +319,7 @@ int32_t mrt_dom_validity(void* host, uint32_t id);
 // The numbers of an input's validation messages: least, greatest, and the valid ones below and above its value.
 void mrt_dom_value_limits(void* host, uint32_t id, const char** out, size_t* len);
 int32_t mrt_dom_shown_within(void* host, uint32_t root);
+uint32_t mrt_dom_unlisted_open_dialog(void* host, uint32_t doc, uint32_t index);
 // Adds a name to an element's custom states (ElementInternals.states, for :state()), or removes it.
 void mrt_dom_set_custom_state(void* host, uint32_t id, const char* name, size_t len, int32_t on);
 int32_t mrt_dom_custom_state_at(void* host, uint32_t id, uint32_t index, const char** out, size_t* len);

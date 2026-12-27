@@ -3664,7 +3664,8 @@ static void CallNodeHook(const char* aName, uint32_t aNode);
 // the frame element's UnbindFromTree): their embedding window's __mrt.frameRemoved ends a
 // cross-origin frame's runtime (B249), then their windows here are closed
 static bool RemoveChildNode(uint32_t aParent, uint32_t aChild) {
-  // (an open popover or a modal dialog closes first, without events: nsGenericHTMLElement::UnbindFromTree)
+  // (an open popover or dialog closes first, without events: UnbindFromTree of nsGenericHTMLElement and
+  // HTMLDialogElement)
   if (mrt_dom_shown_within(tJs->host, aChild)) CallNodeHook("shownElementsRemoved", aChild);
   LiveRangesRemoving(aParent, aChild);
   NotifyContentWillBeRemoved(aParent, aChild);
@@ -4682,6 +4683,11 @@ static void PopoverTargetChanged(uint32_t aElement) { CallNodeHook("popoverTarge
 // events (nsGenericHTMLElement::AfterSetPopoverAttr).
 static void PopoverAttrChanged(uint32_t aElement) { CallNodeHook("popoverAttrChanged", aElement); }
 
+// The open attribute of a dialog was set or removed (HTMLDialogElement::AfterSetAttr).
+static void DialogOpenChanged(uint32_t aElement) {
+  if (IsHTMLElementNamed(aElement, "dialog")) CallNodeHook("dialogOpenChanged", aElement);
+}
+
 // The hooks of a change of an attribute in no namespace: the frame's, image's and media element's loads.
 // `aSameValue`: it was set to the value it had.
 static void AttrChangedHooks(uint32_t self, const std::string& name, bool aSameValue) {
@@ -4690,6 +4696,7 @@ static void AttrChangedHooks(uint32_t self, const std::string& name, bool aSameV
   if (name == "src") MediaSrcChanged(self);
   if (name == "popovertarget") PopoverTargetChanged(self);
   if (name == "popover") PopoverAttrChanged(self);
+  if (name == "open" && !aSameValue) DialogOpenChanged(self);
 }
 
 // HTML's input type change steps (Gecko's HTMLInputElement::HandleTypeChange, from AfterSetAttr) for a
@@ -5095,6 +5102,8 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  25 (flags, value): the value of a color input for a string (mrt_dom_color_value)
 //  26 the default value of an input is computed again (mrt_dom_keep_color_scheme)
 //  27 whether it is a text control with an editor in use (mrt_dom_has_text_editor)
+//  28 (document): its dialogs that are open but not in bridge.js's openDialogs, or undefined for none
+//     (mrt_dom_unlisted_open_dialog)
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5229,6 +5238,21 @@ NATIVE(Global_mrtFormControl) {
     case 24: return Wrap(cx, TitleElement(id), args.rval());
     case 26: mrt_dom_keep_color_scheme(tJs->host, id); return true;
     case 27: args.rval().setBoolean(id && mrt_dom_has_text_editor(tJs->host, id)); return true;
+    case 28: {
+      uint32_t dialog = mrt_dom_unlisted_open_dialog(tJs->host, id, 0);
+      if (!dialog) return true;
+      std::vector<uint32_t> dialogs;
+      for (; dialog; dialog = mrt_dom_unlisted_open_dialog(tJs->host, id, uint32_t(dialogs.size()))) dialogs.push_back(dialog);
+      JS::RootedValueVector list(cx);
+      JS::RootedValue v(cx);
+      for (uint32_t n : dialogs) {
+        if (!Wrap(cx, n, &v) || !list.append(v)) return false;
+      }
+      JSObject* array = JS::NewArrayObject(cx, list);
+      if (!array) return false;
+      args.rval().setObject(*array);
+      return true;
+    }
     case 25: {
       std::string value;
       if (!ArgUTF8(cx, args.get(3), value)) return false;
@@ -5340,6 +5364,7 @@ static void RemoveAttr(JSContext* cx, uint32_t self, std::string name) {
   if (old && ns.empty() && local == "src") ImageSrcChanged(self, false);
   if (old && ns.empty() && local == "popovertarget") PopoverTargetChanged(self);
   if (old && ns.empty() && local == "popover") PopoverAttrChanged(self);
+  if (old && ns.empty() && local == "open") DialogOpenChanged(self);
   // (a removed src loads about:blank, a removed srcdoc the frame's src: LoadSrc from AfterMaybeChangeAttr)
   if (old && ns.empty() && (local == "src" || local == "name" || local == "srcdoc" || local == "loading") && !tJs->windows.empty()) FrameAttributeChanged(self, local);
   if (old) EventAttrChanged(cx, self, ns, local, std::nullopt);
@@ -7950,7 +7975,7 @@ NATIVE(Global_mrtComputed) {
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 25)) && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 26)) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;

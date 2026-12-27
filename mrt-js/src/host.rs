@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 use crate::flushrec::FrameOp;
 use mrt_layout::driver::{BoundingClientRectInCSSPixels, ClientAreaAndScrollSize, ConstructFramesTrackingMode, DestroyFrameTree, IntersectionMargin, PresShellFrames, ReflowFrames, ResolveIntersectionMargin};
 use mrt_layout::{nsPoint, nsRect, nsSize};
-use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN, FORM_TEXT_EDITOR, NONE};
+use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_OPEN_DIALOG, FORM_POPOVER_OPEN, FORM_SHOWN, FORM_TEXT_EDITOR, NONE};
 use mrt_style::restyle::{RestyleOp, RestyleRecorder};
 use mrt_style::style::queries::values::PrefersColorScheme;
 use mrt_style::{element_state_bits, match_selector, query_selector, SheetCache, StyleDom};
@@ -351,6 +351,8 @@ enum ValueRead {
     Animated(Vec<mrt_style::mrt_dom::PseudoAnimation>),
     /// What `commitStyles()` writes: the computed value (`StyleDom::committed_value`).
     Committed,
+    /// "1" for an inert element (`StyleDom::is_inert`), else "". The name is not read.
+    Inert,
 }
 
 /// Computed values by element, pseudo-element and property name.
@@ -1337,7 +1339,7 @@ impl Host {
         Some(boxes.contains_key(&node))
     }
 
-    /// Whether element `node`, as the last flush left it, has a frame and is visible, and no change of
+    /// Whether element `node`, as the last flush left it, has a frame, is visible and is not inert, and no change of
     /// the DOM since then can have changed that. No layout is done; false when only a flush can tell.
     fn is_surely_visible(&mut self, node: NodeId) -> bool {
         let Some(doc) = self.layout_document(node) else { return false };
@@ -1360,8 +1362,9 @@ impl Host {
         }
         let Some(thread) = &self.shells[&doc].layout_thread else { return false };
         let (dom, visibility) = thread.computed_value(std::mem::take(&mut self.dom), node, None, "visibility", ValueRead::Resolved);
+        let (dom, inert) = thread.computed_value(dom, node, None, "", ValueRead::Inert);
         self.dom = dom;
-        visibility == "visible"
+        visibility == "visible" && inert.is_empty()
     }
 
     /// The attached viewer resized the top-level viewport. The next flush updates
@@ -2812,6 +2815,7 @@ fn computed_value(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: Optio
         ValueRead::Resolved => mrt_layout::GetComputedPropertyValue(sd, node, pseudo, name),
         ValueRead::Animated(animations) => mrt_layout::GetAnimatedPropertyValue(sd, node, pseudo, name, animations),
         ValueRead::Committed => sd.committed_value(node, name),
+        ValueRead::Inert => if sd.is_inert(node) { "1".into() } else { String::new() },
     })).unwrap_or_default();
     (state.style.as_mut().unwrap().detach_dom(), value)
 }
@@ -3562,10 +3566,24 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.form_state(id) & mask == bits & mask {
         return;
     }
-    // (a popover or dialog shown or hidden: no other element's state follows, and the viewer shows it too)
+    // (a dialog that bridge.js lists as open: no selector follows it)
+    if mask == FORM_OPEN_DIALOG {
+        h.dom.set_form_state(id, mask, bits);
+        return;
+    }
+    // (a popover or dialog shown or hidden, which the viewer shows too. With a modal dialog follow the
+    // inertness of the root and which of the document's modal dialogs is the topmost)
     if mask & !(FORM_POPOVER_OPEN | FORM_MODAL | FORM_SHOWN) == 0 {
-        let old = element_state_bits(&h.dom, id);
-        h.restyle(id, |r, _| r.state_will_change(id, old));
+        let mut affected = vec![id];
+        if (h.dom.form_state(id) ^ bits) & mask & FORM_MODAL != 0 {
+            let doc = h.dom.node_document(id);
+            affected.extend(h.dom.children(doc).filter(|&n| h.dom.node(n).kind == Kind::Element));
+            affected.extend(h.dom.shown_elements.iter().copied().filter(|&e| e != id && h.dom.form_state(e) & FORM_MODAL != 0 && h.dom.node_document(e) == doc));
+        }
+        for e in affected {
+            let old = element_state_bits(&h.dom, e);
+            h.restyle(e, |r, _| r.state_will_change(e, old));
+        }
         h.dom.set_form_state(id, mask, bits);
         h.changed();
         h.form_state_changes += 1;
@@ -3671,7 +3689,18 @@ extern "C" fn mrt_dom_value_limits(h: *mut c_void, id: u32, out: *mut *const c_c
     h.give(limits, out, len);
 }
 
-/// Whether an open popover or a modal dialog is node `root` or below it (`Dom::shown_within`).
+/// The `index`th dialog of document `doc` that is open but not listed (`Dom::unlisted_open_dialogs`),
+/// or 0. Index 0 looks for them; the others are of that search.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_unlisted_open_dialog(h: *mut c_void, doc: u32, index: u32) -> u32 {
+    let h = unsafe { host(h) };
+    if index == 0 {
+        h.results = if (doc as usize) < h.dom.nodes.len() { h.dom.unlisted_open_dialogs(doc) } else { Vec::new() };
+    }
+    h.results.get(index as usize).copied().unwrap_or(0)
+}
+
+/// Whether an open popover or an open dialog is node `root` or below it (`Dom::shown_within`).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_shown_within(h: *mut c_void, root: u32) -> i32 {
     let h = unsafe { host(h) };
@@ -5259,7 +5288,9 @@ extern "C" fn mrt_dom_computed_style(
             Ok(number) if valid(h, id) => h.animation_play_state(id, number),
             _ => "idle".into(),
         },
-        // "1" when element `id` has a frame and is visible for sure, with no flush (`is_surely_visible`)
+        // "1" when element `id` is inert
+        26 => if valid(h, id) { h.computed_value(id, None, "", ValueRead::Inert) } else { String::new() },
+        // "1" when element `id` has a frame, is visible and not inert for sure, with no flush (`is_surely_visible`)
         25 => if valid(h, id) && h.is_surely_visible(id) { "1".into() } else { String::new() },
         // the animation events the flushes reported since the last call
         3 => {

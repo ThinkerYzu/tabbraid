@@ -89,7 +89,10 @@ if (lists.bridged) {
   pop.showPopover();
   // (task 56a13: a modal dialog with an open popover in it, whose button opened another one)
   const dialog = document.getElementById("dialog"), [outer, inner] = dialog.children;
+  // (task 35e9f: which gives the focus back to the button, and a CloseWatcher with a signal)
+  button.focus();
   dialog.showModal();
+  lists.watcher = new CloseWatcher({ signal: (lists.watcherEnd = new AbortController()).signal });
   outer.showPopover();
   inner.showPopover({ source: outer.firstChild });
   lists.shown = { dialog, outer, inner };

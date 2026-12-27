@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- What the owner's clicks and Escape close of dialogs and CloseWatcher objects, against release Firefox:
+     bench/compare_bridge.py dialog-input (GAPS B642), dialog-input.actions.json. A click on a button that
+     is not inert opens what its id says; each step logs the events, then what is open and focused. -->
+<html><head><meta charset="utf-8"><title>dialog-input</title>
+<style>body { margin: 0; font: 16px sans-serif } button, p { position: absolute; margin: 0; padding: 0; width: 120px; height: 24px; left: 10px }
+dialog { inset: auto; left: 200px; top: 10px; margin: 0; width: 120px; height: 60px; padding: 0; border: 0 } dialog button { width: 60px; top: 30px }
+#e { left: 400px } dialog::backdrop { background: none } </style></head><body>
+<button id="any" style="top: 10px">any</button>
+<button id="request" style="top: 40px">request</button>
+<button id="none" style="top: 70px">none</button>
+<button id="modal" style="top: 100px">modal</button>
+<button id="modal-any" style="top: 130px">modal any</button>
+<button id="modal-none" style="top: 160px">modal none</button>
+<button id="two" style="top: 190px">two</button>
+<button id="attribute" style="top: 220px">attribute</button>
+<button id="watcher" style="top: 250px">watcher</button>
+<button id="watchers" style="top: 280px">watchers</button>
+<button id="cancels" style="top: 310px">cancels</button>
+<button id="closes" style="top: 340px">closes</button>
+<p id="outside" style="top: 370px">outside</p>
+<p id="end" style="top: 400px">end</p>
+<dialog id="d"><span id="in-d">in d</span><button id="b">b</button></dialog>
+<dialog id="e"><span id="in-e">in e</span></dialog>
+<script>
+(function () {
+  const log = window.__log = [];
+  const $ = id => document.getElementById(id), d = $("d"), e = $("e");
+  const name = v => v === null ? "null" : v.id || v.localName || "document";
+  let step = 0, made = 0;
+  const state = () => [d, e].filter(x => x.open).map(x => x.id + (x.matches(":modal") ? " modal" : "")).join() + "; focus " + name(document.activeElement);
+  for (const type of ["pointerdown", "pointerup", "click", "keydown"]) addEventListener(type, ev => {
+    log.push(`${type} ${name(ev.target)}: ${state()}`);
+    if (type === "click" || type === "keydown") setTimeout(() => log.push(`  ${++step} ${ev.key || ""}: ${state()}`), 50);
+  }, true);
+  for (const type of ["cancel", "close"]) addEventListener(type, ev => log.push(`${type} ${name(ev.target)} ${ev.cancelable}`), true);
+  for (const type of ["focus", "blur"]) addEventListener(type, ev => { if (ev.target !== window && ev.target !== document) log.push(`${type} ${name(ev.target)}`); }, true);
+  const reset = () => { for (const x of [d, e]) { x.close(); x.oncancel = null; x.removeAttribute("closedby"); } };
+  const open = (x, by, how) => { if (by) x.setAttribute("closedby", by); x[how](); };
+  const watch = () => { const w = new CloseWatcher(), n = ++made; for (const type of ["cancel", "close"]) w.addEventListener(type, ev => log.push(`watcher ${n} ${type} ${ev.cancelable}`)); return w; };
+  const does = {
+    any: () => open(d, "any", "show"), request: () => open(d, "closerequest", "show"), none: () => open(d, "none", "show"),
+    modal: () => open(d, null, "showModal"), "modal-any": () => open(d, "any", "showModal"), "modal-none": () => open(d, "none", "showModal"),
+    // two dialogs opened with one user activation
+    two: () => { open(d, "any", "showModal"); open(e, "any", "showModal"); },
+    attribute: () => { d.setAttribute("closedby", "any"); d.setAttribute("open", ""); },
+    watcher: watch, watchers: () => { watch(); watch(); watch().oncancel = ev => ev.preventDefault(); },
+    cancels: () => { d.oncancel = ev => ev.preventDefault(); open(d, "any", "show"); },
+    b: () => {}, closes: reset,
+  };
+  for (const [id, act] of Object.entries(does)) $(id).addEventListener("click", act);
+  $("end").addEventListener("click", () => setTimeout(() => log.push("done"), 200));
+  addEventListener("load", () => $("end").setAttribute("data-ready", ""));
+})();
+</script></body></html>

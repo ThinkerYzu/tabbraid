@@ -1887,6 +1887,19 @@ mod linux {
                 outer.hidePopover();
                 if (order.join() !== "inner closed,outer closed" || outer.matches(":popover-open")) fail("nested popovers " + order);
                 for (const el of [outer, inner]) el.onbeforetoggle = null;
+                // (task 35e9f) the page beside the dialog is inert, a close request reaches the dialog and
+                // the CloseWatcher, and the dialog gives the focus back
+                const { watcher } = lists, asked = [];
+                button.focus();
+                if (document.activeElement === button) fail("the focus beside a modal dialog");
+                for (const el of [dialog, watcher]) el.oncancel = e => { e.preventDefault(); asked.push(e.cancelable, e.target === el); };
+                dialog.requestClose();
+                watcher.requestClose();
+                if (asked.join() !== "true,true,true,true" || !dialog.open || !(watcher instanceof CloseWatcher)) fail("close requests " + asked);
+                for (const el of [dialog, watcher]) el.oncancel = null;
+                dialog.close();
+                if (dialog.matches(":modal") || document.activeElement !== button) fail("the focus after a modal dialog");
+                dialog.showModal();
                 try { dialog.showPopover(); fail("a modal dialog as a popover"); } catch (e) { if (e.name !== "NotSupportedError") throw e; }
                 outer.showPopover();
                 inner.showPopover({ source: outer.firstChild });

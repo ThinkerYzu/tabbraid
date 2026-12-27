@@ -483,25 +483,53 @@ function pageFocus() {
   } finally { pageFocusing = false; }
   if (!node || focusedIn(doc) === node) focusWanted = null;
 }
-// The page's open popovers, node -> [its place in the top layer, the id of the element that opened it or 0]
-// ("pop" ops). The copy's are "manual" (attrs) and open and close only here, so what the owner does
-// closes one only when it does in the runtime. A node can come into the document after its op, or move
-// in it, which closes it.
+// The page's open popovers and modal dialogs, node -> [its place in the top layer, the id of the element
+// that opened it or 0, whether it is a modal dialog] ("pop" ops). The copy's popovers are "manual" and its
+// dialogs closedby=none (attrs), and they open and close only here, so what the owner does closes one only
+// when it does in the runtime. A node can come into the document after its op, or move in it, which
+// closes it.
 let popovers = new Map();
-function showPopovers() {
+// Does `change`, which can move the focus in the copy. Only a "focus" op says that it moved in the page,
+// so without one the focus goes back
+function keepingFocus(change) {
+  const before = focusedDeep();
   pageFocusing = true;
   try {
-    for (const [node, [, source]] of [...popovers].sort((a, b) => a[1][0] - b[1][0])) {
-      if (!node.isConnected) { if (nodes.get(ids.get(node)) !== node) popovers.delete(node); continue; }
-      try { if (!node.matches(":popover-open")) node.showPopover({source: source ? nodes.get(source) : undefined}); } catch (e) {}
-    }
+    change();
+    const now = focusedDeep();
+    if (focusWanted || now === before) return;
+    if (before && before.isConnected && before !== before.ownerDocument.body) before.focus({preventScroll: true});
+    if (focusedDeep() === now) now?.blur();
   } finally { pageFocusing = false; }
 }
-function popoverChanged(node, order, source) {
-  if (order) { popovers.set(node, [order, source]); return; }
+function showPopovers() {
+  const closed = [...popovers].filter(([node, [, , modal]]) => {
+    if (!node.isConnected && nodes.get(ids.get(node)) !== node) popovers.delete(node);
+    return node.isConnected && !node.matches(modal ? ":modal" : ":popover-open");
+  });
+  if (closed.length) keepingFocus(() => {
+    for (const [node, [, source, modal]] of closed.sort((a, b) => a[1][0] - b[1][0])) {
+      try {
+        // (showModal() refuses a dialog that has the attribute already)
+        if (modal) { node.removeAttribute("open"); node.showModal(); }
+        else node.showPopover({source: source ? nodes.get(source) : undefined});
+      } catch (e) {}
+    }
+  });
+}
+function popoverChanged(node, order, source, modal) {
+  if (order) { popovers.set(node, [order, source, !!modal]); return; }
   popovers.delete(node);
-  pageFocusing = true;
-  try { node.hidePopover(); } catch (e) {} finally { pageFocusing = false; }
+  keepingFocus(() => {
+    try {
+      if (!node.matches(":modal")) { node.hidePopover(); return; }
+      // (only close() ends it, and only with the attribute, which is then put back as the page has it)
+      const open = node.hasAttribute("open");
+      node.setAttribute("open", "");
+      node.close();
+      if (open) node.setAttribute("open", "");
+    } catch (e) {}
+  });
 }
 // Whether the copy's offset is the wanted one, but for a part of a pixel: this browser may keep whole
 // pixels only, or have scroll ranges that end at another part of one.
@@ -998,6 +1026,7 @@ function attrs(node, list) {
       (name.toLowerCase() === "href" || (name.toLowerCase() === "rel" && !node.sheet)) && node.getAttribute(name) !== value)) resourceDone.delete(node);
   // (a frame's src would load the page's URL in the copy: its document comes from the runtime)
   const frameEl = ["iframe", "frame"].includes(node.localName);
+  const isDialog = node.localName === "dialog" && node.namespaceURI === XHTML;
   const allowed = list.filter(([name]) => !name.toLowerCase().startsWith("on") && !["srcdoc", "sandbox", "http-equiv"].includes(name.toLowerCase()) &&
     !(frameEl && name.toLowerCase() === "src"));
   // An attribute is its namespace and qualified name: the mirror sends the namespace third for one
@@ -1006,7 +1035,7 @@ function attrs(node, list) {
   // (a frame's srcdoc is the viewer's, frameDocument)
   // (a canvas's data-mrt-c2d is the viewer's, canvas2d.js show)
   for (const name of node.getAttributeNames()) {
-    if ((frameEl && name === "srcdoc") || name === "data-mrt-c2d") continue;
+    if ((frameEl && name === "srcdoc") || name === "data-mrt-c2d" || (isDialog && name === "closedby")) continue;
     if (!mayHaveNamespace(name)) { if (!want.has(attrKey(null, name))) node.removeAttribute(name); continue; }
     // (the name can be on attributes of several namespaces: an older copy's no-namespace one too)
     for (const attr of Array.from(node.attributes)) if (attr.name === name && !want.has(attrKey(attr.namespaceURI, name))) node.removeAttributeNode(attr);
@@ -1020,6 +1049,7 @@ function attrs(node, list) {
       try { value = new URL(raw, base).href; } catch (_) {}
     }
     if (name === "popover") value = "manual";
+    if (name === "closedby" && isDialog) continue;
     if (name === "src" && value.startsWith("blob:") && ["video", "audio"].includes(node.localName)) continue;
     if (["href", "src", "action", "formaction", "xlink:href"].includes(name.toLowerCase()) && /^\s*(javascript|vbscript):/i.test(value)) continue;
     try {
@@ -1028,6 +1058,8 @@ function attrs(node, list) {
     } catch (_) {}
   }
   if (node.localName === "script") node.setAttribute("type", "application/x-mrt-inert");
+  // (a dialog is the runtime's to close: showPopovers)
+  if (isDialog && node.getAttribute("closedby") !== "none") node.setAttribute("closedby", "none");
 }
 // The page's custom elements in the copy (GAPS B474, task 825be). No page script runs here, so no
 // name would ever be defined and :defined, :state(), :valid, :invalid, :disabled and :enabled would
@@ -1327,7 +1359,7 @@ function apply(batch) {
     else if (kind === "ce") customChanged(id, node, arg);
     // (an <object> is a placeholder here, without the method; it never matches :valid or :invalid)
     else if (kind === "cv") node.setCustomValidity?.(arg);
-    else if (kind === "pop") popoverChanged(node, arg, fourth);
+    else if (kind === "pop") popoverChanged(node, arg, fourth, fifth);
     else if (kind === "r") shadow(node, arg);
     else if (kind === "adopted-root") mirrorAdoptedSheets(node, arg);
     else if (kind === "v" && node.localName === "input" && node.type === "file") showFileNames(node, fifth ?? []);

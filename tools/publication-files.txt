@@ -48,6 +48,11 @@ bench/bridge-cases/create-event.html
 bench/bridge-cases/crypto.html
 bench/bridge-cases/css-supports.html
 bench/bridge-cases/declarations.html
+bench/bridge-cases/dialog-input.actions.json
+bench/bridge-cases/dialog-input.case.json
+bench/bridge-cases/dialog-input.html
+bench/bridge-cases/dialogs.case.json
+bench/bridge-cases/dialogs.html
 bench/bridge-cases/document-all.html
 bench/bridge-cases/document-factories.html
 bench/bridge-cases/document-input.html
@@ -331,6 +336,7 @@ bench/http-viewer/canvas2d-demo.html
 bench/http-viewer/canvas2d.js
 bench/http-viewer/demo.css
 bench/http-viewer/demo.html
+bench/http-viewer/dialogs.html
 bench/http-viewer/editable.html
 bench/http-viewer/focus-fixup.html
 bench/http-viewer/form-target.html

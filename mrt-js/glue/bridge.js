@@ -4511,6 +4511,7 @@
   const dialogReturn = new WeakMap();
   if (!isWorker) onHTMLInterface("HTMLDialogElement", ({ prototype: proto }) => {
     lazyMember(proto, "returnValue", "accessor", 0, LAZY_HTML_MEMBERS);
+    lazyMember(proto, "closedBy", "accessor", 0, LAZY_HTML_MEMBERS);
     for (const name of ["requestClose", "show", "showModal", "close"]) lazyMember(proto, name, "method", 0, LAZY_HTML_MEMBERS);
   });
   // SVGAElement's target and SVGURIReference's href, over the same piece
@@ -4697,20 +4698,27 @@
       }, function (v) { writeAttribute(this, "autocapitalize", String(v)); });
       enumAttr("popover", "popover", { "": "auto", auto: "auto", manual: "manual", hint: "hint" }, null, true);
       // HTMLDialogElement (Gecko's HTMLDialogElement::Show, ShowModal, Close, RequestClose): open is
-      // the attribute; returnValue is kept here, and whether it is modal with the open popovers
-      // (shownElements). Yahoo Finance opens its overlay with showModal() in a Svelte update; when it
-      // was missing, the throw dropped every other pending update (task 2b4ea, B362). Not done: no top
-      // layer (a modal dialog is laid out where it is and the rest of the document is not inert), no
-      // focusing steps, no closedby, and only a modal dialog has a close watcher.
+      // the attribute; returnValue is kept here, and the rest with the open popovers (dialogStates,
+      // openDialogs, shownElements). Yahoo Finance opens its overlay with showModal() in a Svelte update;
+      // when it was missing, the throw dropped every other pending update (task 2b4ea, B362).
       const isModal = d => shownElements.get(d)?.kind === "modal";
       const dialogInvalid = (member, message) => new DOMException(`HTMLDialogElement.${member}: ${message}`, "InvalidStateError");
       def("HTMLDialogElement", "returnValue", function () { return dialogReturn.get(this) ?? ""; },
         function (v) { dialogReturn.set(this, String(v)); });
+      def("HTMLDialogElement", "closedBy", function () { return popovers().closedBy(this); },
+        function (v) { writeAttribute(this, "closedby", `${v}`); });
       // (a marquee does not move in the runtime, so there is nothing to start or stop: GAPS B547)
       for (const name of ["start", "stop"]) defM("HTMLMarqueeElement", name, function () {}, 0);
-      const dialogOpen = (d, source) => {
+      // (`source`: the button that opened it, or null; `modal`: for showModal())
+      const dialogOpen = (d, source, modal) => {
+        const { addModal, keepFocus, hideForDialog, focusIn } = popovers();
         queueToggle("dialog", d, "closed", "open", source);
         writeAttribute(d, "open", "");
+        // (one whose open attribute script removed is still modal)
+        if (modal && !isModal(d)) addModal(d);
+        keepFocus(d);
+        hideForDialog(d);
+        focusIn(d);
       };
       defM("HTMLDialogElement", "show", function () {
         if (hasAttribute(this, "open")) {
@@ -4718,11 +4726,10 @@
           return;
         }
         if (popovers().fireToggle(this, "closed", "open", null) || hasAttribute(this, "open")) return;
-        dialogOpen(this, null);
-        popovers().hideForDialog(this);
+        dialogOpen(this, null, false);
       }, 0);
       const dialogShowModal = (dialog, source) => {
-        const { isOpen, fireToggle, addModal, hideForDialog } = popovers();
+        const { isOpen, fireToggle } = popovers();
         if (hasAttribute(dialog, "open")) {
           if (isModal(dialog)) return;
           throw dialogInvalid("showModal", "Cannot call showModal() on an open non-modal dialog.");
@@ -4731,10 +4738,7 @@
         if (!dialog.isConnected) throw dialogInvalid("showModal", "Dialog element is not connected");
         if (isOpen(dialog)) throw dialogInvalid("showModal", "Dialog element is already an open popover.");
         if (fireToggle(dialog, "closed", "open", source) || hasAttribute(dialog, "open") || !dialog.isConnected || isOpen(dialog)) return;
-        dialogOpen(dialog, source);
-        // (one whose open attribute script removed is still modal)
-        if (!isModal(dialog)) addModal(dialog);
-        hideForDialog(dialog);
+        dialogOpen(dialog, source, true);
       };
       defM("HTMLDialogElement", "showModal", function () { dialogShowModal(this, null); }, 0);
       // (close the dialog: the return value when one is given, and `close` queued, not bubbling)
@@ -4744,21 +4748,21 @@
         if (!hasAttribute(dialog, "open")) return;
         queueToggle("dialog", dialog, "open", "closed", source);
         deleteAttribute(dialog, "open");
+        const wasModal = isModal(dialog);
         popovers().removeModal(dialog);
         if (returnValue !== undefined) dialogReturn.set(dialog, String(returnValue));
+        popovers().giveFocusBack(dialog, wasModal);
         global.__mrt.queueTask(eventTask(dialog, "close", null, "Event"));
       };
-      defM("HTMLDialogElement", "close", function (returnValue) { dialogClose(this, returnValue); }, 0);
-      // (the close watcher's request to close: a cancelable `cancel`, then close unless it was canceled)
-      const dialogRequestClose = (dialog, returnValue, source = null) => {
-        if (!hasAttribute(dialog, "open") || !dialog.isConnected || !dialog.ownerDocument.defaultView) return;
-        if (dialog.dispatchEvent(trustEvent(new Event("cancel", { cancelable: true })))) dialogClose(dialog, returnValue, source);
-      };
-      defM("HTMLDialogElement", "requestClose", function (returnValue) { dialogRequestClose(this, returnValue); }, 0);
-      // What a button's command and an Escape do. `source`: the button, or null
+      defM("HTMLDialogElement", "close", function (returnValue) { dialogClose(this, returnValue === undefined ? undefined : `${returnValue}`); }, 0);
+      defM("HTMLDialogElement", "requestClose", function (returnValue) {
+        popovers().requestDialogClose(this, returnValue === undefined ? undefined : `${returnValue}`, null);
+      }, 0);
+      // What a button's command and a dialog's close watcher do. `source`: the button, or null
       lazyImpls.dialogCommand = (dialog, command, source, returnValue) => {
         if (command === "show-modal") dialogShowModal(dialog, source);
-        else (command === "close" ? dialogClose : dialogRequestClose)(dialog, returnValue, source);
+        else if (command === "close") dialogClose(dialog, returnValue, source);
+        else popovers().requestDialogClose(dialog, returnValue, source);
       };
       // SVGAElement's target and href: an SVGAnimatedString each, the same object on every read (as
       // Gecko's tear-offs, while the element lives). href reads `href`, else `xlink:href`, and writes
@@ -5022,21 +5026,37 @@
   // - type: the state of its popover attribute then, null for a dialog
   // - source: the element that opened it, or null
   // - focus: what gets the focus back when it closes, or null
-  // - group: its close watcher's group (closeWatchers), 0 for none
   // - order: greater than that of each one below it
-  // popoverDocuments: a document's hint stack parent, and the popover its last pointerdown was in.
+  // openDialogs: the dialogs with an open attribute, modal or not, the last opened last. Those that the
+  // parser or script inserted open join it when it is next needed (listDialogs).
+  // dialogStates: of a dialog that was opened, what gets the focus back when it closes, and the return
+  // value and source of its last requestClose(), until it closes.
+  // popoverDocuments: a document's hint stack parent, and the popover and the dialog its last
+  // pointerdown was in.
   // The piece "popovers" does the work. :popover-open and :modal match the arena's bits.
   const topLayer = share("topLayer", () => new Set());
   const shownElements = share("shownElements", () => new WeakMap());
   const popoverDocuments = share("popoverDocuments", () => new WeakMap());
+  const openDialogs = share("openDialogs", () => new Set());
+  const dialogStates = share("dialogStates", () => new WeakMap());
   const popovers = () => global.__mrt.pieceMember(LAZY_POPOVERS, "popovers");
-  // The window's CloseWatcherManager: how many groups of close watchers there may be, and whether the
-  // next user activation allows one more (`seen`: the last one when a watcher was made; `used`: the
-  // one that let the page cancel a close request). One Escape closes the last group.
-  const closeWatchers = { allowed: 1, grows: true, seen: -Infinity, used: -Infinity };
+  // The active close watchers of all windows (CloseWatcher.cpp), the last made last: CloseWatcher
+  // objects, and the auto and hint popovers and the open dialogs, each for its own.
+  // closeWatcherStates: of each, its document, its group (one Escape closes the last group), whether its
+  // cancel event is being fired, and the AbortSignal that ends it, or null.
+  const watching = share("watching", () => new Set());
+  const closeWatcherStates = share("closeWatcherStates", () => new WeakMap());
+  // The window's CloseWatcherManager: how many groups there may be, and whether the next user
+  // activation allows one more. Of the window's activations (navigation.gestures) `seen` is the last one
+  // when a watcher was made, and `used` the one that let the page cancel a close request.
+  const closeWatchers = { allowed: 1, grows: true, seen: 0, used: 0 };
+  const isFullyActive = doc => doc.defaultView !== null && !__mrtWindows(5, doc.defaultView);
+  // whether document `doc` has dialogs that are open but not in openDialogs yet
+  const hasNewDialogs = doc => formControlNative(28, doc) !== undefined;
   // (called by mrt_js.cpp: such an element is about to leave its document with `node`; the popover
   // attribute of an element changed)
   global.__mrt.shownElementsRemoved = node => { popovers().removed(node); };
+  global.__mrt.dialogOpenChanged = el => { popovers().dialogOpenChanged(el); };
   global.__mrt.popoverAttrChanged = el => { if (shownElements.has(el) || toggleTrackers.popover.has(el)) popovers().attrChanged(el); };
   if (!isWorker) lazyPieces[LAZY_POPOVERS] = () => {
     // @PIECE popovers
@@ -5074,7 +5094,7 @@
     };
     const docState = doc => {
       let state = popoverDocuments.get(doc);
-      if (state === undefined) popoverDocuments.set(doc, state = { hintParent: null, pressed: null });
+      if (state === undefined) popoverDocuments.set(doc, state = { hintParent: null, pressed: null, pressedDialog: null });
       return state;
     };
     const shownIn = doc => arrayFrom(topLayer).filter(el => documentOf(el) === doc);
@@ -5095,22 +5115,97 @@
     };
     // ---- the close watchers (CloseWatcherManager.cpp) ----
     const allowGroup = () => {
-      if (!closeWatchers.grows || navigation.activatedAt === -Infinity || navigation.activatedAt === closeWatchers.seen) return;
+      if (!closeWatchers.grows || navigation.gestures === closeWatchers.seen) return;
       closeWatchers.allowed++;
       closeWatchers.grows = false;
     };
-    // (a dialog that lost its open attribute has none any more)
-    const watchedIn = doc => shownIn(doc).filter(el => {
-      const shown = shownElements.get(el);
-      return shown.group > 0 && (shown.kind !== "modal" || hasAttribute(el, "open"));
+    // CloseWatcherManager::Remove
+    const unwatch = watcher => { watching.delete(watcher); closeWatcherStates.delete(watcher); };
+    // the active ones of a document. (An aborted signal ends its watcher: CloseWatcher::RunAbortAlgorithm.
+    // Nothing can tell that it is done here and not at the abort)
+    const watchedIn = doc => arrayFrom(watching).filter(watcher => {
+      const { document: owner, signal } = closeWatcherStates.get(watcher);
+      if (!isFullyActive(owner) || (signal !== null && abortNative.aborted(signal))) { unwatch(watcher); return false; }
+      return owner === doc;
     });
-    const groupsIn = doc => new Set(watchedIn(doc).map(el => shownElements.get(el).group));
-    const joinGroup = doc => {
+    const groupsIn = doc => new Set(watchedIn(doc).map(watcher => closeWatcherStates.get(watcher).group));
+    // CloseWatcherManager::Add
+    const watch = (watcher, doc, signal = null) => {
       allowGroup();
       const groups = groupsIn(doc), last = mathMax(0, ...groups), grows = groups.size < closeWatchers.allowed;
       closeWatchers.grows = true;
-      closeWatchers.seen = navigation.activatedAt;
-      return grows ? last + 1 : last;
+      closeWatchers.seen = navigation.gestures;
+      watching.add(watcher);
+      closeWatcherStates.set(watcher, { document: doc, group: grows ? last + 1 : last, running: false, signal });
+    };
+    // CloseWatcher::IsActive: not for a dialog that only close() closes, but during its requestClose()
+    let requesting = null;
+    const isWatching = watcher => {
+      const st = closeWatcherStates.get(watcher);
+      return st !== undefined && watchedIn(st.document).includes(watcher) &&
+        (!openDialogs.has(watcher) || isOpen(watcher) || requesting === watcher || closedBy(watcher) !== "none");
+    };
+    const closesPopover = watcher => isOpen(watcher) && requesting !== watcher;
+    const fireAt = (target, type, cancelable) => {
+      const event = trustEvent(new Event(type, { cancelable }));
+      reflectApply(ownDispatch, target, [event]);
+      return event.defaultPrevented;
+    };
+    // CloseWatcher::RequestToClose: false when the page canceled it. `limited`: for a close request of
+    // the person, which a page can cancel only after a user activation, once for each.
+    const requestToClose = (watcher, limited) => {
+      const st = closeWatcherStates.get(watcher);
+      if (!isWatching(watcher) || st.running) return true;
+      const activated = navigation.gestures !== closeWatchers.used;
+      const cancelable = !limited || (activated && groupsIn(st.document).size < closeWatchers.allowed);
+      // (a popover's watcher has no listener for it)
+      let canceled = false;
+      if (!closesPopover(watcher)) {
+        st.running = true;
+        try { canceled = fireAt(watcher, "cancel", cancelable); } finally { st.running = false; }
+      }
+      if (canceled) { closeWatchers.used = navigation.gestures; return false; }
+      closeWatched(watcher);
+      return true;
+    };
+    // CloseWatcher::Close
+    const closeWatched = watcher => {
+      if (!isWatching(watcher)) return;
+      unwatch(watcher);
+      if (closesPopover(watcher)) quietly(() => hide(watcher, true, true, null));
+      else if (isHTMLTag(watcher, "dialog")) {
+        const { returnValue, source } = dialogStates.get(watcher) ?? {};
+        global.__mrt.pieceMember(LAZY_HTML_MEMBERS, "dialogCommand")(watcher, "close", source ?? null, returnValue);
+      } else fireAt(watcher, "close", false);
+    };
+    // ---- the open dialogs (HTMLDialogElement.cpp) ----
+    // the computed closed-by state: GetClosedBy
+    const closedBy = dialog => {
+      const v = (readAttribute(dialog, "closedby") ?? "").toLowerCase();
+      if (v === "any" || v === "closerequest" || v === "none") return v;
+      return shownElements.get(dialog)?.kind === "modal" ? "closerequest" : "none";
+    };
+    const dialogState = dialog => {
+      let st = dialogStates.get(dialog);
+      if (st === undefined) dialogStates.set(dialog, st = { focus: null, returnValue: undefined, source: null });
+      return st;
+    };
+    // SetupSteps and CleanupSteps
+    const listDialog = dialog => {
+      openDialogs.add(dialog);
+      setFormState(dialog, FORM_OPEN_DIALOG, FORM_OPEN_DIALOG);
+      watch(dialog, documentOf(dialog));
+    };
+    const unlistDialog = dialog => {
+      if (!openDialogs.delete(dialog)) return;
+      setFormState(dialog, FORM_OPEN_DIALOG, 0);
+      // (one that is an open popover too has that watcher)
+      if (!isOpen(dialog)) unwatch(dialog);
+    };
+    // the open dialogs of a document, in their order
+    const listDialogs = doc => {
+      for (const dialog of formControlNative(28, doc) ?? []) listDialog(dialog);
+      return arrayFrom(openDialogs).filter(dialog => documentOf(dialog) === doc);
     };
     // ---- the top layer ----
     const add = (el, shown) => {
@@ -5122,6 +5217,8 @@
       setFormState(el, FORM_POPOVER_OPEN | FORM_MODAL | FORM_SHOWN, FORM_SHOWN | (shown.kind === "modal" ? FORM_MODAL : FORM_POPOVER_OPEN));
     };
     const remove = el => {
+      const { kind } = shownElements.get(el);
+      if (kind === "auto" || kind === "hint") unwatch(el);
       shownElements.delete(el);
       topLayer.delete(el);
       setFormState(el, FORM_POPOVER_OPEN | FORM_MODAL | FORM_SHOWN, 0);
@@ -5155,7 +5252,6 @@
       } finally {
         if (!nested) hiding.delete(el);
         hidingCount--;
-        shown.group = 0;
       }
     };
     // Document::HidePopoverStackUntil: those of `kind` opened after `endpoint`, all when it is not one
@@ -5181,12 +5277,17 @@
         const autofocus = hasAttribute(el, "autofocus");
         if (!autofocus && first) continue;
         const inner = isDialog ? formControlNative(8, el) : null;
-        const found = isFocusable(el) ? el : inner && focusDelegate(inner);
+        // (not one that only scrolls: Gecko looks before the dialog's first layout)
+        const takes = isShown(el) && takesFocus(el) && (!isDialog || autofocus || el.tabIndex >= 0);
+        const found = takes ? el : inner && focusDelegate(inner);
         if (found && autofocus) { control = found; break; }
-        if (found && (found !== el || el.tabIndex >= 0)) first = found;
+        if (found) first = found;
       }
       control = control || first || (isDialog ? popover : null);
-      if (control) reflectApply(ownFocus, control, []);
+      if (!control) return;
+      const area = focusableArea(control);
+      if (area) reflectApply(ownFocus, area, []);
+      else if (shownElements.get(popover)?.kind === "modal" && focusedElement()) moveFocus(null);
     };
     // nsGenericHTMLElement::ShowPopoverInternal
     const show = (el, source, member = "showPopover") => {
@@ -5197,7 +5298,7 @@
       try {
         if (fireToggle(el, "closed", "open", source) || !isValid(el, false, member, doc)) return;
         const type = stateOf(el);
-        let ancestor = topmostAncestor(el, source), kind = type, restoresFocus = false, group = 0;
+        let ancestor = topmostAncestor(el, source), kind = type, restoresFocus = false;
         if (ancestor && kind === "auto" && shownElements.get(ancestor).kind === "hint") kind = "hint";
         if (kind !== "manual") {
           hideStack(doc, ancestor, "hint", false, true);
@@ -5206,9 +5307,11 @@
           if (!isValid(el, false, member, doc)) return;
           ancestor = topmostAncestor(el, source);
           restoresFocus = !listOf(doc, "auto").length && !listOf(doc, "hint").length;
-          group = joinGroup(doc);
+          // (a dialog has one watcher here, for the popover while it is one)
+          if (openDialogs.has(el)) unwatch(el);
+          watch(el, doc);
         }
-        const focused = focusedElement(), shown = { kind, type, source, focus: null, group, order: 0 };
+        const focused = focusedElement(), shown = { kind, type, source, focus: null, order: 0 };
         add(el, shown);
         if (kind === "hint" && ancestor && shownElements.get(ancestor)?.kind === "auto") docState(doc).hintParent = ancestor;
         focusIn(el);
@@ -5244,17 +5347,6 @@
       else isValid(this, false, "togglePopover");
       return isOpen(this);
     });
-    // CloseWatcher::RequestToClose for a dialog: true once it is closed. A page can cancel it only
-    // after a user activation, once for each.
-    const requestClose = dialog => {
-      const activated = navigation.activatedAt !== -Infinity && navigation.activatedAt !== closeWatchers.used;
-      const cancelable = activated && groupsIn(documentOf(dialog)).size < closeWatchers.allowed;
-      const event = trustEvent(new Event("cancel", { cancelable }));
-      reflectApply(ownDispatch, dialog, [event]);
-      if (event.defaultPrevented) { closeWatchers.used = navigation.activatedAt; return false; }
-      global.__mrt.pieceMember(LAZY_HTML_MEMBERS, "dialogCommand")(dialog, "close", null);
-      return true;
-    };
     // The open popover that `popoverTargetElement` or `commandForElement` of a button around the click names
     const targetOf = button => {
       const isButton = isHTMLTag(button, "button");
@@ -5275,15 +5367,59 @@
       const doc = documentOf(clicked);
       return [...listOf(doc, "auto"), ...listOf(doc, "hint")].findLast(el => el === clicked || el === invoked) ?? null;
     };
+    // nsINode::NearestClickedDialog: null for the ::backdrop of a modal dialog
+    const clickedDialog = (target, event) => {
+      if (shownElements.get(target)?.kind === "modal") {
+        const { left, top, right, bottom } = target.getBoundingClientRect(), { clientX: x, clientY: y } = event;
+        if (!(x >= left && x < right && y >= top && y < bottom)) return null;
+      }
+      for (let n = target; n; n = flatParent(n)) if (isHTMLTag(n, "dialog") && hasAttribute(n, "open")) return n;
+      return null;
+    };
     lazyImpls.popovers = {
-      isOpen, fireToggle, hideForDialog,
+      isOpen, fireToggle, hideForDialog, focusIn, closedBy, unwatch, isWatching,
+      watch: (watcher, doc, signal) => { listDialogs(doc); watch(watcher, doc, signal); },
+      requestToClose: watcher => { requestToClose(watcher, false); },
+      closeWatched,
+      // HTMLDialogElement::StorePreviouslyFocusedElement
+      keepFocus(dialog) {
+        const now = focusedElement();
+        if (now && now !== global.document.body) dialogState(dialog).focus = now;
+      },
+      // The end of HTMLDialogElement::Close: a modal dialog gives the focus back wherever it is, another
+      // one only from inside itself
+      giveFocusBack(dialog, wasModal) {
+        const st = dialogStates.get(dialog);
+        if (st === undefined) return;
+        dialogStates.delete(dialog);
+        if (st.focus === null) return;
+        const now = wasModal ? null : focusedElement();
+        if (wasModal || (now && inFlatTree(now, dialog))) reflectApply(ownFocus, st.focus, [{ preventScroll: true }]);
+      },
+      // HTMLDialogElement::RequestClose
+      requestDialogClose(dialog, returnValue, source) {
+        if (!hasAttribute(dialog, "open") || !dialog.isConnected || !documentOf(dialog).defaultView) return;
+        listDialogs(documentOf(dialog));
+        const st = dialogState(dialog);
+        // (as Gecko: a canceled one's value stays for the next close request that gives none)
+        if (returnValue !== undefined) st.returnValue = returnValue;
+        st.source = source;
+        // (as Gecko's enabled state, which a requestClose() in the cancel event's listener ends)
+        requesting = dialog;
+        try { requestToClose(dialog, false); } finally { requesting = null; }
+      },
+      // HTMLDialogElement::AfterSetAttr
+      dialogOpenChanged(dialog) {
+        if (!hasAttribute(dialog, "open")) unlistDialog(dialog);
+        else if (!openDialogs.has(dialog) && dialog.isConnected && documentOf(dialog).defaultView) listDialogs(documentOf(dialog));
+      },
       // Shows or hides `popover` for a click on `source`, unless it is so already. `action`: show, hide or toggle
       change(popover, action, source) {
         if (isOpen(popover)) { if (action !== "show") quietly(() => hide(popover, true, true, source)); }
         else if (action !== "hide") quietly(() => show(popover, source));
       },
       // Document::AddModalDialog and RemoveModalDialog
-      addModal(dialog) { add(dialog, { kind: "modal", type: null, source: null, focus: null, group: joinGroup(documentOf(dialog)), order: 0 }); },
+      addModal(dialog) { add(dialog, { kind: "modal", type: null, source: null, focus: null, order: 0 }); },
       removeModal(dialog) { if (shownElements.get(dialog)?.kind === "modal") remove(dialog); },
       removed(node) {
         for (const el of arrayFrom(topLayer)) {
@@ -5291,6 +5427,7 @@
           if (isOpen(el)) quietly(() => hide(el, false, false, null));
           if (shownElements.has(el)) remove(el);
         }
+        for (const dialog of arrayFrom(openDialogs)) if (within(dialog, node)) unlistDialog(dialog);
       },
       // nsGenericHTMLElement::AfterSetPopoverAttr
       attrChanged(el) {
@@ -5319,22 +5456,69 @@
         hideStack(doc, clicked, "hint", false, true);
         hideStack(doc, isHint ? state.hintParent : clicked, "auto", false, true);
       },
+      // EventStateManager::LightDismissOpenDialogs, before a trusted pointerdown or pointerup at `event`'s
+      // place: closes the dialog opened last, if a click outside it may (closedby=any)
+      lightDismissDialogs(target, type, event) {
+        const doc = target.nodeType === 1 ? documentOf(target) : null, dialogs = doc ? listDialogs(doc) : [];
+        if (!dialogs.length) return;
+        const state = docState(doc), clicked = clickedDialog(target, event), pressed = state.pressedDialog;
+        state.pressedDialog = type === "pointerdown" ? clicked : null;
+        if (type === "pointerdown" || pressed !== clicked) return;
+        const topmost = dialogs[dialogs.length - 1];
+        if (clicked !== topmost && closedBy(topmost) === "any") lazyImpls.popovers.requestDialogClose(topmost, undefined, null);
+      },
       // CloseWatcherManager::ProcessCloseRequest: the last group's, from the last one, until one stays
       closeRequest() {
+        listDialogs(global.document);
         allowGroup();
         const watched = watchedIn(global.document);
         if (!watched.length) return;
-        const group = shownElements.get(watched[watched.length - 1]).group;
-        for (const el of watched.filter(w => shownElements.get(w).group === group).reverse()) {
-          if (!(shownElements.get(el)?.group > 0)) continue;
-          if (isOpen(el)) quietly(() => hide(el, true, true, null));
-          else if (!requestClose(el)) break;
+        const group = mathMax(...watched.map(watcher => closeWatcherStates.get(watcher).group));
+        for (const watcher of watched.filter(w => closeWatcherStates.get(w).group === group).reverse()) {
+          if (!requestToClose(watcher, true)) break;
         }
         if (closeWatchers.allowed > 1) closeWatchers.allowed--;
       },
     };
     // @END popovers
   };
+  // CloseWatcher (dom/closewatcher/CloseWatcher.cpp)
+  // (pageInterfaces.EventTarget: the one a page constructs, which makes objects that a checkpoint saves
+  // with their interface; `EventTarget` here is the C++ layer's)
+  const pageInterfaces = { EventTarget: null };
+  if (!isWorker) lazyGlobals(["CloseWatcher"], () => {
+    // @PIECE close-watcher
+    const isDictionary = v => v === undefined || v === null || typeof v === "object" || typeof v === "function";
+    const CloseWatcher = { CloseWatcher: function (options = undefined) {
+      if (!new.target) throw new TypeError("CloseWatcher constructor: 'new' is required");
+      const watcher = brand(reflectConstruct(pageInterfaces.EventTarget, [], new.target), CloseWatcher);
+      const fail = message => { throw new TypeError("CloseWatcher constructor: " + message); };
+      if (!isDictionary(options)) fail("Argument 1 can't be converted to a dictionary.");
+      const signal = options?.signal;
+      if (signal !== undefined) {
+        if (signal === null || !isDictionary(signal)) fail("'signal' member of CloseWatcherOptions is not an object.");
+        if (!isAbortSignal(signal)) fail("'signal' member of CloseWatcherOptions does not implement interface AbortSignal.");
+      }
+      const doc = global.document;
+      if (!isFullyActive(doc)) throw new DOMException("CloseWatcher constructor: The document is not fully active.", "InvalidStateError");
+      if (signal === undefined || !abortNative.aborted(signal)) popovers().watch(watcher, doc, signal ?? null);
+      return watcher;
+    } }.CloseWatcher;
+    objectSetPrototypeOf(CloseWatcher, pageInterfaces.EventTarget);
+    objectSetPrototypeOf(CloseWatcher.prototype, EventTarget.prototype);
+    const operations = {
+      requestClose() { popovers().requestToClose(this); },
+      close() { popovers().closeWatched(this); },
+      destroy() { popovers().unwatch(this); },
+    };
+    delete CloseWatcher.prototype.constructor;
+    for (const name of objectKeys(operations)) defineOwn(CloseWatcher.prototype, name, { value: operations[name], writable: true, enumerable: true, configurable: true });
+    global.__mrt.defineEventHandlers(CloseWatcher.prototype, ["oncancel", "onclose"]);
+    defineOwn(CloseWatcher.prototype, "constructor", { value: CloseWatcher, writable: true, configurable: true });
+    defineOwn(CloseWatcher.prototype, Symbol.toStringTag, { value: "CloseWatcher", configurable: true });
+    define(global, "CloseWatcher", CloseWatcher);
+    // @END close-watcher
+  }, ["CloseWatcher"]);
   if (!isWorker) lazyPieces[LAZY_AUTOCOMPLETE] = () => {
     // @PIECE forms-autocomplete
     // The field names of Gecko's AutocompleteFieldList.h that a page can read back: those of
@@ -8207,7 +8391,7 @@
   // "focus" op); until the tab has it, its input does not take the focus back (fireInput).
   // For the focus fixup (below): `looked` was looked at last, when the DOM had the generation
   // `generation`; `shown` is that element if it was visible then, and `able` if it was focusable;
-  // `lost` lost the focus to the fixup and did not get it again.
+  // `lost` lost the focus last, to the fixup or by script, and did not get it again.
   const focus = { element: null, seq: 0, sent: 0, looked: null, generation: -1, shown: null, able: null, lost: null };
   // (task 9f3f1) the focused element and its number, which a persistent checkpoint saves (capture.js)
   // and its loader puts back once the page's nodes exist; the tab is told again at the next flush
@@ -8256,8 +8440,10 @@
       if (SVG_UNRENDERED.has(e.localName) || ownStyleValue(e, "display") === "none") return false;
     }
   };
-  const isShown = el => el.isConnected && hasFrame(el) && ownStyleValue(el, "visibility") === "visible";
-  const isFocusable = el => isShown(el) && takesFocus(el);
+  // (and not inert, by the attribute or a modal dialog: nsStyleUI::UserFocus)
+  const isShown = el => el.isConnected && hasFrame(el) && ownStyleValue(el, "visibility") === "visible" && !__mrtComputed(26, el, "", "");
+  // (`mouse`: a press does not focus an element only because it scrolls)
+  const isFocusable = (el, mouse = false) => isShown(el) && (takesFocus(el) || (!mouse && scrollsForUser(el)));
   const takesFocus = el => {
     if (formControlNative(8, el) || (isCustomControl(el) && isDisabledControl(el))) return false;
     if (/^\s*[+-]?\d/.test(readAttribute(el, "tabindex") ?? "")) return true;
@@ -8320,6 +8506,8 @@
     if (old) commitTyped(old);
     focus.element = to;
     focus.seq++;
+    // (the tab's own blur of it can still come, when the page also hid it: a closed dialog's)
+    if (old) focus.lost = old;
     if (old) { fireFocus(old, "blur", to); fireFocus(old, "focusout", to); }
     if (to) { fireFocus(to, "focus", old); fireFocus(to, "focusin", old); }
   };
@@ -8373,7 +8561,6 @@
       if (!loses) return;
       if (el.localName !== "iframe" && el.localName !== "frame") {
         moveFocus(null);
-        focus.lost = el;
       } else if (__mrtBorderBox(el) !== null) {
         if (readableFrameWindow(el)) global.__mrt.leaveFocus(null);
         if (focus.element === el) { focus.element = null; focus.seq++; }
@@ -8665,6 +8852,7 @@
     ET.prototype = proto;
     define(proto, "constructor", ET);
     define(global, "EventTarget", ET);
+    pageInterfaces.EventTarget = ET;
     supersedeInterface(EventTarget, ET);
   }
   // The event records' adapters (prelude.js, over native_events.h)
@@ -9294,7 +9482,7 @@
   const FORM_VALUE_DIRTY = 1, FORM_VALUE_EMPTY = 2, FORM_CHECKED_SET = 4, FORM_CHECKED = 8, FORM_CUSTOM_ERROR = 16,
     FORM_SELECTED_SET = 32, FORM_SELECTED = 64, FORM_SELECT_NONE = 128, FORM_DEFAULT_PICK = 256, FORM_INDETERMINATE = 512,
     FORM_POPOVER_OPEN = 2048, FORM_MODAL = 4096, FORM_SHOWN = 8192, FORM_VALUE_TYPED = 32768,
-    FORM_TEXT_EDITOR = 1 << 27;
+    FORM_TEXT_EDITOR = 1 << 27, FORM_OPEN_DIALOG = 1 << 28;
   const formStateOf = global.__mrtFormState, setFormState = global.__mrtSetFormState;
   // What the C++ layer knows of a form control (mrt_js.cpp's Global_mrtFormControl): its form owner,
   // whether it is a form-associated custom element (whose constructor has finished), whether the page
@@ -9761,7 +9949,7 @@
       if (!byDriver) navigation.input++;
       try {
         if (!files) { fire("cancel", false); return; }
-        if (!byDriver) notifyActivation();
+        if (!byDriver) notifyActivation({ type: "files" });
         const made = filesOver(files, pieces), whole = hasAttribute(el, "webkitdirectory");
         const chosen = !dropped ? made : made.filter((file, i) => (whole ? !files[i].folder : !files[i].path.includes("/")));
         dropFiles(el);
@@ -13546,7 +13734,7 @@
       st.focusSeq = focus.seq;
       if (moved || es.focusReset === "manual") return;
       const { document } = global;
-      const wanted = arrayFrom(document.querySelectorAll("[autofocus]")).find(isFocusable) ?? document.body ?? document.documentElement;
+      const wanted = arrayFrom(document.querySelectorAll("[autofocus]")).find(el => isFocusable(el)) ?? document.body ?? document.documentElement;
       const target = wanted && focusableArea(wanted);
       if (target) { if (target !== focusedElement()) moveFocus(target); }
       else if (focusedElement() !== null) moveFocus(null);
@@ -13966,7 +14154,7 @@
   // document, its sticky user activation)
   // (`links`, `scripts`, `traversal`: the clicked links, the javascript: URLs and the history traversal, or
   // null, whose tasks have not come yet)
-  const navigation = { pending: null, queued: false, links: [], scripts: [], traversal: null, input: 0, activatedAt: -Infinity, everActivated: false };
+  const navigation = { pending: null, queued: false, links: [], scripts: [], traversal: null, input: 0, activatedAt: -Infinity, everActivated: false, gestures: 0 };
   // Whether the window has transient user activation (WindowContext::HasValidTransientUserGestureActivation).
   // The time is dom.user_activation.transient.timeout.
   const userActive = () => clockNow() - navigation.activatedAt <= 5000;
@@ -13983,12 +14171,16 @@
   //
   // Only the windows of this runtime: a frame of another site runs in another one (GAPS B645).
   // Each window notes the time by its own clock.
-  function notifyActivation() {
-    global.__mrt.activateWindow();
+  //
+  // `event`: a click counts for navigator.userActivation, but it is no new activation for the close
+  // watchers after its pointerdown, as in Firefox (EventStateManager::NotifyTargetUserActivation).
+  function notifyActivation({ type, fields }) {
+    const isNew = type === "keydown" || type === (fields && fields.pointerType && fields.pointerType !== "mouse" ? "pointerup" : "pointerdown");
+    global.__mrt.activateWindow(isNew);
     const origin = global.origin;
     for (const win of openWindows()) {
       const mrt = win === global ? null : mrtOf(win);
-      if (mrt && (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global)))) mrt.activateWindow();
+      if (mrt && (isInside(global, win) || (origin !== "null" && win.origin === origin && isInside(win, global)))) mrt.activateWindow(isNew);
     }
   }
   // Takes the transient user activation from every window of the tab in this runtime
@@ -14012,7 +14204,11 @@
     }
   }
   if (!isWorker) {
-    global.__mrt.activateWindow = () => { navigation.activatedAt = clockNow(); navigation.everActivated = true; };
+    global.__mrt.activateWindow = isNew => {
+      navigation.activatedAt = clockNow();
+      navigation.everActivated = true;
+      if (isNew) navigation.gestures++;
+    };
     global.__mrt.deactivateWindow = () => { navigation.activatedAt = -Infinity; };
   }
   const navigable = !isWorker && !isFrameWindow;
@@ -20633,8 +20829,8 @@
   //                                 follow it (mirrorCustom), also in a new element's spec
   //   ["cv", id, message]           (HTTP viewer) the error setCustomValidity() gave a form control, or
   //                                 "" for none any more (mirrorValidity)
-  //   ["pop", id, order, source]    (HTTP viewer) a popover is open, above those of a lower order, or
-  //                                 0 for closed (mirrorPopover)
+  //   ["pop", id, order, source, modal] (HTTP viewer) a popover, or with `modal` 1 a modal dialog, is
+  //                                 open, above those of a lower order, or 0 for closed (mirrorPopover)
   //   ["f", id, spec or null]       (HTTP viewer) the document of a frame element now, or none
   //   ["fu", id, url]               (HTTP viewer) a frame document's base URL, changed since
   //   ["fadopted", id, text]        (HTTP viewer) a frame document's adopted sheets, as one <style>
@@ -21086,7 +21282,10 @@
   };
   const mirrorOwnAttrs = el => {
     const a = attrList(el);
-    if (!env.httpViewer || el.namespaceURI !== XHTML) return a;
+    if (el.namespaceURI !== XHTML) return a;
+    // (the copy's Firefox must not close a dialog for a click or Escape: the page's close watcher does)
+    if (el.localName === "dialog") return a.map(e => (e[0] === "closedby" ? [e[0], "none"] : e));
+    if (!env.httpViewer) return a;
     if (el.localName === "img") return imageAttrs(el, a);
     if (el.localName === "link") return styleAttrs(el, a);
     if (!(isMedia(el) || isMediaSource(el))) return a;
@@ -21152,14 +21351,15 @@
     rec.cv = message;
     ops.push(["cv", rec.i, message]);
   }
-  // An open popover, which the copy's own Firefox shows too: its place in the top layer (0: not open)
-  // and the id of the element that opened it, its implicit anchor (B569, task 56a13).
+  // An open popover or a modal dialog, which the copy's own Firefox shows too: its place in the top layer
+  // (0: not open), the id of the element that opened a popover, its implicit anchor, and whether it is
+  // modal (B569, task 56a13; B642, task 35e9f).
   function mirrorPopover(el, rec, ops) {
     if (!env.httpViewer) return;
-    const shown = shownElements.get(el), order = shown !== undefined && shown.kind !== "modal" ? shown.order : 0;
+    const shown = shownElements.get(el), order = shown !== undefined ? shown.order : 0;
     if (order === (rec.pop || 0)) return;
     rec.pop = order;
-    ops.push(["pop", rec.i, order, order && shown.source ? mirror.ids.get(shown.source) ?? 0 : 0]);
+    ops.push(["pop", rec.i, order, order && shown.source ? mirror.ids.get(shown.source) ?? 0 : 0, order && shown.kind === "modal" ? 1 : 0]);
   }
   // the spec of a node the tab does not have, its subtree's ids given now; a node the tab has (one
   // the page moved into a new parent) is its id, moved there and walked for what changed, so the
@@ -22658,7 +22858,7 @@
     }
     // (the tab made a label's click of its control: clickDispatch makes none)
     replayedInput.add(e);
-    if (activatesUser(ev)) notifyActivation();
+    if (activatesUser(ev)) notifyActivation(ev);
     navigation.input++;
     try {
       if (isClipboard) runClipboardEvent(e, ev.type, extra.clipboardData, () => fireInputDefault(target, e, ev));
@@ -22845,6 +23045,7 @@
     if (positioned && fixed) { delete fixed.pageX; delete fixed.pageY; }
     // (before the page gets the event: EventStateManager::PreHandleEvent)
     if (topLayer.size && (ev.type === "pointerdown" || ev.type === "pointerup")) popovers().lightDismiss(target, ev.type);
+    if ((ev.type === "pointerdown" || ev.type === "pointerup") && (openDialogs.size || hasNewDialogs(global.document))) popovers().lightDismissDialogs(target, ev.type, e);
     target.dispatchEvent(e);
     if (positioned) keepPagePoint(e);
     if (labelled) tabLabelClick = { control: labelled, canceled: e.defaultPrevented };
@@ -22881,10 +23082,10 @@
     else if (ev.driver === true && ev.iface === "KeyboardEvent") driverKeyDefault(target, ev.type, ev.fields.key);
   }
   // A close request (PresShell's Escape keydown the page did not cancel, Document::ProcessCloseRequest):
-  // the last group of close watchers, open popovers and modal dialogs, is asked to close.
+  // the last group of close watchers is asked to close (popovers, dialogs and CloseWatcher objects).
   // Yahoo Finance's quote page opens a modal spotlight that a person closes with Escape (task 2b4ea).
   function closeRequest() {
-    if (topLayer.size) popovers().closeRequest();
+    if (watching.size || hasNewDialogs(global.document)) popovers().closeRequest();
   }
 
   // ---- WebDriver input for the WPT runner (DESIGN "WebDriver input for the WPT runner", task df66f) ----
@@ -22908,7 +23109,7 @@
     if (C !== Event) init.view = global;
     const e = new C(ev.type, init);
     events.setFields(e, { ...ev.fields, isTrusted: true, relatedTarget: ev.related || null });
-    if (activatesUser(ev)) notifyActivation();
+    if (activatesUser(ev)) notifyActivation(ev);
     navigation.input++;
     try { fireInputDefault(target, e, ev); } finally { navigation.input--; }
     if (ev.after) ev.after(e);
@@ -22981,8 +23182,18 @@
     const doc = () => global.document;
     const chainOf = n => { const out = []; for (let c = n; c; c = flatParent(c)) out.push(c); return out; };
     const commonAncestor = (a, b) => { if (!a || !b) return null; const set = new Set(chainOf(a)); return chainOf(b).find(n => set.has(n)) || null; };
-    // the element at a client point (elementFromPoint's hit test); the root element where nothing is
-    const hit = (x, y) => __mrtNodesFromPoint(doc(), mathFround(x), mathFround(y), false)[0] || doc().documentElement;
+    // the element at a client point (elementFromPoint's hit test), in a shadow tree too; the root
+    // element where nothing is
+    const hit = (x, y) => {
+      const at = root => __mrtNodesFromPoint(root, mathFround(x), mathFround(y), false)[0];
+      let el = at(doc()) || doc().documentElement;
+      for (let root; (root = formControlNative(18, el));) {
+        const inner = at(root);
+        if (!inner || inner === el || reflectApply(nodeGetRootNode, inner, []) !== root) break;
+        el = inner;
+      }
+      return el;
+    };
     // a trusted wheel or touch event is cancelable when a listener of its type on its path is not
     // passive (Gecko's APZ; UI Events #cancelability-of-wheel-events)
     const anyActive = (n, type) => {
@@ -23059,7 +23270,7 @@
       for (let n = node; n && !el; n = flatParent(n)) {
         if (n.nodeType !== 1) continue;
         const root = formControlNative(8, n);
-        el = isFocusable(n) ? n : root && hasFrame(n) ? focusDelegate(root) : null;
+        el = isFocusable(n, true) ? n : root && hasFrame(n) ? focusDelegate(root) : null;
       }
       const now = focus.element && focus.element.isConnected ? focus.element : null;
       if ((el || null) !== now) moveFocus(el || null);
@@ -23200,7 +23411,7 @@
       }
     }
     // WebDriver's Element Send Keys: the element takes the focus, then each character is a key press
-    // at it; in a text <input> or <textarea> a printable one is typed at its selection (keydown,
+    // at it, or at what has the focus if it cannot take it; in a text <input> or <textarea> a printable one is typed at its selection (keydown,
     // keypress, beforeinput, the insertion, input, keyup; a cancelled keydown, keypress or
     // beforeinput types nothing), as Gecko's editor does. Not built: other editing hosts, the
     // modifier keys' state.
@@ -23208,6 +23419,9 @@
       if (!(element instanceof Element)) throw new TypeError("send_keys: an element");
       const area = focusableArea(element);
       if (area && focus.element !== area) moveFocus(area);
+      // (the root element stands for the viewport, which takes the focus from the page's elements)
+      if (!area && element === doc().documentElement && isShown(element) && focusedElement()) moveFocus(null);
+      if (!area) element = focusedElement() ?? element;
       // (a control the editor types into: a textarea, or an input of a text or number type; at its
       // selection, or at the end when it has none, as a number input)
       const text = isControl(element) && (element.localName === "textarea" ||
@@ -23311,7 +23525,11 @@
       framesChanged();
       // (a new document has no user activation; the first one keeps the initial about:blank's, whose
       // window Gecko reuses)
-      if (principalURL !== null) { navigation.activatedAt = -Infinity; navigation.everActivated = false; }
+      if (principalURL !== null) {
+        navigation.activatedAt = -Infinity;
+        navigation.everActivated = false;
+        objectAssign(closeWatchers, { allowed: 1, grows: true, seen: navigation.gestures, used: navigation.gestures });
+      }
       documentReferrer = referrer;
       documentNoStore = noStore;
       documentSource = source;

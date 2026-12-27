@@ -66,7 +66,10 @@ pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
 /// A text control for which Firefox has made an editor (the host's `mrt_dom_event_reaches`): from then on
 /// a value that moves its caret queues a `selectionchange` event, while the control is displayed.
 pub const FORM_TEXT_EDITOR: u32 = 1 << 27;
-pub const FORM_STATE_ALL: u32 = ((1 << 16) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS | FORM_TEXT_EDITOR;
+/// A dialog that bridge.js has in its list of open dialogs (Gecko's `Document::mOpenDialogs`), modal or
+/// not: `Dom::open_dialogs` lists them.
+pub const FORM_OPEN_DIALOG: u32 = 1 << 28;
+pub const FORM_STATE_ALL: u32 = ((1 << 16) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS | FORM_TEXT_EDITOR | FORM_OPEN_DIALOG;
 
 /// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
 /// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
@@ -418,6 +421,12 @@ impl Dom {
                 self.shown_elements.push(id);
             }
         }
+        if (old ^ new) & FORM_OPEN_DIALOG != 0 {
+            self.open_dialogs.retain(|&e| e != id);
+            if new & FORM_OPEN_DIALOG != 0 {
+                self.open_dialogs.push(id);
+            }
+        }
         if new == 0 {
             self.form_state.remove(&id);
         } else {
@@ -425,9 +434,27 @@ impl Dom {
         }
     }
 
-    /// Whether an open popover or a modal dialog is `root` or below it, in its shadow trees too.
+    /// The modal dialog of document `doc` that was opened last, or `NONE`. The rest of the document is
+    /// inert while there is one.
+    pub fn topmost_modal(&self, doc: NodeId) -> NodeId {
+        let modal = |&e: &NodeId| self.form_state(e) & FORM_MODAL != 0 && self.node_document(e) == doc;
+        self.shown_elements.iter().rev().copied().find(modal).unwrap_or(NONE)
+    }
+
+    /// The dialogs in document `doc`, in its shadow trees too, that have the `open` attribute but are
+    /// not in `open_dialogs`: the parser or script inserted them so. In the order they were made.
+    pub fn unlisted_open_dialogs(&self, doc: NodeId) -> Vec<NodeId> {
+        (0..self.nodes.len() as NodeId).filter(|&id| {
+            self.node(id).kind == Kind::Element && self.node(id).ns == crate::NS_HTML && self.tag(id) == "dialog"
+                && self.get_attribute(id, "open").is_some() && self.form_state(id) & FORM_OPEN_DIALOG == 0
+                && self.is_connected_to(id, doc)
+        }).collect()
+    }
+
+    /// Whether an open popover or a dialog that is modal or in `open_dialogs` is `root` or below it, in
+    /// its shadow trees too.
     pub fn shown_within(&self, root: NodeId) -> bool {
-        self.shown_elements.iter().any(|&shown| {
+        self.shown_elements.iter().chain(&self.open_dialogs).any(|&shown| {
             let mut n = shown;
             while n != NONE && n != root {
                 let parent = self.node(n).parent;

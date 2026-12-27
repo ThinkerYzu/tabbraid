@@ -148,6 +148,14 @@ pub fn element_state_bits(dom: &Dom, id: NodeId) -> u64 {
         let shown = dom.form_state(id);
         state.set(ElementState::POPOVER_OPEN, shown & mrt_dom::FORM_POPOVER_OPEN != 0);
         state.set(ElementState::MODAL, shown & mrt_dom::FORM_MODAL != 0);
+        // (Document::TopLayerPush: with a modal dialog the root is inert, and with it all but the last
+        // one. The inert attribute is the selector of ua.css: patch_ua_sheet)
+        let doc = dom.node_document(id);
+        if shown & mrt_dom::FORM_MODAL != 0 {
+            state.set(ElementState::TOPMOST_MODAL, dom.topmost_modal(doc) == id);
+        } else if n.kind == Kind::Element && n.parent == doc {
+            state.set(ElementState::INERT, dom.topmost_modal(doc) != mrt_dom::NONE);
+        }
     }
     // form controls, fieldsets, forms, options and progress bars (mrt_dom's forms.rs)
     if n.kind == Kind::Element && n.ns == mrt_dom::NS_HTML {
@@ -350,6 +358,10 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         ("\ninput::placeholder,\ninput::-moz-text-control-editing-root,\ninput::-moz-text-control-preview {", "\ninput::placeholder {"),
         ("\n::placeholder,\n::-moz-text-control-editing-root,\n::-moz-select-content,\noptgroup::before {", "\n::placeholder,\noptgroup::before {"),
     ];
+    // The state INERT is also that of the inert attribute (nsGenericHTMLElement::AfterSetAttr). Here
+    // element_state_bits gives it only for a modal dialog, and the rule names the attribute.
+    const INERT: &str = "\n:-moz-inert {";
+    const INERT_WITH_ATTRIBUTE: &str = "\n:-moz-inert, html|*[inert] {";
     const QUIRKS_TABLE: &str = "\ntable {\n  text-align: start;";
     const QUIRKS_TABLE_WITH_COLOR: &str = "\ntable {\n  color: -moz-inherit-from-body;\n  text-align: start;";
     // A select with `multiple` or a size above 1 is a list box (the pseudo-class :-moz-select-list-box).
@@ -373,13 +385,14 @@ fn patch_ua_sheet(css: &str) -> std::borrow::Cow<'_, str> {
         || css.contains(HEADINGS)
         || css.contains(VIEW_TRANSITIONS)
         || css.contains(BORDER)
+        || css.contains(INERT)
         || css.contains(QUIRKS_TABLE)
         || SYSTEM_FONTS.iter().any(|f| css.contains(f))
         || PLACEHOLDER_LISTS.iter().any(|(l, _)| css.contains(l));
     if !needs_patch {
         return std::borrow::Cow::Borrowed(css);
     }
-    let mut out = css.replace(HEADINGS, "@media all {").replace(VIEW_TRANSITIONS, "@media all {").replace(QUIRKS_TABLE, QUIRKS_TABLE_WITH_COLOR);
+    let mut out = css.replace(HEADINGS, "@media all {").replace(VIEW_TRANSITIONS, "@media all {").replace(QUIRKS_TABLE, QUIRKS_TABLE_WITH_COLOR).replace(INERT, INERT_WITH_ATTRIBUTE);
     for (from, to) in DIR_STATES {
         out = out.replace(from, to);
     }
@@ -1453,6 +1466,11 @@ impl StyleDom {
             }
             _ => None,
         }
+    }
+
+    /// Whether `id` is inert (Gecko: `nsStyleUI::IsInert`): it takes no focus and no pointer events.
+    pub fn is_inert(&self, id: NodeId) -> bool {
+        self.style_for_query(id).is_some_and(|style| style.get_inherited_ui().clone__moz_inert() == style::values::computed::Inert::Inert)
     }
 
     /// The style `getComputedStyle(element, pseudo)` reads: the pseudo-element's style when it exists
