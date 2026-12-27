@@ -2494,6 +2494,8 @@ fn apply_frame_changes(frames: &mut PresShellFrames, dom: &Dom, doc: NodeId, fra
     const NO_LAYOUT: u16 = 0b0011;
     let (restyled, damaged): (Vec<_>, Vec<_>) = damaged.iter().copied().partition(|d| d.1 & !NO_LAYOUT == 0);
     let mut reframe: std::collections::HashSet<NodeId> = damaged.iter().map(|d| d.0).collect();
+    // (a ::backdrop's rules can change without the style of its element)
+    reframe.extend(dom.shown_elements.iter().copied().filter(|&n| connected(n) && !frames.IsBackdropUpToDate(n)));
     let mut text_changed: Vec<NodeId> = Vec::new();
     for op in frame_ops {
         match op {

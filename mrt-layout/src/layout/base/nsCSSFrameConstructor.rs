@@ -49,7 +49,7 @@
 //   - replaced elements and form controls (img, input, textarea, select, video, audio, iframe,
 //     progress, meter, svg): a block or inline-block frame with no children, sized by its CSS
 //   - scroll frames (overflow other than visible gets a plain block), columns, ruby, MathML, XUL, SVG
-//   - ::before, ::after, ::backdrop (mrt-style computes no pseudo-element styles), ::first-letter,
+//   - ::before, ::after (mrt-style computes no pseudo-element styles), ::first-letter,
 //     ::first-line, anonymous content creators, fieldset legends, counters and quotes, page breaks
 //   - dynamic changes (ContentInserted, ContentRemoved, restyle, reframing), lazy frame construction,
 //     frame state restoration, accessibility, paginated documents
@@ -312,10 +312,9 @@ pub struct nsFrameConstructorState {
     // fixpos elements, since no-top-layer descendants of top layer fixed elements
     // could share ICB and vice versa, so without that there would be no guarantee
     // of layout ordering between them.
-    // (mTopLayerAbsoluteList: NOT PORTED, the top layer: Stylo's servo configuration has no
-    // -moz-top-layer, so no box is in it.)
     pub mFloatedList: AbsoluteFrameList,
     pub mAbsoluteList: AbsoluteFrameList,
+    pub mTopLayerAbsoluteList: AbsoluteFrameList,
     pub mAncestorFixedList: AbsoluteFrameList,
     pub mRealFixedList: AbsoluteFrameList,
 
@@ -343,12 +342,13 @@ pub struct nsFrameConstructorState {
 impl nsFrameConstructorState {
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsFrameConstructorState::nsFrameConstructorState
     // (mPresContext, mPresShell, mFrameConstructor and the history state: NOT PORTED; the root frame,
-    // the containing block of mRealFixedList, is passed in, as the frame constructor is not
-    // reachable from here)
-    pub fn new(aFixedContainingBlock: Option<nsIFrame>, aAbsoluteContainingBlock: Option<nsIFrame>, aFloatContainingBlock: Option<nsIFrame>, aRootFrame: Option<nsIFrame>) -> nsFrameConstructorState {
+    // the containing block of mRealFixedList, and the canvas frame, that of mTopLayerAbsoluteList, are
+    // passed in, as the frame constructor is not reachable from here)
+    pub fn new(aFixedContainingBlock: Option<nsIFrame>, aAbsoluteContainingBlock: Option<nsIFrame>, aFloatContainingBlock: Option<nsIFrame>, aRootFrame: Option<nsIFrame>, aCanvasFrame: Option<nsIFrame>) -> nsFrameConstructorState {
         let mut state = nsFrameConstructorState {
             mFloatedList: AbsoluteFrameList::new(aFloatContainingBlock),
             mAbsoluteList: AbsoluteFrameList::new(aAbsoluteContainingBlock),
+            mTopLayerAbsoluteList: AbsoluteFrameList::new(aCanvasFrame),
             mAncestorFixedList: AbsoluteFrameList::new(aFixedContainingBlock),
             mRealFixedList: AbsoluteFrameList::new(aRootFrame),
             mFixedList: FixedListRef::AncestorFixed,
@@ -386,7 +386,9 @@ impl nsFrameConstructorState {
         let mut list = std::mem::take(&mut self.mAbsoluteList);
         self.ProcessFrameInsertions(&mut list, FrameChildListID::Absolute);
         self.mAbsoluteList = list;
-        // (mTopLayerAbsoluteList: NOT PORTED, see above.)
+        let mut list = std::mem::take(&mut self.mTopLayerAbsoluteList);
+        self.ProcessFrameInsertions(&mut list, FrameChildListID::Absolute);
+        self.mTopLayerAbsoluteList = list;
         let mut list = std::mem::take(self.FixedList());
         self.ProcessFrameInsertions(&mut list, FrameChildListID::Absolute);
         *self.FixedList() = list;
@@ -405,7 +407,6 @@ impl nsFrameConstructorState {
     // element aPositionedFrame is the element's primary frame and
     // aNewAbsoluteContainingBlock is the scrolled frame.
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsFrameConstructorState::PushAbsoluteContainingBlock
-    // NOT PORTED: the top layer branch (mTopLayer == Auto; no box is in the top layer here).
     pub fn PushAbsoluteContainingBlock(&mut self, aNewAbsoluteContainingBlock: Option<nsIFrame>, aPositionedFrame: Option<nsIFrame>, aSaveState: &mut nsFrameConstructorSaveState) {
         MOZ_ASSERT!(aNewAbsoluteContainingBlock.is_some() == aPositionedFrame.is_some(), "We should have both or none");
         aSaveState.mList = Some(nsFrameConstructorSaveState_List::Absolute);
@@ -420,8 +421,11 @@ impl nsFrameConstructorState {
                 // containing block (for mathml for example).
                 return FixedListRef::Absolute;
             }
-            // if (aPositionedFrame->StyleDisplay()->mTopLayer == StyleTopLayer::Auto) {...}
-            // NOT PORTED: the top layer.
+            if aPositionedFrame.is_some_and(|f| f.StyleDisplay().IsInTopLayer()) {
+                // If our new CB is in the top layer, and isn't a fixed CB itself, we also
+                // escape the usual containment.
+                return FixedListRef::RealFixed;
+            }
             if self.mFixedList == FixedListRef::Absolute {
                 // If we were pointing to our old absolute list, keep pointing to it.
                 return FixedListRef::Saved(&mut *aSaveState.mSavedList as *mut AbsoluteFrameList);
@@ -501,8 +505,16 @@ impl nsFrameConstructorState {
             return self.mFloatedList.mContainingBlock;
         }
 
-        // if (aStyleDisplay.mTopLayer != StyleTopLayer::None) {...}
-        // NOT PORTED: the top layer.
+        if aStyleDisplay.IsInTopLayer() {
+            MOZ_ASSERT!(aStyleDisplay.IsAbsolutelyPositionedStyle(), "Top layer items should always be absolutely positioned");
+            if aStyleDisplay.mPosition() == StylePositionProperty::Fixed {
+                MOZ_ASSERT!(self.mRealFixedList.mContainingBlock.is_some(), "No root frame?");
+                return self.mRealFixedList.mContainingBlock;
+            }
+            MOZ_ASSERT!(aStyleDisplay.mPosition() == StylePositionProperty::Absolute);
+            MOZ_ASSERT!(self.mTopLayerAbsoluteList.mContainingBlock.is_some());
+            return self.mTopLayerAbsoluteList.mContainingBlock;
+        }
 
         if aStyleDisplay.mPosition() == StylePositionProperty::Absolute && self.mAbsoluteList.mContainingBlock.is_some() {
             return self.mAbsoluteList.mContainingBlock;
@@ -592,7 +604,9 @@ impl nsFrameConstructorState {
         match aList {
             nsFrameConstructorState_OutOfFlowList::Floated => &mut self.mFloatedList,
             nsFrameConstructorState_OutOfFlowList::Absolute => &mut self.mAbsoluteList,
+            nsFrameConstructorState_OutOfFlowList::TopLayerAbsolute => &mut self.mTopLayerAbsoluteList,
             nsFrameConstructorState_OutOfFlowList::Fixed => self.FixedList(),
+            nsFrameConstructorState_OutOfFlowList::RealFixed => &mut self.mRealFixedList,
         }
     }
 
@@ -654,7 +668,6 @@ impl nsFrameConstructorState {
      * whether the returned list really has a containing block.
      */
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsFrameConstructorState::GetOutOfFlowFrameList
-    // NOT PORTED: the top layer lists.
     fn GetOutOfFlowFrameList(&self, aNewFrame: nsIFrame, aCanBePositioned: bool, aCanBeFloated: bool, aPlaceholderType: &mut nsFrameState) -> Option<nsFrameConstructorState_OutOfFlowList> {
         let disp = aNewFrame.StyleDisplay();
         if aCanBeFloated && disp.IsFloatingStyle() {
@@ -663,7 +676,15 @@ impl nsFrameConstructorState {
         }
 
         if aCanBePositioned {
-            // if (disp->mTopLayer != StyleTopLayer::None) {...}  NOT PORTED: the top layer.
+            if disp.IsInTopLayer() {
+                *aPlaceholderType = PLACEHOLDER_FOR_TOPLAYER;
+                if disp.mPosition() == StylePositionProperty::Fixed {
+                    *aPlaceholderType |= PLACEHOLDER_FOR_FIXEDPOS;
+                    return Some(nsFrameConstructorState_OutOfFlowList::RealFixed);
+                }
+                *aPlaceholderType |= PLACEHOLDER_FOR_ABSPOS;
+                return Some(nsFrameConstructorState_OutOfFlowList::TopLayerAbsolute);
+            }
             if disp.mPosition() == StylePositionProperty::Absolute {
                 *aPlaceholderType = PLACEHOLDER_FOR_ABSPOS;
                 return Some(nsFrameConstructorState_OutOfFlowList::Absolute);
@@ -677,13 +698,15 @@ impl nsFrameConstructorState {
     }
 }
 
-// ADAPTER: which list GetOutOfFlowFrameList returns (`&mFloatedList`, `&mAbsoluteList` or
-// `mFixedList`).
+// ADAPTER: which list GetOutOfFlowFrameList returns (`&mFloatedList`, `&mAbsoluteList`,
+// `&mTopLayerAbsoluteList`, `mFixedList` or `&mRealFixedList`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum nsFrameConstructorState_OutOfFlowList {
     Floated,
     Absolute,
+    TopLayerAbsolute,
     Fixed,
+    RealFixed,
 }
 
 //----------------------------------------------------------------------
@@ -1328,10 +1351,12 @@ pub struct nsCSSFrameConstructor {
     // by the style's address (AllocFrame sets AnonBoxPseudoTypeProperty from it; the caches keep
     // the styles alive, so an address is not reused meanwhile).
     mAnonBoxPseudoOfStyle: HashMap<usize, PseudoStyleType>,
-    // ADAPTER: the ::before and ::after container of each element that has one (Gecko keeps them
-    // as properties of the element: nsGkAtoms::beforePseudoProperty, afterPseudoProperty).
+    // ADAPTER: the ::before, ::after and ::backdrop container of each element that has one (Gecko
+    // keeps them as properties of the element: nsGkAtoms::beforePseudoProperty, afterPseudoProperty,
+    // backdropPseudoProperty).
     mBeforeOf: HashMap<ContentId, ContentId>,
     mAfterOf: HashMap<ContentId, ContentId>,
+    mBackdropOf: HashMap<ContentId, ContentId>,
     // ADAPTER: the generated texts made from the counter manager (see RecalcQuotesAndCounters).
     mCounterUses: Vec<CounterUse>,
 }
@@ -1496,6 +1521,7 @@ impl nsCSSFrameConstructor {
             mAnonBoxPseudoOfStyle: HashMap::new(),
             mBeforeOf: HashMap::new(),
             mAfterOf: HashMap::new(),
+            mBackdropOf: HashMap::new(),
             mCounterUses: Vec::new(),
         }
     }
@@ -1825,6 +1851,7 @@ impl nsCSSFrameConstructor {
                 let b = s.mutate_box();
                 b.original_display = parentBox.original_display;
                 b.position = parentBox.position;
+                b._moz_top_layer = parentBox._moz_top_layer;
                 b.float = parentBox.float;
                 b.clear = parentBox.clear;
                 b.alignment_baseline = parentBox.alignment_baseline;
@@ -2006,7 +2033,7 @@ impl nsCSSFrameConstructor {
         NS_ASSERTION!(self.mDocElementContainingBlock.is_some(), "Should have parent by now");
         // (GetAbsoluteContainingBlock(mDocElementContainingBlock, FIXED_POS): the canvas is never a
         // fixed-pos containing block, so it is the viewport, the root frame)
-        let mut state = nsFrameConstructorState::new(self.mRootFrame, None, None, self.mRootFrame);
+        let mut state = nsFrameConstructorState::new(self.mRootFrame, None, None, self.mRootFrame, self.mCanvasFrame);
 
         let computedStyle = self.ResolveComputedStyle(aDocElement)?;
 
@@ -3412,7 +3439,9 @@ impl nsCSSFrameConstructor {
         // (nsIFrame::CorrectStyleParentFrame skips the frames of pseudo styles; there are none here)
         let styleParentFrame = aFrame;
         let parentStyle = styleParentFrame.Style();
-        // ::backdrop for the top layer: NOT PORTED
+        if nsStyleDisplay::new(parentStyle.clone()).IsInTopLayer() {
+            self.CreateGeneratedContentItem(aState, Some(aFrame), aContent, &parentStyle, PseudoStyleType::Backdrop, &mut itemsToConstruct, ItemFlag::None);
+        }
 
         let mut listItem: Option<nsIFrame> = None;
         let mut isOutsideMarker = false;
@@ -3505,17 +3534,19 @@ impl nsCSSFrameConstructor {
      * or ::marker style.
      */
     // Gecko: layout/base/nsCSSFrameConstructor.cpp nsCSSFrameConstructor::CreateGeneratedContentItem
-    // REDUCED: ::before, ::after and ::marker (::backdrop, ::checkmark, ::picker-icon: NOT PORTED).
+    // REDUCED: ::before, ::after, ::marker and ::backdrop (::checkmark, ::picker-icon: NOT PORTED).
     // The style of the pseudo-element is the one Stylo computed for it (StyleDom::pseudo_style: eagerly
-    // for ::before and ::after, on the first request for ::marker); it exists only if `display` is not
+    // for ::before and ::after, on the first request for ::marker; backdrop_style); it exists only if `display` is not
     // none and, for ::before and ::after, `content` has items (ProbePseudoElementStyle).
     fn CreateGeneratedContentItem(&mut self, aState: &mut nsFrameConstructorState, aParentFrame: Option<nsIFrame>, aOriginatingElement: ContentId, aStyle: &ServoArc<ComputedStyle>, aPseudoElement: PseudoStyleType, aItems: &mut FrameConstructionItemList, aExtraFlags: ItemFlags) {
         use mrt_style::style::selector_parser::PseudoElement;
-        let (pseudo, kind) = match aPseudoElement {
-            PseudoStyleType::Before => (PseudoElement::Before, GenConKind::Before),
-            PseudoStyleType::After => (PseudoElement::After, GenConKind::After),
-            PseudoStyleType::Marker => (PseudoElement::Marker, GenConKind::Marker),
-            // ::backdrop, ::checkmark, ::picker-icon: NOT PORTED
+        // (a ::backdrop has no content)
+        let pseudo = match aPseudoElement {
+            PseudoStyleType::Before => Some((PseudoElement::Before, GenConKind::Before)),
+            PseudoStyleType::After => Some((PseudoElement::After, GenConKind::After)),
+            PseudoStyleType::Marker => Some((PseudoElement::Marker, GenConKind::Marker)),
+            PseudoStyleType::Backdrop => None,
+            // ::checkmark, ::picker-icon: NOT PORTED
             _ => return,
         };
         if aOriginatingElement >= kGeneratedContentBase {
@@ -3534,7 +3565,11 @@ impl nsCSSFrameConstructor {
         // Probe for the existence of the pseudo-element.
         // |ProbePseudoElementStyle| checks the relevant properties for the pseudo.
         // It only returns a non-null value if the pseudo should exist.
-        let mut pseudoStyle = match self.sd().pseudo_style(aOriginatingElement, pseudo) {
+        let style = match &pseudo {
+            Some((pseudo, _)) => self.sd().pseudo_style(aOriginatingElement, pseudo.clone()),
+            None => self.sd().backdrop_style(aOriginatingElement),
+        };
+        let mut pseudoStyle = match style {
             Some(s) => s,
             None if isAltContent => self.sd().anonymous_style(Some(&**aStyle), None),
             None => return,
@@ -3565,17 +3600,21 @@ impl nsCSSFrameConstructor {
             PseudoStyleType::After => {
                 self.mAfterOf.insert(aOriginatingElement, container);
             }
+            PseudoStyleType::Backdrop => {
+                self.mBackdropOf.insert(aOriginatingElement, container);
+            }
             _ => {}
         }
 
-        let items = NonAltContentItems(&pseudoStyle);
         if isAltContent {
             self.AppendGeneratedTextNode(container, altText.unwrap_or_default());
         }
         let mut index = 0usize;
-        for item in items {
-            self.CreateGeneratedContent(aState, aOriginatingElement, &pseudoStyle, item, kind, index, container);
-            index += 1;
+        if let Some((_, kind)) = pseudo {
+            for item in NonAltContentItems(&pseudoStyle) {
+                self.CreateGeneratedContent(aState, aOriginatingElement, &pseudoStyle, item, kind, index, container);
+                index += 1;
+            }
         }
         // If a ::marker has no 'content' then generate it from its 'list-style-*'.
         if index == 0 && aPseudoElement == PseudoStyleType::Marker {
@@ -3901,7 +3940,7 @@ impl nsIFrame {
 
     // Gecko: PseudoStyle::IsAnonBox(Style()->GetPseudoType())
     pub fn StyleIsAnonBox(&self) -> bool {
-        !matches!(self.StylePseudoType(), PseudoStyleType::NotPseudo | PseudoStyleType::Before | PseudoStyleType::After | PseudoStyleType::Marker | PseudoStyleType::Other)
+        !matches!(self.StylePseudoType(), PseudoStyleType::NotPseudo | PseudoStyleType::Before | PseudoStyleType::After | PseudoStyleType::Marker | PseudoStyleType::Backdrop | PseudoStyleType::Other)
     }
 
     // Gecko: layout/generic/nsIFrame.h nsIFrame::PrincipalChildList
@@ -3930,6 +3969,21 @@ impl nsIFrame {
             return self.GetPlaceholderFrame()?.GetParent();
         }
         self.GetParent()
+    }
+
+    // Gecko: layout/generic/nsIFrame.cpp nsIFrame::IsHiddenByContentVisibilityOnAnyAncestor
+    // (IncludeContentVisibility::Hidden)
+    pub fn IsHiddenByContentVisibilityOnAnyAncestor(&self) -> bool {
+        use mrt_style::style::computed_values::content_visibility::T as ContentVisibility;
+        let mut ancestor = self.GetInFlowParent();
+        while let Some(f) = ancestor {
+            // HidesContent: content-visibility does not apply to inline boxes
+            if f.Style().get_box().content_visibility == ContentVisibility::Hidden && !f.IsLineParticipant() {
+                return true;
+            }
+            ancestor = f.GetInFlowParent();
+        }
+        false
     }
 
     // Gecko: layout/generic/nsIFrame.h nsIFrame::IsViewportFrame
@@ -4392,8 +4446,46 @@ impl nsCSSFrameConstructor {
         out
     }
 
-    // Gecko: nsLayoutUtils::GetBeforeFrame, GetAfterFrame, GetMarkerFrame (the primary frame of the
-    // pseudo-element of aContent)
+    /// Whether the ::backdrop box of aContent is as its style says now; if not, aContent is to be
+    /// reframed. Its rules can change without a change of the element's own style.
+    // Gecko: layout/base/RestyleManager.cpp UpdateBackdropIfNeeded
+    // (ADAPTER: reframed where Gecko updates the style of the frame)
+    pub fn IsBackdropUpToDate(&self, aContent: ContentId) -> bool {
+        let Some(frame) = self.GetPrimaryFrame(aContent) else { return true };
+        let made = self.GetBackdropFrame(aContent).map(|f| f.Style());
+        let style = if frame.StyleDisplay().IsInTopLayer() { self.sd().backdrop_style(aContent) } else { None };
+        match (made, style) {
+            (Some(made), Some(style)) => SameStyleValues(&made, &style),
+            (made, style) => made.is_none() && style.is_none(),
+        }
+    }
+
+    /// The frames of the document's top layer in their order, the topmost last: of each element its
+    /// ::backdrop, if it has one, and its own.
+    // Gecko: layout/generic/ViewportFrame.cpp ViewportFrame::BuildDisplayListForContentTopLayer, the
+    // checks of its loop (ADAPTER: shown_elements has the elements of all documents)
+    pub fn TopLayerFrames(&self) -> Vec<nsIFrame> {
+        let mut frames = Vec::new();
+        for &element in &self.sd().tree.dom.shown_elements {
+            let Some(frame) = self.GetPrimaryFrame(element) else { continue };
+            let parent = frame.GetParent();
+            if parent.is_none() || (parent != self.mRootFrame && parent != self.mCanvasFrame) {
+                continue;
+            }
+            if !frame.StyleDisplay().IsInTopLayer() || !frame.HasAnyStateBits(NS_FRAME_OUT_OF_FLOW) || frame.IsHiddenByContentVisibilityOnAnyAncestor() {
+                continue;
+            }
+            frames.extend(self.GetBackdropFrame(element));
+            frames.push(frame);
+        }
+        frames
+    }
+
+    // Gecko: nsLayoutUtils::GetBeforeFrame, GetAfterFrame, GetBackdropFrame, GetMarkerFrame (the primary
+    // frame of the pseudo-element of aContent)
+    fn GetBackdropFrame(&self, aContent: ContentId) -> Option<nsIFrame> {
+        self.GetPrimaryFrame(*self.mBackdropOf.get(&aContent)?)
+    }
     fn GetBeforeFrame(&self, aContent: ContentId) -> Option<nsIFrame> {
         self.GetPrimaryFrame(*self.mBeforeOf.get(&aContent)?)
     }
@@ -4585,7 +4677,9 @@ impl nsCSSFrameConstructor {
 
         let getNearPseudo = |this: &Self, aContent: ContentId| -> Option<nsIFrame> {
             if aDirection == SiblingDirection::Forward {
-                // (::backdrop: NOT PORTED)
+                if let Some(backdrop) = this.GetBackdropFrame(aContent) {
+                    return Some(backdrop);
+                }
                 if let Some(marker) = getInsideMarkerFrame(this, aContent) {
                     return Some(marker);
                 }
@@ -4602,8 +4696,10 @@ impl nsCSSFrameConstructor {
             if let Some(before) = this.GetBeforeFrame(aContent) {
                 return Some(before);
             }
-            // (::backdrop: NOT PORTED)
-            getInsideMarkerFrame(this, aContent)
+            if let Some(marker) = getInsideMarkerFrame(this, aContent) {
+                return Some(marker);
+            }
+            this.GetBackdropFrame(aContent)
         };
 
         loop {
@@ -4966,7 +5062,7 @@ impl nsCSSFrameConstructor {
         let fixedCB = self.GetAbsoluteContainingBlock(parentFrame, ContainingBlockType::FIXED_POS);
         let absCB = self.GetAbsoluteContainingBlock(parentFrame, ContainingBlockType::ABS_POS);
         let floatCB = nsCSSFrameConstructor_GetFloatContainingBlock(Some(parentFrame));
-        let mut state = nsFrameConstructorState::new(fixedCB, absCB, floatCB, self.mRootFrame);
+        let mut state = nsFrameConstructorState::new(fixedCB, absCB, floatCB, self.mRootFrame, self.mCanvasFrame);
 
         // Recover state for the containing block - we need to know if
         // it has :first-letter or :first-line style applied to it. The

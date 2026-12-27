@@ -2575,14 +2575,6 @@ impl<'a> StyleBuilder<'a> {
     }
 
     /// Whether this style has a top-layer style.
-    #[cfg(feature = "servo")]
-    pub fn in_top_layer(&self) -> bool {
-        matches!(self.get_box().clone__servo_top_layer(),
-                 longhands::_servo_top_layer::computed_value::T::Top)
-    }
-
-    /// Whether this style has a top-layer style.
-    #[cfg(feature = "gecko")]
     pub fn in_top_layer(&self) -> bool {
         matches!(self.get_box().clone__moz_top_layer(),
                  longhands::_moz_top_layer::computed_value::T::Auto)

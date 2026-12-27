@@ -290,6 +290,12 @@ impl PresShellFrames {
         self.mFrameConstructor.RestyleFramesInPlace(aContent)
     }
 
+    /// Whether an element's ::backdrop box is as its style says now; if not, the element must be
+    /// reframed (see nsCSSFrameConstructor::IsBackdropUpToDate).
+    pub fn IsBackdropUpToDate(&self, aContent: NodeId) -> bool {
+        self.mFrameConstructor.IsBackdropUpToDate(aContent)
+    }
+
     /// The text of a text node changed (Gecko: PresShell::CharacterDataChanged).
     pub fn CharacterDataChanged(&mut self, aContent: NodeId) {
         self.NoteNewText(aContent);
@@ -628,7 +634,7 @@ impl PresShellFrames {
     /// canvas and the viewport (standing for the root scroll frame, see
     /// ViewportFrame_BuildDisplayList) are the root element's, as in Gecko.
     pub fn NodesFromPoint(&self, aPoint: nsPoint, aScrollPort: nsRect) -> Vec<NodeId> {
-        let frames = nsLayoutUtils::GetFramesForArea(self.mLayout.mViewport, aScrollPort, nsRect::new(aPoint.x, aPoint.y, 1, 1));
+        let frames = nsLayoutUtils::GetFramesForArea(self.mLayout.mViewport, aScrollPort, nsRect::new(aPoint.x, aPoint.y, 1, 1), self.mFrameConstructor.TopLayerFrames());
         let docElement = DocumentElement(self.mFrameConstructor.StyleDomOf());
         frames
             .into_iter()

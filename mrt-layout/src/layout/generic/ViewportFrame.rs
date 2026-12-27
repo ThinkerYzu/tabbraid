@@ -9,7 +9,7 @@
 //
 // NOT PORTED: the scroll container the viewport has in a window (the document is laid out
 // unconstrained in the block direction; the fixed containing block is the visible area, see
-// Reflow), the scrollbars, painting, the top layer, view transitions, IntrinsicISize,
+// Reflow), the scrollbars, painting (the top layer is in nsDisplayList.rs), view transitions, IntrinsicISize,
 // AppendDirectlyOwnedAnonBoxes, UpdateStyle.
 use crate::nsLineLayoutAdapter::*;
 use crate::*;

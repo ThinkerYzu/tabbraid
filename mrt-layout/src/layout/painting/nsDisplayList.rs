@@ -15,7 +15,7 @@
 // transformed ancestor frame (each transformed frame is a reference frame, as in Gecko).
 // NOT PORTED: 3D contexts (preserve-3d; every transformed frame is flattened, backface-visibility
 // is not read); the `clip` property; clip-path and masks as clips;
-// SVG children of an outer <svg> (no SVG layout); the top layer (dialogs, fullscreen, popovers);
+// SVG children of an outer <svg> (no SVG layout); fullscreen elements in the top layer;
 // view transitions; fragmentation (continuations of blocks and their overflow containers); the
 // dynamic-toolbar and display-port cases of DescendIntoChild; hit testing for visibility (OnlyVisible, opacity thresholds).
 use crate::*;
@@ -77,6 +77,8 @@ pub enum nsDisplayItem {
     // nsDisplayWrapList: the items of a stacking context, a positioned box or a float, with the
     // frame's ZIndex
     WrapList { mFrame: nsIFrame, mList: nsDisplayList },
+    // nsDisplayWrapper with the highest z-index as its override: the items of the top layer
+    TopLayer { mList: nsDisplayList },
     // nsDisplayTransform: the items of a transformed frame, relative to the frame (a reference
     // frame); mMatrix maps them to the outer reference frame (GetTransform: the frame's transform,
     // then its offset to the outer reference frame), in device pixels. mClip is the clip of the
@@ -97,6 +99,7 @@ impl nsDisplayItem {
             | nsDisplayItem::RootScrollFrameEventReceiver { mFrame, .. }
             | nsDisplayItem::WrapList { mFrame, .. }
             | nsDisplayItem::Transform { mFrame, .. } => *mFrame,
+            nsDisplayItem::TopLayer { .. } => return i32::MAX,
         };
         ZIndex(frame).unwrap_or(0)
     }
@@ -230,6 +233,9 @@ pub struct nsDisplayListBuilder {
     mClip: DisplayItemClip,
     mOutOfFlowData: HashMap<nsIFrame, DisplayItemClip>,
     mForceDescend: HashSet<nsIFrame>,
+    // ADAPTER: the frames of Document::GetTopLayer, which is not reachable from here
+    // (nsCSSFrameConstructor::TopLayerFrames)
+    mTopLayerFrames: Vec<nsIFrame>,
 }
 
 impl nsDisplayListBuilder {
@@ -622,7 +628,11 @@ fn BuildDisplayListForChild(aBuilder: &mut nsDisplayListBuilder, aFrame: nsIFram
         if child.HasAnyStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW) {
             return;
         }
-        // NOT PORTED: the top layer (PLACEHOLDER_FOR_TOPLAYER)
+        // If the out-of-flow frame is in the top layer, the viewport frame
+        // will paint it. Skip it here.
+        if aChild.HasAnyStateBits(PLACEHOLDER_FOR_TOPLAYER) {
+            return;
+        }
         savedOutOfFlowData = aBuilder.mOutOfFlowData.get(&child).cloned();
         if savedOutOfFlowData.is_none() {
             // The out-of-flow frame did not intersect the dirty area. We may still
@@ -795,7 +805,7 @@ fn BuildDisplayListForInline(aBuilder: &mut nsDisplayListBuilder, aFrame: nsIFra
 // here: ScrollContainerFrame::BuildDisplayList's DisplayBorderBackgroundOutline (an event receiver
 // over the scroll port; its style is the viewport's anonymous box, visible and receiving pointer
 // events whatever the root element's are, so the viewport frame stands for it), then the canvas
-// clipped to the scroll port. NOT PORTED: the top layer.
+// clipped to the scroll port, then the top layer.
 fn ViewportFrame_BuildDisplayList(aBuilder: &mut nsDisplayListBuilder, aFrame: nsIFrame, aLists: nsDisplayListSet) {
     let Some(kid) = aFrame.mFrames().as_static().FirstChild() else { return };
     let mut set = nsDisplayListCollection::default();
@@ -805,7 +815,39 @@ fn ViewportFrame_BuildDisplayList(aBuilder: &mut nsDisplayListBuilder, aFrame: n
     set.mLists[kBorderBackground].push(nsDisplayItem::RootScrollFrameEventReceiver { mFrame: aFrame, mScrollPort: port, mClip: aBuilder.mClip.clone() });
     BuildDisplayListForChild(aBuilder, aFrame, kid, nsDisplayListSet::new(&mut set), DisplayChildFlags::default());
     aBuilder.mClip = saved;
+    BuildDisplayListForContentTopLayer(aBuilder, &mut set.mLists[kPositionedDescendants]);
     set.MoveTo(aLists);
+}
+
+// Gecko: layout/generic/ViewportFrame.cpp ViewportFrame::BuildDisplayListForContentTopLayer and
+// MaybeWrapTopLayerList (an opaque backdrop does not leave out what is below it: elementsFromPoint
+// answers that too)
+fn BuildDisplayListForContentTopLayer(aBuilder: &mut nsDisplayListBuilder, aList: &mut nsDisplayList) {
+    let mut topLayerList = nsDisplayList::new();
+    for frame in std::mem::take(&mut aBuilder.mTopLayerFrames) {
+        BuildDisplayListForTopLayerFrame(aBuilder, frame, &mut topLayerList);
+    }
+    // Wrap the whole top layer in a single item with maximum z-index,
+    // and append it at the very end, so that it stays at the topmost.
+    if !topLayerList.is_empty() {
+        aList.push(nsDisplayItem::TopLayer { mList: topLayerList });
+    }
+}
+
+// Gecko: layout/generic/ViewportFrame.cpp BuildDisplayListForTopLayerFrame
+fn BuildDisplayListForTopLayerFrame(aBuilder: &mut nsDisplayListBuilder, aFrame: nsIFrame, aList: &mut nsDisplayList) {
+    let saved = (aBuilder.mCurrentFrame, aBuilder.mCurrentOffset, aBuilder.mDirtyIsArea, aBuilder.mClip.clone());
+    let offset = aBuilder.ToReferenceFrame(aFrame);
+    // (without the data the frame does not meet the area, but an out-of-flow frame below it may)
+    let savedOutOfFlowData = aBuilder.mOutOfFlowData.get(&aFrame).cloned();
+    aBuilder.mDirtyIsArea = savedOutOfFlowData.is_some();
+    if let Some(clip) = savedOutOfFlowData {
+        aBuilder.mClip = clip;
+    }
+    aBuilder.mCurrentFrame = aFrame;
+    aBuilder.mCurrentOffset = offset;
+    BuildDisplayListForStackingContext(aBuilder, aFrame, aList);
+    (aBuilder.mCurrentFrame, aBuilder.mCurrentOffset, aBuilder.mDirtyIsArea, aBuilder.mClip) = saved;
 }
 
 // Gecko: layout/generic/nsCanvasFrame.cpp nsCanvasFrame::BuildDisplayList
@@ -1018,7 +1060,7 @@ fn nsTableCellFrame_BuildDisplayList(aBuilder: &mut nsDisplayListBuilder, aFrame
 fn HitTest(aList: &nsDisplayList, aRect: nsRect, aOutFrames: &mut Vec<nsIFrame>) {
     for item in aList.iter().rev() {
         let (frame, hit) = match item {
-            nsDisplayItem::WrapList { mList, .. } => {
+            nsDisplayItem::WrapList { mList, .. } | nsDisplayItem::TopLayer { mList } => {
                 // nsDisplayWrapList::HitTest (the wrapper's clip is its items')
                 HitTest(mList, aRect, aOutFrames);
                 continue;
@@ -1058,8 +1100,9 @@ impl nsLayoutUtils {
     // Gecko: layout/base/nsLayoutUtils.cpp nsLayoutUtils::GetFramesForArea, with the options
     // QueryNodesFromRect gives (IgnorePaintSuppression, IgnoreCrossDoc: a frame element's document is
     // not entered): the frames under `aRect` (app units, relative to the viewport `aViewport` whose
-    // scroll port is `aScrollPort`), the topmost first.
-    pub fn GetFramesForArea(aViewport: nsIFrame, aScrollPort: nsRect, aRect: nsRect) -> Vec<nsIFrame> {
+    // scroll port is `aScrollPort`), the topmost first. `aTopLayerFrames`: TopLayerFrames of the
+    // document's frame constructor.
+    pub fn GetFramesForArea(aViewport: nsIFrame, aScrollPort: nsRect, aRect: nsRect, aTopLayerFrames: Vec<nsIFrame>) -> Vec<nsIFrame> {
         let mut builder = nsDisplayListBuilder {
             mRect: aRect,
             mViewport: aViewport,
@@ -1071,6 +1114,7 @@ impl nsLayoutUtils {
             mClip: DisplayItemClip::default(),
             mOutOfFlowData: HashMap::new(),
             mForceDescend: HashSet::new(),
+            mTopLayerFrames: aTopLayerFrames,
         };
         let mut list = nsDisplayList::new();
         BuildDisplayListForStackingContext(&mut builder, aViewport, &mut list);

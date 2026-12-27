@@ -2662,3 +2662,5 @@ bench/bridge-cases/frame-scripts-once.case.json
 bench/bridge-cases/frame-scripts-once.html
 bench/bridge-cases/animate-image.case.json
 bench/bridge-cases/animate-image.html
+bench/bridge-cases/top-layer.case.json
+bench/bridge-cases/top-layer.html

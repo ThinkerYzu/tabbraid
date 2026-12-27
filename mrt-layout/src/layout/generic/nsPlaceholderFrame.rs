@@ -15,8 +15,7 @@
 //
 // NOT PORTED: BuildDisplayList, List and GetFrameName,
 // accessibility, RenumberFrameAndDescendants, the style-parent queries for out-of-flows
-// (GetParentComputedStyleForOutOfFlow, GetLayoutParentStyleForOutOfFlow), PLACEHOLDER_FOR_TOPLAYER
-// (there is no top layer).
+// (GetParentComputedStyleForOutOfFlow, GetLayoutParentStyleForOutOfFlow).
 use crate::nsLineLayoutAdapter::*;
 use crate::*;
 use std::ops::Deref;

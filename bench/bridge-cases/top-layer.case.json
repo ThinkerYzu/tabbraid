@@ -1,0 +1,3 @@
+{
+  "about": "the top layer in layout (GAPS B641): open popovers and modal dialogs over every other box, out of their ancestors' clips and transforms, in the order they were opened, their containing block and computed position, and the box and style of ::backdrop"
+}

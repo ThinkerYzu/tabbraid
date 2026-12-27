@@ -130,7 +130,7 @@ file) is the glue: `LayoutDocument(&StyleDom, width_px, height_px)` = `Construct
   are reflowed with an unconstrained block-size (the document is measured, not scrolled), so their
   containing blocks take the visible area's block-size, as Gecko's root scroll frame would give them
   (`ViewportFrame::Reflow`, `nsCanvasFrame::Reflow`). Not ported: positioned table parts as containing
-  blocks, the top layer, anchor positioning, abspos fragmentation. Flex containers are real (`nsFlexContainerFrame`; the constructor
+  blocks, anchor positioning, abspos fragmentation. Flex containers are real (`nsFlexContainerFrame`; the constructor
   wraps runs of text and line breaks in anonymous flex items with `CreateNeededAnonFlexOrGridItems`, styled
   as `::-moz-anonymous-item`, display: block). Tables are real: the constructor builds the table wrapper, table,
   row groups, rows, cells, columns and captions, with the anonymous parents of CSS 2.2 17.2.1

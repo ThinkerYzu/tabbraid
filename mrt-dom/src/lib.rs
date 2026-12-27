@@ -442,8 +442,8 @@ pub struct Dom {
     /// The dirty values that validity.rs checks: of each input that has one, and of a textarea someone typed
     /// in. Page state, kept through hibernation.
     pub(crate) dirty_values: HashMap<NodeId, Box<str>>,
-    /// The open popovers and modal dialogs: the elements with `FORM_SHOWN`. Made from
-    /// `form_state`; not saved.
+    /// The open popovers and modal dialogs of all documents: the elements with `FORM_SHOWN`, in the
+    /// order of the top layer, the topmost last. Saved as the order of `form_state`'s entries.
     pub shown_elements: Vec<NodeId>,
     /// The dialogs with `FORM_OPEN_DIALOG`, for `shown_within`; bridge.js has their order. Made from
     /// `form_state`; not saved.
@@ -2728,9 +2728,10 @@ impl Dom {
                 u32s(&mut out, n);
             }
         }
-        // form controls' state bits (format 11): count, then element and bits
+        // form controls' state bits (format 11): count, then element and bits; the shown elements
+        // first, in the order of the top layer, which from_bytes takes from here
         let mut forms: Vec<_> = self.form_state.iter().collect();
-        forms.sort_by_key(|&(&e, _)| e);
+        forms.sort_by_key(|&(&e, _)| (self.shown_elements.iter().position(|&s| s == e).unwrap_or(usize::MAX), e));
         u32s(&mut out, forms.len() as u32);
         for (&e, &bits) in forms {
             u32s(&mut out, e);
@@ -2940,10 +2941,14 @@ impl Dom {
         }
         let nforms = r.u32()? as usize;
         let mut form_state = HashMap::with_capacity(nforms.min(1 << 16));
+        let mut shown_elements = Vec::new();
         for _ in 0..nforms {
             let (e, bits) = (r.u32()?, r.u32()?);
             if e as usize >= nn || nodes[e as usize].kind != Kind::Element || bits == 0 || bits & !FORM_STATE_ALL != 0 || form_state.insert(e, bits).is_some() {
                 return None;
+            }
+            if bits & forms::FORM_SHOWN != 0 {
+                shown_elements.push(e);
             }
         }
         let nvalues = r.u32()? as usize;
@@ -3056,7 +3061,6 @@ impl Dom {
             return None;
         }
         let open_dialogs = form_state.iter().filter(|&(_, &bits)| bits & forms::FORM_OPEN_DIALOG != 0).map(|(&e, _)| e).collect();
-        let shown_elements = form_state.iter().filter(|&(_, &bits)| bits & forms::FORM_SHOWN != 0).map(|(&e, _)| e).collect();
         // every link, name and text range must point inside the arrays
         let in_nodes = |id: u32| (id as usize) < nn;
         for n in &nodes {
@@ -4272,6 +4276,15 @@ mod tests {
         let copy = d.clone_node(p, true);
         assert!(!d.shown_within(copy));
         assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").shown_elements, [p]);
+        // in the order they were shown, one shown again last
+        for (shown, order) in [(dialog, vec![p, dialog]), (div, vec![p, dialog, div]), (p, vec![dialog, div, p])] {
+            d.set_form_state(shown, FORM_SHOWN, 0);
+            d.set_form_state(shown, FORM_SHOWN, FORM_SHOWN);
+            assert_eq!(d.shown_elements, order);
+            assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").shown_elements, order);
+        }
+        d.set_form_state(div, FORM_SHOWN, 0);
+        d.set_form_state(dialog, FORM_SHOWN, 0);
         d.set_form_state(p, FORM_SHOWN, 0);
         assert!(d.shown_elements.is_empty() && d.form_state.is_empty());
     }

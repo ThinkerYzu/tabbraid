@@ -1473,6 +1473,13 @@ impl StyleDom {
         self.style_for_query(id).is_some_and(|style| style.get_inherited_ui().clone__moz_inert() == style::values::computed::Inert::Inert)
     }
 
+    /// The style of the `::backdrop` box of an element in the top layer, without the values of its
+    /// animations; None if it has no box. It is computed at each call.
+    pub fn backdrop_style(&self, id: NodeId) -> Option<ServoArc<ComputedValues>> {
+        let pseudo = style::selector_parser::PseudoElement::Backdrop;
+        self.lazy_pseudo_style(id, &pseudo, false).map(|(style, ..)| style).filter(|style| pseudo.should_exist(style))
+    }
+
     /// The style `getComputedStyle(element, pseudo)` reads: the pseudo-element's style when it exists
     /// (`pseudo_style`), else the style it would have, computed and not kept, as Gecko's
     /// `ResolveStyleLazily` gives it for a pseudo-element that generates no box (an `::after` with no

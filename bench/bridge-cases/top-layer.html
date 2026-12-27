@@ -1,0 +1,118 @@
+<!doctype html>
+<!-- The top layer in layout, against release Firefox: bench/compare_bridge.py top-layer (GAPS B641).
+     Where the boxes of open popovers and modal dialogs are, what elementFromPoint and elementsFromPoint
+     find there, and ::backdrop. Which events they fire is in popovers. -->
+<html><head><meta charset="utf-8"><title>top layer</title>
+<style>
+body { margin: 8px; font: 16px sans-serif; height: 3000px }
+#here { position: relative; width: 300px; height: 200px }
+.box { inset: auto; left: 20px; top: 30px; width: 100px; height: 60px; margin: 0; padding: 0; border: 0; max-width: none; max-height: none; overflow: visible }
+.over { position: fixed; left: 0; top: 0; width: 400px; height: 300px; z-index: 2147483647 }
+.shown::backdrop { pointer-events: auto !important }
+.nodrop::backdrop { display: none }
+.small::backdrop { inset: auto; left: 200px; top: 200px; width: 50px; height: 50px }
+.var::backdrop { color: var(--c, blue); background-color: rgb(4, 5, 6); opacity: 0.5; z-index: 7 }
+.abs::backdrop { position: absolute; top: 10px }
+.static::backdrop { position: static; float: left; display: inline }
+.contents::backdrop { display: contents }
+.content::backdrop { content: "text" }
+</style></head><body>
+<p>top layer</p><div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const here = document.getElementById("here"), $ = id => document.getElementById(id);
+  const name = el => el === null ? "null" : el.id ? "#" + el.id : el.localName;
+  const hits = (x, y) => document.elementsFromPoint(x, y).map(name).join(" ");
+  const rect = el => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v * 100) / 100).join(); };
+  const run = (title, html, act) => {
+    here.innerHTML = html;
+    let result;
+    try { result = act(); } catch (e) { result = "throws " + e.name + "/" + e.message; }
+    log.push(title + " | " + result);
+    for (const el of here.querySelectorAll(":popover-open")) el.hidePopover();
+    here.textContent = "";
+    scrollTo(0, 0);
+  };
+  const P = (id, more = "", inner = id) => `<div id=${id} popover=manual class="box ${more}">${inner}</div>`;
+  const D = (id, more = "", inner = id) => `<dialog id=${id} class="box ${more}">${inner}</dialog>`;
+  const open = (...ids) => ids.forEach(id => $(id).localName === "dialog" ? $(id).showModal() : $(id).showPopover());
+  const style = (el, pseudo, ...names) => { const s = getComputedStyle(el, pseudo); return names.map(n => n + ":" + s.getPropertyValue(n)).join("; "); };
+  const at = () => hits(50, 50) + " / " + hits(350, 250);
+
+  // ---- the properties ----
+  log.push("supports " + ["overlay: auto", "overlay: none", "-moz-top-layer: auto", "-moz-top-layer: none", "-servo-top-layer: top"].map(d => CSS.supports(d)).join());
+  run("overlay", P("a"), () => { const s = getComputedStyle($("a")), before = [s.overlay, s.MozTopLayer, "overlay" in s, s.getPropertyValue("-moz-top-layer")]; open("a"); return [...before, s.overlay, s.getPropertyValue("overlay"), s.getPropertyValue("-moz-top-layer"), Array.from(s).filter(n => /layer|overlay/.test(n)).length].join(); });
+  run("a page's -moz-top-layer", "<div id=a style='-moz-top-layer: auto; position: absolute; width: 100px; height: 60px'>a</div><div id=over class=over></div>", () => $("a").style.cssText + " " + hits(50, 80));
+
+  // ---- the stacking order ----
+  run("closed", P("a") + "<div id=over class=over></div>", at);
+  run("popover under a z-index", P("a") + "<div id=over class=over></div>", () => { open("a"); return at(); });
+  run("dialog under a z-index", D("a") + "<div id=over class=over></div>", () => { open("a"); return at(); });
+  run("show() is not in it", D("a") + "<div id=over class=over></div>", () => { $("a").show(); return at(); });
+  run("order", P("a") + P("b") + P("c"), () => { open("c", "a", "b"); return at(); });
+  run("z-index in it", P("a") + P("b"), () => { $("a").style.zIndex = 5; $("b").style.zIndex = -5; open("a", "b"); return at(); });
+  run("reopened", P("a") + P("b"), () => { open("a", "b"); const first = at(); $("a").hidePopover(); const second = at(); open("a"); return [first, second, at()].join(" // "); });
+  run("two dialogs", D("a") + D("b"), () => { open("a", "b"); const first = at(); $("b").close(); return first + " // " + at(); });
+  run("dialog between popovers", P("a") + D("b") + P("c"), () => { open("a", "b", "c"); return at(); });
+  run("dialog over popovers", P("a") + P("c") + D("b"), () => { open("a", "c", "b"); return at(); });
+  run("nested", P("a", "", "a" + P("b", "", "b" + P("c"))), () => { open("a", "b", "c"); const first = at(); $("a").hidePopover(); return first + " // " + at() + " " + rect($("b")); });
+  run("nested, the inner first", P("a", "", "a" + P("b")), () => { open("b"); const none = at() + " " + rect($("b")); open("a"); return none + " // " + at() + " " + rect($("b")); });
+  run("moved while open", P("a") + "<div id=to style='transform: translate(9px)'></div>", () => { open("a"); $("to").append($("a")); return at() + " " + $("a").matches(":popover-open"); });
+  run("the attribute removed", P("a") + "<div id=over class=over></div>", () => { open("a"); $("a").removeAttribute("popover"); return at() + " " + rect($("a")); });
+  run("the dialog's open removed", D("a") + "<div id=over class=over></div>", () => { open("a"); $("a").removeAttribute("open"); return at(); });
+
+  // ---- what its ancestors do ----
+  for (const css of ["overflow: hidden; width: 5px; height: 5px", "overflow: clip; width: 5px; height: 5px", "overflow: scroll; width: 5px; height: 5px", "opacity: 0.5", "transform: translate(100px, 100px)", "transform: scale(0)", "filter: blur(1px)", "contain: paint; width: 5px; height: 5px",
+    "contain: layout", "will-change: transform", "perspective: 10px", "clip-path: inset(50%)", "position: relative; z-index: -1", "position: absolute; left: 50px; top: 50px", "position: fixed; left: 50px; top: 50px; z-index: 1", "display: flex", "display: grid", "display: inline", "display: contents", "display: none",
+    "visibility: hidden", "pointer-events: none", "content-visibility: hidden", "float: right", "columns: 2"]) {
+    for (const make of [P, D]) for (const position of ["fixed", "absolute"]) run(`${make === P ? "popover" : "dialog"} ${position} in ${css}`, `<div style="${css}">x${make("a")}</div><div id=over class=over></div>`, () => { $("a").style.position = position; open("a"); return at() + " " + rect($("a")); });
+  }
+  run("in a table", `<table style="transform: translate(9px)"><tr><td>x${P("a")}</table><table>${"<tbody id=t><tr><td>y</table>"}`, () => { open("a"); return at() + " " + rect($("a")) + " " + $("t").offsetHeight; });
+  run("in a shadow tree", "<div id=host style='transform: translate(9px)'></div>", () => { const root = $("host").attachShadow({ mode: "open" }); root.innerHTML = "<style>#s { inset: auto; left: 20px; top: 30px; margin: 0; width: 100px; height: 60px }</style><div id=s popover=manual>s</div>"; const s = root.getElementById("s"); s.showPopover(); return at() + " | " + name(root.elementFromPoint(50, 50)) + " " + rect(s); });
+
+  // ---- its position ----
+  for (const position of ["static", "relative", "sticky", "absolute", "fixed"]) {
+    run("position " + position, "<div style='position: absolute; left: 60px; top: 60px'>" + P("a") + "</div>", () => { const s = getComputedStyle($("a")); $("a").style.position = position; const before = s.position; open("a"); return [before, s.position, s.display, s.left, s.top, rect($("a"))].join(" ") + " " + name($("a").offsetParent) + " " + [$("a").offsetLeft, $("a").offsetTop]; });
+    run("scrolled, " + position, "<div style='position: relative'>" + P("a") + "</div>", () => { $("a").style.position = position; scrollTo(0, 100); open("a"); return rect($("a")) + " " + at(); });
+  }
+  run("a dialog's position", D("a"), () => { $("a").style.position = "static"; open("a"); const s = getComputedStyle($("a")); return [s.position, s.visibility, s.overflow, rect($("a"))].join(" "); });
+  run("float", P("a"), () => { $("a").style.cssText = "float: right; position: static"; open("a"); const s = getComputedStyle($("a")); return [s.float, s.position, s.display, rect($("a"))].join(" "); });
+  for (const display of ["contents", "inline", "inline-flex", "table", "table-cell", "list-item", "none"]) run("display " + display, P("a"), () => { $("a").style.display = display; open("a"); const s = getComputedStyle($("a")); return [s.display, s.position, rect($("a")), at()].join(" "); });
+  run("percentages", "<div style='position: relative; width: 40px; height: 40px'>" + P("a") + "</div>", () => { $("a").style.cssText = "position: absolute; width: 50%; height: 100%"; open("a"); const r = $("a").getBoundingClientRect(); return [r.width === document.documentElement.clientWidth / 2, r.height === innerHeight].join(); });
+  run("the static position", "<div style='height: 50px'></div><div style='padding: 30px'>" + P("a") + "</div>", () => { $("a").style.cssText = "left: auto; top: auto"; open("a"); const fixed = rect($("a")); $("a").style.position = "absolute"; return fixed + " " + rect($("a")); });
+  run("the default box", "<div id=a popover=manual>abc</div><dialog id=b>abc</dialog>", () => { open("a", "b"); const mid = el => { const r = el.getBoundingClientRect(); return [Math.round(r.x * 2 + r.width - document.documentElement.clientWidth), Math.round(r.y * 2 + r.height - innerHeight)].join(); }; return mid($("a")) + " " + mid($("b")); });
+
+  // ---- what is inside ----
+  const INNER = "<div id=f style='position: fixed; left: 5px; top: 6px; width: 300px; height: 7px'></div><div id=p style='position: absolute; left: 5px; top: 20px; width: 300px; height: 7px'></div>";
+  for (const position of ["fixed", "absolute", "static"]) for (const css of ["", "transform: translate(1px)", "overflow: hidden"]) {
+    run(`inside ${position} ${css}`, "<div style='transform: translate(50px, 50px)'>" + P("a", "", INNER) + "</div><div id=over class=over></div>", () => { $("a").style.cssText = `position: ${position}; ${css}`; open("a"); return [rect($("a")), rect($("f")), rect($("p")), hits(250, 9), hits(250, 53)].join(" "); });
+  }
+  run("appended later", "<div style='transform: translate(50px, 50px)'>" + P("a") + "</div>", () => { open("a"); rect($("a")); $("a").insertAdjacentHTML("beforeend", INNER); return rect($("f")) + " " + rect($("p")) + " " + hits(250, 9); });
+  run("a new popover beside a laid out one", P("a"), () => { open("a"); rect($("a")); here.insertAdjacentHTML("afterbegin", P("b")); open("b"); return at(); });
+  run("its text", P("a", "", "abc<b id=b>def</b>") + "<div id=over class=over></div>", () => { open("a"); const r = $("b").getBoundingClientRect(); return hits(r.x + 2, r.y + 5) + " " + here.innerText; });
+
+  // ---- ::backdrop ----
+  for (const make of [P, D]) for (const kind of ["", "shown", "nodrop", "small", "small shown", "abs shown", "static shown", "contents shown", "content shown"]) {
+    run(`${make === P ? "popover" : "dialog"} ::backdrop ${kind}`, make("a", kind), () => { open("a"); return at() + " / " + hits(210, 210) + " / " + hits(350, 2); });
+  }
+  run("::backdrop between", D("a") + P("b") + D("c", "small"), () => { $("c").style.left = "300px"; open("b", "a", "c"); return [hits(50, 50), hits(350, 50), hits(210, 210)].join(" / "); });
+  run("::backdrop changes", D("a"), () => { const seen = []; open("a"); seen.push(hits(350, 250)); for (const c of ["nodrop", "small", "var", "", "nodrop", ""]) { $("a").className = "box " + c; seen.push(hits(350, 250) + "," + hits(210, 210)); } $("a").close(); seen.push(hits(350, 250)); return seen.join(" / "); });
+  run("::backdrop in a transform", "<div style='transform: translate(50px, 50px); width: 10px; height: 10px; overflow: hidden'>" + D("a") + "</div>", () => { open("a"); return at() + " / " + hits(2, 2); });
+  run("::backdrop of a dialog with a transform", D("a"), () => { $("a").style.transform = "translate(200px, 0)"; open("a"); return at() + " / " + hits(250, 50); });
+  run("::backdrop of a hidden dialog", D("a"), () => { $("a").style.display = "none"; open("a"); return at(); });
+  run("::backdrop with visibility", D("a"), () => { $("a").style.visibility = "hidden"; open("a"); return at(); });
+  run("::backdrop with pointer-events", D("a"), () => { $("a").style.pointerEvents = "none"; open("a"); return at(); });
+  const BACKDROP = ["display", "position", "top", "background-color", "pointer-events", "color", "opacity", "z-index", "content", "user-select", "float"];
+  for (const make of [P, D]) for (const kind of ["", "var", "abs", "static", "contents", "nodrop"]) run(`${make === P ? "popover" : "dialog"} ::backdrop's style ${kind}`, make("a", kind), () => { $("a").style.setProperty("--c", "rgb(1, 2, 3)"); const closed = style($("a"), "::backdrop", ...BACKDROP); open("a"); return closed + " // " + style($("a"), "::backdrop", ...BACKDROP); });
+  for (const display of ["flex", "grid", "table", "inline", "contents"]) run("::backdrop of a dialog with display " + display, D("a"), () => { $("a").style.display = display; open("a"); return at() + " " + rect($("a")); });
+  run("::backdrop's rules change", D("a") + "<style id=sheet></style>", () => { open("a"); const seen = [at()]; for (const css of ["#a::backdrop { display: none }", "#a::backdrop { inset: 100px auto auto 100px; width: 20px; height: 20px }", "#a::backdrop { background: red }", ""]) { $("sheet").textContent = css; seen.push(hits(350, 250) + "," + hits(110, 110)); } return seen.join(" / "); });
+  run("content in a dialog with a ::backdrop", D("a", "", ""), () => { open("a"); at(); $("a").append("abc"); const r = document.createRange(); r.selectNodeContents($("a")); const text = rect(r), w = r.getBoundingClientRect().width; $("a").insertAdjacentHTML("afterbegin", "<b id=b>x</b>"); return [r.getBoundingClientRect().x, w > 10, at(), hits(24, 40)].join(); });
+
+  // ---- other elements ----
+  for (const html of ["<img id=a popover=manual class=box alt=x>", "<input id=a popover=manual class=box>", "<button id=a popover=manual class=box>x</button>", "<textarea id=a popover=manual class=box></textarea>", "<table id=a popover=manual class=box><tr><td>x</table>", "<ul id=a popover=manual class=box><li>x</ul>",
+    "<canvas id=a popover=manual class=box></canvas>", "<span id=a popover=manual class=box>x</span>", "<fieldset id=a popover=manual class=box>x</fieldset>", "<select id=a popover=manual class=box><option>x</select>", "<iframe id=a popover=manual class=box></iframe>"]) {
+    run(html.slice(1, html.indexOf(" ")), "<div style='transform: translate(50px)'>" + html.replace("class=box", "class='box shown'") + "</div><div id=over class=over></div>", () => { open("a"); return [rect($("a")), hits(50, 50), hits(350, 250)].join(" | "); });
+  }
+})();
+</script></body></html>

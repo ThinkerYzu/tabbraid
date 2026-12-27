@@ -3645,22 +3645,12 @@ keyword = { values = ["content-box", "margin-box"] }
 
 [-moz-top-layer]
 struct = "box"
-engine = "gecko"
 spec = "Internal (not web-exposed)"
 animation_type = "discrete"
 enabled_in = "ua"
 affects = "layout"
 gecko_ffi_name = "mTopLayer"
 keyword = { values = ["none", "auto"] }
-
-[-servo-top-layer]
-struct = "box"
-engine = "servo"
-spec = "Internal (not web-exposed)"
-animation_type = "none"
-enabled_in = "ua"
-affects = "layout"
-keyword = { values = ["none", "top"] }
 
 [scroll-behavior]
 struct = "box"

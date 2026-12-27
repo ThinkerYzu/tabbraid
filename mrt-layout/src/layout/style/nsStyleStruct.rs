@@ -244,6 +244,10 @@ impl nsStyleDisplay {
     pub fn mPosition(&self) -> StylePositionProperty {
         self.mStyle.get_box().position
     }
+    // Gecko: mTopLayer == StyleTopLayer::Auto
+    pub fn IsInTopLayer(&self) -> bool {
+        self.mStyle.get_box().clone__moz_top_layer() == mrt_style::style::computed_values::_moz_top_layer::T::Auto
+    }
     pub fn mOverflowX(&self) -> StyleOverflow {
         self.mStyle.get_box().overflow_x
     }
@@ -890,6 +894,7 @@ pub enum PseudoStyleType {
     Before,
     After,
     Marker,
+    Backdrop,
     Other,
     MozTable,
     MozInlineTable,
@@ -920,6 +925,7 @@ impl ComputedStyleExt for ComputedValues {
             Some(kind) if kind.is(&PseudoElement::Before) => PseudoStyleType::Before,
             Some(kind) if kind.is(&PseudoElement::After) => PseudoStyleType::After,
             Some(kind) if kind.is_marker() => PseudoStyleType::Marker,
+            Some(kind) if kind.is(&PseudoElement::Backdrop) => PseudoStyleType::Backdrop,
             Some(_) => PseudoStyleType::Other,
         }
     }
