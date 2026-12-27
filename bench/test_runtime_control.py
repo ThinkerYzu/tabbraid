@@ -3485,8 +3485,8 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         navigator.userActivation tells so (task 351cff64)."""
         info = self.open("form.html")
         self.value(info, """() => {
-            document.body.insertAdjacentHTML('beforeend', `<button id="open" commandfor="d" command="show-modal">open</button><dialog id="d">text</dialog>
-                <button id="shut" commandfor="d" command="close" value="v">close</button>
+            document.body.insertAdjacentHTML('beforeend', `<button id="open" commandfor="d" command="show-modal">open</button><dialog id="d">text
+                <button id="shut" commandfor="d" command="close" value="v">close</button></dialog>
                 <button id="pop" popovertarget="p">popover</button><p id="p" popover="manual">text</p>
                 <button id="pick">pick</button><input type="date" id="date"><select id="gone" style="display: none"></select><select id="list"><option>a</option></select>`);
             window.seen = [];
