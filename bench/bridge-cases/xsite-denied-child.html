@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>a frame of xsite-denied.html</title>
+<body><script src="xsite-denied.js"></script><script>
+addEventListener("message", ev => {
+  const { names, me } = ev.data, lines = [];
+  look(lines, "parent", parent);
+  for (let i = 0; i < names.length; i++) if (i !== me) look(lines, names[i], parent[i]);
+  parent.postMessage({ lines }, "*");
+});
+</script>

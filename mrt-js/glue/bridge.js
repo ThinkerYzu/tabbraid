@@ -24018,22 +24018,26 @@
   // calling replace() only (CrossOriginProperties in the HTML spec); `navigate` gets the URL, the
   // window whose script set it (the incumbent, undefined when unknown) and whether it was replace().
   // The URL is the caller's to resolve, as Location::SetHref resolves it against the entry
-  // document's base (GAPS B443).
+  // document's base (GAPS B443). An error is of the calling window's realm, as other windows of this
+  // window's origin use the object too.
   function crossOriginLocation(navigate) {
-    const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
     const replace = __mrtWithIncumbent((caller, url) => navigate(String(url), caller, true), "replace", 1);
     // (registered, so that the structured clone refuses it: isPlatform)
     return brand(new Proxy(objectCreate(null), {
-      get(_, name) {
+      get: __mrtWithIncumbent((caller, _, name) => {
         if (name === "replace") return replace;
         if (name === "then" || typeof name === "symbol") return undefined;
-        throw deny(name);
-      },
+        throw deniedProperty(caller, name);
+      }, "get", 3),
       set: __mrtWithIncumbent((caller, _, name, value) => {
         if (name === "href") { navigate(String(value), caller, false); return true; }
-        throw deny(name);
+        throw deniedProperty(caller, name);
       }, "set", 4),
-      has(_, name) { return name === "href" || name === "replace" || name === "then"; },
+      has: __mrtWithIncumbent((caller, _, name) => {
+        if (name === "href" || name === "replace" || name === "then" || name === Symbol.toStringTag) return true;
+        if (typeof name === "string") throw deniedProperty(caller, name);
+        return false;
+      }, "has", 2),
     }));
   }
   // A cross-origin navigation's URL and referrer as the window whose script asked for it has them
@@ -24054,11 +24058,11 @@
     const source = mrt.navigationSource();
     let url;
     try { url = parseURL(resolve(source.spec(u), source.base)).href; }
-    catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
+    catch (e) { throw mrt.makeException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
     if (/^javascript:/i.test(url)) return null;
     if (toTop !== false && !source.activated && !sameSiteTopNavigation(toTop, source.origin, url)) {
       mrt.reportFramebusting();
-      throw new DOMException("The operation is insecure.", "SecurityError");
+      throw mrt.makeException("The operation is insecure.", "SecurityError");
     }
     return { url, referrer: source.referrer, activated: !!source.activated };
   }
@@ -24166,6 +24170,8 @@
   // when the caller is not known. An error made there is of the caller's realm, and a proxy for a window
   // of another runtime is the one that the caller has already.
   const hereFor = caller => (caller && caller.__mrt && typeof caller.__mrt.frameOfRemoteFrame === "function" ? caller.__mrt : global.__mrt);
+  // The error for a property that a window or location of another origin does not show to window `caller`
+  const deniedProperty = (caller, name) => hereFor(caller).makeException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
   function crossOriginWindow(remoteTarget) {
     if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
     const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && remoteTarget.startsWith(SIBLING);
@@ -24182,15 +24188,17 @@
     // below does; a frame of this window does not navigate yet, GAPS B52. The embedder is in
     // another runtime, so of another site: no same-site exemption)
     const navigate = (u, caller, replace) => {
+      // (a bad URL is refused first, as Location::SetHref does)
+      if (isSibling || isFar) navigationFrom(caller, u, false);
       // (a frame may not navigate its sibling of another origin: nsContentUtils::CanNavigate)
-      if (isSibling) throw new DOMException("Property access denied.", "SecurityError");
+      if (isSibling) throw hereFor(caller).makeException("Property access denied.", "SecurityError");
       if (isFar) {
         // Firefox lets an ancestor navigate it, and any frame its top (navigationFrom has the rules)
         let up = parentOf(remoteTarget);
         if (up === null) navigationFrom(caller, u, null);
         else {
           while (up !== null && typeof up[2] === "string" && up[2].startsWith(FAR)) up = parentOf(up[2]);
-          if (up === null || typeof up[2] !== "number") throw new DOMException("Property access denied.", "SecurityError");
+          if (up === null || typeof up[2] !== "number") throw hereFor(caller).makeException("Property access denied.", "SecurityError");
         }
         report("console", "warn", ["navigation of a window in another runtime not made"]);
         return;
@@ -24198,7 +24206,6 @@
       navigateRemoteWindow(remoteTarget, u, caller, replace);
     };
     const location = crossOriginLocation(navigate);
-    const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
     // (the page's window is its own parent)
     const parentWindow = caller => { const up = parentOf(remoteTarget); return up === null ? remoteProxy : windowFromDriver(caller, ...up); };
     const access = {
@@ -24220,16 +24227,16 @@
           if (frame !== undefined) return windowFromDriver(caller, frame[1], frame[2], frame[4]);
         }
         if (name === "then" || typeof name === "symbol") return undefined;
-        throw deny(name);
+        throw deniedProperty(caller, name);
       },
-      set(name, value) {
-        if (name === "location") { navigate(String(value), undefined, false); return true; }
-        throw deny(name);
+      set(caller, name, value) {
+        if (name === "location") { navigate(String(value), caller, false); return true; }
+        throw deniedProperty(caller, name);
       },
-      has(name) {
+      has(caller, name) {
         if (CROSS_ORIGIN_ALLOWED.has(name) || frameOfRemote(remoteTarget, name) !== undefined) return true;
         // (what is neither is denied, not absent: RemoteOuterWindowProxy::getOwnPropertyDescriptor)
-        if (typeof name === "string") throw deny(name);
+        if (typeof name === "string") throw deniedProperty(caller, name);
         return false;
       },
     };
@@ -24237,8 +24244,8 @@
     const accessOf = isEmbedder ? embedderAccessOf : () => access;
     const remoteProxy = (isEmbedder && sharedEmbedderProxy()) || new Proxy(objectCreate(null), {
       get: __mrtWithIncumbent((caller, _, name) => accessOf(caller).get(caller, name), "get", 3),
-      set: __mrtWithIncumbent((caller, _, name, value) => accessOf(caller).set(name, value), "set", 4),
-      has: __mrtWithIncumbent((caller, _, name) => accessOf(caller).has(name), "has", 2),
+      set: __mrtWithIncumbent((caller, _, name, value) => accessOf(caller).set(caller, name, value), "set", 4),
+      has: __mrtWithIncumbent((caller, _, name) => accessOf(caller).has(caller, name), "has", 2),
     });
     if (isEmbedder) appendOwn(embedderProxies, [rootFrameId, remoteProxy]);
     crossOriginWindows.set(remoteTarget, remoteProxy);
@@ -24565,8 +24572,8 @@
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
     const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
-    // (what the view gives is made in the calling window: the windows of one origin share the view)
-    const deny = (caller, name) => hereFor(caller).securityError(`Permission denied to access property "${String(name)}" on cross-origin object`);
+    // What the view gives is made in the calling window: the windows of one origin share the view.
+    //
     // The viewed window can be a frame whose document runs in another runtime now (remoteFrameOwner). Its
     // window here is still the initial about:blank, with the frame's place but no frames: those come from
     // the driver.
@@ -24589,21 +24596,23 @@
         // its frames by name (CrossOriginGetOwnPropertyHelper's child navigable target names)
         const child = remote ? undefined : viewedWindow.__mrt.namedFrame(name);
         if (child !== undefined) return asSeenHere(child);
-        throw deny(caller, name);
+        throw deniedProperty(caller, name);
       }, "get", 3),
       set: __mrtWithIncumbent((caller, _, name, value) => {
         if (reachable()) return Reflect.set(viewedWindow, name, value);
         if (name === "location") { navigate(String(value), caller, false); return true; }
-        throw deny(caller, name);
+        throw deniedProperty(caller, name);
       }, "set", 4),
       has: __mrtWithIncumbent((caller, _, name) => {
         if (reachable()) return name in viewedWindow;
         if (CROSS_ORIGIN_ALLOWED.has(name)) return true;
         if (typeof name !== "string") return false;
         const remote = remoteFrameOwner(viewedWindow);
-        if (!remote) return viewedWindow.__mrt.namedFrame(name) !== undefined;
-        if (hereFor(caller).frameOfRemoteFrame(remote.id, name) !== undefined) return true;
-        throw deny(caller, name);
+        const frame = remote ? hereFor(caller).frameOfRemoteFrame(remote.id, name)
+          : isIndex(name) ? __mrtWindows(13, viewedWindow, Number(name)) : viewedWindow.__mrt.namedFrame(name);
+        if (frame !== undefined) return true;
+        // (what is neither is denied, not absent: CrossOriginGetOwnPropertyHelper)
+        throw deniedProperty(caller, name);
       }, "has", 2),
     });
     inProcessViews.set(viewedWindow, crossView);
@@ -25248,12 +25257,14 @@
       const frame = frameOfRemote(id, name);
       return frame === undefined ? undefined : windowFromDriver(global, frame[1], frame[2], frame[4]);
     },
-    securityError: message => new DOMException(message, "SecurityError"),
+    // an error of this window's realm, for another window's code that this window's script called
+    makeException: (message, name) => new DOMException(message, name),
     // the `__mrt` of the window that embeds this one, also of another origin, if it is in this runtime
     embedderHere: () => (isFrameWindow ? __mrtWindows(20)?.ownerDocument.defaultView?.__mrt : undefined),
     // The script of window `caller` navigates this window's frame `id`, which runs in another runtime
     navigateRemoteFrame(id, u, caller, replace) {
-      if (!mayNavigateFramesHere(caller)) throw caller.__mrt.securityError("Property access denied.");
+      navigationFrom(caller, u, false);    // (throws for a bad URL, which is refused first)
+      if (!mayNavigateFramesHere(caller)) throw hereFor(caller).makeException("Property access denied.", "SecurityError");
       navigateRemoteWindow(id, u, caller, replace);
     },
     // This window's script posts `message` to `target`, a window of this runtime of another origin

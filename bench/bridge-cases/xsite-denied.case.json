@@ -1,0 +1,4 @@
+{
+  "about": "what a window of another origin denies: get, set, `in` and location.href of the page, of siblings and of their frames, for every pair of frames, each error an instance of the calling frame's DOMException (2c20f520)",
+  "url_suffix": "?other={other}"
+}

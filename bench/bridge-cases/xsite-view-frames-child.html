@@ -25,8 +25,8 @@ addEventListener("message", async ev => {
   const lines = [];
   await steps[ev.data.step](lines, ev.data);
   // (left out: for "own", far[2] is a frame of the page's site in its runtime. Its parent and top are the gap
-  // a051de8d, and `in` for a name it lacks is 2c20f520)
-  const known = line => isOwn && /^far\[2\](\.| past| parent)/.test(line);
+  // a051de8d)
+  const known = line => isOwn && /^far\[2\] parent/.test(line);
   ev.source.postMessage({ done: lines.filter(line => !known(line)) }, "*");
 });
 </script>

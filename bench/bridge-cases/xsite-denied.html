@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>Denied properties of windows of another origin</title>
+<!-- A page on localhost with six frames: two of its own origin, one of its site at the other port, and three of the
+     site 127.0.0.1, at two ports and one sandboxed. The page makes its view or proxy of each one first. Then
+     each frame says what the page and every sibling deny it, and of which realm the errors are. -->
+<body><script src="xsite-denied.js"></script><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const frames = [["far", `127.0.0.1:${port}`], ["own", `localhost:${port}`], ["farther", `127.0.0.1:${other}`],
+  ["near", `localhost:${other}`], ["boxed", `127.0.0.1:${port}`, true], ["own2", `localhost:${port}`]];
+const names = frames.map(([name]) => name);
+let answer = null;
+addEventListener("message", ev => { if (ev.data.lines) answer.resolve(ev.data.lines); });
+(async () => {
+  for (const [name, host, sandboxed] of frames) {
+    const frame = document.createElement("iframe");
+    if (sandboxed) frame.sandbox = "allow-scripts";
+    frame.src = `http://${host}/xsite-denied-child.html`;
+    const loaded = new Promise(resolve => { frame.onload = resolve; });
+    document.body.append(frame);
+    await loaded;
+  }
+  for (let i = 0; i < names.length; i++) look(__log, "page: " + names[i], window[i]);
+  for (let i = 0; i < names.length; i++) {
+    answer = Promise.withResolvers();
+    window[i].postMessage({ names, me: i }, "*");
+    for (const line of await answer.promise) __log.push(names[i] + ": " + line);
+  }
+  __log.push("done");
+})();
+</script>

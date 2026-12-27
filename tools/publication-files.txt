@@ -2606,6 +2606,10 @@ bench/bridge-cases/platform-object-clone.case.json
 bench/bridge-cases/platform-object-clone.html
 bench/bridge-cases/timers-navigated.case.json
 bench/bridge-cases/timers-navigated.html
+bench/bridge-cases/xsite-denied-child.html
+bench/bridge-cases/xsite-denied.case.json
+bench/bridge-cases/xsite-denied.html
+bench/bridge-cases/xsite-denied.js
 bench/bridge-cases/xsite-sandboxed-window-child.html
 bench/bridge-cases/xsite-sandboxed-window.case.json
 bench/bridge-cases/xsite-sandboxed-window.firefox.txt
