@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Labels that click nothing</title>
+<!-- A click at a label that has no control to click, inside something else that a click activates
+     (GAPS B644): that is activated instead. Each line lists what was activated. -->
+<div id="box"></div>
+<script>
+window.__log = [];
+let acts = [];
+addEventListener("submit", e => { e.preventDefault(); acts.push("submit"); }, true);
+addEventListener("reset", () => acts.push("reset"), true);
+addEventListener("input", e => acts.push("input:" + e.target.id), true);
+addEventListener("beforetoggle", e => acts.push("beforetoggle:" + e.target.id + ":" + e.newState), true);
+addEventListener("toggle", e => acts.push("toggle:" + e.target.id), true);
+addEventListener("hashchange", () => { acts.push("hash:" + location.hash); history.replaceState(null, "", "#"); });
+const tick = () => new Promise(r => setTimeout(() => setTimeout(r, 0), 0));
+const LABELS = {
+  "no control": '<label id="x">l</label>',
+  "span, no control": '<label><span id="x">l</span></label>',
+  "for nothing": '<label id="x" for="missing">l</label>',
+  "for a div": '<label id="x" for="box">l</label>',
+  "for nothing, with a control": '<label for="missing"><span id="x">l</span><input id="in"></label>',
+  "for a disabled control": '<label id="x" for="off">l</label>',
+  "nested, no control": '<label><label id="x">l</label></label>',
+  "nested, outer has a control": '<label for="other"><label id="x">l</label></label>',
+  "at a select in the label": '<label><select id="x"></select></label>',
+  "with shift": '<label id="x" for="other">l</label>',
+};
+const AROUND = {
+  "popover button": l => `<button popovertarget="p">${l}</button><div id="p" popover>p</div>`,
+  "command button": l => `<button commandfor="p" command="show-popover">${l}</button><div id="p" popover>p</div>`,
+  "submit button": l => `<form><button>${l}</button></form>`,
+  "reset button": l => `<form><button type="reset">${l}</button></form>`,
+  "link": l => `<a href="#l">${l}</a>`,
+  "summary": l => `<details id="d"><summary>${l}</summary></details>`,
+  "nothing": l => l,
+};
+(async () => {
+  const box = document.getElementById("box");
+  for (const [around, wrap] of Object.entries(AROUND)) {
+    for (const [name, label] of Object.entries(LABELS)) {
+      if (around === "link" && name === "with shift") continue;   // (it opens a window)
+      acts = [];
+      box.innerHTML = wrap(label) + '<input type="checkbox" id="off" disabled><input type="checkbox" id="other">';
+      const x = document.getElementById("x");
+      if (name === "with shift") x.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, shiftKey: true }));
+      else x.click();
+      await tick();
+      await tick();
+      __log.push(`${name} in ${around}: ${acts.join(" ")}`);
+    }
+  }
+  // the page's listener gives the label a control, or takes it away
+  const LISTENERS = {
+    "enables the control": ["off", ["link", "nothing"], () => { document.getElementById("off").disabled = false; }],
+    "sets for": ["missing", ["link", "nothing"], x => { x.htmlFor = "other"; }],
+    "disables the control": ["other", ["popover button", "submit button", "link", "nothing"], () => { document.getElementById("other").disabled = true; }],
+    "removes the control": ["other", ["popover button", "submit button", "link", "nothing"], () => document.getElementById("other").remove()],
+  };
+  for (const [name, [control, arounds, change]] of Object.entries(LISTENERS)) {
+    for (const around of arounds) {
+      acts = [];
+      box.innerHTML = AROUND[around](`<label id="x" for="${control}">l</label>`) + '<input type="checkbox" id="off" disabled><input type="checkbox" id="other">';
+      const x = document.getElementById("x");
+      x.addEventListener("click", () => change(x));
+      x.click();
+      await tick();
+      await tick();
+      __log.push(`listener ${name} in ${around}: ${acts.join(" ")}`);
+    }
+  }
+  box.textContent = "";
+  __log.push("done");
+})();
+</script>

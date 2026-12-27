@@ -79,7 +79,7 @@ promise_test(async t => {
   assert_equals(toggles.length, 0, "neither another summary nor an input inside the summary toggles it");
 }, "a details' summary toggles it");
 
-// DOM #concept-event-dispatch: a label is the activation target, so nothing around it is activated
+// DOM #concept-event-dispatch: a label with a control is the activation target, so nothing around it is activated
 promise_test(async t => {
   t.add_cleanup(() => { box.textContent = ""; history.replaceState(null, "", location.pathname); });
   make(`<form><button type=submit></button></form><a href="#followed"></a>`);
@@ -105,4 +105,25 @@ promise_test(async t => {
   assert_equals(location.hash, "", "no link around a button or a label was followed");
   assert_false(canceled.querySelector("input").checked, "a canceled click is not forwarded");
 }, "one activation target per click");
+
+// a label with no control to click leaves the click to what is around it, as in Firefox (GAPS B644)
+promise_test(async t => {
+  t.add_cleanup(() => { box.textContent = ""; history.replaceState(null, "", location.pathname); });
+  make(`<button popovertarget=p><label>none</label></button><div id=p popover></div><input type=checkbox id=off disabled>
+    <form><button><label for=off>disabled</label></button></form><a href="#followed"><label for=missing>missing</label></a>`);
+  const [none, disabled, missing] = box.querySelectorAll("label");
+  let submitted = 0;
+  box.querySelector("form").addEventListener("submit", e => { submitted++; e.preventDefault(); });
+  none.click();
+  assert_true(box.querySelector("#p").matches(":popover-open"), "the button around the label opened its popover");
+  disabled.click();
+  assert_equals(submitted, 1, "the submit button around the label was activated");
+  missing.click();
+  await nextTask();
+  assert_equals(location.hash, "#followed", "the link around the label was followed");
+  disabled.addEventListener("click", () => { box.querySelector("#off").disabled = false; }, { once: true });
+  disabled.click();
+  assert_true(box.querySelector("#off").checked, "a control that the click's listener enabled is clicked");
+  assert_equals(submitted, 1, "and then the button is not activated");
+}, "a label with no control to click");
 </script>

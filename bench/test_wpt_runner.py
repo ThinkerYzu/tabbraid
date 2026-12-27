@@ -185,11 +185,12 @@ class WptRunner(unittest.TestCase):
         self.assertEqual((r["status"], len(passed(r))), ("OK", 6), r)
 
     def test_activation_behavior(self):
-        """bench/wpt/tests' regression of e57f4: one activation target per click (a label or a button
-        inside a submit button or a link activates nothing around it), form reset, a summary's toggle
-        and its ToggleEvent, submit and reset stopping at an ancestor form (0/4 on runtime 91bc694)."""
+        """bench/wpt/tests' regression of e57f4: one activation target per click (a label with a control
+        or a button inside a submit button or a link activates nothing around it), form reset, a
+        summary's toggle and its ToggleEvent, submit and reset stopping at an ancestor form (0/4 on
+        runtime 91bc694). And of B644: a label with no control to click leaves the click to those."""
         r = self.run_test("/mrt-tests/activation-behavior.html")
-        self.assertEqual((r["status"], len(passed(r))), ("OK", 4), r)
+        self.assertEqual((r["status"], len(passed(r))), ("OK", 5), r)
 
     def test_frame_goes_back_to_a_data_document(self):
         """bench/wpt/tests' check of a frame that goes from a data: document to another one and back

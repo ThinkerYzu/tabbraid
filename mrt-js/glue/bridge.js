@@ -15343,7 +15343,8 @@
   // - The elements with activation behavior are HTML's: <input> and <button> of any type (not a
   //   disabled one for a trusted click: Gecko's IsDisabledForEvents lets untrusted events
   //   through), <a> and <area> with href (Gecko's and Blink's links; HTML's text gives one without
-  //   href a behavior that does nothing), <label> and <summary>.
+  //   href a behavior that does nothing), <summary>, and a <label> that has a control to click
+  //   (labelTarget): any other leaves the click to what is around it, as in Gecko (GAPS B644).
   // - A checkbox or radio target is toggled before dispatch (legacy-pre-activation behavior: a
   //   checkbox loses indeterminate and flips, a radio is checked and its group's checked one
   //   unchecked); a canceled click restores it (legacy-canceled-activation behavior).
@@ -15359,9 +15360,10 @@
   // likewise only when the click did not start at interactive content inside it (Gecko's and
   // Blink's check; HTML's text has none).
   // Firefox picks the target differently (the first <input> or <button>, then each label and link
-  // marking the click on the way up), so a label's click there also activates a submit button or
-  // checkbox around the label, and a button inside a label inside a link follows the link; WPT
-  // Event-dispatch-single-activation-behavior tests the text's model, which is built here.
+  // marking the click on the way up), so a click there that a label passes on to its control also
+  // activates a submit button or checkbox around the label, and a button inside a label inside a
+  // link follows the link; WPT Event-dispatch-single-activation-behavior tests the text's model,
+  // which is built here.
   // Of the owner's own clicks, replayed from the tab (fireInput), only one at a checkbox or radio
   // is activated here, as above, so that its listeners see the new state and a canceled one is
   // undone; the tab's input and change at the box are dropped (fireInput, task 58a97). The others
@@ -15427,18 +15429,19 @@
     }
     return path;
   }
-  // whether `el` has activation behavior for a click (trusted or not) that reaches it
-  function hasActivationBehavior(el, trusted) {
+  // whether `el`, on the path of the click `e`, has activation behavior for it (dispatched trusted or not)
+  function hasActivationBehavior(el, path, e, trusted) {
     if (!isHTMLElement(el)) return false;
     switch (el.localName) {
       case "input": case "button": return !(trusted && isDisabledControl(el));
       case "a": case "area": return hasAttribute(el, "href");
-      case "label": case "summary": return true;
+      case "label": return labelTarget(el, path, e) !== null;
+      case "summary": return true;
     }
     return false;
   }
-  // the click's activation target on `path`, or null
-  const activationTarget = (path, trusted) => path.find(el => hasActivationBehavior(el, trusted)) || null;
+  // the activation target on `path` of the click `e`, or null
+  const activationTarget = (path, e, trusted) => path.find(el => hasActivationBehavior(el, path, e, trusted)) || null;
   // What Firefox activates for the owner's own click, replayed from the tab (the default actions
   // the tab canceled): Gecko's PostHandleEvent chain, not the text's single target, since the owner
   // clicked in Firefox and expects its outcome, which differs where a form-less <button> or a
@@ -15468,6 +15471,13 @@
   }
   // whether the click started at interactive content inside `el` (`el`'s index on `path`)
   const startsInInteractive = (path, el) => path.slice(0, path.indexOf(el)).some(isInteractive);
+  // The control that `label` clicks for the click `e` on `path`, or null when it does nothing (see
+  // above). It does not look at whether a label has already passed the click on (_handled).
+  function labelTarget(label, path, e) {
+    if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || startsInInteractive(path, label)) return null;
+    const control = labelControl(label);
+    return control && !isDisabledControl(control) ? control : null;
+  }
   // The click a label passes on for `event`, not yet trusted: a new event with what Gecko copies from
   // the first one (Element::DispatchClickEvent).
   //
@@ -15485,10 +15495,8 @@
   }
   // A label's activation behavior: click its control (see above)
   function activateLabel(label, path, event) {
-    if (clickFlag(event, "_handled") || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
-    if (startsInInteractive(path, label)) return;
-    const control = labelControl(label);
-    if (!control || isDisabledControl(control)) return;
+    const control = clickFlag(event, "_handled") ? null : labelTarget(label, path, event);
+    if (!control) return;
     // (Gecko does this within the first click's dispatch: dispatching that one meanwhile throws)
     const record = events.recordOf(event);
     record._dispatching = true;
@@ -15568,7 +15576,7 @@
       // (the owner's click: the tab has forwarded it, but its form's submissions are held here)
       if (!replayedInput.has(event) || event.type !== "click" || event.button !== 0 || !events.trustedDispatch(event))
         return ownDispatch.call(target, event);
-      const control = activationTarget(clickPath(target, event), true);
+      const control = activationTarget(clickPath(target, event), event, true);
       if (!control || !isBox(control)) {
         beginSubmitClick(event, control);
         try { return ownDispatch.call(target, event); }
@@ -15576,7 +15584,8 @@
       }
     }
     // (whether this dispatch will be trusted: a page redispatching a trusted event makes it untrusted)
-    const path = clickPath(target, event), activation = activationTarget(path, events.trustedDispatch(event));
+    const path = clickPath(target, event), trusted = events.trustedDispatch(event);
+    let activation = activationTarget(path, event, trusted);
     const box = activation && isBox(activation) ? activation : null;
     const undo = box ? preActivate(box) : null;
     beginSubmitClick(event, activation);
@@ -15585,6 +15594,8 @@
       result = ownDispatch.call(target, event);
       canceled = event.defaultPrevented || clickFlag(event, "_consumed");
     } finally { if (canceled) endSubmitClick(event); }
+    // (a label's control is the one it has after the listeners, which can add, enable or remove it)
+    if (!canceled && !box && path.some(el => isHTMLElement(el) && el.localName === "label")) activation = activationTarget(path, event, trusted);
     if (!canceled && (box || (activatesForm(activation) && formOwner(activation)))) setClickFlag(event, "_handled");
     if (box) {
       if (canceled) { if (undo) undo(); }
@@ -23000,9 +23011,7 @@
   // rules of Gecko's HTMLLabelElement::PostHandleEvent (activateLabel's).
   function labelClickInTab(path, e) {
     const label = path.find(el => isHTMLElement(el) && el.localName === "label");
-    if (!label || e.button !== 0 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || startsInInteractive(path, label)) return null;
-    const control = labelControl(label);
-    return control && !isDisabledControl(control) ? control : null;
+    return label && e.button === 0 ? labelTarget(label, path, e) : null;
   }
   // The control the tab clicks for the owner's last click, at its label, and whether the page canceled
   // that one: { control, canceled }, or null.

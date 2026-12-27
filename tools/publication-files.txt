@@ -2267,6 +2267,8 @@ bench/bridge-cases/input-members.html
 bench/bridge-cases/input-sanitize.html
 bench/bridge-cases/inserted-loads-navigated.case.json
 bench/bridge-cases/inserted-loads-navigated.html
+bench/bridge-cases/label-activation.case.json
+bench/bridge-cases/label-activation.html
 bench/bridge-cases/label-click.actions.json
 bench/bridge-cases/label-click.case.json
 bench/bridge-cases/label-click.html
