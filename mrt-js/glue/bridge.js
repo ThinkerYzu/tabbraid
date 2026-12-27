@@ -15708,8 +15708,8 @@
     const schedulerBox = { __proto__: null, scheduler: null };
     // (task 80601) what the piece gives a persistent checkpoint's loader: `restore` (the queued tasks
     // made again), `delay` (a delayed task's timer callback) and `runNext` (a dispatched task's
-    // runnable)
-    const schedulerHooks = { __proto__: null, restore: null, delay: null, runNext: null };
+    // runnable); and `drop`, which ends this window's tasks
+    const schedulerHooks = { __proto__: null, restore: null, delay: null, runNext: null, drop: null };
     // TaskSignal's onprioritychange, as an event handler attribute is, made with the bridge: a
     // checkpoint's baseline then counts it (task cdad1: a TaskSignal's brand leads a save's walk of the
     // runtime's state to TaskSignal.prototype's accessors, which use it)
@@ -15894,9 +15894,9 @@
     const rejectWithReason = (signal, reject) => { reject(abortNative.reason(signal)); };
     // CreateTask: queued in the loop, following its abort source; `callback` absent for a yield.
     // (`promise`, the task's promise, and `abort`, its abort algorithm, are kept for a persistent
-    // checkpoint, task 80601)
+    // checkpoint, task 80601; `sched` tells whose task it is)
     const createTask = (sched, webTaskSignal, source, continuation, webTaskCallback, webTaskState, webTaskResolve, webTaskReject, webTaskPromise) => {
-      const webTask = { order: ++loop.order, source, continuation, scheduled: false, settled: false, promise: webTaskPromise, abort: null };
+      const webTask = { order: ++loop.order, source, continuation, scheduled: false, settled: false, promise: webTaskPromise, abort: null, sched };
       webTask.run = () => {
         loop.tasks.delete(webTask);
         if (webTask.settled) return;
@@ -16035,9 +16035,22 @@
     };
     schedulerHooks.delay = delayedDispatch;
     schedulerHooks.runNext = runNextTask;
+    // (their promises stay pending; a runnable already dispatched finds no task)
+    schedulerHooks.drop = () => {
+      const own = schedulerData.get(schedulerBox.scheduler);
+      for (const t of [...loop.tasks]) {
+        if (t.sched !== own) continue;
+        t.settled = true;
+        loop.tasks.delete(t);
+      }
+    };
     // @END scheduler
     });
     if (!isWorker) {
+      global.__mrt.dropPageTasks = () => {
+        for (const handle of [...idleRequests.keys()]) cancelIdleRequest(handle);
+        if (schedulerHooks.drop !== null) schedulerHooks.drop();
+      };
       global.__mrt.restoreWebTasks = (tasks, order) => { makeScheduler(); return schedulerHooks.restore(tasks, order); };
       global.__mrt.webTaskDelay = t => { makeScheduler(); return schedulerHooks.delay(t); };
       global.__mrt.webTaskRunner = () => { makeScheduler(); return schedulerHooks.runNext; };
@@ -22789,6 +22802,8 @@
     // (`facts`: startNavigationTiming's)
     frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null, facts = {}) {
       global.__mrt.pageReplaced();
+      // (the old document's frames of other sites end with it, as its other frames have: CloseFramesOf)
+      for (const el of [...crossFrames.values()]) if (el.ownerDocument !== document) replaceCrossOriginFrame(el);
       // (a new document has no user activation; the first one keeps the initial about:blank's, whose
       // window Gecko reuses)
       if (principalURL !== null) { navigation.activatedAt = -Infinity; navigation.everActivated = false; }

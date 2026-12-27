@@ -12535,6 +12535,14 @@ static void FrameRemoved(uint32_t aFrame) {
   CallWindowHook(cx, parent, "frameRemoved", JS::HandleValueArray(el));
 }
 
+// Closes the windows of the frames in document `aDoc`, which goes (`aRemoved`: CloseWindow's).
+static void CloseFramesOf(uint32_t aDoc, bool aRemoved = false) {
+  MrtJs* js = tJs;
+  for (size_t i = 0; i < js->windows.size(); i++) {
+    if (!js->windows[i].closed && js->windows[i].frame && mrt_dom_node_document(js->host, js->windows[i].frame) == aDoc) CloseWindow(i, aRemoved);
+  }
+}
+
 // Close window `aIndex` and the windows of the frames in its document; its __mrt.windowClosed ends
 // the cross-origin frames it opened (B249), as their browsing contexts are its descendants.
 // `aRemoved`: its frame was removed, so that its document may have events left (FireFramesRemoved).
@@ -12546,9 +12554,7 @@ static void CloseWindow(size_t aIndex, bool aRemoved) {
   uint32_t doc = js->windows[aIndex].doc;
   StopParser(doc);  // (Document::StopDocumentLoad, from the document viewer's Stop)
   mrt_dom_window_closed(js->host, doc);
-  for (size_t i = 0; i < js->windows.size(); i++) {
-    if (!js->windows[i].closed && js->windows[i].frame && mrt_dom_node_document(js->host, js->windows[i].frame) == doc) CloseWindow(i, aRemoved);
-  }
+  CloseFramesOf(doc, aRemoved);
   // (`windows` grows only when a window is created, never in these hooks; the global is rooted)
   JSContext* cx = js->cx;
   JS::RootedObject global(cx, *js->windows[aIndex].global);
@@ -12745,15 +12751,18 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
                     : mrt_dom_parse_typed_document(js->host, html.data(), html.size(), type.data(), type.size(), url.data(),
                                                    url.size(), true, false);
       if (!SetLanguageFromHeader(cx, doc, args.get(6))) return false;
-      StopParser(w->doc);
-      mrt_dom_window_document_changed(js->host, w->doc, doc);
+      uint32_t before = w->doc;
+      StopParser(before);
+      mrt_dom_window_document_changed(js->host, before, doc);
       // (window.document reads w->doc: Window_getDocument)
       w->doc = doc;
       JS::RootedObject global(cx, *w->global);
-      // (Gecko's new document has a new inner window, whose scripts nobody stopped. Here the window is
-      // kept: the old document's timers go first, or its endless loop would start again)
+      CloseFramesOf(before);
+      // (Gecko's new document has a new inner window, without the old one's timers, and whose scripts
+      // nobody stopped. Here the window is kept: the old document's timers go first, or an endless loop
+      // among them would start again)
+      CallWindowHook(cx, global, "dropPageTimers", JS::HandleValueArray::empty());
       if (ScriptsBlocked(global)) {
-        CallWindowHook(cx, global, "dropPageTimers", JS::HandleValueArray::empty());
         std::erase_if(js->blockedGlobals, [&global](auto& g) { return g->get() == global; });
       }
       JS::RootedValue docValue(cx);

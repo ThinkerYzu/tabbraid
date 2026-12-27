@@ -1,0 +1,121 @@
+<!doctype html>
+<!-- The timers of a frame's document after the frame is navigated, against release Firefox:
+     bench/compare_bridge.py timers-navigated (GAPS B564). Each case runs in up to three frames: one whose
+     document is written, one whose document is loaded (srcdoc), and one with its initial about:blank, in
+     whose window the page sets the timers. Each callback is logged once for each phase: "before" the
+     navigation (not logged), "waiting" for a next document that is slow, and "after" its load event. ws_echo.py's /h answers after
+     the delay the URL asks for. `?probe=1` adds what is not a timer. -->
+<html><head><title>timers-navigated</title><meta charset="utf-8"><style>iframe { width: 20px; height: 20px; border: 0; }</style></head>
+<body>
+<script>
+window.__log = [];
+const query = new URLSearchParams(location.search), port = query.get("ws"), probe = query.has("probe");
+let urls = 0;
+const url = (delay, body, status = 200) => `http://localhost:${port}/h?acao=*&id=t${++urls}&delay=${delay}&status=${status}&type=text/html&body=${encodeURIComponent(body)}`;
+const site = index => `http://127.0.0.1:${port}/h?acao=*&id=t${++urls}&delay=0&status=200&type=text/html&body=${encodeURIComponent(`<script>setInterval(() => parent.postMessage(${index}, "*"), 100)</scr` + "ipt>")}`;
+// a message of another site's frame, which its parent passes on: it cannot reach this window (GAPS B389)
+// (a message under way when the next document comes still arrives)
+window.heardFrom = index => {
+  const f = frames[index];
+  f.heard = true;
+  if (f.phase === "after" && performance.now() - f.loaded > 400) ran(index, "interval of another site's frame");
+};
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const frames = [];
+window.ran = (index, what) => {
+  const f = frames[index], line = `${f.phase}: ${what}`;
+  // (these may come just before the load event)
+  if (what.startsWith("the next document's")) { f.log.add(what); return; }
+  // (what runs before a fast navigation's document comes is a matter of milliseconds)
+  if (f.phase === "waiting" || f.phase === "after") f.log.add(line);
+};
+// sets the timers of window `w`; runs in the frame's window, or in the page's for the initial document
+window.setTimers = `(w, index, ran) => {
+  const say = what => ran(index, what);
+  w.setTimeout(() => say("timeout"), 700);
+  w.setTimeout((a, b) => say("timeout with arguments " + a + b), 700, 1, 2);
+  w.setInterval(() => say("interval"), 100);
+  const chain = () => { say("timeout chain"); w.setTimeout(chain, 50); };
+  chain();
+  const frame = () => { say("animation frame"); w.requestAnimationFrame(frame); };
+  w.requestAnimationFrame(frame);
+  const idle = () => { say("idle callback"); w.setTimeout(() => w.requestIdleCallback(idle), 20); };
+  w.requestIdleCallback(idle);
+}`;
+const extra = `{ const say = what => ran(INDEX, what);
+  AbortSignal.timeout(700).onabort = () => say("abort signal");
+  scheduler.postTask(() => say("posted task"), { delay: 700 });
+  top.setTimeout(() => say("timeout of the page's window"), 700);
+  addEventListener("probe", () => say("window listener"));
+  document.addEventListener("probe", () => say("document listener"));
+  const el = document.documentElement;
+  new MutationObserver(() => say("mutation observer")).observe(el, { attributes: true });
+  top.touch(INDEX, el);
+}`;
+window.touch = (index, el) => { frames[index].old = el; };
+// (`started`: a document loaded again sets no timers)
+const text = index => `<p>first<script>{ const ran = top.ran; if (!top.started(${index})) { (${setTimers})(window, ${index}, ran); ${probe ? extra.replaceAll("INDEX", index) : ""} } }</scr` + "ipt>";
+window.started = index => { const was = frames[index].started; frames[index].started = true; return was; };
+const next = index => `<i id=next></i><script>{ const ran = top.ran; setTimeout(() => ran(${index}, "the next document's timeout"), 100); requestAnimationFrame(() => ran(${index}, "the next document's animation frame")); requestIdleCallback(() => ran(${index}, "the next document's idle callback")); }</scr` + "ipt>";
+const go = (f, index) => { f.el.srcdoc = next(index); };
+const run = async (name, act = go, { kinds = ["written", "loaded", "initial"], wrap = t => t, answers = true, slow = false, heard = false } = {}) => {
+  const made = kinds.map(kind => {
+    const el = document.createElement("iframe"), index = frames.length;
+    const f = { name: `${name}, ${kind}`, el, log: new Set(), phase: "before", started: false };
+    frames.push(f);
+    if (kind === "loaded") el.srcdoc = wrap(text(index), index);
+    document.body.append(el);
+    if (kind === "written") {
+      el.contentDocument.open();
+      el.contentDocument.write(wrap(text(index), index));
+      el.contentDocument.close();
+    }
+    if (kind === "initial") (0, eval)(setTimers)(el.contentWindow, index, ran);
+    return f;
+  });
+  await wait(300);
+  // (the first frame of another site takes seconds to start in the runtime's test)
+  for (let i = 0; heard && i < 100 && !made.every(f => f.heard); i++) await wait(100);
+  for (const f of made) {
+    f.phase = slow ? "waiting" : "starting";
+    if (answers) f.el.addEventListener("load", () => { f.phase = "after"; f.loaded = performance.now(); });
+    act(f, frames.indexOf(f));
+    if (!answers) f.phase = "after";
+  }
+  await wait(1000);
+  if (probe) for (const f of made) {
+    if (f.old) f.old.setAttribute("x", "1");
+    try { f.el.contentWindow.dispatchEvent(new Event("probe")); f.el.contentDocument.dispatchEvent(new Event("probe")); } catch (e) {}
+  }
+  await wait(500);
+  for (const f of made) f.el.remove();
+};
+addEventListener("load", async () => {
+  const slow = (f, index) => { f.el.src = url(600, next(index)); f.el.removeAttribute("srcdoc"); };
+  const open = f => { const doc = f.el.contentDocument; doc.open(); doc.write("<i></i>"); doc.close(); };
+  const all = [
+    ["srcdoc"],
+    ["about:blank", f => { f.el.contentWindow.location.href = "about:blank"; }, { kinds: ["written", "loaded"] }],
+    ["slow answer", slow, { slow: true }],
+    ["slow answer, its own navigation", (f, index) => { f.el.contentWindow.location.href = url(600, next(index)); }, { slow: true, kinds: ["written", "loaded"] }],
+    ["reload", f => f.el.contentWindow.location.reload(), { kinds: ["loaded"] }],
+    ["nested", go, { kinds: ["written", "loaded"], wrap: (t, index) => `<script>{ const f = document.createElement("iframe"); f.srcdoc = ${JSON.stringify(t).replaceAll("</", "<\\/")}; document.documentElement.append(f); }</scr` + "ipt>" }],
+    // (a frame of another site in the navigated document)
+    ["nested, another site", go, { heard: true, kinds: ["written", "loaded"], wrap: (t, index) => `<script>{ const heard = top.heardFrom; addEventListener("message", e => heard(e.data)); const f = document.createElement("iframe"); f.src = ${JSON.stringify(site(index))}; document.documentElement.append(f); }</scr` + "ipt>" }],
+    // the document stays: its timers go on
+    ["no content", f => { f.el.contentWindow.location.href = url(50, "", 204); }, { kinds: ["written", "loaded"], answers: false }],
+    ["fragment", f => { f.el.contentWindow.location.hash = "x"; }, { kinds: ["loaded"], answers: false }],
+    ["opened again", open, { answers: false }],
+    ["frame removed", f => f.el.remove(), { answers: false }],
+  ];
+  // (four at once)
+  while (all.length) await Promise.all(all.splice(0, 4).map(args => run(...args).catch(e => __log.push(`${args[0]}: ${e}`))));
+  for (const f of frames) {
+    if (f.name.startsWith("nested, another site")) __log.push(`${f.name}: ${f.heard ? "ran before" : "never ran"}`);
+    __log.push(`${f.name}: ${f.log.size ? "" : "nothing ran"}`);
+    for (const line of [...f.log].sort()) __log.push(`  ${line}`);
+  }
+  __log.push("done");
+});
+</script>
+</body></html>

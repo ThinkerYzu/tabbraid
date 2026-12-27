@@ -4497,8 +4497,15 @@
     moduleRunTask: el => moduleRunTask(el),
     writtenLoadTask: doc => writtenLoadTask(doc),
     insertedLink(el) {},
-    // (the C++ layer, when a window whose script was stopped gets another document)
-    dropPageTimers() { for (const [id, t] of timers) if ((t.page || t.idle || t.idleTimeout) && t.win === global) timers.delete(id); },
+    // (the C++ layer, when this window gets another document) Ends what the page set to run later in this
+    // window: its timeouts, intervals and AbortSignal.timeout()s, animation frame and idle callbacks, and
+    // scheduler tasks. The runtime's own tasks stay.
+    dropPageTimers() {
+      for (const [id, t] of timers) if ((t.page || t.timeout) && t.win === global) timers.delete(id);
+      global.__mrt.dropPageTasks();
+    },
+    // (bridge.js: the idle requests and the scheduler's tasks)
+    dropPageTasks() {},
     runTimers,
     // for the driver's loops (and one that merges runtimes' event loops, DESIGN "Cross-origin frames
     // in runtimes of their own"): the time of the next task, -1 when none is left; the clock set to

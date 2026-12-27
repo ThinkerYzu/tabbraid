@@ -1,0 +1,9 @@
+{
+  "about": "the timers, animation frame callbacks and idle callbacks of a frame's document, written, loaded or initial, once the frame is navigated, opened again or removed (GAPS B564)",
+  "doc": true,
+  "url_suffix": "?ws={ws}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 17
+}

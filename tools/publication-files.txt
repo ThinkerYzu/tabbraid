@@ -2566,3 +2566,5 @@ bench/bridge-cases/canceled-focus-keys.case.json
 bench/bridge-cases/canceled-focus-keys.html
 bench/bridge-cases/platform-object-clone.case.json
 bench/bridge-cases/platform-object-clone.html
+bench/bridge-cases/timers-navigated.case.json
+bench/bridge-cases/timers-navigated.html
