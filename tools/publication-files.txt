@@ -181,6 +181,8 @@ bench/bridge-cases/location-child.html
 bench/bridge-cases/location-removed-frame.case.json
 bench/bridge-cases/location-removed-frame.html
 bench/bridge-cases/location.html
+bench/bridge-cases/match-media.case.json
+bench/bridge-cases/match-media.html
 bench/bridge-cases/media-a.mp4
 bench/bridge-cases/media-plain.mp4
 bench/bridge-cases/media-types.actions.json
@@ -712,6 +714,7 @@ mrt-style/src/lib.rs
 mrt-style/src/restyle.rs
 mrt-style/src/traits.rs
 mrt-style/tests/concurrent.rs
+mrt-style/tests/media.rs
 mrt-style/tests/pseudo.rs
 mrt-style/tests/restyle.rs
 mrt-style/tests/shadow.rs

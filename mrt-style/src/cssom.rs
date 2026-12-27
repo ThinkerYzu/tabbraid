@@ -9,6 +9,7 @@
 //! The mini runtime keeps the attribute text, not the block, so every call parses it again; the
 //! caller writes a changed text back through `setAttribute`.
 
+use style::media_queries::MediaList;
 use style::queries::values::PrefersColorScheme;
 use style::servo_arc::Arc as ServoArc;
 use style::properties::{
@@ -183,6 +184,40 @@ pub fn color_well_value(value: &str, alpha: bool, display_p3: bool, viewport: (f
         color.flags.remove(ColorFlags::IS_LEGACY_SRGB);
     }
     color.to_css_string()
+}
+
+/// The media query list `text`, parsed as Gecko's Servo_MediaList_SetText parses it (author origin, no
+/// quirks, no error reporting). A query that is not valid becomes `not all`.
+pub(crate) fn parse_media_list(text: &str, url_data: &UrlExtraData) -> MediaList {
+    let mut context = style::parser::ParserContext::new(
+        Origin::Author,
+        url_data,
+        Some(CssRuleType::Media),
+        ParsingMode::DEFAULT,
+        style::context::QuirksMode::NoQuirks,
+        /* namespaces = */ Default::default(),
+        None,
+        None,
+        /* attr_taint */ Default::default(),
+    );
+    MediaList::parse(&mut context, &mut cssparser::Parser::new(text))
+}
+
+/// The media query list `text` as `MediaQueryList.media` gives it.
+pub fn media_text(text: &str) -> String {
+    crate::ensure_prefs();
+    parse_media_list(text, &url_data()).to_css_string()
+}
+
+/// Whether the media query list `text` matches in a document with that `viewport` in CSS px, which
+/// prefers `color_scheme`: the answer that `@media` gives in the document's sheets.
+// Gecko: Servo_MediaList_Matches
+pub fn media_matches(text: &str, viewport: (f32, f32), color_scheme: PrefersColorScheme) -> bool {
+    crate::ensure_prefs();
+    let quirks = style::context::QuirksMode::NoQuirks;
+    let device = crate::make_device(quirks, viewport, color_scheme, color_scheme);
+    let mut custom = style::stylesheets::CustomMediaEvaluator::none();
+    parse_media_list(text, &url_data()).evaluate(&device, quirks, &mut custom)
 }
 
 /// `CSS.supports(conditionText)`, as Gecko's CSS::Supports calls Servo_CSSSupports: the text parsed

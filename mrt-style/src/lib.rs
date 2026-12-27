@@ -1808,21 +1808,7 @@ impl Tree {
     fn media_list(&self, media: Option<&str>) -> MediaList {
         match media {
             None => MediaList::empty(),
-            Some(text) => {
-                let mut parser = cssparser::Parser::new(text);
-                let mut context = style::parser::ParserContext::new(
-                    Origin::Author,
-                    &self.url_data,
-                    Some(CssRuleType::Media),
-                    style_traits::ParsingMode::DEFAULT,
-                    QuirksMode::NoQuirks,
-                    /* namespaces = */ Default::default(),
-                    None,
-                    None,
-                    /* attr_taint */ Default::default(),
-                );
-                MediaList::parse(&mut context, &mut parser)
-            }
+            Some(text) => cssom::parse_media_list(text, &self.url_data),
         }
     }
 
@@ -2174,8 +2160,18 @@ fn ua_sheets_for<'a>(tree: &Tree, sheets: impl Iterator<Item = &'a (&'static str
         .clone()
 }
 
-/// The device for a style build (Gecko's nsPresContext's): a screen of `viewport` CSS px at a device
-/// pixel ratio of 1, for a desktop, whose user prefers `preferred_color_scheme`. What has
+/// The size of the screen in CSS px, 0 by 0 while it is not known.
+static SCREEN_SIZE: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+
+/// Sets the size of the screen for `device-width` and `device-height` in all documents of the process.
+/// Call it before the first style build: styles that are there already do not follow it.
+pub fn set_screen_size(width: i32, height: i32) {
+    SCREEN_SIZE[0].store(width, Relaxed);
+    SCREEN_SIZE[1].store(height, Relaxed);
+}
+
+/// The device for a style build (Gecko's nsPresContext's): a window of `viewport` CSS px, on a screen of
+/// `set_screen_size` (or else as large as the window), at a device pixel ratio of 1, for a desktop, whose user prefers `preferred_color_scheme`. What has
 /// `color-scheme: normal` gets the colors of `default_color_scheme`.
 fn make_device(quirks: QuirksMode, viewport: (f32, f32), preferred_color_scheme: PrefersColorScheme, default_color_scheme: PrefersColorScheme) -> Device {
     let mut initial = ComputedValues::initial_values_with_font_override(Font::initial_values());
@@ -2184,12 +2180,16 @@ fn make_device(quirks: QuirksMode, viewport: (f32, f32), preferred_color_scheme:
         let text = ServoArc::get_mut(&mut initial).unwrap().mutate_inherited_text();
         text.set_color(style::color::AbsoluteColor::srgb_legacy(251, 251, 254, 1.0));
     }
+    let screen = match (SCREEN_SIZE[0].load(Relaxed), SCREEN_SIZE[1].load(Relaxed)) {
+        (0, _) | (_, 0) => viewport,
+        (width, height) => (width as f32, height as f32),
+    };
     let mut device = Device::new(
         MediaType::screen(),
         quirks,
         euclid::Size2D::new(viewport.0, viewport.1),
-        // device pixels: the same, at a ratio of 1
-        euclid::Size2D::new(viewport.0, viewport.1),
+        // device pixels: the same as CSS px, at a ratio of 1
+        euclid::Size2D::new(screen.0, screen.1),
         euclid::Scale::new(1.0),
         Box::new(NoFontMetrics),
         initial,

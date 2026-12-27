@@ -225,6 +225,11 @@ void mrt_dom_document_url(void* host, uint32_t doc, const char* url, size_t url_
 void mrt_dom_window_closed(void* host, uint32_t doc);
 int32_t mrt_dom_viewport(void* host, uint32_t doc, int32_t out[2]);
 int32_t mrt_dom_prefers_dark(void* host, uint32_t node);
+// Media query lists (src/host.rs): whether one matches in a document (flushes its frame's parent), its
+// serialized text, and the screen's size in CSS px for device-width and device-height.
+bool mrt_dom_media_matches(void* host, uint32_t doc, const char* query, size_t query_len);
+void mrt_media_text(const char* query, size_t query_len, const char** out, size_t* out_len);
+void mrt_set_screen_size(int32_t width, int32_t height);
 void mrt_dom_set_root_scroll(void* host, double x, double y);
 void mrt_dom_set_element_scroll(void* host, uint32_t id, double x, double y);
 // The offsets scroll anchoring moved since the last call (flush: the page's layout flushed first): up

@@ -1177,6 +1177,7 @@
   }
   define(global, "navigator", navigator);
   define(global, "screen", objectAssign({}, env.screen));
+  if (!isWorker && !isFrameWindow && env.screen) __mrtSetScreenSize(env.screen.width, env.screen.height);
   define(global, "devicePixelRatio", 1);
   // The window's viewport in CSS px (DESIGN, "The frames' layout (S5)"): the page's is the bridge
   // tab's; a frame window's is its frame element's content box in its parent's layout (flushed), and
@@ -6446,7 +6447,7 @@
     const as = (readAttribute(el, "as") || "").toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(PRELOAD_TYPES, as)) return null;
     const media = readAttribute(el, "media");
-    if (media && media.trim() !== "" && !matchMedia(media).matches) return null;
+    if (media && !evalMedia(media)) return null;
     const type = (readAttribute(el, "type") || "").trim().toLowerCase();
     return type === "" || PRELOAD_TYPES[as](type) ? as : null;
   };
@@ -6512,7 +6513,7 @@
   // (`read`: the preload scan's, as for linkSheetRequest)
   const sheetDefers = (el, read = ownerAttribute) => {
     const media = read(el, "media");
-    return media !== null && media.trim() !== "" && !matchMedia(media).matches;
+    return media !== null && !evalMedia(media);
   };
   // inserted by script: the load and its event in a task of its own
   global.__mrt.insertedLink = el => {
@@ -9355,43 +9356,8 @@
   class BroadcastChannel extends EventTarget { constructor(name) { super(); brand(this, BroadcastChannel); this.name = name; } postMessage() {} close() {} }
   define(global, "BroadcastChannel", BroadcastChannel);
 
-  // media queries against the layout viewport (layoutSize), the scheme the document prefers, a mouse
-  function evalMedia(q) {
-    const { width, height } = layoutSize();
-    q = String(q).toLowerCase().trim();
-    if (!q || q === "all" || q === "screen") return true;
-    return q.split(",").some(part => part.trim().split(/\s+and\s+/).every(t => {
-      t = t.trim().replace(/^only\s+/, "");
-      if (t === "screen" || t === "all") return true;
-      if (t === "print") return false;
-      let not = false;
-      if (t.startsWith("not ")) { not = true; t = t.slice(4).trim(); }
-      const m = /^\(\s*([a-z-]+)\s*(?::\s*([^)]+))?\)$/.exec(t);
-      if (!m) return not;
-      const [, f, v = ""] = m;
-      const px = s => { const n = parseFloat(s); return /em$/.test(s) ? n * 16 : n; };
-      let r;
-      switch (f) {
-        case "min-width": r = width >= px(v); break;
-        case "max-width": r = width <= px(v); break;
-        case "min-height": r = height >= px(v); break;
-        case "max-height": r = height <= px(v); break;
-        // portrait when the height is at least the width (Gecko's nsMediaFeatures GetOrientation)
-        case "orientation": r = v.trim() === (height >= width ? "portrait" : "landscape"); break;
-        case "prefers-color-scheme": r = v === "" || v.trim() === (__mrtPrefersDark(global.document) ? "dark" : "light"); break;
-        case "prefers-reduced-motion": r = v.trim() === "no-preference"; break;
-        case "hover": r = v.trim() === "hover"; break;
-        case "any-hover": r = v.trim() === "hover"; break;
-        case "pointer": case "any-pointer": r = v.trim() === "fine"; break;
-        case "min-resolution": case "-webkit-min-device-pixel-ratio": case "min--moz-device-pixel-ratio": r = parseFloat(v) <= 1; break;
-        case "display-mode": r = v.trim() === "browser"; break;
-        // the page's scripts run (Gecko_MediaFeatures_Scripting), as in Stylo's (vendor/stylo)
-        case "scripting": r = v === "" || v.trim() === "enabled"; break;
-        default: r = false;
-      }
-      return not ? !r : r;
-    }));
-  }
+  // whether a media query list matches in this window's document, as @media does in its sheets
+  const evalMedia = isWorker ? null : query => __mrtMediaMatches(global.document, query);
   // MediaQueryList (Gecko's layout/style/MediaQueryList.cpp), reduced: an EventTarget whose
   // `matches` evaluates its query at each read, as Gecko's after a flush.
   // addListener and removeListener are the "change" listener's (MediaQueryList::AddListener). Its
@@ -9430,7 +9396,7 @@
     mediaQueryMaking = true;
     let mql;
     try { mql = new MediaQueryList(); } finally { mediaQueryMaking = false; }
-    mediaQueryStates.set(mql, { media: String(q), matched: false });
+    mediaQueryStates.set(mql, { media: __mrtMediaText(q), matched: false });
     return mql;
   } }.matchMedia);
   // The lists with a `change` listener, in the order they got it. The runtime keeps them alive, as

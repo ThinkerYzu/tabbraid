@@ -1,0 +1,9 @@
+{
+  "about": "media query lists of matchMedia: parsed, evaluated and serialized as @media does it (GAPS B647); also in a frame, a hidden one, for the media of a sheet, and with the page's own matchMedia",
+  "profile": {
+    "perms": [],
+    "prefs": {
+      "layout.css.prefers-color-scheme.meta-tag.enabled": false
+    }
+  }
+}

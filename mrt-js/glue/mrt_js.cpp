@@ -5618,6 +5618,35 @@ NATIVE(Global_mrtPrefersDark) {
   else args.rval().setBoolean(dark != 0);
   return true;
 }
+// __mrtMediaMatches(document, query): whether the media query list matches in the document, as @media
+// does there. The parent's layout is flushed first, as for __mrtViewport.
+NATIVE(Global_mrtMediaMatches) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  uint32_t id;
+  std::string query;
+  if (!ArgNode(cx, args, 0, &id) || !ArgUTF8(cx, args.get(1), query)) return false;
+  args.rval().setBoolean(mrt_dom_media_matches(tJs->host, id, query.data(), query.size()));
+  return true;
+}
+// __mrtMediaText(query): the media query list as Stylo serializes it. Flushes nothing.
+NATIVE(Global_mrtMediaText) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  std::string query;
+  if (!ArgUTF8(cx, args.get(0), query)) return false;
+  const char* out = nullptr;
+  size_t len = 0;
+  mrt_media_text(query.data(), query.size(), &out, &len);
+  return NewString(cx, out, len, args.rval());
+}
+// __mrtSetScreenSize(width, height): the screen's size in CSS px, for device-width and device-height.
+NATIVE(Global_mrtSetScreenSize) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  int32_t width, height;
+  if (!JS::ToInt32(cx, args.get(0), &width) || !JS::ToInt32(cx, args.get(1), &height)) return false;
+  mrt_set_screen_size(width, height);
+  args.rval().setUndefined();
+  return true;
+}
 // __mrtResizeBoxes(elements, flush): for each element, what a ResizeObserver reads of it: 11 numbers
 // each in one flat array (has a frame, border-box inline and block size, content-box inline and block
 // size, device-pixel content-box inline and block size, contentRect x, y, width, height; see
@@ -9946,6 +9975,9 @@ static bool InitGlobal(JSContext* cx, JS::HandleObject global, uint32_t doc = 1)
       !JS_DefineFunction(cx, global, "__mrtClientScroll", Global_mrtClientScroll, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtViewport", Global_mrtViewport, 1, 0) ||
       !JS_DefineFunction(cx, global, "__mrtPrefersDark", Global_mrtPrefersDark, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtMediaMatches", Global_mrtMediaMatches, 2, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtMediaText", Global_mrtMediaText, 1, 0) ||
+      !JS_DefineFunction(cx, global, "__mrtSetScreenSize", Global_mrtSetScreenSize, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtRootScroll", Global_mrtRootScroll, 2, 0) ||
       !JS_DefineFunction(cx, global, "__mrtElementScroll", Global_mrtElementScroll, 3, 0) ||
       !JS_DefineFunction(cx, global, "__mrtScrollAdjustments", Global_mrtScrollAdjustments, 1, 0) ||

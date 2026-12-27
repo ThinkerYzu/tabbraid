@@ -1056,6 +1056,8 @@ impl Host {
             && shell.boxes_element_scroll == self.element_scroll_generation
             && shell.layout_thread.is_some()
             && shell.restyle.is_empty()
+            // (a new `media` on a `<style>` is such an attribute, and makes another sheet)
+            && shell.flushed_sheet_changes == self.sheet_changes
             && !shell.frame_ops.is_empty()
             && shell.frame_ops[shell.quiet_frame_ops..].iter().all(|op| match op {
                 FrameOp::AttrChanged(n, name) => {
@@ -1308,6 +1310,13 @@ impl Host {
             self.preferred_color_scheme(doc)
         };
         Some(scheme == PrefersColorScheme::Dark)
+    }
+
+    /// Whether the media query list `query` matches in document `doc`, its parent's layout flushed as for
+    /// `viewport_of`. A document without a viewport has one of 0 by 0.
+    pub fn media_matches(&mut self, doc: NodeId, query: &str) -> bool {
+        let (width, height) = self.viewport_of(doc).unwrap_or((0, 0));
+        mrt_style::cssom::media_matches(query, (width as f32, height as f32), self.preferred_color_scheme(doc))
     }
 
     /// The scheme `doc` prefers, as its parent's last flush left it: light for one without a layout.
@@ -5765,6 +5774,32 @@ extern "C" fn mrt_dom_viewport(h: *mut c_void, doc: u32, out: *mut i32) -> i32 {
 extern "C" fn mrt_dom_prefers_dark(h: *mut c_void, node: u32) -> i32 {
     let h = unsafe { host(h) };
     h.prefers_dark(node).map_or(-1, i32::from)
+}
+
+/// Whether the media query list `query` matches in document `doc` (Host::media_matches).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_media_matches(h: *mut c_void, doc: u32, query: *const c_char, query_len: usize) -> bool {
+    let h = unsafe { host(h) };
+    h.media_matches(doc, unsafe { text(query, query_len) })
+}
+
+/// The media query list `query` as `MediaQueryList.media` gives it, in `out` until the next call.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_media_text(query: *const c_char, query_len: usize, out: *mut *const c_char, out_len: *mut usize) {
+    thread_local!(static SERIALIZED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    SERIALIZED.with_borrow_mut(|kept| {
+        *kept = mrt_style::cssom::media_text(unsafe { text(query, query_len) });
+        unsafe {
+            *out = kept.as_ptr() as *const c_char;
+            *out_len = kept.len();
+        }
+    });
+}
+
+/// The size of the screen in CSS px (mrt_style::set_screen_size).
+#[unsafe(no_mangle)]
+extern "C" fn mrt_set_screen_size(width: i32, height: i32) {
+    mrt_style::set_screen_size(width, height);
 }
 
 /// The refresh tick's state for the frames: `op` 0 whether a resize or a media change is pending, 1 the DOM's generation,

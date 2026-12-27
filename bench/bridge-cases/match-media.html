@@ -1,0 +1,77 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>matchMedia</title></head><body>
+<iframe id="f" style="width: 400px; height: 200px; border: 0" srcdoc="<!DOCTYPE html><body>frame"></iframe>
+<p id="probe">probe</p>
+<script>
+window.__log = [];
+(async () => {
+  const log = window.__log, f = document.getElementById("f");
+  const T = async (name, fn) => { let r; try { r = await fn(); } catch (e) { r = String(e); } log.push(name + ": " + (typeof r === "string" ? r : JSON.stringify(r))); };
+  const frames = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+  if (f.contentDocument.readyState !== "complete" || f.contentDocument.URL === "about:blank") await new Promise(r => f.addEventListener("load", r, { once: true }));
+
+  // [the list's text, whether it matches, whether @media agrees]
+  const sheet = document.head.appendChild(document.createElement("style")), probe = document.getElementById("probe");
+  const inSheet = q => { sheet.textContent = `@media ${q} { #probe { z-index: 7; position: relative } }`; return getComputedStyle(probe).zIndex === "7"; };
+  const see = q => { const m = matchMedia(q); return [m.media, m.matches, inSheet(q) === m.matches]; };
+  const each = (name, ...queries) => T(name, () => queries.map(see));
+  await each("types", "", " ", "all", "ALL", "screen", "print", "tv", "only screen", "not all", "not screen", "not print", "not tv", "only all", "layer", "and", "or", "not");
+  await each("not", "not all and (prefers-color-scheme: dark)", "not all and (min-width: 1px)", "not screen and (max-width: 1px)", "not (min-width: 1px)", "not (max-width: 1px)", "(not (max-width: 1px))", "not (not (min-width: 1px))");
+  await each("and, or", "(min-width: 1px) and (max-width: 1px)", "(min-width: 1px) or (max-width: 1px)", "(min-width: 1px) and (color) or (hover)", "screen and (min-width: 1px) and (color)", "screen and ((max-width: 1px) or (color))", "screen or (color)", "((color))", "(color)and (hover)", "(color) and(hover)");
+  await each("lists", "print, screen", "print, tv", "print,,screen", ",", "(foo), screen", "(foo), print", "screen,");
+  await each("ranges", "(width >= 1px)", "(width < 1px)", "(1px < width < 100000px)", "(1px <= width)", "(1px < width > 2px)", "(width = 1px)", "(min-width >= 1px)", "(width: 1px)", "(width)", "(min-width)", "(1px)");
+  await each("units", "(min-width: 1em)", "(min-width: 1000em)", "(min-width: 1rem)", "(min-width: calc(1em + 1px))", "(min-width: 0)", "(min-width: 1)", "(min-width: -1px)", "(max-width: -1px)", "(min-width: 1%)", "(min-width: 1vw)");
+  await each("not valid", "(min-width: )", "(min-width: foo)", "(foo)", "not (foo)", "(foo: 1px)", "(foo) or (color)", "min-width: 1px", "(min-width: 1px", "(min-width: 1px))", "screen (color)", "{}", "f(x)", "not f(x)", "(max-foo: 1)");
+  await each("text", "(MIN-WIDTH:1PX)", "SCREEN AND (COLOR)", "all and (color)", "  screen   and  (min-width:1px)  ", "/* a */ screen", "(aspect-ratio: 16 / 9)", "(min-aspect-ratio: 1/1000)", "(aspect-ratio: 2)", "scr\\65 en");
+  await each("resolution", "(min-resolution: 1dppx)", "(resolution: 96dpi)", "(min-resolution: 2x)", "(-webkit-min-device-pixel-ratio: 1)", "(-webkit-min-device-pixel-ratio: 2)", "(-webkit-device-pixel-ratio: 1)", "(min--moz-device-pixel-ratio: 1)", "(-moz-device-pixel-ratio: 1)", "(device-pixel-ratio: 1)");
+  await each("color", "(color)", "(color: 8)", "(min-color: 1)", "(color > 100)", "(color-index)", "(color-index: 0)", "(monochrome)", "(monochrome: 0)", "(color-gamut)", "(color-gamut: srgb)", "(color-gamut: p3)", "(color-gamut: rec2020)");
+  await each("the device", "(grid)", "(grid: 0)", "(grid: 1)", "(scan: progressive)", "(update)", "(update: fast)", "(update: slow)", "(update: none)", "(overflow-block)", "(overflow-block: scroll)", "(overflow-block: paged)", "(overflow-inline)", "(overflow-inline: scroll)", "(overflow-inline: none)", "(-webkit-transform-3d)", "(-webkit-transform-3d: 1)", "(transform-3d)", "(dynamic-range)", "(dynamic-range: standard)", "(dynamic-range: high)", "(video-dynamic-range: standard)", "(video-dynamic-range: high)");
+  await each("input", "(hover)", "(hover: hover)", "(hover: none)", "(any-hover: hover)", "(pointer)", "(pointer: fine)", "(pointer: coarse)", "(pointer: none)", "(any-pointer: fine)", "(any-pointer: coarse)");
+  await each("preferences", "(prefers-color-scheme)", "(prefers-color-scheme: light)", "(prefers-color-scheme: dark)", "(prefers-color-scheme: no-preference)", "(prefers-reduced-motion)", "(prefers-reduced-motion: reduce)", "(prefers-reduced-motion: no-preference)", "(prefers-contrast)", "(prefers-contrast: more)", "(prefers-contrast: no-preference)", "(forced-colors)", "(forced-colors: active)", "(forced-colors: none)", "(inverted-colors)", "(inverted-colors: none)", "(prefers-reduced-transparency)", "(prefers-reduced-transparency: no-preference)", "(prefers-reduced-data: no-preference)");
+  await each("others", "(display-mode)", "(display-mode: browser)", "(display-mode: standalone)", "(display-mode: fullscreen)", "(display-mode: minimal-ui)", "(display-mode: picture-in-picture)", "(scripting)", "(scripting: enabled)", "(scripting: none)", "(scripting: initial-only)", "(-moz-platform: linux)", "(-moz-gtk-csd-available)", "(-moz-is-glyph)", "(-moz-pref('a'))");
+  await T("the screen", () => [`(device-width: ${screen.width}px)`, `(device-height: ${screen.height}px)`, `(max-device-width: ${screen.width - 1}px)`, `(device-aspect-ratio: ${screen.width}/${screen.height})`, "(-moz-device-orientation: landscape)", "(-moz-device-orientation: portrait)"].map(q => see(q).slice(1)));
+  await T("the window", () => [`(width: ${innerWidth}px)`, `(height: ${innerHeight}px)`, `(min-width: ${innerWidth + 1}px)`, `(aspect-ratio: ${innerWidth}/${innerHeight})`, "(orientation: landscape)", "(orientation: portrait)", "(orientation)"].map(q => see(q).slice(1)));
+
+  await T("arguments", () => {
+    const out = [null, undefined, 1, ["screen", "print"], { toString: () => "print" }].map(q => { const m = matchMedia(q); return [m.media, m.matches]; });
+    for (const args of [[], [Symbol()], [{ toString() { throw new RangeError("mine"); } }]]) try { matchMedia(...args); out.push("no error"); } catch (e) { out.push(e.name); }
+    return out;
+  });
+
+  await T("a frame", () => {
+    const w = f.contentWindow, m = w.matchMedia("not all and (min-width: 401px)"), out = [m.matches, w.matchMedia("(width: 400px) and (height: 200px)").matches, w.matchMedia(`(device-width: ${screen.width}px)`).matches];
+    f.style.width = "401px"; out.push(m.matches); f.style.width = "400px"; out.push(m.matches);
+    return out;
+  });
+  await T("a hidden frame", () => {
+    const w = f.contentWindow; f.style.display = "none"; void f.offsetWidth;
+    const m = w.matchMedia("(min-width: 1px)"), out = [m.matches, w.matchMedia("screen").matches, w.matchMedia("(width: 0)").matches, w.matchMedia("(color)").matches]; f.style.display = ""; void f.offsetWidth; out.push(m.matches);
+    return out;
+  });
+  // only the attribute changes between two reads
+  await T("the media of a style element", () => [document, f.contentDocument].map(d => {
+    const s = d.head.appendChild(d.createElement("style")), style = d.defaultView.getComputedStyle(d.body); s.textContent = "body { order: 3 }";
+    const out = [style.order];
+    for (const media of ["print", "all", "not all", "(width), not all and (width)", "(foo), not all and (foo)", ""]) { s.setAttribute("media", media); out.push(style.order); }
+    s.media = "tv"; out.push(style.order); s.removeAttribute("media"); out.push(style.order); s.remove(); return out;
+  }));
+  await T("change events", async () => {
+    const w = f.contentWindow, out = [];
+    for (const q of ["NOT all and (min-width:450px)", "(400px < width) and (width < 500px)", "(min-width: 450px) or (foo)"]) w.matchMedia(q).onchange = e => out.push([e.media, e.matches]);
+    await frames(); f.style.width = "480px"; await frames(); out.push("wider"); f.style.width = "520px"; await frames(); out.push("back"); f.style.width = "400px"; await frames();
+    return out;
+  });
+
+  // a page's own matchMedia is not asked about the media of a sheet
+  await T("a replaced matchMedia", async () => {
+    const own = window.matchMedia, asked = [], out = [];
+    window.matchMedia = q => { asked.push(q); return { matches: false }; };
+    for (const media of ["all", "not all and (max-width: 1px)", "print", ""]) {
+      const l = document.createElement("link"); l.rel = "stylesheet"; l.media = media; l.href = "data:text/css,%23probe{order:" + (out.length + 1) + "}";
+      const done = new Promise(r => { l.onload = () => r("load"); l.onerror = () => r("error"); });
+      document.head.append(l); out.push([await done, getComputedStyle(probe).order]);
+    }
+    window.matchMedia = own; return [out, asked];
+  });
+  log.push("done");
+})();
+</script></body></html>
