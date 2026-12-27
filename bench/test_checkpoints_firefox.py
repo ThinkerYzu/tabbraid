@@ -35,9 +35,9 @@ HERE = Path(__file__).resolve().parent
 PROFILE = "checkpoint-firefox-test"
 
 TOP = """<!doctype html><p>top</p>
-<iframe id=a src="http://127.0.0.1:{port}/child.html?a"></iframe>
-<iframe id=b src="http://127.0.0.1:{other}/child.html?b"></iframe><script>
-let sent = 0; const a = document.getElementById('a'), b = document.getElementById('b');
+<iframe id=a name=a src="http://127.0.0.1:{port}/child.html?a"></iframe>
+<iframe id=b name=b src="http://127.0.0.1:{other}/child.html?b"></iframe><script>
+let sent = 0, inner = null; const a = document.getElementById('a'), b = document.getElementById('b');
 addEventListener('message', e => {
   const f = e.data.who === 'a' ? a : b;
   console.log('TOP got ' + e.data.who + ' ' + e.data.count + ' ask ' + e.data.ask + ' ' + (e.source === f.contentWindow));
@@ -53,22 +53,27 @@ const go = () => { if (++loaded < 2) return;
     b.contentWindow.postMessage({ ask: sent }, '*');
     if (sent % 10 === 0) {
       let doc; try { doc = a.contentWindow.document ? 'readable' : 'none'; } catch (e) { doc = e.name; }
-      console.log('TOP check ' + sent + ' ' + doc + ' ' + (frames[1] === b.contentWindow));
+      // (task b99e8b26) the frame in the first one, by its index and name there
+      const child = a.contentWindow;
+      inner ??= child[0];
+      console.log('TOP check ' + sent + ' ' + doc + ' ' + (frames[1] === b.contentWindow) + ' ' +
+        (child.length === 1 && inner === child[0] && inner === child.inner && inner.parent === child));
     }
   }, 150); };
 a.addEventListener('load', go); b.addEventListener('load', go);
 </script>"""
 CHILD = """<!doctype html><p>child</p><script>
 const who = location.search.slice(1); let n = 0, port = null, other = null;{hold}
+if (who === 'a') { const f = document.createElement('iframe'); f.name = 'inner'; document.body.append(f); }
 addEventListener('message', e => {
   if (e.ports.length) { port = e.ports[0]; return; }
   n++; console.log('FRAME ' + who + ' n ' + n + ' ask ' + e.data.ask + ' ' + location.origin);
   parent.postMessage({ who, count: n, ask: e.data.ask }, '*');
   if (port) port.postMessage({ count: n });
-  // (task 7f4cfbed) the other frame, by its index in the page, whose parent is this frame's
+  // (task 7f4cfbed) the other frame, by its index and name in the page, whose parent is this frame's
   const now = parent[who === 'a' ? 1 : 0];
   other ??= now;
-  if (n % 10 === 0) console.log('FRAME ' + who + ' other ' + (other === now && other.parent === parent && parent.length === 2));
+  if (n % 10 === 0) console.log('FRAME ' + who + ' other ' + (other === now && now === parent[who === 'a' ? 'b' : 'a'] && other.parent === parent && parent.length === 2));
 });
 </script>"""
 
@@ -178,9 +183,10 @@ class FirefoxCheckpoints(unittest.TestCase):
             self.assertTrue(answers and all(a[-1] == "true" for a in answers), (who, top2[-5:]))
             counts = [int(a[3]) for a in answers]
             self.assertEqual(counts, list(range(counts[0], counts[0] + len(counts))))
-        # another origin's document is still out of reach, and frames[1] is the second frame's proxy
+        # another origin's document is still out of reach, frames[1] is the second frame's proxy,
+        # and the proxy of the frame inside the first one is still that frame's
         checks = [l.split() for l in top2 if l.startswith("TOP check ")]
-        self.assertTrue(checks and all(c[3:] == ["SecurityError", "true"] for c in checks), top2[-5:])
+        self.assertTrue(checks and all(c[3:] == ["SecurityError", "true", "true"] for c in checks), top2[-5:])
         # the port whose ends are in the two runtimes: its counts go on, each once
         ported = [int(l.split()[2]) for l in top2 if l.startswith("TOP port ")]
         self.assertTrue(ported, top2[-5:])

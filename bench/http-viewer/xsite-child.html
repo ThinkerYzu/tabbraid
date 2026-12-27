@@ -34,6 +34,14 @@ addEventListener("message", e => {
     try { return parent[i] === window ? "me" : typeof parent[i].document; }
     catch (err) { return err.name + (parent[i] === parent[i] && parent[i].parent === parent && !parent[i].closed); }
   }).join(" ");
+  // (task b99e8b26) this frame by the name that its script gives it, and no longer by its element's; it gets
+  // a frame of its own, which the page looks for
+  window.name = "mine";
+  document.getElementById("child-siblings").textContent += ` ${parent.mine === window} ${"mine" in parent} ` +
+    (function () { try { return "1-0-46;5;hello{}" in parent; } catch (err) { return err.name; } })();
+  const inner = document.createElement("iframe");
+  inner.name = "inner";
+  document.body.append(inner);
   parent[1].postMessage({ask: "from child"}, "http://elsewhere.test");
   parent[1].postMessage({ask: "from child"}, "http://localhost:@PORT2@");
   const channel = new MessageChannel();

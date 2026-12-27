@@ -2530,7 +2530,7 @@ def frame_submission(req, headers=()):
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession",
-             "frameList", "frameSiblings", "frameEmbedder")
+             "frameList", "frameSiblings", "frameChildren", "frameEmbedder", "frameName")
 
 
 def is_javascript_url(url):
@@ -2774,9 +2774,14 @@ class Frames:
         # names the old one until it has read `moved` (navigate_frame)
         self.frame_moved = {}
         # frame id -> (the frames of the window that embeds it, in the order of their indexes, each
-        # [its number, the frame's id or None]; the frame's own number, or None in a shadow tree; and the
-        # number of that window in its runtime): what its script reads as its parent (frame_siblings)
+        # [its number, the frame's id or None, its name if it has no id]; the frame's own number, or None in
+        # a shadow tree; and the number of that window in its runtime): what its script reads as its
+        # parent (frame_siblings)
         self.frame_lists = {}
+        # frame id -> its window's own frames, in the same form: what its embedder reads (frame_children)
+        self.frame_children = {}
+        # frame id -> the name of its browsing context, which its embedder and its own script can change
+        self.frame_names = {}
         self.frame_loaded = set()
         self.frame_ports = {}       # exported endpoint id -> (owning runtime, entangled id)
         self.context = None
@@ -2949,6 +2954,7 @@ class Frames:
         self.use(parent, f"mrt-frame-{fid}")
         self.frame_parent[fid] = parent
         self.frame_opener_origin[fid] = req.get("origin") or parent.origin
+        self.frame_names[fid] = str(req.get("name") or "")
         # Firefox refuses some frames before any request: tracking protection blocks a third-party
         # frame on its lists (CNN's m.stripe.network, a known fingerprinter). The frame stays at its
         # initial about:blank and its element gets no load event; the runtime's frame does the same
@@ -3138,6 +3144,7 @@ class Frames:
             self.next_frame += 1
             self.frame_parent[fid] = parent
             self.frame_opener_origin[fid] = req.get("origin") or parent.origin
+            self.frame_names[fid] = str(req.get("name") or "")
         w, h = max(1, int(req.get("width") or 300)), max(1, int(req.get("height") or 150))
         site = self.site(req["url"])
         top_site = self.page.site or (self.site(self.page_url) if self.page_url else None)
@@ -3354,6 +3361,9 @@ class Frames:
         if was in self.frame_lists:
             # (the lists name the frame by its old id until the embedder has heard of the new one)
             self.frame_lists[new.id] = self.frame_lists.pop(was)
+        # (the frame keeps its name, and the new document has no frames yet)
+        self.frame_names[new.id] = self.frame_names.pop(was, "")
+        self.frame_children.pop(was, None)
         for table in (self.frame_host, self.frame_parent, self.frame_url):
             table.pop(was, None)
         self.frame_log.append({"t": time.time(), "op": "close", "frame": was})
@@ -3635,7 +3645,8 @@ class Frames:
                 f = todo.pop()
                 host = self.frame_host.pop(f, None)
                 self.frame_parent.pop(f, None)
-                self.frame_lists.pop(f, None)
+                for table in (self.frame_lists, self.frame_children, self.frame_names):
+                    table.pop(f, None)
                 self.frame_url.pop(f, None)
                 self.frame_log.append({"t": time.time(), "op": "close", "frame": f})
                 if host is None or host.done:
@@ -3964,6 +3975,9 @@ class Frames:
                 # (task 7f4cfbed) what each frame reads as its parent's frames: [its id, its number, the frames, the window]
                 "frameLists": [[fid, number, frames, window] for fid, (frames, number, window) in sorted(self.frame_lists.items())
                                if fid in self.frame_host],
+                # (task b99e8b26) each frame's own frames and its name
+                "frameChildren": [[fid, frames] for fid, frames in sorted(self.frame_children.items()) if fid in self.frame_host],
+                "frameNames": [[fid, name] for fid, name in sorted(self.frame_names.items()) if fid in self.frame_host],
                 "closedContexts": sorted(self.closed_contexts), "refused": self.refused,
                 "frameSessions": self.sessions.state()}
 
@@ -3994,6 +4008,8 @@ class Frames:
         self.refused = list(manifest.get("refused") or [])
         self.sessions.restore(manifest.get("frameSessions") or [])
         self.frame_lists = {fid: (frames, number, window) for fid, number, frames, window in manifest.get("frameLists") or []}
+        self.frame_children = dict(manifest.get("frameChildren") or [])
+        self.frame_names = dict(manifest.get("frameNames") or [])
         if not NO_FIREFOX:
             for f in table:
                 if f["url"] is not None and f"mrt-frame-{f['id']}" not in self.closed_contexts:
@@ -4373,7 +4389,8 @@ class Frames:
             retired = [fid for fid, parent in self.frame_parent.items() if not belongs_to_new(parent)]
             for fid in retired:
                 for table in (self.frame_host, self.frame_parent, self.frame_origin,
-                              self.frame_opener_origin, self.frame_url, self.frame_lists):
+                              self.frame_opener_origin, self.frame_url, self.frame_lists,
+                              self.frame_children, self.frame_names):
                     table.pop(fid, None)
                 self.frame_loaded.discard(fid)
             self.frame_moved = {fid: moved for fid, moved in self.frame_moved.items() if belongs_to_new(moved[0])}
@@ -4480,8 +4497,10 @@ class Frames:
             (sibling_number), so it reaches no other window; one that a runtime sends for a frame of its
             own (`sibling`) must name a frame that runs in it and is the target's sibling;
           - frameContext opens a window of the requesting window's own site only;
-          - frameList tells of frames that `rt` embeds only (frame_list); frameSiblings and
-            frameEmbedder ask about the embedder of a frame that runs in `rt`;
+          - frameList tells of frames that `rt` embeds only (frame_list), as the frames of a window
+            that runs in `rt`; frameSiblings and frameEmbedder ask about the embedder of a frame that
+            runs in `rt`, and frameChildren about a frame that `rt` embeds;
+          - frameName names a frame that runs in `rt` or that `rt` embeds;
           - frameSession changes the sessionStorage of the requesting window's origin only, and an
             opaque origin has none;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
@@ -4497,7 +4516,7 @@ class Frames:
         if "origin" in req or req["op"] in ("frameSession", "frameMessage", "frameOpen", "frameContext", "windowMessage", "windowNavigate"):
             req["origin"] = claimed if claimed == "null" else origin
         op_ = req["op"]
-        if op_ in ("frameMessage", "frameNavigate", "frameResize"):
+        if op_ in ("frameMessage", "frameNavigate", "frameResize", "frameChildren", "frameName"):
             req["to"] = self.current_frame(rt, req.get("to"))
         # (GAPS B462) the window whose link or form navigates a frame, when it is not the frame's
         # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
@@ -4509,17 +4528,17 @@ class Frames:
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameEmbedder"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameEmbedder", "frameName"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
         to_sibling = op_ == "frameMessage" and self.sibling_number(req.get("to")) is not None
         if op_ == "frameMessage" and req.get("sibling") is not None and (
-                to_sibling or [req["sibling"], None] not in self.frame_lists.get(req.get("to"), ([],))[0]):
+                to_sibling or [req["sibling"], None] not in [e[:2] for e in self.frame_lists.get(req.get("to"), ([],))[0]]):
             return f"frame number {req['sibling']!r} is not a sibling that runs in this runtime"
         if op_ in ("frameMessage", "frameNavigate") and req.get("to") != "parent" and not to_sibling and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
-        if op_ == "frameResize" and self.frame_parent.get(req.get("to")) is not rt:
+        if (op_ in ("frameResize", "frameChildren") or (op_ == "frameName" and req.get("to") is not None)) and self.frame_parent.get(req.get("to")) is not rt:
             return f"frame {req.get('to')!r} is not embedded by this runtime"
         if op_ == "frameSession" and (claimed == "null" or rt.id is None):
             return "this window's sessionStorage is not a frame's of another site"
@@ -4581,7 +4600,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameEmbedder",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameEmbedder", "frameName",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
@@ -4614,7 +4633,8 @@ class Frames:
             if self.kept_files is None:
                 return {"err": "no document is loaded again without the HTTP viewer"}
             return self.kept_files.handle(self.window_origin(rt, req.get("ctx")), req)
-        answer = {"frameList": self.frame_list, "frameSiblings": self.frame_siblings, "frameEmbedder": self.frame_embedder}.get(req["op"])
+        answer = {"frameList": self.frame_list, "frameSiblings": self.frame_siblings, "frameChildren": self.frames_of_frame,
+                  "frameEmbedder": self.frame_embedder, "frameName": self.frame_name}.get(req["op"])
         if answer:
             with self.serving:
                 return {"ok": answer(rt, req)}
@@ -4664,7 +4684,7 @@ class Frames:
         runtime only: the embedder gets the message with `toFrame`, checks targetOrigin and hands it on."""
         frames, own, _ = self.frame_lists.get(sender, ([], None, None))
         embedder = self.frame_parent.get(sender)
-        for n, fid in frames:
+        for n, fid, _ in frames:
             if n == number:
                 fid = sender if n == own else self.current_frame(embedder, fid)
                 if fid is None:
@@ -4674,30 +4694,51 @@ class Frames:
 
     def frame_list(self, rt, req):
         """frameList: a window of `rt` tells the frames it has (`frames`, frame_lists' form), for those that
-        run in other runtimes (`askers`: [frame id, its number or None]). Only `rt`'s own frames count."""
+        run in other runtimes (`askers`: [frame id, its number or None]), and for its embedder if that does
+        (`own`: the window is the one of `rt`'s frame `frame`, None: the one `rt` was started for). Only
+        `rt`'s own frames count."""
         def own(fid):
             fid = self.current_frame(rt, fid) if type(fid) is int else None
             return fid if fid is not None and self.frame_parent.get(fid) is rt else None
-        def pairs(name):
-            return [e for e in req.get(name) or [] if isinstance(e, list) and len(e) == 2]
-        frames = [[number, own(fid)] for number, fid in pairs("frames") if type(number) is int]
-        for fid, number in pairs("askers"):
+        def entries(name, size):
+            return [e for e in req.get(name) or [] if isinstance(e, list) and len(e) == size]
+        frames = [[number, own(fid), str(name)] for number, fid, name in entries("frames", 3) if type(number) is int]
+        for fid, number in entries("askers", 2):
             if own(fid) is not None:
                 self.frame_lists[own(fid)] = frames, number, req.get("window")
+        teller = req.get("frame") if req.get("frame") is not None else rt.id
+        if req.get("own") and self.frame_host.get(teller) is rt:
+            self.frame_children[teller] = frames
+
+    def frame_name(self, rt, req):
+        """frameName: the name of `rt`'s frame `frame` (None: the one `rt` was started for), set by its own
+        script, or of the frame `to` that `rt` embeds, set by its element's attribute. The last one counts."""
+        fid = req["to"] if req.get("to") is not None else req["frame"] if req.get("frame") is not None else rt.id
+        if fid in self.frame_host or fid in self.frame_parent:
+            self.frame_names[fid] = str(req.get("name") or "")
+
+    def frames_for(self, rt, embedder, frames, asker=None, own=None):
+        """`frames` (frame_lists' form) of a window of runtime `embedder`, as `rt` may know them: each is [its
+        number, its id if it runs in `rt` too, else None, whether it is `rt`'s first window, its name].
+        `asker`: the frame that asks, and `own` its number."""
+        out = []
+        for number, fid, name in frames:
+            # (the asker may not be in its element yet: its embedder has not read `commit`)
+            fid = asker if asker is not None and number == own else self.current_frame(embedder, fid)
+            here = fid is not None and self.frame_host.get(fid) is rt
+            out.append([number, fid if here else None, here and fid == rt.id, name if fid is None else self.frame_names.get(fid, "")])
+        return out
+
+    def frames_of_frame(self, rt, req):
+        """frameChildren: the frames of the window of frame `to`, which `rt` embeds (frames_for)."""
+        return self.frames_for(rt, self.frame_host.get(req["to"]), self.frame_children.get(req["to"], []))
 
     def frame_siblings(self, rt, req):
         """frameSiblings: the frames of the window that embeds `rt`'s frame `frame` (None: the one `rt` was
-        started for), in the order of their indexes. Each is [its number, its id if it runs in `rt` too,
-        else None, whether it is `rt`'s first window]: `rt` learns no more of the others."""
+        started for), in the order of their indexes (frames_for): `rt` learns no more of the others."""
         asker = req.get("frame") if req.get("frame") is not None else rt.id
         frames, own, _ = self.frame_lists.get(asker, ([], None, None))
-        embedder, out = self.frame_parent.get(asker), []
-        for number, fid in frames:
-            # (the asker may not be in its element yet: its embedder has not read `commit`)
-            fid = asker if number == own else self.current_frame(embedder, fid)
-            here = fid is not None and self.frame_host.get(fid) is rt
-            out.append([number, fid if here else None, here and fid == rt.id])
-        return out
+        return self.frames_for(rt, self.frame_parent.get(asker), frames, asker, own)
 
     def frame_embedder(self, rt, req):
         """frameEmbedder: which of `rt`'s frames `others` is embedded by the window that embeds its frame

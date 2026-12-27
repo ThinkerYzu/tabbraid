@@ -1,0 +1,68 @@
+<!doctype html><meta charset="utf-8"><title>Frames by name across sites</title>
+<!-- A page on localhost with named frames, two of the site 127.0.0.1 at two ports (two origins) and one of
+     its own origin. The first one has frames too: of its origin, of the other port and of this page's
+     origin. Each side says what it sees of the other's frames; xsite-frame-names-child.html is the other. -->
+<body><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const result = f => { try { return String(f()); } catch (e) { return e.name; } };
+const say = (what, f) => __log.push(what + ": " + result(f));
+function add(name, src) {
+  const frame = document.createElement("iframe");
+  frame.name = name;
+  frame.src = src;
+  const loaded = new Promise(resolve => { frame.onload = resolve; });
+  document.body.append(frame);
+  return loaded.then(() => frame);
+}
+let answer = null;
+addEventListener("message", ev => { answer.resolve(ev.data); });
+async function tell(win, what) {
+  answer = Promise.withResolvers();
+  win.postMessage(what, "*");
+  for (const line of await answer.promise) __log.push("child, " + what + ": " + line);
+}
+function look(round, child) {
+  const length = child.length;
+  say(round + " length", () => length);
+  say(round + " frames.length", () => child.frames.length);
+  for (let i = 0; i < length; i++) {
+    say(`${round} ${i} document`, () => typeof child[i].document);
+    say(`${round} ${i} same object`, () => child[i] === child[i] && child.frames[String(i)] === child[i]);
+    // (not of "home", a window of this page's origin: its own parent and top are the gap a051de8d, B389)
+    if (result(() => child[i].document) === "SecurityError") say(`${round} ${i} parent, top`, () => child[i].parent === child && child[i].top === window);
+    say(`${round} ${i} closed, in`, () => child[i].closed + " " + (i in child));
+  }
+  say(round + " past the end", () => child[length]);
+  say(round + " past the end in", () => length in child);
+  for (const name of ["inner", "far", "home", "late", "renamed", "self-named", "nosuch", "length"]) {
+    say(`${round} ${name}`, () => { const w = child[name]; for (let i = 0; i < length; i++) if (w === child[i]) return "frame " + i; return typeof w; });
+    say(`${round} ${name} in`, () => name in child);
+  }
+}
+(async () => {
+  const one = await add("alpha", `http://127.0.0.1:${port}/xsite-frame-names-child.html?${other}&${port}`);
+  await add("own", "blank-frame.html");
+  const two = await add("beta", `http://127.0.0.1:${other}/blank-frame.html`);
+  const child = one.contentWindow;
+  await tell(child, "look");
+  look("first", child);
+  say("home answers", () => child.home.document.body.textContent.trim());
+  say("home by index", () => child[2] === child.home);
+  await tell(child, "add");
+  look("added", child);
+  await tell(child, "remove");
+  look("removed", child);
+  await tell(child, "rename");
+  look("renamed", child);
+  // the page's own names change: a frame's by its script, and by its element's attribute
+  frames.own.name = "own-script";
+  two.name = "gamma";
+  await tell(child, "look");
+  await tell(child, "name");
+  two.remove();
+  await tell(child, "look");
+  look("last", child);
+  __log.push("done");
+})();
+</script>

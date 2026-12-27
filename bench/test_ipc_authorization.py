@@ -117,7 +117,7 @@ class Authorization(unittest.TestCase):
 
     def tell_frames(self):
         """The page has B's frame, one of its own and C's, and its window is number 0"""
-        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1], [12, None], [13, 2]], "askers": [[1, 11], [2, 13]]})
+        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1, ""], [12, None, "own"], [13, 2, ""]], "askers": [[1, 11], [2, 13]]})
 
     def siblings(self, rt, **fields):
         return self.frames.handle(rt, {"op": "frameSiblings", **fields})["ok"]
@@ -125,16 +125,16 @@ class Authorization(unittest.TestCase):
     def test_siblings_name_only_the_askers_own_frames(self):
         self.assertEqual(self.siblings(self.b), [])
         self.tell_frames()
-        self.assertEqual(self.siblings(self.b), [[11, 1, True], [12, None, False], [13, None, False]])
-        self.assertEqual(self.siblings(self.c, frame=2), [[11, None, False], [12, None, False], [13, 2, True]])
+        self.assertEqual(self.siblings(self.b), [[11, 1, True, ""], [12, None, False, "own"], [13, None, False, ""]])
+        self.assertEqual(self.siblings(self.c, frame=2), [[11, None, False, ""], [12, None, False, "own"], [13, 2, True, ""]])
         # a root window of B's runtime beside B's first
         self.frames.frame_host[6], self.frames.frame_parent[6] = self.b, self.page
-        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1], [14, 6]], "askers": [[1, 11], [6, 14]]})
-        self.assertEqual(self.siblings(self.b, frame=6), [[11, 1, True], [14, 6, False]])
+        self.frames.handle(self.page, {"op": "frameList", "window": 0, "frames": [[11, 1, ""], [14, 6, ""]], "askers": [[1, 11], [6, 14]]})
+        self.assertEqual(self.siblings(self.b, frame=6), [[11, 1, True, ""], [14, 6, False, ""]])
         ask = {"op": "frameEmbedder", "frame": 6, "others": [None]}
         self.assertEqual(self.frames.handle(self.b, dict(ask))["ok"], 0)
         # another window of the page embeds that frame
-        self.frames.handle(self.page, {"op": "frameList", "window": 7, "frames": [[14, 6]], "askers": [[6, 14]]})
+        self.frames.handle(self.page, {"op": "frameList", "window": 7, "frames": [[14, 6, ""]], "askers": [[6, 14]]})
         self.assertIsNone(self.frames.handle(self.b, dict(ask))["ok"])
 
     def test_siblings_of_a_frame_of_another_runtime_are_refused(self):
@@ -145,15 +145,15 @@ class Authorization(unittest.TestCase):
     def test_frames_are_told_by_their_embedder_only(self):
         self.tell_frames()
         # (C names B's frame, and itself, which it does not embed)
-        self.frames.handle(self.c, {"op": "frameList", "window": 0, "frames": [[1, 1]], "askers": [[1, 1], [2, 1]]})
+        self.frames.handle(self.c, {"op": "frameList", "window": 0, "frames": [[1, 1, ""]], "askers": [[1, 1], [2, 1]]})
         self.assertEqual(len(self.siblings(self.b)), 3)
         self.assertEqual(len(self.siblings(self.c)), 3)
 
     def test_siblings_after_a_frame_navigated_itself(self):
         self.tell_frames()
         new = self.navigated()
-        self.assertEqual(self.siblings(new), [[11, 5, True], [12, None, False], [13, None, False]])
-        self.assertEqual(self.siblings(self.c)[0], [11, None, False])
+        self.assertEqual(self.siblings(new), [[11, 5, True, ""], [12, None, False, "own"], [13, None, False, ""]])
+        self.assertEqual(self.siblings(self.c)[0], [11, None, False, ""])
 
     # -- messages between the frames of one embedder (task 049ebce7) ------------------------------
 
@@ -205,6 +205,48 @@ class Authorization(unittest.TestCase):
         self.frames.frame_origin[2] = "null"
         self.frames.handle(self.b, self.message("sibling:13", targetOrigin="null"))
         self.assertEqual(self.c.queue, [])
+
+    # -- the names of frames, and the frames that an embedder reads of its frame (task b99e8b26) ---
+
+    def children(self, rt, to):
+        return self.frames.handle(rt, {"op": "frameChildren", "to": to})["ok"]
+
+    def tell_own_frames(self):
+        """B's window has a frame of its own named "inner" and one that runs in the page's runtime (6)"""
+        self.frames.frame_host[6], self.frames.frame_parent[6] = self.page, self.b
+        self.frames.handle(self.b, {"op": "frameList", "own": True, "window": 0, "frames": [[21, None, "inner"], [22, 6, ""]], "askers": [[6, 22]]})
+
+    def test_embedder_reads_its_frames_frames(self):
+        self.assertEqual(self.children(self.page, 1), [])
+        self.tell_own_frames()
+        self.assertEqual(self.children(self.page, 1), [[21, None, False, "inner"], [22, 6, False, ""]])
+        # only the embedder may, and only of a frame that is its own
+        for rt, to in ((self.c, 1), (self.b, 1), (self.page, 6), (self.page, None), (self.page, "parent")):
+            self.assertIsNone(self.refused(rt, {"op": "frameChildren", "to": to})["ok"])
+
+    def test_own_frames_are_told_by_the_frames_runtime_only(self):
+        self.tell_own_frames()
+        self.frames.handle(self.c, {"op": "frameList", "own": True, "frame": 1, "window": 0, "frames": [[9, None, "forged"]], "askers": []})
+        self.assertEqual(len(self.children(self.page, 1)), 2)
+
+    def test_names_of_a_frame(self):
+        self.tell_frames()
+        name = lambda: self.siblings(self.c)[0][3]
+        self.frames.handle(self.page, {"op": "frameName", "to": 1, "name": "by-attribute"})
+        self.assertEqual(name(), "by-attribute")
+        self.frames.handle(self.b, {"op": "frameName", "frame": None, "name": "by-script"})
+        self.assertEqual(name(), "by-script")
+        for fields in ({"to": 1}, {"frame": 1}):
+            self.refused(self.c, {"op": "frameName", "name": "forged", **fields})
+        self.assertEqual(name(), "by-script")
+
+    def test_name_and_frames_after_a_frame_navigated_itself(self):
+        self.tell_frames()
+        self.tell_own_frames()
+        self.frames.handle(self.b, {"op": "frameName", "name": "kept"})
+        self.navigated()
+        self.assertEqual(self.siblings(self.c)[0], [11, None, False, "kept"])
+        self.assertEqual(self.children(self.page, 1), [])
 
     # -- a frame that navigated itself (GAPS B608) --------------------------------------------
 

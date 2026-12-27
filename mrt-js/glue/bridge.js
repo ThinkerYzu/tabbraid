@@ -1578,7 +1578,11 @@
       // embedder's runtime gave with frameOpen (B390). Google's SafeFrame reads its ad from it.
       setContextName(global, env.navigation.name);
     }
-    getter(global, "name", () => contextNames.byWindow.get(global) ?? "", v => setContextName(global, v));
+    getter(global, "name", () => contextNames.byWindow.get(global) ?? "", v => {
+      const before = contextNames.byWindow.get(global) ?? "";
+      setContextName(global, v);
+      if (contextNames.byWindow.get(global) !== before) ownNameChanged();
+    });
   }
 
   // ---- base64 and text encoding ----
@@ -23921,30 +23925,46 @@
   let rootFrameId = null;
   // this window's own access to the proxy of its embedder, once made (crossOriginWindow)
   let embedderAccess = null;
-  // The frames of this window's embedder, which is in another runtime, in the order of its indexes: for
-  // each, [its number, the driver's id of the frame if it runs in this runtime, else null, whether it
-  // is this runtime's first window]. The driver has them from the embedder (sendFrameList) and is asked
-  // each time, as they change without this runtime's doing.
-  function embedderFrames() {
-    try { return bridge("frameSiblings", { frame: rootFrameId }) || []; } catch (e) { return []; }
+  // The frames of a window in another runtime, in the order of its indexes: of this window's embedder
+  // (`remoteTarget` "parent") or of a frame of this window (the driver's id). None are known of any other.
+  //
+  // For each, [its number, the driver's id of the frame if it runs in this runtime, else null, whether it
+  // is this runtime's first window, its name]. The driver has them from that window (sendFrameList) and is
+  // asked each time, as they change without this runtime's doing.
+  function framesOfRemote(remoteTarget) {
+    try {
+      if (remoteTarget === "parent") return bridge("frameSiblings", { frame: rootFrameId }) || [];
+      if (typeof remoteTarget === "number") return bridge("frameChildren", { to: remoteTarget }) || [];
+    } catch (e) {}
+    return [];
   }
-  // Frame `index` of this window's embedder as window `caller` sees it, or undefined past the last one.
+  // The one of those frames that property `name` of the window gives, an index or a frame's name (the first
+  // with that name, RemoteOuterWindowProxy::getOwnPropertyDescriptor), or undefined
+  function frameOfRemote(remoteTarget, name) {
+    if (typeof name !== "string") return undefined;
+    const frames = framesOfRemote(remoteTarget);
+    if (isIndex(name)) return frames[name];
+    for (let i = 0; i < frames.length; i++) if (frames[i][3] === name) return frames[i];
+    return undefined;
+  }
+  // The window of `frame`, one of framesOfRemote(remoteTarget), as window `caller` sees it.
   //
   // One that runs in this runtime is the window itself for a caller of its origin, and a cross-origin
   // view for another. `caller` need not be this window: a frame below it has the same top. Any other
   // frame is a proxy that has only what Gecko lets another origin see.
-  function embedderFrame(caller, index) {
-    const frame = embedderFrames()[index];
-    if (frame === undefined) return undefined;
+  function windowOfRemoteFrame(caller, remoteTarget, frame) {
     const [number, id, first] = frame;
     const win = id === null ? undefined : first ? shared.firstFrameWindow : share("rootWindows", () => new Map()).get(id);
     const viewer = caller && caller.__mrt && typeof caller.__mrt.windowView === "function" ? caller.__mrt : undefined;
     // (not opened yet, or the caller is not known: nothing more than another origin gets)
-    if (win === undefined || viewer === undefined) return crossOriginWindow(SIBLING + number);
+    if (win === undefined || viewer === undefined) return crossOriginWindow(remoteTarget === "parent" ? SIBLING + number : `${CHILD}${remoteTarget}:${number}`);
     return viewer.windowView(win);
   }
   // the target of a proxy for a frame of the embedder that runs in another runtime: this and its number
   const SIBLING = "sibling:";
+  // and for a frame of one of this window's frames, both in other runtimes: this, the driver's id of this
+  // window's frame, ":" and the number
+  const CHILD = "child:";
   const isIndex = name => typeof name === "string" && /^(0|[1-9][0-9]*)$/.test(name);
   // The proxy of this window's embedder that another window of this runtime with the same embedder has
   // made, or undefined: a sibling's parent is this window's parent, and a script that climbs from a
@@ -23981,9 +24001,13 @@
   }
   function crossOriginWindow(remoteTarget) {
     if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
-    const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && !isEmbedder;
+    const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && remoteTarget.startsWith(SIBLING);
+    // the id of the frame of this window that this one is in, or undefined
+    const childOf = typeof remoteTarget === "string" && remoteTarget.startsWith(CHILD) ? Number(remoteTarget.split(":")[1]) : undefined;
     const methods = {
       postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {
+        // (the driver has no way to such a window yet)
+        if (childOf !== undefined) { report("console", "warn", ["message to a frame inside a frame of another runtime not delivered"]); return; }
         postToRemoteWindow(remoteTarget, caller, message, options, transfer);
       }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
@@ -23994,6 +24018,8 @@
     const navigate = (u, caller, replace) => {
       // (a frame may not navigate its sibling of another origin: nsContentUtils::CanNavigate)
       if (isSibling) throw new DOMException("Property access denied.", "SecurityError");
+      // (Firefox lets an ancestor do it)
+      if (childOf !== undefined) { report("console", "warn", ["navigation of a frame inside a frame of another runtime not made"]); return; }
       const nav = navigationFrom(caller, u, isEmbedder ? null : false);
       if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
     };
@@ -24003,16 +24029,14 @@
       get(caller, name) {
         if (name in methods) return methods[name];
         if (name === "closed") return false;
-        if (name === "length") return isEmbedder ? embedderFrames().length : 0;
+        if (name === "length") return framesOfRemote(remoteTarget).length;
         if (name === "window" || name === "self" || name === "frames") return faceOf(remoteProxy);
         if (name === "top") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : global.top;
-        if (name === "parent") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : global;
+        if (name === "parent") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : childOf !== undefined ? faceOf(crossOriginWindow(childOf)) : global;
         if (name === "opener") return null;
         if (name === "location") return location;
-        if (isEmbedder && isIndex(name)) {
-          const frame = embedderFrame(caller, Number(name));
-          if (frame !== undefined) return frame;
-        }
+        const frame = frameOfRemote(remoteTarget, name);
+        if (frame !== undefined) return windowOfRemoteFrame(caller, remoteTarget, frame);
         if (name === "then" || typeof name === "symbol") return undefined;
         throw deny(name);
       },
@@ -24021,12 +24045,10 @@
         throw deny(name);
       },
       has(name) {
-        // (an index past the last frame is denied: RemoteOuterWindowProxy::getOwnPropertyDescriptor)
-        if (isEmbedder && isIndex(name)) {
-          if (Number(name) < embedderFrames().length) return true;
-          throw deny(name);
-        }
-        return CROSS_ORIGIN_ALLOWED.has(name);
+        if (CROSS_ORIGIN_ALLOWED.has(name) || frameOfRemote(remoteTarget, name) !== undefined) return true;
+        // (what is neither is denied, not absent: RemoteOuterWindowProxy::getOwnPropertyDescriptor)
+        if (typeof name === "string") throw deny(name);
+        return false;
       },
     };
     if (isEmbedder) embedderAccess = access;
@@ -24566,9 +24588,16 @@
       },
       // the C++ layer's: a frame element's name attribute was set or removed
       frameNameChanged(el) {
-        const win = frameWindowOf(el);
-        if (win && !crossOriginWindowsHeld.has(win)) setContextName(win, readAttribute(el, "name") ?? "");
+        const win = frameWindowOf(el), name = readAttribute(el, "name") ?? "";
+        if (win && !crossOriginWindowsHeld.has(win)) { setContextName(win, name); framesChanged(); }
+        // (its frame in another runtime, or the one that is to come)
+        for (const id of [crossFrameOf.get(el), pendingFrames.get(el)]) {
+          if (id === undefined) continue;
+          remoteFrameNames.set(el, name);
+          try { bridge("frameName", { to: id, name }); } catch (e) {}
+        }
       },
+      framesChanged,
     });
   }
   // The driver's "open": a frame of this runtime's site whose embedder is in another runtime (a page's
@@ -24619,14 +24648,15 @@
       try { bridge("frameResize", { to: id, width, height, dark }); } catch (e) {}
     }
   }
-  // The frames of this window (window.frames) go to the driver when they change, while one of them runs in
-  // another runtime: such a frame reads them as its parent's (embedderFrames).
+  // The frames of this window (window.frames) go to the driver when they or their names change, while one
+  // of them runs in another runtime, which reads them as its parent's, or while this window's embedder
+  // does, which reads them as its frame's (framesOfRemote).
   //
   // They go when the script that changed them ends, and before any other request, as the changes of
   // sessionStorage do. A frame that was just opened is in them at once (openCrossOriginFrame).
   let frameListChanged = false;
   function framesChanged() {
-    if (frameListChanged || !crossFrames.size) return;
+    if (frameListChanged || !(crossFrames.size || isFrameRuntime)) return;
     frameListChanged = true;
     appendOwn(sessionSends, sendFrameList);
     promiseResolve().then(sendFrameList);
@@ -24634,17 +24664,29 @@
   function sendFrameList() {
     if (!frameListChanged) return;
     frameListChanged = false;
-    if (!crossFrames.size) return;
+    if (!crossFrames.size && !isFrameRuntime) return;
     const elements = __mrtWindows(21), frames = [], numbers = new Map();
     for (let i = 1; i < elements.length; i += 2) {
-      appendOwn(frames, [elements[i + 1], crossFrameOf.get(elements[i]) ?? null]);
+      const id = crossFrameOf.get(elements[i]) ?? null;
+      // (the driver knows the name of a frame in another runtime: frameOpen, frameName)
+      appendOwn(frames, [elements[i + 1], id, id === null ? contextNames.byWindow.get(frameWindowOf(elements[i])) ?? "" : ""]);
       numbers.set(elements[i], elements[i + 1]);
     }
     // (every frame that asks for them, also one whose document has not come, and one in a shadow tree,
     // which is not among them)
     const askers = [];
     crossFrames.forEach((el, id) => { appendOwn(askers, [id, numbers.get(el) ?? null]); });
-    try { bridge("frameList", { window: elements[0], frames, askers }); } catch (e) {}
+    try { bridge("frameList", { window: elements[0], frames, askers, own: isFrameRuntime, frame: rootFrameId }); } catch (e) {}
+  }
+  // This window's script gave it another name, by which the windows of another runtime may look for it:
+  // the driver is told of a frame whose embedder is there, else the embedder has it in its list.
+  function ownNameChanged() {
+    if (isFrameRuntime) {
+      try { bridge("frameName", { frame: rootFrameId, name: contextNames.byWindow.get(global) }); } catch (e) {}
+      return;
+    }
+    const el = __mrtWindows(20);
+    if (el) el.ownerDocument.defaultView.__mrt.framesChanged();
   }
   const crossFrameOf = new WeakMap();
   global.__mrt.controlRead.frame = el => listLengthOf(crossFrameOf, el);

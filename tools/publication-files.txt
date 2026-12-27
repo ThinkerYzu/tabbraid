@@ -2596,6 +2596,10 @@ bench/bridge-cases/timers-navigated.html
 bench/bridge-cases/xsite-sibling-messages-child.html
 bench/bridge-cases/xsite-sibling-messages.case.json
 bench/bridge-cases/xsite-sibling-messages.html
+bench/bridge-cases/xsite-frame-names-child.html
+bench/bridge-cases/xsite-frame-names-inner.html
+bench/bridge-cases/xsite-frame-names.case.json
+bench/bridge-cases/xsite-frame-names.html
 bench/bridge-cases/xsite-siblings-child.html
 bench/bridge-cases/xsite-siblings.case.json
 bench/bridge-cases/xsite-siblings.html

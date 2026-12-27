@@ -1,0 +1,4 @@
+{
+  "about": "frames of a window in another runtime: a parent's by name (parent.frames[name], name in parent), and a child's length, frames by index and by name (frames[0].length, frames[0][0], frames[0][name]), also after frames were added, removed and renamed (b99e8b26)",
+  "url_suffix": "?other={other}"
+}

@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>a frame that names itself</title>
+<script>
+addEventListener("message", ev => { window.name = ev.data; ev.source.postMessage("named", "*"); });
+</script>

@@ -1397,8 +1397,9 @@ pub mod types {
     /// shows. Made again by the viewer's bridge.js (windowView), as the C++ layer asks for it.
     pub const CROSS_ORIGIN_VIEW: u16 = 75;
     /// (task 64af4) A window's proxy of a window of another runtime (bridge.js's crossOriginWindow):
-    /// `target` the driver's id of the frame, "parent" (a frame runtime's embedder), or "sibling:N"
-    /// (the embedder's frame of number N, when it runs in another runtime too). Made again by
+    /// `target` the driver's id of the frame, "parent" (a frame runtime's embedder), "sibling:N"
+    /// (the embedder's frame of number N, when it runs in another runtime too) or "child:ID:N" (that of
+    /// the window's own frame ID). Made again by
     /// the record realm's bridge.js (remoteWindow).
     pub const REMOTE_WINDOW: u16 = 76;
     /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
@@ -4345,11 +4346,14 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     return Err(invalid());
                 }
             }
-            // (task 64af4) a window of another runtime: the driver's id of its frame, "parent" or "sibling:N"
+            // (task 64af4) a window of another runtime: the driver's id of its frame, "parent", "sibling:N" or "child:ID:N"
             types::REMOTE_WINDOW => {
-                let sibling = record["target"].as_str().and_then(|t| t.strip_prefix("sibling:"))
-                    .is_some_and(|n| (1..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
-                if record["target"] != "parent" && !sibling && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
+                let digits = |n: &str| (1..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+                let frame_of_remote = record["target"].as_str().is_some_and(|t| match t.strip_prefix("child:") {
+                    Some(rest) => rest.split_once(':').is_some_and(|(id, n)| digits(id) && id.parse().is_ok_and(|id: u64| id <= MAX_FRAME_ID) && digits(n)),
+                    None => t.strip_prefix("sibling:").is_some_and(digits),
+                });
+                if record["target"] != "parent" && !frame_of_remote && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
                     return Err(invalid());
                 }
             }

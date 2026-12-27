@@ -1,0 +1,47 @@
+<!doctype html><meta charset="utf-8"><title>a frame that looks at its parent's frames by name</title>
+<body><script>
+// The frame "alpha" of xsite-frame-names.html (`?other port&page's port`)
+const [other, port] = location.search.slice(1).split("&");
+const result = f => { try { return String(f()); } catch (e) { return e.name; } };
+function add(name, src) {
+  const frame = document.createElement("iframe");
+  frame.name = name;
+  frame.src = src;
+  const loaded = new Promise(resolve => { frame.onload = resolve; });
+  document.body.append(frame);
+  return loaded;
+}
+function look() {
+  const lines = [];
+  for (const name of ["alpha", "own", "beta", "own-script", "gamma", "my-name", "nosuch", "length", ""]) {
+    lines.push(`${name} ` + result(() => {
+      const w = parent.frames[name];
+      for (let i = 0; i < parent.length; i++) if (w === parent[i]) return "frame " + i + (w === window ? " me" : "");
+      return typeof w;
+    }));
+    lines.push(`${name} in ` + result(() => name in parent));
+  }
+  lines.push("beta document " + result(() => typeof parent.beta.document));
+  lines.push("beta parent " + result(() => parent.beta.parent === parent));
+  return lines;
+}
+const steps = {
+  look() {},
+  add: () => add("late", "blank-frame.html"),
+  remove() { document.querySelector("[name=inner]").remove(); },
+  rename() {
+    document.querySelector("[name=late]").name = "renamed";
+    document.querySelector("[name=far]").contentWindow.postMessage("self-named", "*");
+    return new Promise(resolve => { addEventListener("message", ev => { if (ev.data === "named") resolve(); }); });
+  },
+  name() { window.name = "my-name"; },
+};
+addEventListener("message", async ev => {
+  if (ev.source !== parent) return;
+  await steps[ev.data]();
+  parent.postMessage(look(), "*");
+});
+add("inner", "blank-frame.html");
+add("far", `http://127.0.0.1:${other}/xsite-frame-names-inner.html`);
+add("home", `http://localhost:${port}/blank-frame.html`);
+</script>

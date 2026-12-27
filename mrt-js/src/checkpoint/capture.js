@@ -690,12 +690,12 @@
         if (native && native.kind === "window") return windowValue(native.realm);
       }
       // (task 64af4) a window's proxy of a window of another runtime (a frame's, by the driver's id,
-      // "parent", a frame runtime's embedder, or "sibling:N", that one's frame of number N): made again by that window's bridge.js
+      // "parent", a frame runtime's embedder, "sibling:N", that one's frame of number N, or "child:ID:N", that of the window's frame ID): made again by that window's bridge.js
       if (isProxy) {
         const hooks = realmOf(object).remote;
         const target = hooks && hooks.target ? hooks.target(object.unsafeDereference()) : undefined;
         if (target !== undefined) {
-          if (!(target === "parent" || /^sibling:[0-9]{1,15}$/.test(target) || (Number.isSafeInteger(target) && target >= 0))) throw new Error("window of another runtime");
+          if (!(target === "parent" || /^(sibling|child:[0-9]{1,15}):[0-9]{1,15}$/.test(target) || (Number.isSafeInteger(target) && target >= 0))) throw new Error("window of another runtime");
           // (and its cross-origin Location, a proxy its closures hold)
           counted("Proxy");
           counted("Proxy");
