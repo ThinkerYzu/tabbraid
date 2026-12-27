@@ -1,0 +1,5 @@
+{
+  "about": "the checks of idb-navigated-frame on the Firefox bridge (fe80fa6f)",
+  "url_suffix": "?ws={ws}",
+  "probe_every": 14
+}

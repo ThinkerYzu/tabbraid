@@ -224,6 +224,16 @@ if (query.has("same")) {
         document.querySelector("#gone").remove();
         await tick(200);
         out.removedFrame = await upgradeTo2("gone", 5000);
+        // nor does that of a frame that has its next document
+        same.indexedDB.open("navigated", 1);
+        await tick(200);
+        await new Promise(resolve => {
+            const f = document.querySelector("#same");
+            f.onload = resolve;
+            f.srcdoc = "next";
+        });
+        out.navigatedFrame = await upgradeTo2("navigated", 5000);
+        await done(indexedDB.deleteDatabase("navigated"));
         // nor does that of a removed frame of another site, for the site's next frame
         document.querySelector("#cross").remove();
         const next = document.createElement("iframe");

@@ -3654,6 +3654,8 @@ onmessage = e => {{
                                                    [["versionchange", 1, 2], ["closed"]]])
         # a removed frame's connection is closed with its window (task 9a797, on every route)
         self.assertEqual(values["removedFrame"], ["upgradeneeded 1", "success 2"])
+        # and with its document, when the frame gets another one (task fe80fa6f)
+        self.assertEqual(values["navigatedFrame"], ["upgradeneeded 1", "success 2"])
         # and so is one of another site's frame, whose runtime was killed (task a3732feb)
         self.assertEqual(values["removedCrossFrame"], ["upgradeneeded 1", "success 2"])
         if direct:
@@ -3664,8 +3666,8 @@ onmessage = e => {{
         main = (logs / "demo.log").read_text()
         times = [float(ms) for ms in re.findall(rf"mrt-idb-rtt {route} \w+ ([\d.]+)", main)]
         self.assertGreaterEqual(len(times), 50)
-        # the removed frame's window released its connections (its windowClosed)
-        self.assertEqual(main.count(f"mrt-idb-rtt {route} release"), 1)
+        # the removed frame's window and the navigated one's released their connections (idbRelease)
+        self.assertEqual(main.count(f"mrt-idb-rtt {route} release"), 2)
         self.assertEqual(len(times), main.count("mrt-idb-rtt"), "every call took the selected route")
         frame_logs = "".join(f.read_text() for f in logs.glob("demo-frame*.log"))
         self.assertIn(f"mrt-idb-rtt {route} open", frame_logs)
@@ -3684,7 +3686,7 @@ onmessage = e => {{
         # the page's connection, left open, held nothing back: the replaced document's runtime and
         # API processes ended at the commit (mini_realsites.py switch), and the next document has its
         # own, on the same store; the old runtime sent no release
-        self.assertEqual((logs / "demo.log").read_text().count(f"mrt-idb-rtt {route} release"), 1)
+        self.assertEqual((logs / "demo.log").read_text().count(f"mrt-idb-rtt {route} release"), 2)
 
         self.call("stop", {})
         self.assertEqual(self.proc.wait(timeout=10), 0)

@@ -2213,6 +2213,12 @@ bench/bridge-cases/idb-blocked.html
 bench/bridge-cases/idb-blocked.js
 bench/bridge-cases/idb-long-block.case.json
 bench/bridge-cases/idb-long-block.html
+bench/bridge-cases/idb-navigated-frame-bridge.case.json
+bench/bridge-cases/idb-navigated-frame-bridge.html
+bench/bridge-cases/idb-navigated-frame-child.html
+bench/bridge-cases/idb-navigated-frame.case.json
+bench/bridge-cases/idb-navigated-frame.html
+bench/bridge-cases/idb-navigated-frame.js
 bench/bridge-cases/idb-release.html
 bench/bridge-cases/idb-removed-frame-bridge.case.json
 bench/bridge-cases/idb-removed-frame-bridge.html

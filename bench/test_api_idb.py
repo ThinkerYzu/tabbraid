@@ -179,6 +179,24 @@ class IndexedDB(unittest.TestCase):
         self.call('commit',tx=first,client='page')
         self.assertEqual(self.reply('poll',client='worker')['answers'],[])
 
+    def test_waiting_requests_of_a_window_that_went_away(self):
+        # its open is dropped; its delete goes on once the connection it waits for closes, as in Firefox
+        for call,version in (('open',1),('deleteDatabase',0)):
+            with self.subTest(call):
+                db=self.call('open',name=call,version=1,client='page')['state']
+                self.call('commit',tx=db['tx'],client='page')
+                waits=self.call(call,name=call,client='frame',**({'version':2} if call=='open' else {}))
+                self.assertEqual(waits['state']['kind'],'pending')
+                self.call('release',client='frame')
+                self.assertIn(call,[d['name'] for d in self.call('databases')])
+                event,=self.reply('poll',client='page')['events']
+                self.call('versionchanged',db=event['db'],req=event['req'],client='page')
+                self.call('close',db=db['db']['id'],client='page')
+                state=self.call('open',name=call,version=3,client='page')['state']
+                self.assertEqual((state['kind'],state['oldVersion']),('upgradeneeded',version))
+                self.call('commit',tx=state['tx'],client='page')
+                self.call('close',db=state['db']['id'],client='page')
+
     def test_abort_of_a_waiting_transaction_waits_its_turn(self):
         db=self.open()
         first,second,third=(self.tx(db) for _ in range(3))

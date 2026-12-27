@@ -406,7 +406,7 @@
       req = { ...req, origin: global.origin, secure: global.isSecureContext,
         ...(isWorker && !/^(blob|data):/i.test(referrerURL()) ? { docless: true } : {}) };
     }
-    else if (op === "idb") req = { ...req, origin: global.origin, client: idbClient };
+    else if (op === "idb") req = { ...req, origin: global.origin, client: idbClient.id };
     else if (op === "checkpointKeys") {
       const origin = requireCheckpointServices();
       if (origin === "null") throw new Error("checkpoint key has an opaque origin");
@@ -19052,7 +19052,10 @@
   const INTERNAL = {};
   const CLONE_FAIL = {};
   const queueTask = fn => global.__mrt.queueTask(fn);
-  const idbClient = String(Date.now()) + ":" + String(mathRandom());
+  // This window's or worker's name in the IndexedDB calls. A frame's next document gets a new one
+  // (idbRelease): an answer or a queued task of the old document is known by the old name.
+  const newIdbClient = () => String(Date.now()) + ":" + String(mathRandom());
+  const idbClient = { id: newIdbClient() };
   // Whether `v` is a platform object that the structured clone refuses, of this window or another one.
   //
   // The registry that all windows share has the objects the JS layer makes; the C++ layer knows the
@@ -19087,7 +19090,7 @@
   // or reads indexedDB. Until then the hooks stand in: with no database open there is nothing to
   // clean up after the microtasks, to report or to lose.
   const idbFactory = { value: null };
-  // what this window's IndexedDB does when the window goes (set by the piece; windowClosed)
+  // what this window's IndexedDB does when its document goes (set by the piece; windowClosed, frameNavigated)
   const idbRelease = { run: null };
   // The Firefox bridge has events for the IndexedDB clients `ids` (idb_bridge.js `others`), which make no
   // call while idle: each is told to fetch its own. `wake` is set by the piece. The page's thread passes
@@ -19154,7 +19157,11 @@
   // (SPEC decision 20). An answer still pending in Firefox adds nothing: it waits on this runtime.
   let idbLastMs = 0, idbLastWait = 0;
   const idbPending = v => v !== null && typeof v === "object" && (v.pending !== undefined || (v.state && v.state.kind === "pending"));
-  const idbTask = idbCallback => function idbDelivery() { idbCallback(); };
+  // (a task of a document that has gone does nothing: idbRelease)
+  const idbTask = idbCallback => {
+    const client = idbClient.id;
+    return function idbDelivery() { if (client === idbClient.id) idbCallback(); };
+  };
   const afterIdb = fn => {
     const ms = idbLastMs, task = idbTask(fn);
     return ms > 0 ? global.__mrt.queueAt(task, clockNow() + ms) : queueTask(task);
@@ -19290,14 +19297,31 @@
     }
     return moved;
   }
-  // (nsGlobalWindowInner::FreeInnerObjects: IDBDatabase::DisconnectFromOwner aborts the transactions
-  // and closes) this window is gone, a removed frame's: the API process closes its connections,
-  // aborts its live transactions and drops its opens not answered yet, which would otherwise block
-  // another window's upgrade or delete for ever (task 9a797). The bridge tab does the same, as its
-  // own window stays. A navigated page's runtime ends with its API processes or its tab.
+  // Ends what this window's document has in IndexedDB: the frame was removed or gets its next document.
+  //
+  // As nsGlobalWindowInner::FreeInnerObjects does (IDBDatabase::DisconnectFromOwner), without an event:
+  // the API process or the bridge tab closes the connections, aborts the live transactions and drops the
+  // opens not answered yet, which would otherwise block another window's upgrade or delete for ever
+  // (task 9a797). Deletes go on. A navigated frame keeps its window (B379), so the objects that a script
+  // still holds are closed here too, and nothing of the old document is left for the next one (task
+  // fe80fa6f). A navigated page's runtime ends with its API processes or its tab.
+  // (`calls`: every window's. An open whose success is not delivered yet is in none of the tables)
   idbRelease.run = () => {
-    if (!idbNative && !idbDatabases.size && !idbLiveTx.size && !idbAwaited.size) return;
+    if (!calls.idb) return;
     try { bridge("idb", { call: "release" }); } catch (e) {}
+    for (const tx of idbLiveTx) {
+      tx._aborted = tx._sentCommitOrAbort = true;
+      tx._state = "finished";
+      tx._responses.length = 0;
+      tx._fireAbort = null;
+      tx._db._transactions.delete(tx);
+    }
+    for (const db of idbDatabases.values()) db._closed = true;
+    for (const table of [idbLiveTx, idbDatabases, idbAwaited, idbWaiters, idbAnswers]) table.clear();
+    idbArrived.length = 0;
+    idbFinishEvents = 0;
+    idbReopen = false;
+    idbClient.id = newIdbClient();
   };
   // Native connections in another window/worker need versionchange delivery
   // even while their owner makes no requests, and so do answers that wait for another
@@ -19308,7 +19332,7 @@
   const idbPollNeeded = () => idbWaiters.size > 0 || (idbNative && idbDatabases.size > 0);
   let idbEventsDue = false;
   idbWake.wake = ids => {
-    if (!ids.includes(idbClient)) return;
+    if (!ids.includes(idbClient.id)) return;
     idbEventsDue = true;
     global.__mrt.queueAt(pollNativeIdb, clockNow());
   };
@@ -19370,7 +19394,7 @@
         if (ev.type === "versionchange") versionChanged(true);
         continue;
       }
-      queueTask(() => {
+      queueTask(idbTask(() => {
         if (ev.type === "versionchange") {
           if (db._closed) return versionChanged(true);
           db.dispatchEvent(trustEvent(new IDBVersionChangeEvent("versionchange", { oldVersion: ev.oldVersion, newVersion: ev.newVersion })));
@@ -19380,7 +19404,7 @@
           for (const tx of db._transactions) tx._abort(new DOMException(IDB_MSG.AbortError, "AbortError"));
           db.dispatchEvent(trustEvent(new Event("close")));
         }
-      });
+      }));
     }
   }
 
@@ -19569,7 +19593,7 @@
         if (this._state === "active") this._state = "inactive";
         this._onRequestFinished();
         if (this._fireAbort && !this._responses.length) {
-          queueTask(this._fireAbort);
+          queueTask(idbTask(this._fireAbort));
           this._fireAbort = null;
         }
       });
@@ -19611,7 +19635,7 @@
         // one that still waits for an earlier transaction aborts in its turn (B559)
         if (result.pending !== undefined) return this._whenAnswered(result, fire);
         this._holdAnswers();
-        queueTask(fire);
+        queueTask(idbTask(fire));
         return;
       }
       // The requests' error events come first. Those of a transaction that has not started wait for
@@ -22881,6 +22905,8 @@
     // (`facts`: startNavigationTiming's)
     frameNavigated(url, referrer = "", noStore = false, source = null, answer = null, base = null, facts = {}) {
       global.__mrt.pageReplaced();
+      // (first of all: the call names the old document's origin)
+      if (idbRelease.run) idbRelease.run();
       // (the old document's frames of other sites end with it, as its other frames have: CloseFramesOf)
       for (const el of [...crossFrames.values()]) if (el.ownerDocument !== document) replaceCrossOriginFrame(el);
       // (a new document has no user activation; the first one keeps the initial about:blank's, whose

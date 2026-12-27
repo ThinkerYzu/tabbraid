@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>holds a connection, or asks</title>
+<script>
+// A frame of idb-navigated-frame.js: ?hold-NAME, ?ask-NAME, or ?idle.
+const [does, ...rest] = decodeURIComponent(location.search.slice(1)).split("-"), name = rest.join("-");
+if (does === "hold") {
+  const open = indexedDB.open(name, 1);
+  open.onsuccess = () => parent.postMessage("connected", "*");
+} else if (does === "ask") {
+  const seen = [], open = indexedDB.open(name, 2);
+  for (const type of ["blocked", "upgradeneeded", "success", "error"]) open.addEventListener(type, () => seen.push(type));
+  const tell = () => parent.postMessage("asked: " + (seen.join(", ") || "nothing"), "*");
+  open.addEventListener("success", () => { open.result.close(); tell(); });
+  setTimeout(tell, 2500);
+}
+</script>

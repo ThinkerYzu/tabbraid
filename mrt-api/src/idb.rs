@@ -130,6 +130,8 @@ struct Opening {
     asks: u32,
     finished: bool,
     client: String,
+    /// A delete whose window went away (`release`): `run_deletes` finishes it.
+    left: bool,
 }
 #[derive(Clone)]
 struct Cursor {
@@ -453,8 +455,8 @@ impl State {
     /// Forget a client whose window went away, a removed frame's (task 9a797). Gecko's
     /// nsGlobalWindowInner::FreeInnerObjects reaches IDBDatabase::DisconnectFromOwner, which aborts
     /// and closes. Here its connections close, its unfinished transactions abort (an upgrade with
-    /// them, which fails its open), and its opens, deletes, answers and events not taken are
-    /// dropped. Another client's open, delete or transaction that waited on them goes on at the
+    /// them, which fails its open), and its opens, answers and events not taken are dropped. Its
+    /// deletes that wait go on without it, as in Firefox (`run_deletes`). Another client's open, delete or transaction that waited on them goes on at the
     /// next pump. Answers how many connections and aborted transactions it had.
     fn release(&mut self, client: &str, store: &Store, origin: &str) -> Result<Value> {
         let dbs = self
@@ -482,7 +484,10 @@ impl State {
         let owned = txs.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
         self.pending.retain(|_, req| !owned.contains(&number(req, "tx")));
         self.answers.retain(|a| a.client != client);
-        self.opens.retain(|_, o| o.client != client);
+        self.opens.retain(|_, o| o.client != client || (o.delete && !o.finished));
+        for o in self.opens.values_mut().filter(|o| o.client == client) {
+            o.left = true;
+        }
         self.events.retain(|e| text(e, "client") != client);
         for o in self.opens.values_mut() {
             o.told.retain(|db, _| !dbs.contains(db));
@@ -528,6 +533,22 @@ impl State {
             }
         }
     }
+    /// Goes on with the deletes whose window went away, which nobody asks for any more: each runs in
+    /// the first call after the last connection to its database closed. To call after each call.
+    fn run_deletes(&mut self, store: &Store, origin: &str) {
+        let left = self.opens.iter().filter(|(_, o)| o.left).map(|(id, _)| *id);
+        for id in left.collect::<Vec<_>>() {
+            // (a step answers `blocked` once before it looks at the connections again)
+            loop {
+                match self.open_step(id, store, origin) {
+                    Ok(state) if state["kind"] == "blocked" => continue,
+                    Ok(state) if state["kind"] == "pending" => {}
+                    _ => drop(self.opens.remove(&id)),
+                }
+                break;
+            }
+        }
+    }
     /// Answers one call. Every reply also brings what its client waits for: the `versionchange`
     /// events of its databases (`events`) and the answers to its queued requests (`answers`), so
     /// that a client with many waiting transactions need not ask for each (B552).
@@ -558,6 +579,7 @@ impl State {
         };
         if valid {
             self.pump(store, origin);
+            self.run_deletes(store, origin);
         }
         let mut events = vec![];
         self.events.retain(|event| {
@@ -656,6 +678,7 @@ impl State {
                         asks: 0,
                         finished: false,
                         client: text(r, "client").into(),
+                        left: false,
                     },
                 );
                 let state = self.open_step(id, store, origin)?;

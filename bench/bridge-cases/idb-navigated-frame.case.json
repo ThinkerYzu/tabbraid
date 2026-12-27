@@ -1,0 +1,6 @@
+{
+  "about": "the IndexedDB connections, transactions and waiting requests of a frame's document end when the frame gets another document, in the native store (fe80fa6f)",
+  "url_suffix": "?ws={ws}",
+  "env": {"API_PROCESS": "all"},
+  "probe_every": 14
+}
