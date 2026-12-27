@@ -24496,23 +24496,13 @@
     let crossView = inProcessViews.get(viewedWindow);
     if (crossView) return crossView;
     const methods = {
-      // (the message's source is the window whose script called it, which may be another window of
-      // this origin than the one that made the view)
-      postMessage: __mrtWithIncumbent((caller, message, options = "/", transfer = []) => {
+      // (the calling window sends it, which may be another window of this origin than the one that made
+      // the view: it is the message's source, and an error is of its realm)
+      postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {
         const remote = remoteFrameOwner(viewedWindow);
         if (remote) { remote.mrt.postToRemoteFrame(remote.id, caller || global, message, options, transfer); return; }
-        let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
-        const list = windowTransferList(options, transfer);
-        const from = caller && caller !== global && caller.__mrt && typeof caller.__mrt.receiveMessage === "function" ? caller : global;
-        const origin = from.origin;
-        if (targetOrigin === "/") targetOrigin = origin;
-        else if (targetOrigin !== "*") {
-          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
-        }
-        const env = encodeMessage(message, list, "local");
-        // targetOrigin is checked when the message is dispatched (the target may have navigated);
-        // the task is the target's own windowMessageTask, which a checkpoint saves (task 64af4)
-        viewedWindow.__mrt.queueWindowMessage(env, targetOrigin, origin, from);
+        const sender = caller && caller !== global && caller.__mrt && typeof caller.__mrt.sendWindowMessage === "function" ? caller : global;
+        sender.__mrt.sendWindowMessage(viewedWindow, message, options, transfer);
       }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
@@ -25208,6 +25198,20 @@
     },
     isRemoteFrame: (id, win) => windowOfFace(id) === win,
     postToRemoteFrame: postToRemoteWindow,
+    // This window's script posts `message` to `target`, a window of this runtime of another origin
+    // (crossOriginView)
+    sendWindowMessage(target, message, options = "/", transfer = []) {
+      let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
+      const list = windowTransferList(options, transfer);
+      if (targetOrigin === "/") targetOrigin = global.origin;
+      else if (targetOrigin !== "*") {
+        try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+      }
+      const env = encodeMessage(message, list, "local");
+      // targetOrigin is checked when the message is dispatched (the target may have navigated);
+      // the task is the target's own windowMessageTask, which a checkpoint saves (task 64af4)
+      target.__mrt.queueWindowMessage(env, targetOrigin, global.origin, global);
+    },
     // This window's script posts `message` to a window of another runtime; `route` says to which
     // (frameMessage's `to`, `frame` and `sibling`)
     sendFrameMessage(route, message, options = "/", transfer) {

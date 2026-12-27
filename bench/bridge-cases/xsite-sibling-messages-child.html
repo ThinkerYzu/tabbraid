@@ -25,8 +25,8 @@ function start(origins) {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = ev => { lines.push(`port to ${names[i]}: ${ev.data}`); answered(); };
     parent[i].postMessage({ ask: "to any", from: who }, "*", [port2]);
-    // (an error is of this frame's realm; not looked at between frames of one site)
-    const mine = e => new URL(origins[i]).hostname === location.hostname ? "" : e instanceof DOMException;
+    // (an error is of this frame's realm)
+    const mine = e => e instanceof DOMException;
     try { parent[i].postMessage(() => {}, "*"); } catch (e) { lines.push(`a function to ${names[i]}: ${e.name} ${mine(e)}`); }
     try { parent[i].postMessage(1, "no url"); } catch (e) { lines.push(`a bad origin to ${names[i]}: ${e.name} ${mine(e)}`); }
   }
