@@ -1,18 +1,20 @@
-//! The keyframes of CSS animations, for `KeyframeEffect.getKeyframes()`, and the animated styles of a
-//! view transition's pseudo-elements (tab-hibernation B612, 676e794f).
+//! The keyframes of CSS animations, for `KeyframeEffect.getKeyframes()`, the animated styles of a
+//! view transition's pseudo-elements (tab-hibernation B612, 676e794f), and the values of
+//! `Element.animate()` animations for `getComputedStyle` (B640, ae4415d6).
 //!
 //! Stylo's animation engine (animations.rs) runs the animations of elements, `::before` and `::after`,
 //! and keeps computed values only. The `::view-transition-*` pseudo-elements are not in it: bridge.js
 //! runs their animations and tells how far each is (`Dom::view_transitions`), and their values at that
-//! progress are computed here, when a style is asked for.
+//! progress are computed here, when a style is asked for. So are those of a script's animations of
+//! any element: prelude.js runs them, and gives how far each is with the read.
 
 use crate::{computed, StyleDom, Tree, TreeScope, UA_LOCK};
 use mrt_dom::{CapturedElement, NodeId, PseudoAnimation};
-use style::context::CascadeInputs;
+use style::animation::AnimationSetKey;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
 use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
 use style::properties::{ComputedValues, Importance, LonghandId, OwnedPropertyDeclarationId, PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId, PropertyDeclarationIdSet};
-use style::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags};
+use style::rule_tree::{CascadeLevel, CascadeOrigin};
 use style::selector_parser::PseudoElement;
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::{SharedRwLockReadGuard, StylesheetGuards};
@@ -289,24 +291,59 @@ impl StyleDom {
                 },
                 None => (self.tree.script_keyframes(animation, &base), composition(&animation.composite).unwrap_or(AnimationComposition::Replace)),
             };
-            self.add_animation_values(root, pseudo, &base_parent, &base, &keyframes, composite, animation.progress, &mut values);
+            self.add_animation_values(root, Some((pseudo, &base_parent)), &base, &keyframes, composite, animation.progress, &mut values);
         }
         if values.is_empty() {
             return style;
         }
-        self.with_animation_rule(root, pseudo, parent, &style, PropertyDeclarationBlock::from_animation_value_map(&values))
+        self.with_animation_rule(root, Some((pseudo, parent)), &style, CascadeOrigin::Animations, &PropertyDeclarationBlock::from_animation_value_map(&values))
+    }
+
+    /// `style`, that of an element or of its pseudo-element, with the values of the script's `animations`
+    /// on it, the last one on top. They are over its CSS animations and transitions.
+    // Gecko: EffectCompositor::GetServoAnimationRule, for both levels
+    pub fn script_animated_style(&self, id: NodeId, pseudo: Option<&PseudoElement>, style: ServoArc<ComputedValues>, animations: &[PseudoAnimation]) -> Option<ServoArc<ComputedValues>> {
+        let parent = if pseudo.is_some() { Some(self.style_for_query(id)?) } else { None };
+        let pseudo_and_parent = pseudo.zip(parent.as_deref());
+        let base = self.without_animations(id, pseudo, style.clone())?;
+        let (mut values, transitions) = {
+            let key = AnimationSetKey { node: style::dom::OpaqueNode(id as usize), pseudo_element: pseudo.cloned() };
+            let (animations, now) = (&self.sheet_cache.animations, self.sheet_cache.animation_time);
+            let values = animations.sets.read().get(&key).and_then(|set| set.get_value_map_for_active_animations(now));
+            (values.unwrap_or_default(), animations.get_transition_declarations(&key, now, &self.tree.guard))
+        };
+        for animation in animations {
+            let keyframes = self.tree.script_keyframes(animation, &base);
+            let composite = composition(&animation.composite).unwrap_or(AnimationComposition::Replace);
+            self.add_animation_values(id, pseudo_and_parent, &base, &keyframes, composite, animation.progress, &mut values);
+        }
+        if values.is_empty() {
+            return Some(style);
+        }
+        let mut animated = self.with_animation_rule(id, pseudo_and_parent, &style, CascadeOrigin::Animations, &PropertyDeclarationBlock::from_animation_value_map(&values));
+        // The transitions' level is above, but a property that an animation has too is the animation's
+        if let Some(transitions) = transitions {
+            let mut others = PropertyDeclarationBlock::new();
+            for declaration in transitions.read_with(&self.tree.guard.read()).normal_declaration_iter() {
+                if !values.contains_key(&declaration.id().to_owned()) {
+                    others.push(declaration.clone(), Importance::Normal);
+                }
+            }
+            animated = self.with_animation_rule(id, pseudo_and_parent, &animated, CascadeOrigin::Transitions, &others);
+        }
+        Some(animated)
     }
 
     /// Puts the values of one animation at `progress` in `values`, which has those of the animations
     /// under it.
-    fn add_animation_values(&self, root: NodeId, pseudo: &PseudoElement, parent: &ComputedValues, style: &ServoArc<ComputedValues>, keyframes: &[Keyframe], composite: AnimationComposition, progress: f64, values: &mut AnimationValueMap) {
+    fn add_animation_values(&self, id: NodeId, pseudo: Option<(&PseudoElement, &ComputedValues)>, style: &ServoArc<ComputedValues>, keyframes: &[Keyframe], composite: AnimationComposition, progress: f64, values: &mut AnimationValueMap) {
         // Each keyframe's values are read from the style that its declarations give
         let styles: Vec<_> = keyframes.iter().map(|k| {
             let mut block = PropertyDeclarationBlock::new();
             for declaration in k.values.iter().filter_map(|(_, declaration)| declaration.as_ref()) {
                 block.push(declaration.clone(), Importance::Normal);
             }
-            if block.is_empty() { style.clone() } else { self.with_animation_rule(root, pseudo, parent, style, block) }
+            if block.is_empty() { style.clone() } else { self.with_animation_rule(id, pseudo, style, CascadeOrigin::Animations, &block) }
         }).collect();
         let mut animated = PropertyDeclarationIdSet::default();
         for (property, _) in keyframes.iter().flat_map(|k| &k.values) {
@@ -337,18 +374,15 @@ impl StyleDom {
         }
     }
 
-    /// The style of a pseudo-element cascaded again with `block` at the animations' level.
-    fn with_animation_rule(&self, root: NodeId, pseudo: &PseudoElement, parent: &ComputedValues, style: &ServoArc<ComputedValues>, block: PropertyDeclarationBlock) -> ServoArc<ComputedValues> {
-        let tree = &self.tree;
-        let _scope = TreeScope::enter(tree);
-        let block = ServoArc::new(tree.guard.wrap(block));
-        let guards = StylesheetGuards { author: &tree.guard.read(), ua_or_user: &UA_LOCK.read() };
-        let mut important_changed = false;
-        let level = CascadeLevel::new(CascadeOrigin::Animations);
-        let Some(rules) = self.stylist.rule_tree().update_rule_at_level(level, LayerOrder::root(), Some(block.borrow_arc()), style.rules(), &guards, &mut important_changed) else {
-            return style.clone();
+    /// The style of an element, or of the pseudo-element given with the style that it inherits from,
+    /// cascaded again with only `block` at the level of `origin`, the animations or the transitions.
+    fn with_animation_rule(&self, id: NodeId, pseudo: Option<(&PseudoElement, &ComputedValues)>, style: &ServoArc<ComputedValues>, origin: CascadeOrigin, block: &PropertyDeclarationBlock) -> ServoArc<ComputedValues> {
+        let block = ServoArc::new(self.tree.guard.wrap(block.clone()));
+        let rules = {
+            let guards = StylesheetGuards { author: &self.tree.guard.read(), ua_or_user: &UA_LOCK.read() };
+            let mut important_changed = false;
+            self.stylist.rule_tree().update_rule_at_level(CascadeLevel::new(origin), LayerOrder::root(), Some(block.borrow_arc()), style.rules(), &guards, &mut important_changed)
         };
-        let inputs = CascadeInputs { rules: Some(rules), visited_rules: None, flags: style.flags.for_cascade_inputs(), included_cascade_flags: RuleCascadeFlags::empty() };
-        self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(parent), Some(tree.handle(root)))
+        rules.map_or_else(|| style.clone(), |rules| self.cascade_again(id, pseudo, style, rules))
     }
 }

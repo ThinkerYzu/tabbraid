@@ -338,6 +338,17 @@ struct LayoutReads {
     computed_unstyled: ComputedReads,
 }
 
+/// Which value of a property `PresShell::computed_value` reads.
+enum ValueRead {
+    /// What `getComputedStyle` gives.
+    Resolved,
+    /// The same with these animations of a script in effect on the element or pseudo-element. It is not
+    /// kept, because the animations move on.
+    Animated(Vec<mrt_style::mrt_dom::PseudoAnimation>),
+    /// What `commitStyles()` writes: the computed value (`StyleDom::committed_value`).
+    Committed,
+}
+
 /// Computed values by element, pseudo-element and property name.
 type ComputedReads = HashMap<(NodeId, Option<mrt_style::style::selector_parser::PseudoElement>, String), String>;
 
@@ -1425,8 +1436,9 @@ impl Host {
 
     /// `getComputedStyle(node, pseudo).getPropertyValue(name)`: style and layout flushed (as a layout
     /// read), then the value from its document's layout thread (mrt_layout::GetComputedPropertyValue).
-    /// "" when the last flush's layout panicked, or the node's document has no layout.
-    fn computed_value(&mut self, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> String {
+    /// "" when the last flush's layout panicked, or the node's document has no layout, or
+    /// another value of the property (`ValueRead`).
+    fn computed_value(&mut self, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str, read: ValueRead) -> String {
         let doc = self.layout_document(node).unwrap_or(mrt_style::mrt_dom::DOCUMENT);
         if !self.flush_document(doc) {
             return String::new();
@@ -1435,7 +1447,8 @@ impl Host {
         let shell = &self.shells[&doc];
         let styled = shell.restyle.is_styled(node);
         let reads = if styled { &shell.reads.computed } else { &shell.reads.computed_unstyled };
-        if let Some(v) = reads.get(&key) {
+        let kept = matches!(read, ValueRead::Resolved);
+        if let Some(v) = reads.get(&key).filter(|_| kept) {
             return v.clone();
         }
         if !styled {
@@ -1444,10 +1457,10 @@ impl Host {
         let Some(thread) = &self.shells[&doc].layout_thread else {
             return String::new();
         };
-        let (dom, value) = thread.computed_value(std::mem::take(&mut self.dom), node, pseudo, name);
+        let (dom, value) = thread.computed_value(std::mem::take(&mut self.dom), node, pseudo, name, read);
         self.dom = dom;
         let shell = self.shells.get_mut(&doc).unwrap();
-        if shell.boxes.is_some() {
+        if kept && shell.boxes.is_some() {
             let reads = if styled { &mut shell.reads.computed } else { &mut shell.reads.computed_unstyled };
             reads.insert(key, value.clone());
         }
@@ -1987,7 +2000,7 @@ enum LayoutMessage {
     DropStyle(Dom),
     /// `getComputedStyle(node, pseudo).getPropertyValue(name)` right after a flush: the DOM is the one
     /// the flush gave back, unchanged since, and goes back with the value.
-    ComputedValue { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String },
+    ComputedValue { dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: String, read: ValueRead },
     /// The side tables of these elements' attributes brought up to the DOM (`Host::sync_unstyled`), which
     /// goes back.
     SyncAttributes { dom: Dom, nodes: Vec<NodeId> },
@@ -2074,8 +2087,8 @@ impl LayoutThread {
                             let dom = state.clear(dom);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed: String::new(), subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
-                        LayoutMessage::ComputedValue { dom, node, pseudo, name } => {
-                            let (dom, computed) = computed_value(&mut state, dom, node, pseudo, &name);
+                        LayoutMessage::ComputedValue { dom, node, pseudo, name, read } => {
+                            let (dom, computed) = computed_value(&mut state, dom, node, pseudo, &name, &read);
                             let _ = reply_tx.send(LayoutReply { scroll_adjustments: Vec::new(), dom, boxes: None, restyle_state: Default::default(), computed, subdocuments: HashMap::new(), offsets: None, resize_boxes: Vec::new(), intersections: Vec::new(), hits: Vec::new(), inner_text: None, animating: false, throttled_until: None });
                         }
                         LayoutMessage::SyncAttributes { dom, nodes } => {
@@ -2197,8 +2210,8 @@ impl LayoutThread {
         reply
     }
 
-    fn computed_value(&self, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
-        let reply = self.ask(LayoutMessage::ComputedValue { dom, node, pseudo, name: name.to_string() });
+    fn computed_value(&self, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str, read: ValueRead) -> (Dom, String) {
+        let reply = self.ask(LayoutMessage::ComputedValue { dom, node, pseudo, name: name.to_string(), read });
         (reply.dom, reply.computed)
     }
 
@@ -2748,13 +2761,17 @@ fn animation_play_state(state: &mut LayoutState, dom: Dom, node: NodeId, number:
 
 /// A computed value on the layout thread, from the style data and frames of the last flush (which the
 /// DOM has not changed since). A panic (a feature that is not ported) answers "".
-fn computed_value(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str) -> (Dom, String) {
+fn computed_value(state: &mut LayoutState, dom: Dom, node: NodeId, pseudo: Option<mrt_style::style::selector_parser::PseudoElement>, name: &str, read: &ValueRead) -> (Dom, String) {
     let Some(sd) = state.style.as_mut() else {
         return (dom, String::new());
     };
     sd.attach_dom_unchanged(dom);
     let sd = &**sd;
-    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mrt_layout::GetComputedPropertyValue(sd, node, pseudo, name))).unwrap_or_default();
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match read {
+        ValueRead::Resolved => mrt_layout::GetComputedPropertyValue(sd, node, pseudo, name),
+        ValueRead::Animated(animations) => mrt_layout::GetAnimatedPropertyValue(sd, node, pseudo, name, animations),
+        ValueRead::Committed => sd.committed_value(node, name),
+    })).unwrap_or_default();
     (state.style.as_mut().unwrap().detach_dom(), value)
 }
 
@@ -5078,6 +5095,23 @@ fn computed_style_pseudo(argument: &str) -> Result<Option<mrt_style::style::sele
     }
 }
 
+/// The animations that prelude.js's `animationProgress` wrote: for each a pseudo-element, a CSS
+/// animation's name or "" for a script's, the progress, the composite, a number of keyframes and an
+/// offset, an easing, a composite and declarations for each, all with a NUL after them.
+fn animations_from(text: &str) -> Vec<mrt_style::mrt_dom::PseudoAnimation> {
+    let mut fields = text.split_terminator('\0');
+    let mut animations = Vec::new();
+    while let (Some(pseudo), Some(name), Some(progress), Some(composite), Some(count)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) {
+        let mut keyframes = Vec::new();
+        for _ in 0..count.parse().unwrap_or(0) {
+            let (Some(offset), Some(easing), Some(composite), Some(css)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { break };
+            keyframes.push(mrt_style::mrt_dom::ScriptKeyframe { offset: offset.parse().unwrap_or(0.0), easing: easing.into(), composite: composite.into(), css: css.into() });
+        }
+        animations.push(mrt_style::mrt_dom::PseudoAnimation { pseudo: pseudo.into(), name: (!name.is_empty()).then(|| name.into()), progress: progress.parse().unwrap_or(0.0), composite: composite.into(), keyframes });
+    }
+    animations
+}
+
 /// The client rectangles of the range from (`start`, `start_offset`) to (`end`, `end_offset`), four
 /// numbers each, or with `union` the one around them; "" for none.
 #[unsafe(no_mangle)]
@@ -5115,7 +5149,7 @@ extern "C" fn mrt_dom_computed_style(
     let result = match op {
         0 => {
             match computed_style_pseudo(pseudo) {
-                Ok(pseudo) if valid(h, id) => h.computed_value(id, pseudo, name),
+                Ok(pseudo) if valid(h, id) => h.computed_value(id, pseudo, name, ValueRead::Resolved),
                 _ => String::new(),
             }
         }
@@ -5158,23 +5192,19 @@ extern "C" fn mrt_dom_computed_style(
             _ => String::new(),
         },
         // the animations on the active view transition's pseudo-elements that have a value now, in
-        // `name`: a pseudo-element, a CSS animation's name or "" for a script's, the progress, the
-        // composite, a number of keyframes and an offset, an easing, a composite and declarations for
-        // each, all with a NUL after them
+        // `name` (`animations_from`)
         19 => {
-            let mut fields = name.split_terminator('\0');
-            let mut animations = Vec::new();
-            while let (Some(pseudo), Some(name), Some(progress), Some(composite), Some(count)) = (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) {
-                let mut keyframes = Vec::new();
-                for _ in 0..count.parse().unwrap_or(0) {
-                    let (Some(offset), Some(easing), Some(composite), Some(css)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { break };
-                    keyframes.push(mrt_style::mrt_dom::ScriptKeyframe { offset: offset.parse().unwrap_or(0.0), easing: easing.into(), composite: composite.into(), css: css.into() });
-                }
-                animations.push(mrt_style::mrt_dom::PseudoAnimation { pseudo: pseudo.into(), name: (!name.is_empty()).then(|| name.into()), progress: progress.parse().unwrap_or(0.0), composite: composite.into(), keyframes });
-            }
-            if valid(h, id) { h.set_view_transition_animations(id, animations); }
+            if valid(h, id) { h.set_view_transition_animations(id, animations_from(name)); }
             String::new()
         }
+        // op 0 for an element or pseudo-element with a script's animations in effect: `name` has the
+        // property, a NUL and the animations (`animations_from`)
+        23 => match (computed_style_pseudo(pseudo), name.split_once('\0')) {
+            (Ok(pseudo), Some((name, animations))) if valid(h, id) => h.computed_value(id, pseudo, name, ValueRead::Animated(animations_from(animations))),
+            _ => String::new(),
+        },
+        // the value of the property `name` that `commitStyles()` puts in the style attribute of `id`
+        24 => if valid(h, id) { h.computed_value(id, None, name, ValueRead::Committed) } else { String::new() },
         // whether a navigation from or to the document of element `id` makes a view transition
         20 => if valid(h, id) { h.view_transition(id, ViewTransitionQuery::Rule, "none") } else { "none".to_string() },
         // cancels the CSS animation or transition with the number `name` (op 8's rows) of element `id`

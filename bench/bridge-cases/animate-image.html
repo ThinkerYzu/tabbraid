@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<!-- Transitions and Element.animate() of background-image and other properties, in
+     getComputedStyle (B640); transform as a matrix, and commitStyles() of CSS animations. -->
+<html><head><meta charset="utf-8"><title>animate-image</title>
+<style>
+.t { background-image: url(under.png); font-size: 20px }
+.t::before { content: "x"; background-image: url(before.png) }
+@keyframes k { from, to { background-image: url(k.png); border-top-color: rgb(1, 2, 3); transform: rotate(90deg); margin-left: 7px } }
+</style></head>
+<body>
+<script>
+  window.__log = [];
+  const log = (...a) => window.__log.push(a.join(" ").replaceAll(location.origin, ""));
+  const make = () => { const e = document.createElement("div"); e.className = "t"; document.body.append(e); return e; };
+
+  // Transitions, at a quarter and at three quarters: only transition-behavior: allow-discrete starts one.
+  const pairs = [
+    ["background-image", "url(a.png)", "url(b.png)"],
+    ["background-image", "none", "url(b.png)"],
+    ["background-image", "linear-gradient(red, blue)", "linear-gradient(lime, blue)"],
+    ["border-image-source", "url(a.png)", "url(b.png)"],
+    ["mask-image", "url(a.png)", "url(b.png)"],
+    ["list-style-image", "url(a.png)", "url(b.png)"],
+    ["background-color", "rgb(0, 0, 0)", "rgb(200, 100, 40)"],
+  ];
+  for (const [property, from, to] of pairs) for (const which of [property, "all"]) for (const behavior of ["normal", "allow-discrete"]) for (const delay of ["-25s", "-75s"]) {
+    const e = make();
+    e.style.setProperty(property, from);
+    getComputedStyle(e).getPropertyValue(property);
+    e.style.transition = `${which} 100s linear ${delay} ${behavior}`;
+    e.style.setProperty(property, to);
+    log("transition", property, to, which, behavior, delay, getComputedStyle(e).getPropertyValue(property), e.getAnimations().length);
+    e.remove();
+  }
+
+  // animate(), paused at some times
+  const animated = (name, keyframes, options, properties) => {
+    const e = make();
+    const a = e.animate(keyframes, { duration: 100, ...options });
+    a.pause();
+    for (const time of [0, 25, 50, 75, 100]) {
+      a.currentTime = time;
+      const s = getComputedStyle(e);
+      log("animate", name, time, properties.map(p => s.getPropertyValue(p)).join(" | "));
+    }
+    a.cancel();
+    log("animate", name, "canceled", properties.map(p => getComputedStyle(e).getPropertyValue(p)).join(" | "));
+    e.remove();
+  };
+  const image = ["background-image"], fill = { fill: "both" };
+  animated("image", { backgroundImage: ["url(a.png)", "url(b.png)"] }, {}, image);
+  animated("image, filled", { backgroundImage: ["url(a.png)", "url(b.png)"] }, fill, image);
+  animated("one keyframe", { backgroundImage: "url(a.png)" }, fill, image);
+  animated("list, no first", [{ offset: 1, backgroundImage: "url(a.png)" }], fill, image);
+  animated("list, no last", [{ offset: 0, backgroundImage: "url(a.png)" }], fill, image);
+  animated("gradients", { backgroundImage: ["linear-gradient(red, blue)", "none"] }, fill, image);
+  animated("several", { backgroundImage: ["url(a.png), none", "url(b.png)"] }, fill, image);
+  animated("inherit", { backgroundImage: ["initial", "inherit"] }, fill, image);
+  animated("bad value", { backgroundImage: ["url(a.png)", "nonsense"] }, fill, image);
+  animated("three", [{ backgroundImage: "url(a.png)" }, { backgroundImage: "url(b.png)", offset: 0.2 }, { backgroundImage: "url(c.png)" }], fill, image);
+  animated("easing", { backgroundImage: ["url(a.png)", "url(b.png)"], easing: "steps(1, start)" }, fill, image);
+  animated("effect easing", { backgroundImage: ["url(a.png)", "url(b.png)"] }, { ...fill, easing: "steps(1, end)" }, image);
+  animated("shorthand", { background: ["url(a.png)", "url(b.png) red"] }, fill, ["background-image", "background-color"]);
+  animated("other images", { borderImageSource: ["url(a.png)", "url(b.png)"], maskImage: ["none", "url(b.png)"], listStyleImage: ["url(a.png)", "none"] }, fill,
+    ["border-image-source", "mask-image", "list-style-image"]);
+  animated("filter", { filter: ["blur(2px)", "blur(10px)"] }, fill, ["filter"]);
+  animated("not animated", { color: ["red", "blue"] }, fill, image);
+
+  // the last animation wins, and an animation wins over the style attribute but not over !important
+  {
+    const e = make(), s = getComputedStyle(e);
+    const paused = image => { const a = e.animate({ backgroundImage: [image, image] }, 100); a.pause(); a.currentTime = 50; return a; };
+    const first = paused("url(1.png)"), second = paused("url(2.png)");
+    log("two", s.backgroundImage);
+    second.cancel();
+    log("one left", s.backgroundImage);
+    e.style.backgroundImage = "url(attribute.png)";
+    log("style attribute", s.backgroundImage);
+    e.style.setProperty("background-image", "url(important.png)", "important");
+    log("important", s.backgroundImage);
+    first.cancel();
+    log("none left", s.backgroundImage);
+  }
+  const hold = (e, keyframes, options) => { const a = e.animate(keyframes, { duration: 100, ...options }); a.pause(); a.currentTime = 25; return a; };
+  const read = (e, pseudo, ...properties) => properties.map(p => getComputedStyle(e, pseudo).getPropertyValue(p)).join(" | ");
+
+  // over a CSS animation, whose other properties stay, and over a transition
+  {
+    const e = make();
+    e.style.animation = "k 100s";
+    hold(e, { backgroundImage: ["url(a.png)", "url(b.png)"] });
+    log("over a CSS animation", read(e, null, "background-image", "border-top-color"));
+    const f = make();
+    f.style.backgroundColor = f.style.color = "rgb(0, 0, 0)";
+    read(f, null, "color");
+    f.style.transition = "background-color 100s linear -50s, color 100s linear -50s";
+    f.style.backgroundColor = f.style.color = "rgb(100, 100, 100)";
+    log("a transition", read(f, null, "background-color", "color"));
+    hold(f, { backgroundColor: ["rgb(200, 0, 0)", "rgb(0, 0, 200)"] });
+    log("over a transition", read(f, null, "background-color", "color"));
+  }
+
+  // composite, custom properties, what depends on an animated property, pseudo-elements, no box
+  {
+    let e = make();
+    e.style.filter = "blur(1px)";
+    hold(e, { filter: ["blur(2px)", "blur(6px)"] }, { composite: "add" });
+    log("add", read(e, null, "filter"));
+    e = make();
+    e.style.cssText = "border: 1px solid; letter-spacing: 1em; --i: url(i.png)";
+    hold(e, { color: ["rgb(0, 0, 0)", "rgb(40, 80, 120)"], fontSize: ["10px", "30px"], "--i": ["url(1.png)", "url(2.png)"] });
+    log("dependents", read(e, null, "color", "border-top-color", "font-size", "letter-spacing", "--i"));
+    e = make();
+    hold(e, { backgroundImage: ["url(a.png)", "url(b.png)"] }, { pseudoElement: "::before" });
+    log("::before", read(e, "::before", "background-image"), read(e, null, "background-image"));
+    const none = make();
+    none.style.cssText = "display: none; color: rgb(9, 8, 7)";
+    e = document.createElement("div");
+    none.append(e);
+    hold(e, { backgroundImage: ["url(a.png)", "none"], backgroundColor: ["currentcolor", "currentcolor"] });
+    log("not displayed", read(e, null, "background-image", "background-color", "color"));
+    e = document.createElement("div");
+    hold(e, { backgroundImage: ["url(a.png)", "none"] });
+    log("not in the document", read(e, null, "background-image"));
+    e = make();
+    hold(e, { "background-image": ["url(a.png)", "none"] });
+    log("dashed name", read(e, null, "background-image"));
+  }
+
+  // transform
+  for (const transform of ["none", "rotate(30deg)", "translate(10px, 20%)", "translateX(50%) scale(2)", "rotateY(45deg)", "matrix(1, 2, 3, 4, 5, 6)", "perspective(100px) translateZ(10px)", "scale(0)"]) {
+    const e = make();
+    e.style.cssText = `width: 40px; height: 50px; padding: 5px; transform: ${transform}`;
+    const shown = read(e, null, "transform");
+    e.style.transformBox = "fill-box";
+    const content = read(e, null, "transform");
+    e.style.display = "none";
+    log("transform", transform, shown, content, read(e, null, "transform"));
+    e.remove();
+  }
+  for (const [from, to] of [["none", "rotate(90deg)"], ["rotate(0deg)", "translateX(50%)"], ["translate(10px)", "translate(50%, 50%)"], ["scale(1) rotate(0deg)", "rotate(180deg)"], ["rotateX(0deg)", "rotateX(60deg)"]]) {
+    const e = make();
+    e.style.cssText = "width: 40px; height: 50px";
+    hold(e, { transform: [from, to] });
+    log("animate transform", from, to, read(e, null, "transform"));
+    e.remove();
+  }
+
+  // commitStyles() of a CSS animation writes the computed values
+  {
+    const e = make();
+    e.style.animation = "k 100s";
+    read(e, null, "color");
+    e.getAnimations()[0].commitStyles();
+    for (const p of ["background-image", "border-top-color", "transform", "margin-left"]) log("committed", p, e.style.getPropertyValue(p));
+  }
+  log("done");
+</script></body></html>

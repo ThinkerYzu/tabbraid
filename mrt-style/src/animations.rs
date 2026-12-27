@@ -356,6 +356,15 @@ impl StyleDom {
         out
     }
 
+    /// The computed value of `property` of an element, as `commitStyles()` writes it: a `transform` has
+    /// its functions, where `getComputedStyle` gives their matrix. "" when nothing can animate it.
+    // Gecko: Servo_AnimationValue_Uncompute, for Animation::CommitStyles
+    pub fn committed_value(&self, id: NodeId, property: &str) -> String {
+        let property = crate::computed::lookup_property(property);
+        let value = property.as_ref().and_then(|p| p.as_shorthand().err()).zip(self.style_for_query(id));
+        value.and_then(|(property, style)| AnimationValue::from_computed_values(property, &style)).map_or_else(String::new, |v| keyframe_text(&v))
+    }
+
     /// `playState` of the CSS animation with this number on `node` or one of its pseudo-elements: "idle"
     /// when it was canceled or is gone. Also for a finished one that `animation_list` leaves out.
     pub fn animation_play_state(&self, node: NodeId, number: u64) -> &'static str {

@@ -2645,3 +2645,5 @@ bench/bridge-cases/frame-page-elements.html.in
 bench/bridge-cases/frame-scripts-once-child.html
 bench/bridge-cases/frame-scripts-once.case.json
 bench/bridge-cases/frame-scripts-once.html
+bench/bridge-cases/animate-image.case.json
+bench/bridge-cases/animate-image.html

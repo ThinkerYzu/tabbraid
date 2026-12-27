@@ -1,0 +1,3 @@
+{
+  "about": "Element.animate() of images and other properties in getComputedStyle, also over CSS animations and transitions (GAPS B640); which properties a transition runs for; transform as a matrix; commitStyles() of a CSS animation"
+}

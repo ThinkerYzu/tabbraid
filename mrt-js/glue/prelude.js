@@ -17,7 +17,7 @@
   const objectAssign = Object.assign, objectCreate = Object.create, objectDefineProperty = Object.defineProperty,
     objectEntries = Object.entries,
     objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, objectGetOwnPropertyNames = Object.getOwnPropertyNames,
-    objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors, objectIs = Object.is,
+    objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors,
     objectGetPrototypeOf = Object.getPrototypeOf, objectSetPrototypeOf = Object.setPrototypeOf;
   const arrayFrom = Array.from.bind(Array), arrayIsArray = Array.isArray;
   const numberIsNaN = Number.isNaN, numberIsFinite = Number.isFinite, numberIsInteger = Number.isInteger;
@@ -29,8 +29,7 @@
     reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor, reflectHas = Reflect.has,
     reflectOwnKeys = Reflect.ownKeys, reflectSet = Reflect.set;
   const jsonParse = JSON.parse;
-  const mathAbs = Math.abs, mathCos = Math.cos, mathFloor = Math.floor, mathFround = Math.fround,
-    mathMax = Math.max, mathMin = Math.min, mathRound = Math.round, mathSin = Math.sin;
+  const mathAbs = Math.abs, mathFloor = Math.floor, mathMax = Math.max, mathMin = Math.min, mathRound = Math.round;
   // Object.defineProperty with a copy of the descriptor's own fields in a null-prototype object, so
   // a descriptor made after the page's scripts does not inherit a get, set or value the page put on
   // Object.prototype (GAPS B256, B259; bridge.js has the same function).
@@ -2681,9 +2680,9 @@
     //
     // What a page can see of an animation's timing is kept: playState, currentTime on the runtime's
     // clock, the finished promise and the finish and cancel events, for an animation of finite
-    // length. Nothing is rendered; getComputedStyle reads the values of color, opacity and transform
-    // as the animation has them at its current time (animatedStyle, below), other properties keep
-    // their style (GAPS B27).
+    // length. Nothing is rendered; getComputedStyle of the element reads the values that the animation
+    // has at its current time (animatedStyle, below), but for sizes and places that layout gives
+    // (GAPS B27).
     const timingOf = options => {
       const o = typeof options === "number" ? { duration: options } : Object(options || {});
       const n = (v, d) => (v === undefined ? d : Number(v));
@@ -2929,8 +2928,9 @@
         const row = cssRow(this);
         const [node, pseudo] = row ? row.row : [null, true];
         if (pseudo) throw new DOMException("Animation.commitStyles: Target is not capable of having a style attribute", "NoModificationAllowedError");
-        const style = global.getComputedStyle(node);
-        for (const property of row.row[7]) node.style.setProperty(property, style.getPropertyValue(property));
+        // (all are read first: a write can end the animation)
+        const values = row.row[7].map(property => [property, nativeComputed(24, node, "", property)]);
+        for (const [property, value] of values) node.style.setProperty(property, value);
       });
     };
     class CSSAnimation extends Animation {
@@ -3028,15 +3028,6 @@
   const effectStates = share("effectStates", () => new WeakMap());
   const animationStates = share("animationStates", () => new WeakMap());
 
-  // An animation's value of a property at its current time, as Gecko's KeyframeEffect composes it
-  // (dom/animation: the active phase and the fill, iterations, direction, the effect's easing, then
-  // the keyframe segment and its easing), for the properties built here: colors, opacity and a
-  // transform whose two ends have the same functions (rotate, translate, scale and their axes),
-  // serialized as Gecko's getComputedStyle does (rgb()/rgba(), matrix() to 6 significant digits).
-  // null when no animation of the element changes the property, or its values are not built here.
-  // X's search needs it: its x-client-transaction-id hashes the color and transform of a paused
-  // animation (task 0e92).
-  const ANIMATED = new Set(["color", "background-color", "border-color", "opacity", "transform"]);
   const camelOf = name => name.replace(/-([a-z])/g, (m, c) => c.toUpperCase());
   const bezier = (x1, y1, x2, y2) => {
     // Servo's style::bezier: Newton's method on x, bisection when it does not converge
@@ -3121,6 +3112,7 @@
   };
   // the iteration progress after the effect's easing (Gecko's GetComputedTimingAt), or null outside
   // the effect's active interval without a fill
+  // (the style engine gives the values of its keyframes there: animationProgress, animatedStyle)
   const progressOf = (effect, localTime) => {
     const t = effectStates.get(effect).timing;
     const duration = mathMax(0, t.duration), iterations = mathMax(0, t.iterations);
@@ -3144,102 +3136,9 @@
     const forwards = t.direction === "normal" || (t.direction === "alternate" && !odd) || (t.direction === "alternate-reverse" && odd);
     return easingOf(t.easing)(forwards ? simple : 1 - simple);
   };
-  // colors: #hex, rgb()/rgba() and a few names, as [r, g, b, a] in 0..1
-  const NAMED = { black: "#000", white: "#fff", red: "#f00", green: "#008000", blue: "#00f", transparent: "#0000" };
-  const parseColor = text => {
-    text = NAMED[String(text).trim().toLowerCase()] || String(text).trim().toLowerCase();
-    let m = /^#([0-9a-f]{3,8})$/.exec(text);
-    if (m && [3, 4, 6, 8].includes(m[1].length)) {
-      const h = m[1].length < 5 ? m[1].replace(/./g, c => c + c) : m[1];
-      return [0, 2, 4, 6].map(i => (i < h.length ? parseInt(h.slice(i, i + 2), 16) / 255 : 1));
-    }
-    m = /^rgba?\(([^)]*)\)$/.exec(text);
-    if (m) {
-      const parts = m[1].split(/\s*[,/]\s*|\s+/).filter(Boolean);
-      if (parts.length < 3) return null;
-      const c = parts.slice(0, 3).map(v => (v.endsWith("%") ? parseFloat(v) / 100 : parseFloat(v) / 255));
-      const a = parts[3] === undefined ? 1 : parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
-      return [...c, a].some(isNaN) ? null : [...c, a];
-    }
-    return null;
-  };
-  const clamp01 = x => mathMax(0, mathMin(1, x));
-  const showNumber = x => { const v = Number(x.toPrecision(6)); return objectIs(v, -0) ? "0" : String(v); };
-  const showColor = ([r, g, b, a]) => {
-    const [R, G, B] = [r, g, b].map(c => mathRound(clamp01(c) * 255));
-    a = clamp01(a);
-    return a === 1 ? `rgb(${R}, ${G}, ${B})` : `rgba(${R}, ${G}, ${B}, ${showNumber(mathRound(a * 1000) / 1000)})`;
-  };
-  // premultiplied, as CSS Color 4 interpolates
-  const mixColor = (a, b, p) => {
-    const alpha = a[3] + (b[3] - a[3]) * p;
-    if (alpha <= 0) return [0, 0, 0, 0];
-    return [0, 1, 2].map(i => (a[i] * a[3] + (b[i] * b[3] - a[i] * a[3]) * p) / alpha).concat(alpha);
-  };
-  // transform functions: [name, numbers in px, deg or plain]
-  const parseTransform = text => {
-    text = String(text).trim();
-    if (text === "none") return [];
-    const out = [];
-    const re = /([a-zA-Z0-9]+)\(([^)]*)\)\s*/y;
-    let m, at = 0;
-    while ((m = re.exec(text))) {
-      at = re.lastIndex;
-      const name = m[1].toLowerCase();
-      const args = m[2].split(/\s*,\s*|\s+/).filter(Boolean).map(v => {
-        const n = parseFloat(v);
-        if (/deg$/.test(v)) return n;
-        if (/grad$/.test(v)) return n * 0.9;
-        if (/rad$/.test(v)) return n * 180 / Math.PI;
-        if (/turn$/.test(v)) return n * 360;
-        return n;
-      });
-      if (!["rotate", "rotatez", "translate", "translatex", "translatey", "scale", "scalex", "scaley"].includes(name) || args.some(isNaN)) return null;
-      out.push([name, args]);
-    }
-    return at === text.length ? out : null;
-  };
-  const matrixOf = list => {
-    let [a, b, c, d, e, f] = [1, 0, 0, 1, 0, 0];
-    for (const [name, args] of list) {
-      let m;
-      if (name === "rotate" || name === "rotatez") {
-        // Gecko: the angle a float in degrees, its radians a double, the sine and cosine floats
-        // (StyleAngle, Matrix4x4::RotateZ)
-        const r = mathFround(args[0]) * Math.PI / 180, cos = mathFround(mathCos(r)), sin = mathFround(mathSin(r));
-        m = [cos, sin, -sin, cos, 0, 0];
-      } else if (name === "translate") m = [1, 0, 0, 1, args[0], args[1] || 0];
-      else if (name === "translatex") m = [1, 0, 0, 1, args[0], 0];
-      else if (name === "translatey") m = [1, 0, 0, 1, 0, args[0]];
-      else if (name === "scale") m = [args[0], 0, 0, args.length > 1 ? args[1] : args[0], 0, 0];
-      else if (name === "scalex") m = [args[0], 0, 0, 1, 0, 0];
-      else m = [1, 0, 0, args[0], 0, 0];
-      [a, b, c, d, e, f] = [a * m[0] + c * m[1], b * m[0] + d * m[1], a * m[2] + c * m[3], b * m[2] + d * m[3],
-        a * m[4] + c * m[5] + e, b * m[4] + d * m[5] + f];
-    }
-    return `matrix(${[a, b, c, d, e, f].map(showNumber).join(", ")})`;
-  };
-  const interpolate = (prop, from, to, p) => {
-    if (prop === "opacity") {
-      const a = parseFloat(from), b = parseFloat(to);
-      return isNaN(a) || isNaN(b) ? null : showNumber(clamp01(a + (b - a) * p));
-    }
-    if (prop === "transform") {
-      const a = parseTransform(from), b = parseTransform(to);
-      if (!a || !b) return null;
-      if (!a.length && !b.length) return "none";
-      // none against a list: the list's identity functions
-      const ends = [a.length ? a : b.map(([n, args]) => [n, args.map(() => (n.startsWith("scale") ? 1 : 0))]),
-        b.length ? b : a.map(([n, args]) => [n, args.map(() => (n.startsWith("scale") ? 1 : 0))])];
-      if (ends[0].length !== ends[1].length || ends[0].some(([n], i) => n !== ends[1][i][0])) return null;
-      return matrixOf(ends[0].map(([n, args], i) => [n, args.map((v, j) => v + ((ends[1][i][1][j] ?? v) - v) * p)]));
-    }
-    const a = parseColor(from), b = parseColor(to);
-    return a && b ? showColor(mixColor(a, b, p)) : null;
-  };
   // The animations in effect among `list`, for the style engine to give their values: each its
   // pseudo-element, a CSS animation's name or "", its progress, its composite and, for a script's, the
-  // keyframes (`__mrtComputed` op 19)
+  // keyframes (`__mrtComputed` ops 19 and 23)
   shared.animationProgress = list => {
     const fields = [];
     for (const animation of list) {
@@ -3250,39 +3149,26 @@
       const frames = css === null ? keyframeList(keyframes) : [];
       fields.push(pseudoElement, css === null ? "" : css.name, `${progress}`, composite, `${frames.length}`);
       for (const { offset, easing, values } of frames) {
-        const declarations = objectEntries(values).filter(([key]) => !["offset", "easing", "composite", "computedOffset"].includes(key));
-        const nameOf = key => key === "cssFloat" ? "float" : key.startsWith("--") ? key : key.replace(/^webkit(?=[A-Z])/, "-webkit").replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
+        const declarations = objectEntries(values).filter(([key]) => !["offset", "easing", "composite", "computedOffset"].includes(key) && (key.startsWith("--") || !key.includes("-")));
+        const nameOf = key => key === "cssFloat" ? "float" : key === "cssOffset" ? "offset" : key.startsWith("--") ? key : key.replace(/^webkit(?=[A-Z])/, "-webkit").replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
         fields.push(`${offset}`, `${easing ?? "linear"}`, `${values.composite ?? "auto"}`, declarations.map(([key, value]) => `${nameOf(key)}: ${value}`).join("; "));
       }
     }
     return fields.map(s => s + "\0").join("");
   };
+  // The value that getComputedStyle gives for `name` of an element or its pseudo-element while
+  // Element.animate() animations are in effect on it; null when none is.
   function animatedStyle(elt, pseudo, name) {
     // (the style engine has the values of a view transition's pseudo-elements)
     if (pseudo !== "" && /^::view-transition/i.test(pseudo) && viewTransitions.docs.some(d => d.tellAnimations(elt))) return null;
-    if (!ANIMATED.has(name) || !animations.size) return null;
-    let value = null;
-    // the last animation of the element that changes it wins (composite: replace)
+    if (!animations.size) return null;
+    const own = [];
     for (const animation of animations) {
-      const effect = animationStates.get(animation).effect;
-      if (!effect || effect.target !== elt || (effect.pseudoElement || "") !== pseudo || animation.playState === "idle") continue;
-      const time = animation.currentTime;
-      if (time === null) continue;
-      const progress = progressOf(effect, time);
-      if (progress === null) continue;
-      const frames = keyframeList(effectStates.get(effect).keyframes).filter(k => k.values[name] !== undefined || k.values[camelOf(name)] !== undefined);
-      if (frames.length < 2) continue;
-      const valueOf = k => String(k.values[name] !== undefined ? k.values[name] : k.values[camelOf(name)]);
-      // the segment the progress falls in (before the first or after the last: the end one)
-      let i = 0;
-      while (i < frames.length - 2 && progress >= frames[i + 1].offset) i++;
-      const from = frames[i], to = frames[i + 1];
-      const span = to.offset - from.offset;
-      const local = span === 0 ? 0 : (progress - from.offset) / span;
-      const v = interpolate(name, valueOf(from), valueOf(to), easingOf(from.easing)(local));
-      if (v !== null) value = v;
+      const { effect } = animationStates.get(animation);
+      if (effect && effect.target === elt && (effect.pseudoElement || "") === pseudo && animation.playState !== "idle") own.push(animation);
     }
-    return value;
+    const progress = own.length ? shared.animationProgress(own) : "";
+    return progress === "" ? null : nativeComputed(23, elt, pseudo, `${name}\0${progress}`);
   }
   if (!isWorker) define(Element.prototype, "animate", function (keyframes, options) {
     ensureAnimations();

@@ -1683,29 +1683,36 @@ impl StyleDom {
     /// its CSS animations and transitions, if it has any.
     // Gecko: ServoStyleSet::GetBaseContextForElement
     fn without_animations(&self, id: NodeId, pseudo: Option<&style::selector_parser::PseudoElement>, style: ServoArc<ComputedValues>) -> Option<ServoArc<ComputedValues>> {
-        use style::style_resolver::{PseudoElementResolution, StyleResolverForElement};
         if !style.rules().has_animation_or_transition_rules() {
             return Some(style);
         }
+        let rules = self.stylist.rule_tree().remove_animation_rules(style.rules());
+        let parent = if pseudo.is_some() { Some(self.style_for_query(id)?) } else { None };
+        Some(self.cascade_again(id, pseudo.zip(parent.as_deref()), &style, rules))
+    }
+
+    /// `style`, that of an element or of the given pseudo-element of it, which inherits from the style
+    /// given with it, cascaded again with other `rules`.
+    fn cascade_again(&self, id: NodeId, pseudo: Option<(&style::selector_parser::PseudoElement, &ComputedValues)>, style: &ComputedValues, rules: style::rule_tree::StrongRuleNode) -> ServoArc<ComputedValues> {
+        use style::style_resolver::{PseudoElementResolution, StyleResolverForElement};
         let inputs = style::context::CascadeInputs {
-            rules: Some(self.stylist.rule_tree().remove_animation_rules(style.rules())),
+            rules: Some(rules),
             visited_rules: None,
             flags: style.flags.for_cascade_inputs(),
             included_cascade_flags: style::rule_tree::RuleCascadeFlags::empty(),
         };
-        if let Some(pseudo) = pseudo {
-            let parent = self.style_for_query(id)?;
+        if let Some((pseudo, parent)) = pseudo {
             let _scope = TreeScope::enter(&self.tree);
             let guards = StylesheetGuards { author: &self.tree.guard.read(), ua_or_user: &UA_LOCK.read() };
-            return Some(self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&parent), Some(self.tree.handle(id))));
+            return self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(parent), Some(self.tree.handle(id)));
         }
-        Some(self.with_style_context(|context| {
+        self.with_style_context(|context| {
             let element = self.tree.handle(id);
             context.thread_local.current_dom_depth = element.as_node().depth();
             StyleResolverForElement::new(element, context, style::stylist::RuleInclusion::All, PseudoElementResolution::IfApplicable)
                 .cascade_style_and_visited_with_default_parents(inputs)
                 .0
-        }))
+        })
     }
 
     /// Runs `f` with what resolving one element's style outside a traversal needs.

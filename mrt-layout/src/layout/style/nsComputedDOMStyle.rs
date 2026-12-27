@@ -14,8 +14,8 @@
 // table wrapper), as UpdateCurrentStyleSources finds them.
 //
 // NOT PORTED (GAPS B51): pseudo-elements' frames (a `::before` or `::after` value comes from its
-// style alone); `transform`, `transform-origin` and `perspective-origin` (DoGetTransform's matrix and
-// the percentages resolved against the frame: Stylo's computed value is given);
+// style alone); `transform-origin` and `perspective-origin` (the percentages resolved against the
+// frame: Stylo's computed value is given);
 // `grid-template-rows` and `-columns` of a grid container (the tracks as laid out); `line-height:
 // -moz-block-height`; `-moz-osx-font-smoothing`; anchor positioning and position fallbacks (the
 // port has neither); scrollbar sizes and the visual viewport in GetUsedAbsoluteOffset (the port has
@@ -138,7 +138,7 @@ impl nsComputedDOMStyle {
         match longhand {
             LonghandId::Width => self.DoGetWidth(),
             LonghandId::Height => self.DoGetHeight(),
-            LonghandId::Transform if self.mGroupSize.is_some() => self.DoGetTransform(self.mGroupSize.unwrap()),
+            LonghandId::Transform => self.DoGetTransform(),
             LonghandId::MinWidth => self.DoGetMinWidth(),
             LonghandId::MinHeight => self.DoGetMinHeight(),
             LonghandId::Top => self.GetOffsetWidthFor(eSideTop),
@@ -195,14 +195,17 @@ impl nsComputedDOMStyle {
     }
 
     // Gecko: layout/style/nsComputedDOMStyle.cpp nsComputedDOMStyle::GetTransformValue and
-    // MatrixToCSSValue, for a reference box of size `aRefSize`
-    // ADAPTER: for a view transition's group only; other elements have Stylo's computed value (GAPS B51)
-    fn DoGetTransform(&self, aRefSize: nsSize) -> String {
+    // MatrixToCSSValue. Percentages are of the inner frame's box, and 0 without a frame.
+    fn DoGetTransform(&self) -> String {
         let transform = self.mComputedStyle.clone_transform();
         if transform.0.is_empty() {
             return "none".to_string();
         }
-        let m = nsStyleTransformMatrix::ReadTransforms__StyleTransform(&transform.0, aRefSize);
+        let refSize = self.mGroupSize.or_else(|| self.mInnerFrame.map(|f| {
+            let refBox = TransformReferenceBox::new(f);
+            nsSize::new(refBox.Width(), refBox.Height())
+        })).unwrap_or_else(|| nsSize::new(0, 0));
+        let m = nsStyleTransformMatrix::ReadTransforms__StyleTransform(&transform.0, refSize);
         let (name, numbers) = if m.Is2D() {
             ("matrix", vec![m._11, m._12, m._21, m._22, m._41, m._42])
         } else {
@@ -436,13 +439,27 @@ fn NS_OPPOSITE_SIDE(aSide: Side) -> Side {
 ///
 /// Gecko: nsComputedDOMStyle::GetPropertyValue(const nsACString&) and UpdateCurrentStyleSources.
 pub fn GetComputedPropertyValue(aStyleDom: &StyleDom, aElement: NodeId, aPseudo: Option<mrt_style::style::selector_parser::PseudoElement>, aPropertyName: &str) -> String {
+    GetAnimatedPropertyValue(aStyleDom, aElement, aPseudo, aPropertyName, &[])
+}
+
+/// `GetComputedPropertyValue` while a script's animations `aAnimations` are in effect on the element or
+/// the pseudo-element.
+///
+/// ADAPTER: Gecko's style has their values; here layout knows nothing of them, so a value that is
+/// the used one of a frame (a width) is the one without them.
+pub fn GetAnimatedPropertyValue(aStyleDom: &StyleDom, aElement: NodeId, aPseudo: Option<mrt_style::style::selector_parser::PseudoElement>, aPropertyName: &str, aAnimations: &[mrt_style::mrt_dom::PseudoAnimation]) -> String {
     let Some(prop) = computed::lookup_property(aPropertyName) else {
         return String::new();
     };
-    match nsComputedDOMStyle::new(aStyleDom, aElement, aPseudo) {
-        Some(style) => style.GetPropertyValue(&prop),
-        None => String::new(),
+    let Some(mut style) = nsComputedDOMStyle::new(aStyleDom, aElement, aPseudo.clone()) else {
+        return String::new();
+    };
+    if !aAnimations.is_empty() {
+        if let Some(animated) = aStyleDom.script_animated_style(aElement, aPseudo.as_ref(), style.mComputedStyle.clone(), aAnimations) {
+            style.mComputedStyle = animated;
+        }
     }
+    style.GetPropertyValue(&prop)
 }
 
 impl nsComputedDOMStyle {

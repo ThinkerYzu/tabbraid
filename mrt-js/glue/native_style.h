@@ -16,8 +16,8 @@
 //   (custom element reactions, mutation records). One per element ([SameObject]), found again
 //   through the list table (MrtJs::lists, key "style") and preserved once the page puts state on it.
 // - DK_COMPUTED (nsComputedDOMStyle): read-only, every read asks for the current value of the element
-//   in DS_OWNER (mrt_dom_computed_style), or, for a property an Element.animate() animation changes,
-//   the animation's value (prelude.js's animatedStyle, the adapter __mrt.animatedStyle).
+//   in DS_OWNER (mrt_dom_computed_style), or, while an Element.animate() animation is in effect on it,
+//   for the value with the animation (prelude.js's animatedStyle, the adapter __mrt.animatedStyle).
 // - DK_RULE (a CSS rule's declaration block): the CSSOM piece's JS backend object in DS_OWNER (bridge.js's
 //   ruleDeclaration, the adapter: get, priority, set, remove, text, setText, length, item, parentRule).
 
@@ -109,7 +109,7 @@ static bool DeclGet(JSContext* cx, JS::HandleObject decl, JS::HandleString name,
       return CallRuleBackend(cx, decl, "get", argv, rval);
     }
     case DK_COMPUTED: {
-      // a property an animation is changing has the animation's value (prelude.js's animatedStyle)
+      // an element that a script animates has the animation's values (prelude.js's animatedStyle)
       JS::RootedValueArray<3> argv(cx);
       argv[0].set(js::GetProxyReservedSlot(decl, DS_OWNER));
       argv[1].set(js::GetProxyReservedSlot(decl, DS_PSEUDO));

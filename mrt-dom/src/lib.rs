@@ -334,10 +334,11 @@ pub struct ActiveViewTransition {
     pub animations: Vec<PseudoAnimation>,
 }
 
-/// An animation that bridge.js runs on a pseudo-element of a view transition, at one time.
+/// An animation that bridge.js runs on a pseudo-element of a view transition, or a script's
+/// `Element.animate()` animation, at one time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PseudoAnimation {
-    /// The pseudo-element as `getComputedStyle` takes it.
+    /// The pseudo-element as `getComputedStyle` takes it, "" for the element itself.
     pub pseudo: Box<str>,
     /// A CSS animation's name; None for a script's animation, which has its own keyframes.
     pub name: Option<Box<str>>,
