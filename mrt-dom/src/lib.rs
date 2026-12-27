@@ -451,6 +451,14 @@ pub struct Dom {
     /// The documents that prefer a dark color scheme, as mrt-js's host tells (`keep_color_scheme`). Not
     /// saved: the layout that decides it is made again.
     pub dark_documents: HashSet<NodeId>,
+    /// The viewport, in CSS px, that lengths in each document of a window go by, as mrt-js's host tells
+    /// (`set_document_viewport`). A document that is not here has no window, or its first size is not known
+    /// yet. Not saved, as `dark_documents`.
+    pub(crate) document_viewports: HashMap<NodeId, (i32, i32)>,
+    /// The viewport that the default value of a color input was computed with (`keep_color_scheme`), for
+    /// values that can depend on it; None while its document's is not known. Page state, kept through
+    /// hibernation.
+    pub(crate) color_viewports: HashMap<NodeId, Option<(i32, i32)>>,
     /// The form owners only the parser knows (forms.rs). Page state, kept through hibernation.
     pub parser_forms: ParserForms,
     /// The names in each element's `ElementInternals.states`, which `:state()` matches; none empty.
@@ -673,6 +681,8 @@ impl Dom {
             shown_elements: Vec::new(),
             open_dialogs: Vec::new(),
             dark_documents: HashSet::new(),
+            document_viewports: HashMap::new(),
+            color_viewports: HashMap::new(),
             parser_forms: ParserForms::default(),
             custom_states: HashMap::new(),
             view_transitions: HashMap::new(),
@@ -739,6 +749,10 @@ impl Dom {
 
     /// Make `doc` the node document of `id` alone (one node moving with its subtree, see `adopt`).
     pub fn set_node_document(&mut self, id: NodeId, doc: NodeId) {
+        // (a color still without a viewport was computed in a document that has none)
+        if let Some(viewport @ None) = self.color_viewports.get_mut(&id) {
+            *viewport = Some((0, 0));
+        }
         if doc == DOCUMENT {
             self.node_documents.remove(&id);
         } else {
@@ -815,7 +829,9 @@ impl Dom {
                 continue;
             }
             self.set_node_document(n, doc);
-            if !is_document {
+            if is_document {
+                self.keep_color_viewport(n);
+            } else {
                 self.keep_color_scheme(n);
             }
             stack.extend(self.children(n).map(|c| (c, doc)));
@@ -2109,6 +2125,13 @@ impl Dom {
     /// new fragment of this DOM. Scripts in it do not run. Scripting is on, so a `<noscript>` holds
     /// text, as nsHtml5StringParser::ParseFragment parses every fragment.
     pub fn parse_fragment(&mut self, html: &str, context: NodeId) -> NodeId {
+        // the nodes are the context's document's, its templates' contents its contents owner's
+        let doc = self.node_document(if context != NONE { context } else { DOCUMENT });
+        self.parse_fragment_in(html, context, doc)
+    }
+
+    /// `parse_fragment`, its nodes made in document `doc`: for a `<template>`'s innerHTML its contents'.
+    pub fn parse_fragment_in(&mut self, html: &str, context: NodeId, doc: NodeId) -> NodeId {
         let (name, ns) = if context != NONE && self.node(context).kind == Kind::Element {
             (self.tag(context).to_string(), self.node(context).ns as i32)
         } else {
@@ -2127,8 +2150,6 @@ impl Dom {
                 self.insert_child(frag, id, NONE);
             }
         }
-        // the nodes are the context's document's, its templates' contents its contents owner's
-        let doc = self.node_document(if context != NONE { context } else { DOCUMENT });
         self.place_in(frag, doc);
         frag
     }
@@ -2745,6 +2766,17 @@ impl Dom {
             u32s(&mut out, e);
             string(&mut out, value);
         }
+        // the viewports of color inputs' default values (format 20): count, then element, whether it is
+        // known, width and height
+        let mut viewports: Vec<_> = self.color_viewports.iter().collect();
+        viewports.sort_by_key(|&(&e, _)| e);
+        u32s(&mut out, viewports.len() as u32);
+        for (&e, &viewport) in viewports {
+            let (width, height) = viewport.unwrap_or((0, 0));
+            for v in [e, viewport.is_some() as u32, width as u32, height as u32] {
+                u32s(&mut out, v);
+            }
+        }
         // documents' encodings and content types (format 12): count, then document and name
         let mut encodings: Vec<_> = self.document_encodings.iter().collect();
         encodings.sort_by_key(|&(&d, _)| d);
@@ -2960,6 +2992,14 @@ impl Dom {
                 return None;
             }
         }
+        let nviewports = r.u32()? as usize;
+        let mut color_viewports = HashMap::with_capacity(nviewports.min(1 << 16));
+        for _ in 0..nviewports {
+            let (e, known, size) = (r.u32()?, r.u32()?, (r.u32()? as i32, r.u32()? as i32));
+            if e as usize >= nn || nodes[e as usize].kind != Kind::Element || known > 1 || color_viewports.insert(e, (known == 1).then_some(size)).is_some() {
+                return None;
+            }
+        }
         let is_doc = |d: u32| (d as usize) < nn && nodes[d as usize].kind == Kind::Document;
         let nencodings = r.u32()? as usize;
         let mut document_encodings = HashMap::with_capacity(nencodings.min(1 << 16));
@@ -3109,7 +3149,7 @@ impl Dom {
         {
             return None;
         }
-        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, dirty_values, shown_elements, open_dialogs, dark_documents: HashSet::new(), parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
+        Some(Dom { nodes, attrs, text, names, namespaces, prefixes, element_prefixes, target_elements, template_contents, shadow_roots, mode: mode as i32, constructed_sheets, owner_sheets, adopted_sheets, node_documents, document_modes, script_positions: HashMap::new(), doctype_ids, manual_slot_nodes, manual_slot_of, form_state, dirty_values, shown_elements, open_dialogs, dark_documents: HashSet::new(), document_viewports: HashMap::new(), color_viewports, parser_forms, custom_states, view_transitions: HashMap::new(), image_states, document_encodings, content_languages, background_urls: HashMap::new(), base_urls: HashMap::new(), bases, document_content_types, template_owners, radio_groups: RadioGroups::default() })
     }
 
     // ---- inspection ----
@@ -3212,6 +3252,7 @@ impl Dom {
                 + self.manual_slot_nodes.values().map(|v| v.capacity() * 4 + 48).sum::<usize>()
                 + self.manual_slot_of.capacity() * 9
                 + self.form_state.capacity() * 9
+                + self.color_viewports.capacity() * 17
                 + self.dirty_values.values().map(|v| v.len() + 24).sum::<usize>()
                 + self.parser_forms.owners.capacity() * 9
                 + self.custom_states.values().map(|v| v.iter().map(|s| s.len() + 16).sum::<usize>() + 40).sum::<usize>()
@@ -3232,7 +3273,7 @@ fn ops_bytes(ops: &Vec<RuleOp>) -> usize {
 }
 
 /// The first bytes of a saved DOM (`Dom::to_bytes`): a name and a format version.
-const SAVE_MAGIC: &[u8; 8] = b"MRTDOM19";
+const SAVE_MAGIC: &[u8; 8] = b"MRTDOM20";
 
 struct Reader<'a> {
     b: &'a [u8],

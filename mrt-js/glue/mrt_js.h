@@ -295,7 +295,7 @@ void mrt_dom_set_document_info(void* host, uint32_t doc, const char* ct, size_t 
 uint32_t mrt_dom_clone(void* host, uint32_t id, int32_t deep, size_t* nvalues);
 // innerHTML: the markup parsed as body content into a new fragment; returns the fragment.
 // markup parsed into a new fragment in the context of element `context` (0: a <body>)
-uint32_t mrt_dom_parse_fragment(void* host, const char* s, size_t len, uint32_t context);
+uint32_t mrt_dom_parse_fragment(void* host, const char* s, size_t len, uint32_t context, int32_t for_contents);
 // The attribute names of an element, separated by newlines.
 void mrt_dom_attr_names(void* host, uint32_t id, const char** out, size_t* len);
 int32_t mrt_dom_get_attr_ns(void* host, uint32_t id, const char* ns, size_t ns_len, const char* local, size_t local_len, const char** out, size_t* len);

@@ -6672,7 +6672,7 @@ NATIVE(Global_mrtParseFragment) {
   if (!ArgDOMString(cx, args.get(0), html)) return false;
   uint32_t context = 0;
   if (args.get(1).isObject() && !ArgNode(cx, args, 1, &context)) return false;
-  uint32_t fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), context);
+  uint32_t fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), context, 0);
   EnqueueUpgradesForNewSubtree(fragment);
   return Wrap(cx, fragment, args.rval());
 }

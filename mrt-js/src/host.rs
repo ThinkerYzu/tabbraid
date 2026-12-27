@@ -407,6 +407,8 @@ impl Host {
         crate::pattern::install();
         let mut shells = BTreeMap::new();
         shells.insert(mrt_style::mrt_dom::DOCUMENT, PresShell::new(NONE, Some(crate::viewport())));
+        let mut dom = dom;
+        dom.set_document_viewport(mrt_style::mrt_dom::DOCUMENT, Some(crate::viewport()));
         Host {
             dom,
             parsers: HashMap::new(),
@@ -672,6 +674,7 @@ impl Host {
             shell.resize_size = None;
             shell.awaits_first_size = true;
         }
+        self.dom.set_document_viewport(doc, shell.viewport);
         self.new_document_prefers(doc, shell.color_scheme);
         self.shells.insert(doc, shell);
     }
@@ -684,7 +687,11 @@ impl Host {
     pub fn window_document_changed(&mut self, old: NodeId, doc: NodeId) {
         let Some(shell) = self.shells.get(&old) else { return };
         let (frame, viewport, color_scheme) = (shell.frame, shell.viewport, shell.color_scheme);
+        // (the size the frame has, also if the old document has not been flushed at it; of a frame known
+        // to be hidden, none)
+        let color_viewport = viewport.or(self.dom.document_viewport(old).map(|_| (0, 0)));
         self.window_closed(old);
+        self.dom.set_document_viewport(doc, color_viewport);
         self.document_urls.remove(&old);
         self.dom.bases.documents.remove(&old);
         self.dom.bases.attribute_documents.remove(&old);
@@ -719,6 +726,7 @@ impl Host {
         self.resizes.retain(|&d| d != doc);
         self.media_changes.retain(|&d| d != doc);
         self.dom.dark_documents.remove(&doc);
+        self.dom.set_document_viewport(doc, None);
     }
 
     /// The document whose layout a change of `node` goes to: the one whose tree has it (a node outside
@@ -1027,6 +1035,8 @@ impl Host {
             return false;
         };
         shell.settle_size();
+        self.dom.set_document_viewport(doc, Some(viewport));
+        let shell = self.shells.get_mut(&doc).unwrap();
         let scroll = if doc == mrt_style::mrt_dom::DOCUMENT { self.root_scroll } else { (0, 0) };
         // (a refresh tick that left the animations unstyled, `throttled_tick`, moved the timeline
         // without a change of generation: the next read styles them at the tick's time, as Gecko's
@@ -1231,7 +1241,17 @@ impl Host {
     /// Frame document `doc` gets `size` from its frame element (None: the element has no frame). A
     /// size other than the one it had queues a `resize` for the next refresh tick, as
     /// PresShell::ResizeReflow does for a document that has had its initial reflow.
+    ///
+    /// The viewport that color inputs go by takes the first size at once, a later one at the document's own
+    /// next flush (Gecko's PresShell::SetLayoutViewportSize delays it). A document whose frame is hidden has
+    /// none, and one shown again starts at the initial size.
     fn set_frame_size(&mut self, doc: NodeId, size: Option<(i32, i32)>) {
+        match (size, self.dom.document_viewport(doc)) {
+            (None, _) => self.dom.set_document_viewport(doc, Some((0, 0))),
+            (Some(size), None) => self.dom.set_document_viewport(doc, Some(size)),
+            (Some(_), Some((0, 0))) => self.dom.set_document_viewport(doc, Some(INITIAL_FRAME_SIZE)),
+            _ => {}
+        }
         let shell = self.shells.get_mut(&doc).unwrap();
         shell.viewport = size;
         shell.awaits_first_size = false;
@@ -1372,6 +1392,7 @@ impl Host {
     pub fn resize_page(&mut self, width: i32, height: i32) {
         crate::set_viewport(width, height);
         self.set_frame_size(mrt_style::mrt_dom::DOCUMENT, Some((width, height)));
+        self.dom.set_document_viewport(mrt_style::mrt_dom::DOCUMENT, Some((width, height)));
     }
 
     /// The viewport of document `doc` in CSS px, its layout flushed (a frame's size depends on its
@@ -1399,7 +1420,9 @@ impl Host {
         }
         let shell = self.shells.get_mut(&doc).unwrap();
         shell.settle_size();
-        shell.viewport
+        let viewport = shell.viewport;
+        self.dom.set_document_viewport(doc, Some(viewport.unwrap_or((0, 0))));
+        viewport
     }
 
     /// The frame documents whose size changed since the last call (the resize steps of a refresh tick).
@@ -1462,8 +1485,9 @@ impl Host {
         for parent in parents {
             self.flush_document(parent);
         }
-        for shell in self.shells.values_mut() {
+        for (&doc, shell) in &mut self.shells {
             shell.settle_size();
+            self.dom.set_document_viewport(doc, Some(shell.viewport.unwrap_or((0, 0))));
         }
     }
 
@@ -4065,12 +4089,13 @@ extern "C" fn mrt_dom_default_input_value(h: *mut c_void, id: u32, sample: *cons
     if !valid(h, id) || h.dom.node(id).kind != Kind::Element {
         return 0;
     }
+    let viewport = color_viewport(h, id, true);
     let attribute = |name| h.dom.get_attribute(id, name);
     let value = if !sample.is_null() {
         mrt_style::mrt_dom::local_number(attribute("value").unwrap_or(""), unsafe { text(sample, sample_len) }, &digit_value)
     } else if attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
         let display_p3 = attribute("colorspace").is_some_and(|c| c.eq_ignore_ascii_case("display-p3"));
-        Some(color_value(h, id, attribute("alpha").is_some(), display_p3, true, attribute("value").unwrap_or("")))
+        Some(color_value(h, id, attribute("alpha").is_some(), display_p3, true, viewport, attribute("value").unwrap_or("")))
     } else {
         h.dom.default_input_value(id)
     };
@@ -4090,11 +4115,25 @@ extern "C" fn mrt_dom_number_language(h: *mut c_void, id: u32, nth: u32, out: *m
     1
 }
 
-/// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`). The
-/// colors are those of its node document: as it is now, or, for the input's `default` value, as it was
-/// when that was computed (`Dom::keep_color_scheme`).
-fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, default: bool, value: &str) -> String {
-    let (width, height) = crate::viewport();
+/// The viewport that `color_value` takes for input `id`: its node document's, (0, 0) for one without a
+/// window or a hidden frame's. For the `default` value, the one that was computed with, if it matters. A
+/// document whose first size is not known yet is flushed: Gecko has done that when it loaded the document.
+fn color_viewport(h: &mut Host, id: NodeId, default: bool) -> (i32, i32) {
+    let kept = h.dom.color_viewport(id);
+    if default && kept != Some(None) {
+        return kept.flatten().unwrap_or((0, 0));
+    }
+    let doc = h.dom.node_document(id);
+    if h.dom.document_viewport(doc).is_none() {
+        h.viewport_of(doc);
+    }
+    h.dom.document_viewport(doc).unwrap_or((0, 0))
+}
+
+/// The value of the `<input type=color>` `id` for the string `value` (`cssom::color_well_value`), with
+/// `viewport` from `color_viewport`. The colors are those of its node document: as it is now, or, for the
+/// input's `default` value, as it was when that was computed (`Dom::keep_color_scheme`).
+fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, default: bool, (width, height): (i32, i32), value: &str) -> String {
     let doc = h.dom.node_document(id);
     let scheme = match default {
         true if h.dom.form_state(id) & mrt_style::mrt_dom::FORM_COLOR_DARK != 0 => PrefersColorScheme::Dark,
@@ -4109,7 +4148,8 @@ fn color_value(h: &Host, id: NodeId, alpha: bool, display_p3: bool, default: boo
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_color_value(h: *mut c_void, id: u32, flags: i32, value: *const c_char, value_len: usize, out: *mut *const c_char, out_len: *mut usize) {
     let h = unsafe { host(h) };
-    let color = color_value(h, id, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, unsafe { text(value, value_len) });
+    let viewport = color_viewport(h, id, flags & 4 != 0);
+    let color = color_value(h, id, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, viewport, unsafe { text(value, value_len) });
     h.give(color, out, out_len);
 }
 
@@ -5138,12 +5178,17 @@ extern "C" fn mrt_dom_clone(h: *mut c_void, id: u32, deep: i32, nvalues: *mut us
     copy
 }
 
-/// Markup parsed into a new fragment in the context of element `context` (0: a `<body>`).
+/// Markup parsed into a new fragment in the context of element `context` (0: a `<body>`). With
+/// `for_contents`, the nodes are made in the document of the contents of the `<template>` `context`.
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_parse_fragment(h: *mut c_void, s: *const c_char, len: usize, context: u32) -> u32 {
+extern "C" fn mrt_dom_parse_fragment(h: *mut c_void, s: *const c_char, len: usize, context: u32, for_contents: i32) -> u32 {
     let h = unsafe { host(h) };
     let context = if valid(h, context) { context } else { NONE };
-    h.dom.parse_fragment(unsafe { text(s, len) }, context)
+    let html = unsafe { text(s, len) };
+    match h.dom.template_contents.get(&context) {
+        Some(&contents) if for_contents != 0 => h.dom.parse_fragment_in(html, context, h.dom.node_document(contents)),
+        _ => h.dom.parse_fragment(html, context),
+    }
 }
 
 /// The attribute names of an element, one per line (names have no whitespace).

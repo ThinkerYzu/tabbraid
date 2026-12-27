@@ -1,0 +1,3 @@
+{
+  "about": "The value a color input has from its value attribute keeps the viewport's size of when it was computed, and a frame's input goes by the frame's size (GAPS B646)"
+}

@@ -868,7 +868,7 @@ NATIVE(Range_createContextualFragment) {
     ~Restore() { flag = saved; }
   } restore{tJs->ce.mInCompoundMethod, tJs->ce.mInCompoundMethod};
   tJs->ce.mInCompoundMethod = true;
-  uint32_t fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), 0);
+  uint32_t fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), 0, 0);
   EnqueueUpgradesForNewSubtree(fragment);
   return Wrap(cx, fragment, args.rval());
 }

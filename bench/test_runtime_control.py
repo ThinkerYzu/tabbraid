@@ -5755,6 +5755,20 @@ class Read(Service):
         self.assertEqual(values(), wanted)
         self.assertEqual(self.value(info, "() => ran", "ran")["value"], 0)
 
+    def test_color_default_keeps_the_window_size(self):
+        """A color input's default value goes by the window's size of when it was computed, for the page and
+        for page.read, when the window is resized (task 7ea10706, B646)"""
+        info = self.open("second.html")
+        # (red in a window wider than one 1px narrower than now, black in an 800px one)
+        before = self.value(info, """() => {
+            window.make = () => { const i = document.createElement('input'); i.type = 'color'; i.name = 'c'; i.setAttribute('value', `rgb(calc(255 * sign(100vw - ${wide}px)) 0 0)`); return i; };
+            window.wide = innerWidth - 1; document.body.replaceChildren(make()); return [innerWidth, document.querySelector('input').value]; }""", "make")["value"]
+        self.assertGreater(before[0], 801)
+        self.snapshot()
+        after = self.value(info, "() => [innerWidth, document.querySelector('input').value, make().value]", "resized")["value"]
+        self.assertEqual((before[1], after), ("#ff0000", [800, "#ff0000", "#000000"]))
+        self.assertEqual([i["value"] for i in self.read_all(info)[0]], ["#ff0000"])
+
     def test_lying_getters_change_nothing(self):
         info = self.open("read-form.html")
         self.value(info, "() => { document.getElementById('user').value = 'set'; document.getElementById('pw').value = 'SECRET'; }", "set")

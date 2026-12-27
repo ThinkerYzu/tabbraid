@@ -1,0 +1,66 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>color inputs and the viewport's size</title></head><body><input type="color" id="early" value="rgb(calc(255 * sign(100vw - 300px)) 0 0)"><div id="box"></div>
+<script>
+window.__log = [];
+(async () => {
+  const log = window.__log, box = document.getElementById("box");
+  const T = async (name, f) => { let r; try { r = await f(); } catch (e) { r = String(e); } log.push(name + ": " + (typeof r === "string" ? r : JSON.stringify(r))); };
+  // red in a viewport wider than 300px, black in a narrower one
+  const wide = "rgb(calc(255 * sign(100vw - 300px)) 0 0)";
+  const make = (value = wide, doc = document) => { const i = doc.createElement("input"); i.type = "color"; i.setAttribute("value", value); return i; };
+  const values = d => [...d.querySelectorAll("input")].map(i => i.value);
+  const frame = (html, width = 200, style = "") => new Promise(r => {
+    const f = document.createElement("iframe"); f.style.cssText = "border:0;height:100px;width:" + width + "px;" + style; f.srcdoc = html;
+    f.onload = () => r(f); box.append(f); void f.offsetWidth; // (else the document may load before the frame has a size)
+  });
+  const width = (f, w) => { f.style.width = w + "px"; void f.offsetWidth; return f.contentWindow.innerWidth; };
+  // the value of an input made in a narrow frame, after `f` did something to it in a wide one
+  const fr = await frame("<body><form></form>"), d = fr.contentDocument;
+  const changed = (f, value) => { width(fr, 200); const i = make(value, d); width(fr, 400); const r = f(i); const out = [i.value, r]; width(fr, 200); out.push(i.value); return out; };
+
+  await T("in the page", () => [make().value, make("rgb(calc(255 * sign(100vw - 100000px)) 0 0)").value, make("rgb(calc(255 * sign(100vh - 100000px)) 0 0)").value]);
+  await T("parsed in the page", () => document.getElementById("early").value);
+  await T("sizes", () => [width(fr, 200), width(fr, 400)]);
+  await T("made in each size", () => { width(fr, 200); const a = make(wide, d); width(fr, 400); const b = make(wide, d); const r = [a.value, b.value]; width(fr, 200); return [r, a.value, b.value]; });
+  await T("not read before the change", () => changed(() => {}));
+  await T("other units", () => ["vh", "vmin", "vmax", "vi", "vb", "svw", "lvh", "dvw", "VW"].map(u => [u, ...changed(() => {}, `rgb(calc(255 * sign(100${u} - 300px)) 0 0)`)]));
+  await T("the height", () => { fr.style.height = "100px"; void fr.offsetWidth; const i = make("rgb(calc(255 * sign(100vh - 300px)) 0 0)", d); fr.style.height = "400px"; void fr.offsetWidth; const r = [i.value, make("rgb(calc(255 * sign(100vh - 300px)) 0 0)", d).value]; fr.style.height = "100px"; return r; });
+  await T("a size the frame has not used", () => { const r = [width(fr, 200)], v = () => r.push(make(wide, d).value); fr.style.width = "400px"; v(); void fr.offsetWidth; v(); void d.body.offsetWidth; v(); fr.style.width = "200px"; void d.body.offsetWidth; v(); fr.style.width = "400px"; void fr.offsetWidth; void d.body; v(); void fr.contentWindow.innerWidth; v(); return r; });
+  await T("computed style and a media query", () => { const r = [width(fr, 200)], v = () => r.push(make(wide, d).value); fr.style.width = "400px"; void fr.contentWindow.getComputedStyle(d.body).color; v(); fr.style.width = "200px"; void fr.contentWindow.matchMedia("(width > 300px)").matches; v(); return r; });
+  await T("the root's font size", () => { const c = "rgb(calc(255 * sign(1rem - 20px)) 0 0)", root = d.documentElement; const i = make(c, d); root.style.fontSize = "40px"; void d.body.offsetWidth; const r = [i.value, make(c, d).value]; root.style.fontSize = ""; void d.body.offsetWidth; return [r, i.value, make(c, d).value]; });
+  await T("value set to the same", () => changed(i => i.setAttribute("value", wide)));
+  await T("value set to another", () => changed(i => i.setAttribute("value", wide + " ")));
+  await T("alpha", () => changed(i => i.setAttribute("alpha", "")));
+  await T("colorspace", () => changed(i => i.setAttribute("colorspace", "display-p3")));
+  await T("another attribute", () => changed(i => { i.id = "x"; }));
+  await T("type to text and back", () => changed(i => { i.type = "text"; const v = i.value; i.type = "color"; return v; }));
+  await T("type to hidden", () => changed(i => { i.type = "hidden"; return [i.value, i.getAttribute("value")]; }));
+  await T("set by script", () => changed(i => { i.value = wide; }));
+  await T("set by script before", () => { width(fr, 200); const i = make(wide, d); i.value = wide; width(fr, 400); return i.value; });
+  await T("reset", () => { width(fr, 200); const i = make(wide, d), form = d.querySelector("form"); form.append(i); width(fr, 400); const a = i.value; form.reset(); const b = i.value; width(fr, 200); const c = i.value; i.remove(); return [a, b, c]; });
+  await T("submitted", () => { width(fr, 200); const i = make(wide, d), form = d.querySelector("form"); i.name = "c"; form.append(i); width(fr, 400); const r = [...new FormData(form)]; i.remove(); return r; });
+  await T("cloned", () => changed(i => { const c = i.cloneNode(); return c.value; }));
+  await T("innerHTML", () => { width(fr, 200); const e = d.createElement("div"); e.innerHTML = `<input type=color value="${wide}">`; width(fr, 400); const a = e.firstChild.value; e.innerHTML = `<input type=color value="${wide}">`; width(fr, 200); return [a, e.firstChild.value]; });
+  await T("with a color scheme", () => { width(fr, 400); const c = `color-mix(in srgb, canvas, ${wide})`, i = make(c, d), m = d.createElement("meta"); m.name = "color-scheme"; m.content = "dark"; d.body.append(m); width(fr, 200); const r = [i.value, make(c, d).value]; m.remove(); return r; });
+  await T("moved to the page", () => { width(fr, 200); const i = make(wide, d); const a = document.importNode(i).value; document.body.append(i); const r = [a, i.value, i.cloneNode().value]; i.remove(); return r; });
+
+  const parsed = `<!DOCTYPE html><body><input type=color value="${wide}">`;
+  await T("parsed in a frame", async () => { const r = []; for (const w of [200, 400]) { const f = await frame(parsed, w); r.push(values(f.contentDocument)); width(f, 600 - w); r.push(values(f.contentDocument)); f.contentDocument.open(); f.contentDocument.write(parsed); f.contentDocument.close(); r.push(values(f.contentDocument)); f.remove(); } return r; });
+  await T("loaded into a frame that has a size", async () => {
+    const f = await frame("<body>first", 400), r = [f.contentWindow.innerWidth], load = html => new Promise(done => { f.onload = done; f.srcdoc = html; });
+    await load(parsed); r.push(values(f.contentDocument), make(wide, f.contentDocument).value);
+    await load(`<input type=color value="${wide}">`); r.push(values(f.contentDocument));
+    f.style.width = "200px"; void f.offsetWidth; await load(parsed); r.push(values(f.contentDocument), f.contentWindow.innerWidth, values(f.contentDocument));
+    f.style.display = "none"; void f.offsetWidth; r.push(make(wide, f.contentDocument).value); f.style.width = "400px"; f.style.display = ""; void f.offsetWidth; r.push(make(wide, f.contentDocument).value);
+    f.remove(); return r;
+  });
+  // the first of these widths that the document's viewport is not wider than
+  const seen = g => [0, 199, 299, 399, 599].find(w => make(`rgb(calc(255 * sign(100vw - ${w}.5px)) 0 0)`, g).value === "#000000") ?? "wider";
+  await T("a frame's first document", () => [200, 400].map(w => { const f = document.createElement("iframe"); f.style.cssText = "border:0;width:" + w + "px"; box.append(f); const g = f.contentDocument, r = [seen(g)]; void f.offsetWidth; r.push(seen(g), f.contentWindow.innerWidth, seen(g)); f.remove(); r.push(seen(g)); return r; }));
+  await T("a frame hidden and shown", () => { const f = document.createElement("iframe"); f.style.cssText = "border:0;width:400px"; box.append(f); const g = f.contentDocument, r = [f.contentWindow.innerWidth, seen(g)]; f.style.display = "none"; r.push(seen(g)); void f.offsetWidth; r.push(seen(g)); void f.contentWindow.innerWidth; r.push(seen(g)); f.style.display = ""; r.push(seen(g)); void f.offsetWidth; r.push(seen(g)); void f.contentWindow.innerWidth; r.push(seen(g)); f.remove(); return r; });
+  await T("a hidden frame's first document", () => { const f = document.createElement("iframe"); f.style.display = "none"; box.append(f); const g = f.contentDocument, r = [seen(g)]; void f.offsetWidth; r.push(seen(g)); f.remove(); return r; });
+  await T("a hidden frame", async () => { const f = await frame(parsed, 400, "display:none"), g = f.contentDocument, r = [values(g), make(wide, g).value]; f.style.display = ""; void f.offsetWidth; r.push(f.contentWindow.innerWidth, values(g), make(wide, g).value); f.remove(); return r; });
+  await T("documents without a window", () => { const p = new DOMParser().parseFromString(parsed, "text/html"), c = document.implementation.createHTMLDocument("x"); const r = [values(p), values(p.cloneNode(true)), make(wide, c).value]; const i = make(wide, c); i.value = wide; r.push(i.value, document.importNode(i).value); return r; });
+  await T("a template", () => { const t = document.createElement("template"); t.innerHTML = parsed; const i = t.content.querySelector("input"); return [i.value, document.importNode(i).value]; });
+  log.push("done");
+})();
+</script></body></html>

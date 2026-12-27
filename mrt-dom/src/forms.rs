@@ -465,11 +465,12 @@ impl Dom {
     }
 
     /// Computes the default value of `id` again if it is a color input: keeps the color scheme its node
-    /// document has now, which the value's system colors and `light-dark()` go by until the next call.
+    /// document has now, which the value's system colors and `light-dark()` go by until the next call, and
+    /// the viewport its lengths go by (`color_viewports`).
     ///
     /// Gecko computes the value once and keeps the string (HTMLInputElement::SetDefaultValueAsValue): when
     /// the input is made, when its type, value, alpha or colorspace changes, and at a form reset. The arena
-    /// keeps only the scheme, and whoever reads the value computes it from the attributes.
+    /// keeps only what the string depends on, and whoever reads the value computes it from the attributes.
     pub fn keep_color_scheme(&mut self, id: NodeId) {
         self.keep_color_scheme_of(id, None);
     }
@@ -496,6 +497,7 @@ impl Dom {
         if self.html_tag(id) != Some("input") || !self.attr_in(id, 0, "type").is_some_and(|t| t.eq_ignore_ascii_case("color")) {
             return;
         }
+        self.keep_color_viewport(id);
         // (no scheme changes a #rrggbb or a missing value: the document is not searched for its <meta>)
         let fixed = self.attr_in(id, 0, "value").is_none_or(|v| v.is_empty() || v.starts_with('#'));
         let doc = self.node_document(id);
@@ -506,6 +508,46 @@ impl Dom {
                 None => are_dark(self, &self.descendants(doc).filter(|&n| self.is_html_element(n, "meta")).collect::<Vec<_>>(), prefers_dark),
             });
         self.set_form_state(id, FORM_COLOR_DARK, if dark { FORM_COLOR_DARK } else { 0 });
+    }
+
+    /// The viewport's part of `keep_color_scheme`, for a color input or another node. Only a value with a
+    /// function can have a viewport unit, or a container unit, which is one here: `may_depend` lets
+    /// through some that have neither.
+    pub(crate) fn keep_color_viewport(&mut self, id: NodeId) {
+        let is_color = self.html_tag(id) == Some("input") && self.attr_in(id, 0, "type").is_some_and(|t| t.eq_ignore_ascii_case("color"));
+        let may_depend = |v: &str| v.contains('(') && (v.contains(['v', 'V']) || v.to_ascii_lowercase().contains("cq"));
+        if is_color && self.attr_in(id, 0, "value").is_some_and(may_depend) {
+            let viewport = self.document_viewport(self.node_document(id));
+            self.color_viewports.insert(id, viewport);
+        } else if !self.color_viewports.is_empty() {
+            self.color_viewports.remove(&id);
+        }
+    }
+
+    /// The viewport of `document_viewports` for `doc`.
+    pub fn document_viewport(&self, doc: NodeId) -> Option<(i32, i32)> {
+        self.document_viewports.get(&doc).copied()
+    }
+
+    /// Lengths in document `doc` go by `viewport` from now on: (0, 0) for a window without a layout, None
+    /// for one that closed. The color inputs that waited for the document's first size get it.
+    pub fn set_document_viewport(&mut self, doc: NodeId, viewport: Option<(i32, i32)>) {
+        let Some(size) = viewport else {
+            self.document_viewports.remove(&doc);
+            return;
+        };
+        if self.document_viewports.insert(doc, size).is_none() && !self.color_viewports.is_empty() {
+            let waiting: Vec<_> = self.color_viewports.iter().filter(|&(&n, v)| v.is_none() && self.node_document(n) == doc).map(|(&n, _)| n).collect();
+            for n in waiting {
+                self.color_viewports.insert(n, Some(size));
+            }
+        }
+    }
+
+    /// The viewport that the default value of color input `id` was computed with. None when the value does
+    /// not depend on it; Some(None) when its document's is not known yet.
+    pub fn color_viewport(&self, id: NodeId) -> Option<Option<(i32, i32)>> {
+        self.color_viewports.get(&id).copied()
     }
 
     /// What `keep_color_scheme` needs of an attribute before it is set or removed: None when no change of
@@ -1616,5 +1658,42 @@ mod tests {
         assert_eq!(dark(&d, &ids), [true]);
         d.dark_documents.remove(&doc);
         assert_eq!(dark(&d, &ids), [true]);
+    }
+
+    /// The viewport a color input's default value goes by is that of when it was last computed (task 7ea10706).
+    #[test]
+    fn kept_color_viewport() {
+        let wide = "rgb(calc(255 * sign(100VW - 300px)) 0 0)";
+        let html = format!("<input type=color value='{wide}'><input type=color value=violet><input value='{wide}'><input type=color value='color(srgb calc(1cqw / 1px) 0 0)'>");
+        let mut d = Dom::parse(&html);
+        let inputs = |d: &Dom, root| d.descendants(root).filter(|&n| d.is_html_element(n, "input")).collect::<Vec<_>>();
+        let kept = |d: &Dom, ids: &[NodeId]| ids.iter().map(|&i| d.color_viewport(i)).collect::<Vec<_>>();
+        let (small, large) = (Some(Some((200, 100))), Some(Some((400, 100))));
+        let ids = inputs(&d, DOCUMENT);
+        // the first size is for the inputs that waited for it, another one for none
+        assert_eq!(kept(&d, &ids), [Some(None), None, None, Some(None)]);
+        d.set_document_viewport(DOCUMENT, Some((200, 100)));
+        d.set_document_viewport(DOCUMENT, Some((400, 100)));
+        assert_eq!(kept(&d, &ids), [small, None, None, small]);
+        // kept in the saved page, and computed again in a copy
+        assert_eq!(kept(&Dom::from_bytes(&d.to_bytes()).unwrap(), &ids), [small, None, None, small]);
+        let copy = d.clone_node(ids[0], false);
+        assert_eq!(kept(&d, &[copy]), [large]);
+        // the same value computes nothing, another one does
+        d.set_attribute(ids[0], "value", wide);
+        assert_eq!(kept(&d, &ids[..1]), [small]);
+        d.set_attribute(ids[0], "alpha", "");
+        d.set_attribute(ids[2], "type", "color");
+        d.set_attribute(ids[3], "value", "red");
+        assert_eq!(kept(&d, &ids), [large, None, large, None]);
+        // a frame's document waits for the frame's size; one without a window has none, also once moved
+        let doc = d.parse_frame_document(&html);
+        let ids = inputs(&d, doc);
+        assert_eq!(kept(&d, &ids[..1]), [Some(None)]);
+        let bytes = d.to_bytes();
+        assert_eq!(kept(&Dom::from_bytes(&bytes).unwrap(), &ids[..1]), [Some(None)]);
+        d.set_node_document(ids[3], DOCUMENT);
+        d.set_document_viewport(doc, Some((200, 100)));
+        assert_eq!(kept(&d, &ids), [small, None, None, Some(Some((0, 0)))]);
     }
 }

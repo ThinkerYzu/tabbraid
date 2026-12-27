@@ -1712,9 +1712,9 @@ static bool IsRawTextHTML(uint32_t el) { return IsHTMLNamed(el, "style") || IsHT
 // The fragment `html` parses into in the context of element `context` (0: a <body>), its scripts
 // marked never to run (nsHtml5TreeOperation's PreventExecution, prelude.js's __mrt.preventExecution,
 // the scripts service's). Its custom elements' upgrades are queued here, unless it is for a
-// <template>'s contents (`inert`), whose document has no registry.
+// <template>'s contents (`inert`), whose document has no registry; then it is made in that document.
 static bool ParseFragment(JSContext* cx, const std::string& html, uint32_t context, uint32_t* fragment, bool inert = false) {
-  *fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), context);
+  *fragment = mrt_dom_parse_fragment(tJs->host, html.data(), html.size(), context, inert);
   if (!inert) EnqueueUpgradesForNewSubtree(*fragment);
   JS::RootedValueArray<1> a(cx);
   JS::RootedValue rval(cx);
