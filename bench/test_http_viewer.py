@@ -10356,7 +10356,15 @@ onmessage = e => {{
         self.assertEqual([e["frame"] for e in log if "frame" in e], [{
             **dict.fromkeys(("get", "set", "in", "symbol", "locationGet"), "SecurityError"),
             **dict.fromkeys(("badLocation", "badHref", "badReplace", "badTarget"), "SyntaxError"),
-            "badData": "DataCloneError", "goodMessage": "no error", "goodLocation": "no error"}])
+            "badData": "DataCloneError", "goodMessage": "no error"}])
+        # (task 43f2bc1d) the source of the frame's message is the frame, which the window finds among its
+        # opener's; its answer reaches the frame, from the window that the frame knows as parent.w
+        log = self.opener_log(lambda log: any("reply" in e for e in log))
+        self.assertEqual([e for e in log if "reply" in e], [{
+            "reply": {"fromFrame": True, "length": 1, "named": True, "in": True, "past": True, "other": True, "ends": True, "inner": 0,
+                      "parent": True, "top": True, "self": True, "navigate": True},
+            "fromWindow": True, "origin": f"http://127.0.0.1:{self.server.server_port}", "goodLocation": "no error"}])
+        self.assertNotIn("from the frame", [e.get("data") for e in log])
         self.until(lambda: self.requests_for("relative"))
         r = self.requests_for("relative")[-1]
         self.assertEqual((r["path"], r["Referer"]), ("/nav-win-child?step=relative", f"http://localhost:{self.server.server_port}/nav-win-frame"))

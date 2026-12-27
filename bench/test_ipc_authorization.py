@@ -14,9 +14,11 @@ calls_naming_another_site_are_refused).
 """
 import ast
 import base64
+import concurrent.futures
 import copy
 import os
 import re
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -28,6 +30,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import kept_files
+import viewer_windows
 
 
 def load(names, **settings):
@@ -564,6 +567,71 @@ class Authorization(unittest.TestCase):
         self.assertIn("not authorized", self.refused(self.page, dict(msg, origin="http://b.test"))["err"])
         self.assertEqual(self.frames.handle(self.page, dict(msg, ctx="mrt-ctx-0", origin="http://x.a.test")), {"ok": None})
         self.assertEqual(sent, ["http://x.a.test"])
+
+    # -- frames of a top-level window of another tab (task 43f2bc1d) -------------------------------
+
+    def test_frames_as_another_tab_has_them(self):
+        at = lambda place: self.frames.frames_at(self.page, place)
+        none = {"frames": [], "parent": None}
+        self.assertEqual(at(None), none)
+        self.tell_frames()
+        self.assertEqual(at(None), {"frames": [["", "window:0:11"], ["own", "window:0:12"], ["", "window:0:13"]], "parent": None})
+        # a frame in a runtime of its own, and a frame of it
+        self.frames.handle(self.b, {"op": "frameList", "own": True, "window": 0, "frames": [[21, None, "deep"]], "askers": []})
+        self.assertEqual(at("window:0:11"), {"frames": [["deep", "window:1:21"]], "parent": None})
+        self.assertEqual(at("window:1:21"), {"frames": [], "parent": "window:0:11"})
+        for bad in ("window:0:99", "window:9:1", "parent", 1, "sibling:11"):
+            self.assertEqual(at(bad), none, bad)
+
+    def test_message_from_another_tab_to_a_frame(self):
+        self.tell_frames()
+        message = {"kind": "windowMessage", "from": 1, "source": "window:0:5"}
+        to = lambda place, origin="*": self.frames.message_from_tab(self.page, place, origin, message)
+        # the page's runtime checks the origin of its own frame
+        self.assertEqual(to("window:0:12", "http://x.test"), (self.page, {**message, "toFrame": 12}))
+        # one in a runtime of its own cannot use the sender's window, so it gets no source
+        self.assertEqual(to("window:0:11", "http://b.test"), (self.b, {**message, "to": 1, "source": None}))
+        self.assertIsNone(to("window:0:11", "http://a.test"))
+        self.assertIsNone(to("window:0:99"))
+        self.assertIsNone(to("parent"))
+        self.frames.frame_origin[1] = "null"
+        self.assertIsNone(to("window:0:11", "null"))
+
+    def test_message_to_another_tab_names_the_sending_frame(self):
+        self.tell_frames()
+        self.assertEqual(self.frames.place_of(self.page, 0), {})
+        self.assertEqual(self.frames.place_of(self.page, 12), {"source": "window:0:12"})
+        # (a frame in a shadow tree is in no window's list)
+        self.assertEqual(self.frames.place_of(self.page, 77), {"source": None})
+        self.frames.window_op = lambda rt, req: {"ok": None}
+        msg = {"op": "windowMessage", "to": 1, "data": {}, "targetOrigin": "*"}
+        self.assertEqual(self.frames.handle(self.page, dict(msg, window=12)), {"ok": None})
+        self.assertIn("not authorized", self.refused(self.page, dict(msg, window=11))["err"])
+
+    def test_drivers_ask_each_other(self):
+        ends = socket.socketpair()
+        a, b = (viewer_windows.Link(sock, lambda place, name=name: [name, place]) for sock, name in zip(ends, "ab"))
+        got = []
+        readers = [threading.Thread(target=lambda link=link: got.extend(link.messages())) for link in (a, b)]
+        for reader in readers:
+            reader.start()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            asks = [(link, n, pool.submit(link.ask, n)) for n in range(40) for link in (a, b)]
+            for link, n, answer in asks:
+                self.assertEqual(answer.result(), ["b" if link is a else "a", n])
+        a.send({"kind": "message", "data": 1})
+        # an ask that is waiting when the other end goes ends at once, and so does a later one
+        b.answer = lambda place: b.close()
+        start = time.monotonic()
+        self.assertIsNone(a.ask(None))
+        self.assertIsNone(a.ask(None))
+        self.assertLess(time.monotonic() - start, viewer_windows.ANSWER_TIMEOUT)
+        a.close()
+        for reader in readers:
+            reader.join(5)
+            self.assertFalse(reader.is_alive())
+        self.assertEqual(got, [{"kind": "message", "data": 1}])
+        self.assertEqual((a.asked, b.asked), ({}, {}))
 
     def test_window_navigations(self):
         # a location change of another top-level window carries the window's origin, claimed or not

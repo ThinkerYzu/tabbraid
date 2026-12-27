@@ -26,6 +26,7 @@ const on = (id, f) => document.getElementById(id).addEventListener("click", f);
 addEventListener("message", e => {
   show({ data: e.data, origin: e.origin, fromChild: e.source === w });
   if (e.data === "hello") e.source.postMessage("reply", "*");
+  if (e.data === "loaded denied") openUser();
 });
 // (no user activation: Firefox's popup blocker refuses it)
 setTimeout(() => show({ blocked: window.open("/nav-win-child?step=blocked") === null }), 0);
@@ -45,12 +46,15 @@ on("denied", () => {
   for (const name of ["postMessage", "closed", "location", "then", Symbol.toStringTag, Symbol.hasInstance])
     allowed[String(name)] = [outcome(() => typeof far[name]), outcome(() => name in far)];
   show({ denied, allowed });
-  // (and what it denies a frame of this origin, which uses it through its parent)
   w = far;
+});
+// (and what it denies a frame of this origin, which uses it through its parent once its document is there)
+function openUser() {
   const frame = document.createElement("iframe");
+  frame.name = "user";
   frame.src = "/nav-win-frame";
   document.body.append(frame);
-});
+}
 // (an await after the click: the activation is still valid, as in Firefox)
 on("later", () => { setTimeout(() => show({ later: window.open("/nav-win-child?step=later", "_blank", "noopener") === null }), 300); });
 </script>

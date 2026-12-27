@@ -5,7 +5,9 @@ a child driver: another mini_realsites.py process with its own viewer listener, 
 runtime and API processes, on the same profile store, so the two windows share cookies and storage.
 The opener's driver and the child are linked by a socketpair carrying JSON lines:
 
-  opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage
+  opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage; also "source", the
+                    place of the frame that sent it (null: one that no script reaches), and "frame",
+                    the place of the frame it is for, unless that is the page's window
                     {"kind": "navigate", "origin", "url", "referrer"}        location set
                     {"kind": "origins", "origins": [page, its opener]}       where the opener's page is now
                     {"kind": "close"}                                        close()
@@ -13,6 +15,10 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
                     {"kind": "failed", "why"}                                its document did not load
                     {"kind": "message" | "navigate", ...}                    to window.opener
                     {"kind": "closed"}                                       it ended
+  either way        {"kind": "ask", "id", "place"}                          the frames of the page's window
+                    {"kind": "answer", "id", "answer"}                       or of its frame at "place"
+
+A frame's place is "window:R:N", as within a tab (mini_realsites.py window_name).
 
 `Windows` is the opener's side (the windows its page opened); `ChildLink` is the child's side.
 `origin` is the sending window's, as its driver knows it: a javascript: URL runs only in a document of
@@ -23,6 +29,7 @@ A closed link ends the child, so the tree of drivers ends with the launcher's.
 """
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -30,13 +37,38 @@ import threading
 import time
 
 
-class Link:
-    """One end of a socketpair: JSON lines out (thread-safe), JSON lines in."""
+ANSWER_TIMEOUT = 2      # seconds; the page's script waits meanwhile
 
-    def __init__(self, sock):
+
+class Link:
+    """One end of a socketpair: JSON lines out (thread-safe), JSON lines in. `answer(place)`: what an
+    `ask` of the other end gets; it runs in the thread that reads the messages."""
+
+    def __init__(self, sock, answer):
         self.sock = sock
         self.file = sock.makefile("r", encoding="utf-8")
         self.lock = threading.Lock()
+        self.answer = answer
+        self.asked = {}         # the number of an ask without an answer -> its queue
+        self.last_ask = 0
+        self.ended = False
+
+    def ask(self, place):
+        """The other end's answer about `place`, or None if it ended or took too long. The caller must
+        hold no lock that this end's `answer` needs: both ends may ask at once."""
+        with self.lock:
+            if self.ended:
+                return None
+            self.last_ask += 1
+            number, got = self.last_ask, queue.SimpleQueue()
+            self.asked[number] = got
+        try:
+            return got.get(timeout=ANSWER_TIMEOUT) if self.send({"kind": "ask", "id": number, "place": place}) else None
+        except queue.Empty:
+            return None
+        finally:
+            with self.lock:
+                del self.asked[number]
 
     def send(self, msg):
         """Send one message; False once the other end is gone."""
@@ -49,17 +81,31 @@ class Link:
                 return False
 
     def messages(self):
-        """The messages from the other end, until it closes."""
+        """The messages from the other end, until it closes; asks and answers are dealt with here."""
         try:
             for line in self.file:
                 try:
                     msg = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(msg, dict):
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("kind") == "ask":
+                    self.send({"kind": "answer", "id": msg.get("id"), "answer": self.answer(msg.get("place"))})
+                elif msg.get("kind") == "answer":
+                    with self.lock:
+                        got = self.asked.get(msg.get("id"))
+                    if got is not None:
+                        got.put(msg.get("answer"))
+                else:
                     yield msg
         except (OSError, ValueError):
             return
+        finally:
+            with self.lock:
+                self.ended = True
+                for got in self.asked.values():
+                    got.put(None)
 
     def close(self):
         try:
@@ -91,11 +137,12 @@ class Windows:
     each window's viewer lists (the opener's), `store` the profile store they share; `deliver(msg)` queues a message for the driver's
     current document, one still loading included (windowMessage, windowClosed, windowNavigate); `viewer()` is the current viewer,
     told of each window's state for the browser tab it shows it in; `origins()` the origins of the
-    driver's current document and of its opener's page (None: no opener)."""
+    driver's current document and of its opener's page (None: no opener); `frames(place)` what a window
+    may know of this page's frames (Link's `answer`)."""
 
-    def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins):
+    def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins, frames):
         self.out_dir, self.script, self.runtime, self.store = out_dir, script, runtime, store
-        self.deliver, self.viewer, self.origins = deliver, viewer, origins
+        self.deliver, self.viewer, self.origins, self.frames = deliver, viewer, origins, frames
         self.lock = threading.Lock()
         self.telling = threading.Lock()     # (origins are read and sent in one order)
         self.children = {}      # number -> {"link", "proc", "name", "state", "url", "viewer"}
@@ -147,7 +194,7 @@ class Windows:
         theirs.close()
         request_file.close()
         log.close()
-        link = Link(mine)
+        link = Link(mine, self.frames if req.get("opener") else lambda place: None)
         with self.lock:
             self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False}
             if name:
@@ -214,6 +261,13 @@ class Windows:
         if child is not None and child["state"] in ("opening", "ready"):
             child["link"].send(msg)
 
+    def ask(self, n, place):
+        """The frames of window n, or of its frame at `place`; None until its document is there, and once
+        it ended."""
+        with self.lock:
+            child = self.children.get(n)
+        return child["link"].ask(place) if child is not None and child["state"] == "ready" else None
+
     def tell_origins(self):
         """Tell every open window the origins its navigations of its opener are checked against."""
         with self.telling:
@@ -263,13 +317,14 @@ def opening_request(fd):
 
 class ChildLink:
     """The child's side: its link to the opener's driver (MRT_WINDOW_FD) and the request that opened
-    it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages; `on_end()` runs when the link
-    closes (the opener's driver ended): this window ends too."""
+    it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages, `on_ask(place)` answers its
+    asks; `on_end()` runs when the link closes (the opener's driver ended): this window ends too."""
 
     def __init__(self, request, fd):
         self.request = request
-        self.link = Link(socket.socket(fileno=fd))
+        self.link = Link(socket.socket(fileno=fd), lambda place: self.on_ask(place))
         self.on_message = None
+        self.on_ask = None
         self.on_end = None
         self.ready_sent = False
         self.ended = False
@@ -289,3 +344,6 @@ class ChildLink:
         if msg.get("kind") == "ready":
             self.ready_sent = True
         return self.link.send(msg)
+
+    def ask(self, place):
+        return self.link.ask(place)

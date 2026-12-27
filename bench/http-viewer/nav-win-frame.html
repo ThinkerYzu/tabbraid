@@ -11,12 +11,17 @@ const outcome = f => {
     return e instanceof DOMException ? e.name : e instanceof parent.DOMException ? "the parent's " + e.name : "not a DOMException: " + e;
   }
 };
+// The window answers the message below by its source, which is this window; then it is navigated.
+addEventListener("message", e => {
+  const goodLocation = outcome(() => { w.location = "?step=relative"; });
+  parent.show({ reply: e.data.seen, fromWindow: e.source === w, origin: e.origin, goodLocation });
+});
 const frame = {
   get: outcome(() => w.foo), set: outcome(() => { w.foo = 1; }), in: outcome(() => "foo" in w), symbol: outcome(() => w[Symbol.iterator]),
   locationGet: outcome(() => w.location.foo), badLocation: outcome(() => { w.location = "http://a b/"; }),
   badHref: outcome(() => { w.location.href = "http://a b/"; }), badReplace: outcome(() => w.location.replace("http://a b/")),
   badTarget: outcome(() => w.postMessage(1, "http://a b/")), badData: outcome(() => w.postMessage(() => {}, "*")),
-  goodMessage: outcome(() => w.postMessage("from the frame", "*")), goodLocation: outcome(() => { w.location = "?step=relative"; }),
+  goodMessage: outcome(() => w.postMessage("from the frame", "*")),
 };
 parent.show({ frame });
 </script>

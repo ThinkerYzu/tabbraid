@@ -24755,42 +24755,73 @@
   // access). Messages, location changes and close go through the drivers' link; "windowClosed" says
   // the window ended. The driver knows the opener's current origin, so it decides whether this window
   // may navigate it (nsContentUtils::CanNavigate).
-  const auxWindows = new Map();   // its number, or "opener" -> { closed, proxy }
-  function auxState(id) {
-    let w = auxWindows.get(id);
-    if (!w) auxWindows.set(id, w = { closed: false, proxy: null });
-    return w;
+  //
+  // A frame of such a window has a proxy too (opener[0], a message's source). The driver there names it by
+  // its place ("window:R:N", as within a tab: FAR), and is asked for the frames each time.
+  const auxWindows = new Map();   // its number, or "opener", with a frame's place after a space -> its proxy
+  // which of them ended, by number or "opener", for all windows of this runtime
+  const closedWindows = () => share("closedWindows", () => new Set());
+  // The frames of the window at `place` (undefined: the top) of window `id`, as [name, place] in the order
+  // of their indexes, and the place of its parent, null for the top
+  function auxiliaryFrames(id, place) {
+    try { return (!closedWindows().has(id) && bridge("windowFrames", { to: id, place })) || { frames: [], parent: null }; }
+    catch (e) { return { frames: [], parent: null }; }
   }
-  // The WindowProxy of window `id`. A same-origin frame can use it too (parent.w): an error is of the
-  // calling window's realm, and a URL is resolved for the caller's document.
-  function auxiliaryWindow(id) {
-    const w = auxState(id);
-    if (w.proxy) return w.proxy;
+  // The WindowProxy of window `id`, or of its frame at `place`. A same-origin frame can use it too
+  // (parent.w): an error is of the calling window's realm, a URL is resolved for the caller's document,
+  // and the caller is the source of a message.
+  function auxiliaryWindow(id, place) {
+    const key = place === undefined ? id : id + " " + place;
+    if (auxWindows.has(key)) return auxWindows.get(key);
+    // (the first one: the driver knows no window's frames yet, which the other window may read. The
+    // opener's is made before this window can have frames)
+    if (!shared.hasAuxiliaryWindow) {
+      shared.hasAuxiliaryWindow = true;
+      for (const win of openWindows()) mrtOf(win)?.framesChanged?.();
+    }
+    const isClosed = () => closedWindows().has(id);
     // (a javascript: URL goes to the other driver too, which knows whether both windows are of one origin)
     const navigate = (u, caller) => {
       const { mrt, source, url } = urlFrom(caller, u);
-      const reply = w.closed ? null : mrt.askAuxiliary("windowNavigate", { to: id, url, referrer: source.referrer });
+      if (place !== undefined) {
+        // (its driver does not say who may navigate it: refused, as Firefox does for a window of another origin)
+        if (/^javascript:/i.test(url)) return;
+        throw mrt.makeException("Property access denied.", "SecurityError");
+      }
+      const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, url, referrer: source.referrer });
       if (reply && reply.refused) throw mrt.makeException("Property access denied.", "SecurityError");
     };
     const methods = {
       __proto__: null,
       postMessage: __mrtWithIncumbent((caller, message, options) => {
         const mrt = hereFor(caller), request = mrt.auxiliaryMessage(message, options);
-        if (!w.closed) mrt.askAuxiliary("windowMessage", { to: id, ...request });
+        if (!isClosed()) mrt.askAuxiliary("windowMessage", { to: id, place, ...request });
       }, "postMessage", 1),
       // (only a window this one opened: an opener is not closed by the window it opened)
-      close() { if (!w.closed && id !== "opener") { try { bridge("windowClose", { to: id }); } catch (e) {} } },
+      close() { if (!isClosed() && id !== "opener" && place === undefined) { try { bridge("windowClose", { to: id }); } catch (e) {} } },
       focus() {}, blur() {},
     };
     const location = crossOriginLocation(navigate);
+    // its frame that property `name` gives, an index or a frame's name, or undefined
+    const frameCalled = name => {
+      if (typeof name !== "string") return undefined;
+      const { frames } = auxiliaryFrames(id, place);
+      const frame = isIndex(name) ? frames[name] : frames.find(entry => entry[0] === name);
+      return frame && auxiliaryWindow(id, frame[1]);
+    };
+    const parentWindow = () => (place === undefined ? proxy : auxiliaryWindow(id, auxiliaryFrames(id, place).parent ?? undefined));
     const proxy = new Proxy(objectCreate(null), {
       get: __mrtWithIncumbent((caller, _, name) => {
         if (name in methods) return methods[name];
-        if (name === "closed") return w.closed;
-        if (name === "length") return 0;
-        if (name === "window" || name === "self" || name === "frames" || name === "top" || name === "parent") return proxy;
+        if (name === "closed") return isClosed();
+        if (name === "length") return auxiliaryFrames(id, place).frames.length;
+        if (name === "window" || name === "self" || name === "frames") return proxy;
+        if (name === "top") return auxiliaryWindow(id);
+        if (name === "parent") return parentWindow();
         if (name === "opener") return null;
         if (name === "location") return location;
+        const frame = frameCalled(name);
+        if (frame !== undefined) return frame;
         if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
         throw deniedProperty(caller, name);
       }, "get", 3),
@@ -24799,11 +24830,11 @@
         throw deniedProperty(caller, name);
       }, "set", 4),
       has: __mrtWithIncumbent((caller, _, name) => {
-        if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name)) return true;
+        if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name) || frameCalled(name) !== undefined) return true;
         throw deniedProperty(caller, name);
       }, "has", 2),
     });
-    w.proxy = proxy;
+    auxWindows.set(key, proxy);
     remoteWindows.add(proxy);
     return proxy;
   }
@@ -24832,7 +24863,7 @@
       return null;
     }
     if (!reply || reply.id === undefined) return null;
-    if (reply.reused) auxState(reply.id).closed = false;
+    if (reply.reused) closedWindows().delete(reply.id);
     return noopener ? null : auxiliaryWindow(reply.id);
   }
   // The URL `href` that window.open was given, resolved for this window's document
@@ -24897,11 +24928,23 @@
     try { bridge("windowClose", { to: "self" }); } catch (e) {}
   }
   // A driver message about another top-level window: a message, its end, or (from the opener) a
-  // location change of this window
+  // location change of this window.
+  //
+  // A message can be for a frame: `toFrame`, the window of that number here, whose origin the driver does not
+  // know, or `to`, the driver's id of a frame that runs in this runtime.
   function deliverWindowEvent(m) {
-    if (m.kind === "windowClosed") { auxState(m.from).closed = true; return; }
+    if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
     if (m.kind === "windowNavigate") { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
-    const source = auxiliaryWindow(m.from);
+    const win = m.toFrame !== undefined ? windowNumbered(m.toFrame)
+      : (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
+    if (win) win.__mrt.receiveWindowMessage(m, global);
+  }
+  // The message `m` of another top-level window, for this window. Its source is the proxy that window `page`,
+  // the page's, has of the sender, if that is of this window's origin: script here compares it with parent.w.
+  function receiveWindowMessage(m, page) {
+    if (m.toFrame !== undefined && m.targetOrigin !== "*" && (m.targetOrigin !== global.origin || m.targetOrigin === "null")) return;
+    const holder = global.origin !== "null" && page.origin === global.origin ? page.__mrt : global.__mrt;
+    const source = m.source === null ? null : holder.auxiliaryWindow(m.from, m.source);
     let data;
     try { data = CODEC.decode(m.data, global, cloneMakers); } catch (e) {
       global.dispatchEvent(trustEvent(new global.MessageEvent("messageerror", { origin: m.origin, source })));
@@ -25331,14 +25374,17 @@
       try { bridge("frameResize", { to: id, width, height, dark }); } catch (e) {}
     }
   }
-  // The frames of this window (window.frames) go to the driver when they or their names change, while the
-  // tab has another runtime, whose windows may read them (framesOfRemote).
+  // Whether windows of another runtime may read this window's frames: those of the tab, or a top-level window
+  // that this runtime's page opened or was opened by
+  const framesAreRead = () => shared.crossFrames || shared.frameProcess || shared.hasAuxiliaryWindow;
+  // The frames of this window (window.frames) go to the driver when they or their names change, while
+  // another runtime has windows that may read them (framesOfRemote, auxiliaryFrames).
   //
   // They go when the script that changed them ends, and before any other request, as the changes of
   // sessionStorage do. A frame that was just opened is in them at once (openCrossOriginFrame).
   let frameListChanged = false;
   function framesChanged() {
-    if (frameListChanged || !(shared.crossFrames || shared.frameProcess)) return;
+    if (frameListChanged || !framesAreRead()) return;
     frameListChanged = true;
     appendOwn(sessionSends, sendFrameList);
     promiseResolve().then(sendFrameList);
@@ -25346,7 +25392,7 @@
   function sendFrameList() {
     if (!frameListChanged) return;
     frameListChanged = false;
-    if (!shared.crossFrames && !shared.frameProcess) return;
+    if (!framesAreRead()) return;
     const elements = __mrtWindows(21), frames = [], numbers = new Map();
     for (let i = 1; i < elements.length; i += 2) {
       const id = crossFrameOf.get(elements[i]) ?? null;
@@ -25803,11 +25849,13 @@
       else if (targetOrigin !== "*") {
         try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
       }
-      try { return { origin: global.origin, data: CODEC.encode(message, cloneOptions), targetOrigin }; } catch (e) {
+      try { return { origin: global.origin, window: __mrtWindows(21)[0], data: CODEC.encode(message, cloneOptions), targetOrigin }; } catch (e) {
         if (e === CLONE_FAIL) throw new DOMException("The object could not be cloned.", "DataCloneError");
         throw e;
       }
     },
+    auxiliaryWindow,
+    receiveWindowMessage,
     // this window's request about such a window: the driver takes the origin from the window that asks
     askAuxiliary: (op, args) => bridge(op, args),
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its
