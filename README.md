@@ -154,7 +154,7 @@ Unlimited retention allows memory to grow without bound. Browser decoder, transp
 
 The viewer listens on IPv4 loopback only. Keep the printed token private: it authorizes viewing, input and stopping the runtime. The displayed copy has the viewer service's origin; images and styles may load with the viewer browser's cookies rather than the runtime's cookie store.
 
-New windows, downloads, nested frame rendering, 2D canvas pixels, camera/microphone capture, WebRTC calls and the origin-private file system are not implemented. Cross-document Back/Forward reloads a URL rather than restoring a cached document. Media support depends on the attached browser. Full rich editing, input methods and live-site compatibility remain incomplete. [Viewer operation](docs/viewer.md) explains these limits in more detail.
+New windows, downloads, nested frame rendering, reading 2D canvas pixels back, camera/microphone capture, WebRTC calls and the origin-private file system are not implemented. Cross-document Back/Forward reloads a URL rather than restoring a cached document. Media support depends on the attached browser. Full rich editing, input methods and live-site compatibility remain incomplete. [Viewer operation](docs/viewer.md) explains these limits in more detail.
 
 Google search follows startup redirects, and isolated result-click/Back trials pass. Searches can still reach Google's unusual-traffic check, whose CAPTCHA requires nested-frame display that the viewer does not yet support. See [Google Search](docs/viewer.md#google-search) for the tested behavior and remaining limitations.
 

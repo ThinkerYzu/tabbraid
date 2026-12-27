@@ -419,6 +419,7 @@ bench/test_no_firefox.py
 bench/test_recorded_tests.py
 bench/test_runtime_control.py
 bench/test_slow_script.py
+bench/test_viewer_chromium.py
 bench/test_viewer_webkit.py
 bench/test_wpt_runner.py
 bench/textrun_profile.py

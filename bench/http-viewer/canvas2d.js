@@ -19,8 +19,11 @@
 // Gecko invalidates a canvas only through its own frame (HTMLCanvasElement::InvalidateCanvasContent),
 // so a -moz-element() of it is not repainted when it is drawn: each canvas drawn since the last
 // animation frame is registered again (repaint), which makes its references paint it anew.
-// Only Gecko has -moz-element(). In another browser with scripting disabled (Chromium) the <canvas> has
-// its size and stays empty.
+//
+// Only Gecko has -moz-element(). In another browser with scripting disabled (Chromium) the same rule
+// shows a picture made of the canvas with toBlob, as a blob: background (picture). A canvas that drew
+// another site's image gives no picture, so such an image is asked for with CORS there, and left out
+// if its site does not allow that (defineImage).
 //
 // A command: ["=", attribute, value], ["$r", width, height, state or null] (a reset point: the bitmap
 // cleared and the context's state reset, then the state given set again: saved states, then the
@@ -32,9 +35,10 @@
 // W: the copy's window. nodeOf(id): the copy's node of a mirror node id. paints: the copy shows its
 // <canvas> elements as canvases.
 globalThis.createMrtCanvas2D = function(W, nodeOf, paints) {
+const pictures = !paints && typeof W.document.mozSetImageElement !== "function";
 const S = {canvases: new Map(), images: new Map(), queue: Promise.resolve(), disposed: false, sheets: new Map(),
-           shown: new Map(), dirty: new Set(), frame: 0,   // shown: by id, {rule, root, doc} (place)
-           stats: {batches: 0, commands: 0, throws: 0, images: 0, imageErrors: 0}};
+           shown: new Map(), dirty: new Set(), frame: 0,   // shown: by id, {rule, root, doc} (place), and {style, url, busy, again} (picture)
+           stats: {batches: 0, commands: 0, throws: 0, images: 0, imageErrors: 0, pictures: 0, pictureErrors: 0}};
 
 function canvasFor(id, make) {
   let c = S.canvases.get(id);
@@ -48,6 +52,7 @@ function defineImage(key, def) {
     const img = new W.Image();
     entry.img = img;
     if (def.cors !== null && def.cors !== undefined) img.setAttribute("crossorigin", def.cors);
+    else if (pictures) img.setAttribute("crossorigin", "anonymous");
     let settled = false;
     const done = ok => {
       if (settled) return;
@@ -130,6 +135,43 @@ function paint(id, canvas) {
   // (scaled if the two sizes differ, while a batch with the new size waits for its images)
   ctx.drawImage(canvas, 0, 0, node.width, node.height);
 }
+// Show what a canvas holds now as the background of the copy's <canvas>
+//
+// A canvas has one picture in the making at a time. One drawn meanwhile gets another afterwards, so an
+// animation shows as many pictures as the browser can make, and its last one always. The new picture is
+// decoded before it replaces the old one, or the canvas would be blank until it is.
+async function picture(id) {
+  const shown = S.shown.get(id), canvas = S.canvases.get(id);
+  if (!shown || !canvas) return;
+  if (shown.busy) { shown.again = true; return; }
+  shown.busy = true; shown.again = false;
+  let url = null;
+  try {
+    // (null for a canvas without a width or height)
+    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+    if (blob) {
+      url = URL.createObjectURL(blob);
+      const img = new (shown.doc?.defaultView || W).Image();
+      img.src = url;
+      await img.decode();
+    }
+    S.stats.pictures++;
+  } catch (e) {
+    S.stats.pictureErrors++;
+    if (url) URL.revokeObjectURL(url);
+    url = shown.url;
+  }
+  shown.busy = false;
+  if (S.disposed || S.shown.get(id) !== shown) { if (url && url !== shown.url) URL.revokeObjectURL(url); return; }
+  const old = shown.url;
+  shown.url = url;
+  setPicture(shown);
+  if (old && old !== url) URL.revokeObjectURL(old);
+  if (shown.again) changed(id);
+}
+function setPicture(shown) {
+  shown.style?.setProperty("background-image", shown.url ? `url("${shown.url}")` : "none", "important");
+}
 function changed(id) {
   S.dirty.add(id);
   if (!S.frame) S.frame = requestAnimationFrame(repaint);
@@ -141,6 +183,7 @@ function repaint() {
   for (const id of S.dirty) {
     const canvas = S.canvases.get(id);
     if (paints) { paint(id, canvas); continue; }
+    if (pictures) { picture(id); continue; }
     const doc = S.shown.get(id)?.doc;
     if (!doc?.defaultView || !doc.mozSetImageElement) continue;
     doc.mozSetImageElement("mrt-c2d-" + id, null);
@@ -153,7 +196,7 @@ function unplace(id, shown) {
   const state = S.sheets.get(shown.root);
   if (state?.rules.delete(id)) state.changed = true;
   if (shown.doc?.defaultView) shown.doc.mozSetImageElement?.("mrt-c2d-" + id, null);
-  shown.root = shown.doc = null;
+  shown.root = shown.doc = shown.style = null;
 }
 // Put the rule of every shown canvas into the document or shadow root that the canvas is in now.
 //
@@ -170,6 +213,8 @@ function place() {
       unplace(id, shown);
       shown.root = root; shown.doc = doc;
       doc.mozSetImageElement?.("mrt-c2d-" + id, canvasFor(id, true));
+      // (one drawn before the page put it in a tree)
+      if (pictures && !shown.url && S.canvases.has(id)) changed(id);
     }
     if (node.getAttribute("data-mrt-c2d") !== String(id)) node.setAttribute("data-mrt-c2d", String(id));
     let state = S.sheets.get(root);
@@ -182,6 +227,16 @@ function place() {
     if (state.changed) {
       state.sheet.replaceSync(":where(canvas[data-mrt-c2d]) > * { display: none !important; }\n" + Array.from(state.rules.values()).join("\n"));
       state.changed = false;
+      if (pictures) {
+        // (the first rule is the fallback content's; then each canvas has two, the second for its picture)
+        let at = 2;
+        for (const canvas of state.rules.keys()) {
+          const shown = S.shown.get(canvas);
+          shown.style = state.sheet.cssRules[at].style;
+          setPicture(shown);
+          at += 2;
+        }
+      }
     }
     if (!Array.from(root.adoptedStyleSheets).includes(state.sheet)) {
       // (a root that moved to another document with no shown canvas left in it)
@@ -198,7 +253,10 @@ function run(id, cmds) {
       S.canvases.delete(drop);
       const shown = S.shown.get(drop);
       // (one that is still in the copy keeps its size and its last picture)
-      if (shown && !nodeOf(drop)?.isConnected) { unplace(drop, shown); S.shown.delete(drop); }
+      if (shown && !nodeOf(drop)?.isConnected) {
+        unplace(drop, shown); S.shown.delete(drop);
+        if (shown.url) URL.revokeObjectURL(shown.url);
+      }
     }
     return;
   }
@@ -241,11 +299,11 @@ return {
     };
     const w = dim("width", 300), h = dim("height", 150), sel = `canvas[data-mrt-c2d="${id}"]`;
     const rule = `:where(${sel}) { display: inline-block; width: ${w}px; aspect-ratio: ${w} / ${Math.max(h, 0)}; }` +
-      `${sel} { content-visibility: hidden !important;` + (typeof W.document.mozSetImageElement !== "function" ? " }" :
-      ` background-image: -moz-element(#mrt-c2d-${id}) !important; background-size: 100% 100% !important;` +
-      ` background-repeat: no-repeat !important; background-origin: content-box !important; background-clip: content-box !important; }`);
+      `${sel} { content-visibility: hidden !important;` + (pictures ? "" : ` background-image: -moz-element(#mrt-c2d-${id}) !important;`) +
+      ` background-size: 100% 100% !important;` +
+      ` background-repeat: no-repeat !important; background-origin: content-box !important; background-clip: content-box !important; }`;
     const shown = S.shown.get(id);
-    if (shown) shown.rule = rule; else S.shown.set(id, {rule, root: null, doc: null});
+    if (shown) shown.rule = rule; else S.shown.set(id, {rule, root: null, doc: null, style: null, url: null, busy: false, again: false});
   },
   place,
   image: defineImage,
@@ -263,7 +321,9 @@ return {
   },
   idle: () => S.queue,
   dispose() {
-    S.disposed = true; S.canvases.clear(); S.images.clear(); S.shown.clear(); S.dirty.clear();
+    S.disposed = true;
+    for (const shown of S.shown.values()) if (shown.url) URL.revokeObjectURL(shown.url);
+    S.canvases.clear(); S.images.clear(); S.shown.clear(); S.dirty.clear();
     if (S.frame) cancelAnimationFrame(S.frame);
     for (const [root, state] of S.sheets) unadopt(root, state);
     S.sheets.clear();

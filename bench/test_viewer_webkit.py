@@ -225,11 +225,13 @@ const forms = {
 
 
 class Base(unittest.TestCase):
+    Browser = WebKit
+
     def setUp(self):
         self.viewer = Viewer("demo", "https://example.test/", [800, 600])
         self.service = Service("127.0.0.1:0", self.viewer).start()
         self.addCleanup(self.service.close)
-        self.browser = WebKit()
+        self.browser = self.Browser()
         self.addCleanup(self.browser.close)
         self.prefix = []
         self.events = []
@@ -364,10 +366,8 @@ class Input(Base):
         self.check_input(ids, (20, 20))
 
 
-@unittest.skipIf(MISSING, "missing: " + ", ".join(MISSING))
-@unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive WebKitGTK")
-class Canvas2D(Base):
-    """The page's 2d canvases (canvas2d.js), judged from what is on the screen"""
+class CanvasChecks:
+    """The page's 2d canvases (canvas2d.js), judged from what is on the screen, in any browser"""
 
     RED, GREEN, BLUE, WHITE = [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]
 
@@ -401,7 +401,7 @@ class Canvas2D(Base):
     IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4/5/hPwAH/QL+ppTFtAAAAABJRU5ErkJggg=="
 
     def test_browser_canvas_image(self):
-        """An image that comes with the page is drawn, also when WebKit has it from the visit before"""
+        """An image that comes with the page is drawn, also when the browser has it from the visit before"""
         # (WebKit then says that it is complete before its load event)
         for turn in range(3):
             with self.subTest(turn=turn):
@@ -435,6 +435,12 @@ class Canvas2D(Base):
                 self.viewer.publish([["c2d", [[ids["top"], self.fill("#0f0", "#f00", 160, 40)]]]])
                 self.shows([self.GREEN, self.RED], "top")
                 self.assertTrue(self.status().startswith("Connected"), self.status())
+
+
+@unittest.skipIf(MISSING, "missing: " + ", ".join(MISSING))
+@unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive WebKitGTK")
+class Canvas2D(CanvasChecks, Base):
+    pass
 
 
 @unittest.skipIf(MISSING, "missing: " + ", ".join(MISSING))
