@@ -920,7 +920,13 @@ impl Host {
     /// The insertion alone reframes only what is new, and the other slot now shows its fallback
     /// content, which had no style and no frames (GAPS B582). The nodes' own style data is cleared too:
     /// clearing the host's subtree stops at the new slot, which has none yet.
+    ///
+    /// So is the host that `child` itself went into, if it is the first node of a slot that showed its
+    /// fallback content until now (GAPS B648).
     fn slots_inserted(&mut self, child: NodeId) {
+        if self.dom.replaces_fallback_content(child) {
+            self.fallback_content_changes(self.dom.node(child).parent);
+        }
         let nodes = self.dom.nodes_taken_by_slots(child);
         if nodes.is_empty() {
             return;
@@ -941,10 +947,10 @@ impl Host {
         if !self.dom.is_connected_to(child, doc) {
             return;
         }
-        let (prev, next) = (n.prev_sibling, n.next_sibling);
+        let (parent, prev, next) = (n.parent, n.prev_sibling, n.next_sibling);
         let removed = FrameOp::Removed(mrt_layout::RemovedContent {
             mChild: child,
-            mContainer: n.parent,
+            mContainer: parent,
             mPrevSibling: prev,
             mNextSibling: next,
             mPrevSiblingHasPrevSibling: prev != NONE && self.dom.node(prev).prev_sibling != NONE,
@@ -952,6 +958,19 @@ impl Host {
         });
         self.shells.get_mut(&doc).unwrap().frame_ops.push(removed);
         self.slots_will_be_removed(child);
+        if self.dom.replaces_fallback_content(child) {
+            self.fallback_content_changes(parent);
+        }
+    }
+
+    /// The fallback content of a slot in `host_el`'s shadow tree is about to be shown, because the
+    /// slot's last node goes, or is no longer shown, because it got its first one.
+    ///
+    /// The host is restyled and reframed: content that is not shown has no style and no frames, and
+    /// content that no longer is would keep its frames (GAPS B648).
+    fn fallback_content_changes(&mut self, host_el: NodeId) {
+        self.restyle(host_el, |r, _| r.slot_assignment_changed(host_el));
+        self.frame_op(host_el, FrameOp::Reframe(host_el));
     }
 
     /// `child` is about to leave its parent: the host whose shadow tree it is in is restyled and
@@ -3268,6 +3287,10 @@ extern "C" fn mrt_dom_set_text_content(h: *mut c_void, id: u32, s: *const c_char
     form_state_will_change(h, id, h.dom.node(id).parent, None);
     if is_element {
         // (nsContentUtils::SetNodeTextContent: the children removed, then a text appended)
+        // (they all go at once, so none of them is seen as the last node of its slot)
+        if h.dom.children_replace_fallback_content(id) {
+            h.fallback_content_changes(id);
+        }
         let children: Vec<NodeId> = h.dom.children(id).collect();
         for c in children {
             h.restyle(c, |r, d| r.content_will_be_removed(d, c));
@@ -3280,6 +3303,7 @@ extern "C" fn mrt_dom_set_text_content(h: *mut c_void, id: u32, s: *const c_char
         for c in children {
             h.restyle(c, |r, d| r.content_inserted(d, c));
             h.frame_op(c, FrameOp::Inserted(c));
+            h.slots_inserted(c);
         }
     } else {
         h.restyle(id, |r, d| r.character_data_changed(d, id));

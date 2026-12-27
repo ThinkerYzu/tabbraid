@@ -1854,6 +1854,52 @@ impl Dom {
             .collect()
     }
 
+    /// Whether `node` is the only node of its slot, and that slot has fallback content: the content is
+    /// shown once `node` leaves the host, and was shown before `node` came (Gecko:
+    /// `ShadowRoot::MaybeUnslotHostChild` and `MaybeSlotHostChild`).
+    pub fn replaces_fallback_content(&self, node: NodeId) -> bool {
+        let host = self.node(node).parent;
+        if host == NONE || !matches!(self.node(node).kind, Kind::Element | Kind::Text) {
+            return false;
+        }
+        let root = self.shadow_root(host);
+        if root == NONE {
+            return false;
+        }
+        if self.node(root).flags & SR_MANUAL_SLOTS != 0 {
+            let slot = self.assigned_slot(node);
+            return slot != NONE && self.node(slot).first_child != NONE && self.assigned_nodes(slot).len() == 1;
+        }
+        // (the siblings first, the nearest ones before the others: a host with many children for one
+        // slot is answered at once, without a walk of its shadow tree)
+        let name = self.slot_name(node);
+        let shares_slot = |n: NodeId| matches!(self.node(n).kind, Kind::Element | Kind::Text) && self.slot_name(n) == name;
+        let (mut prev, mut next) = (self.node(node).prev_sibling, self.node(node).next_sibling);
+        while prev != NONE || next != NONE {
+            if prev != NONE {
+                if shares_slot(prev) {
+                    return false;
+                }
+                prev = self.node(prev).prev_sibling;
+            }
+            if next != NONE {
+                if shares_slot(next) {
+                    return false;
+                }
+                next = self.node(next).next_sibling;
+            }
+        }
+        let slot = self.assigned_slot(node);
+        slot != NONE && self.node(slot).first_child != NONE
+    }
+
+    /// Whether a slot with fallback content has nodes of `host`: that content is shown once all of
+    /// `host`'s children go.
+    pub fn children_replace_fallback_content(&self, host: NodeId) -> bool {
+        let root = self.shadow_root(host);
+        root != NONE && self.node(host).first_child != NONE && self.slots(root).into_iter().any(|s| self.node(s).first_child != NONE && !self.assigned_nodes(s).is_empty())
+    }
+
     /// `slot.assign(...nodes)` (HTML #dom-slot-assign, translated from Gecko's
     /// `HTMLSlotElement::Assign`); `nodes` are elements and text. The slot's manually assigned nodes
     /// become `nodes` without repeats (the first one wins), each taken from the slot that had it.
@@ -3903,6 +3949,41 @@ mod tests {
         d.assign_slot(s, &[c]);
         d.insert_child(root, before, s);
         assert_eq!(d.nodes_taken_by_slots(before), vec![]);
+    }
+
+    // task 14077 (B648): the nodes whose slot shows its fallback content without them
+    #[test]
+    fn nodes_that_replace_fallback_content() {
+        let mut d = Dom::parse(
+            "<!doctype html><body><div id=h><template shadowrootmode=open><slot><u></u></slot><slot name=a>x</slot><slot name=e></slot></template><b slot=a></b>t<!--c--><b slot=e></b><b slot=none></b></div></body>",
+        );
+        let h = (0..d.nodes.len() as NodeId).find(|&n| d.node(n).kind == Kind::Element && d.get_attribute(n, "id") == Some("h")).unwrap();
+        let kids: Vec<_> = d.children(h).collect();
+        // the comment, the node of a slot without content and the node without a slot do not count
+        assert_eq!(kids.iter().map(|&n| d.replaces_fallback_content(n)).collect::<Vec<_>>(), [true, true, false, false, false]);
+        assert!(!d.replaces_fallback_content(h) && d.children_replace_fallback_content(h));
+        // a second node for the slot, wherever it is
+        let i = d.create_element("i");
+        d.insert_child(h, i, NONE);
+        assert_eq!([kids[0], kids[1], i].map(|n| d.replaces_fallback_content(n)), [true, false, false]);
+        assert!(d.remove_child(h, kids[1]));
+        assert!(d.replaces_fallback_content(i));
+        for n in [kids[0], i] {
+            assert!(d.remove_child(h, n));
+        }
+        assert!(!d.children_replace_fallback_content(h));
+        // manual assignment goes by the assigned nodes that are in the host
+        let m = d.create_element("div");
+        let root = d.attach_shadow(m, SR_MANUAL_SLOTS).unwrap();
+        let (slot, text, c1, c2) = (d.create_element("slot"), d.create_text("x"), d.create_element("b"), d.create_element("b"));
+        d.insert_child(root, slot, NONE);
+        d.insert_child(slot, text, NONE);
+        d.insert_child(m, c1, NONE);
+        assert!(!d.replaces_fallback_content(c1));
+        d.assign_slot(slot, &[c1, c2]);
+        assert!(d.replaces_fallback_content(c1));
+        d.insert_child(m, c2, NONE);
+        assert!(!d.replaces_fallback_content(c1));
     }
 
     // task d5d70 (B25): manual slot assignment (`slot.assign()`): order, moves between slots, first

@@ -1,0 +1,223 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>slot-fallback</title>
+<!-- B648 (task 14077): a slot shows its fallback content once its last node has left the host, and no
+     longer once the host gets a first node for it (Gecko's ShadowRoot::MaybeUnslotHostChild and
+     MaybeSlotHostChild). -->
+<style>
+  body { margin: 0; font: 16px/20px monospace; }
+  .host { width: 200px; }
+  .host > b { display: block; height: 20px; }
+</style>
+<div id="area"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const area = document.getElementById("area");
+const make = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+const FB = '<slot><u id=fb style="display:block;height:9px"></u></slot><slot name=n><u id=fn style="display:block;height:4px"></u></slot>';
+
+// One host with the children `light`, and a box after it.
+const setup = (html, light, init, style = "") => {
+  area.innerHTML = `<div id=h class=host style="${style}">${light}</div><p id=after style="margin:0;height:10px"></p>`;
+  const h = document.getElementById("h"), r = h.attachShadow({ mode: "open", ...init });
+  r.innerHTML = html;
+  return { h, r, slot: r.querySelector("slot") };
+};
+const box = el => {
+  const b = el.getBoundingClientRect();
+  return `${b.left},${b.top} ${b.width}x${b.height} rects ${el.getClientRects().length}`;
+};
+const show = (what, h) => {
+  const all = [...h.querySelectorAll("b"), ...h.shadowRoot.querySelectorAll("u, div")];
+  log(`${what}: ${all.map(e => `${e.id}: ${box(e)} [${getComputedStyle(e).color}]`).join("; ")}; host ${h.offsetHeight}; after ${box(document.getElementById("after"))}`);
+};
+const K = "<b id=k></b>";
+
+// ---- the ways the nodes go, and come back ----
+const GO = {
+  "remove()": h => h.firstChild.remove(),
+  "removeChild": h => h.removeChild(h.firstChild),
+  "innerHTML": h => { h.innerHTML = ""; },
+  "textContent": h => { h.textContent = ""; },
+  "textContent with text": h => { h.textContent = "text"; },
+  "replaceChildren": h => h.replaceChildren(),
+  "replaceChildren with another": h => h.replaceChildren(make("b", { id: "k2" })),
+  "replaceWith a comment": h => h.firstChild.replaceWith(document.createComment("c")),
+  "replaceWith a named one": h => h.firstChild.replaceWith(make("b", { id: "k2", slot: "n" })),
+  "move to the document": h => area.append(h.firstChild),
+  "move to a detached node": h => make("div").append(h.firstChild),
+  "move into the shadow tree": h => h.shadowRoot.append(h.firstChild),
+  "move in the host": h => h.append(h.firstChild),
+  "outerHTML": h => { h.firstChild.outerHTML = ""; },
+  "range": h => { const g = document.createRange(); g.selectNodeContents(h); g.deleteContents(); },
+};
+const COME = {
+  "append": h => h.append(make("b", { id: "k" })),
+  "innerHTML": h => { h.innerHTML = "<b id=k></b><b id=n slot=n></b>"; },
+  "textContent": h => { h.textContent = "text"; },
+  "insertAdjacentHTML": h => h.insertAdjacentHTML("afterbegin", "<b id=k></b><b id=k2></b>"),
+  "a text": h => h.append("text"),
+  "an empty text": h => h.append(""),
+  "a comment": h => h.append(document.createComment("c")),
+  "of a name without a slot": h => h.append(make("b", { id: "k", slot: "x" })),
+  "a fragment": h => { const f = document.createDocumentFragment(); f.append(make("b", { id: "n", slot: "n" }), make("b", { id: "k" })); h.append(f); },
+};
+for (const style of ["", "display:contents", "display:flex", "display:inline"]) {
+  for (const [way, go] of Object.entries(GO)) {
+    const { h } = setup(FB, K, {}, style);
+    show(`[${style}] before ${way}`, h);
+    go(h);
+    show(`[${style}] after ${way}`, h);
+    h.append(make("b", { id: "back" }));
+    show(`[${style}] back after ${way}`, h);
+  }
+  for (const [way, come] of Object.entries(COME)) {
+    const { h } = setup(FB, "", {}, style);
+    show(`[${style}] empty, ${way}`, h);
+    come(h);
+    show(`[${style}] first, ${way}`, h);
+    h.textContent = "";
+    show(`[${style}] empty again, ${way}`, h);
+  }
+}
+
+// ---- the other ways a slot gets or loses nodes, for a host without a box (B582, B530) ----
+for (const inner of ["", "display:contents"]) {
+  const SLOTS = `<div id=box style="${inner}"><slot name=x><u id=fx style="display:block;height:3px"></u></slot></div>${FB}`;
+  const CHANGES = {
+    "slot attribute, to no slot": h => { h.firstChild.slot = "none"; },
+    "slot attribute, to another": h => { h.firstChild.slot = "x"; },
+    "slot attribute, from no slot": h => { h.lastChild.slot = "n"; },
+    "a slot renamed": h => { h.shadowRoot.querySelector("[name=x]").name = ""; },
+    "a slot put first": h => h.shadowRoot.prepend(make("slot")),
+    "the slot removed": h => h.shadowRoot.querySelector("slot:not([name])").remove(),
+    "the host removed": h => { h.append(make("b", { id: "k2", slot: "n" })); h.remove(); },
+  };
+  for (const [way, change] of Object.entries(CHANGES)) {
+    const { h } = setup(SLOTS, "<b id=k></b><b id=none slot=none></b>", {}, "display:contents");
+    show(`contents [${inner}] before ${way}`, h);
+    change(h);
+    show(`contents [${inner}] after ${way}`, h);
+  }
+  const { h, r } = setup(SLOTS, "<b id=k></b><b id=n></b>", { slotAssignment: "manual" }, "display:contents");
+  const [x, first] = r.querySelectorAll("slot");
+  for (const [what, assign] of [["first", () => first.assign(...h.children)], ["split", () => x.assign(h.firstChild)], ["none", () => { x.assign(); first.assign(); }]]) {
+    assign();
+    show(`contents [${inner}] assign ${what}`, h);
+  }
+}
+
+// ---- several nodes: only the last one that goes counts ----
+{
+  const { h } = setup(FB, "<b id=k></b> <b id=n slot=n></b><!--c--><b id=k2></b>");
+  show("several", h);
+  h.querySelector("#k").remove();
+  show("one gone", h);
+  h.querySelector("#n").remove();
+  show("the named one gone", h);
+  h.querySelector("#k2").remove();
+  show("a space left", h);
+  for (const t of [...h.childNodes]) if (t.nodeType === 3) t.remove();
+  show("a comment left", h);
+}
+
+// ---- slots with a box, no fallback content, or text as such ----
+for (const slotStyle of ["display:block", "display:block;height:5px", "display:none"]) {
+  const { h } = setup(`<slot style="${slotStyle}"><u id=fb style="display:block;height:9px"></u></slot>`, K);
+  show(`slot [${slotStyle}]`, h);
+  h.firstChild.remove();
+  show(`slot [${slotStyle}] empty`, h);
+  h.append(make("b", { id: "k" }));
+  show(`slot [${slotStyle}] back`, h);
+}
+for (const inside of ["", "text", "<!--c-->", "text <u id=fb>u</u> more"]) {
+  const { h } = setup(`<slot>${inside}</slot>`, K);
+  show(`inside [${inside}]`, h);
+  h.firstChild.remove();
+  show(`inside [${inside}] empty`, h);
+  h.append(make("b", { id: "k" }));
+  show(`inside [${inside}] back`, h);
+}
+
+// ---- style: inherited, ::slotted(), and changed while the content was not shown ----
+{
+  const { h, r, slot } = setup('<style>slot { color: rgb(1, 2, 3) } .x { color: rgb(4, 5, 6) } ::slotted(b) { height: 30px !important }</style><slot><u id=fb style="display:block;height:9px">u</u></slot>', K);
+  show("color", h);
+  h.firstChild.remove();
+  show("color, empty", h);
+  h.append(make("b", { id: "k" }));
+  show("color, back", h);
+  slot.className = "x";
+  slot.style.color = "rgb(7, 8, 9)";
+  r.getElementById("fb").style.height = "12px";
+  show("color, changed", h);
+  h.textContent = "";
+  show("color, changed and empty", h);
+}
+
+// ---- manual slots ----
+{
+  const { h, r, slot } = setup(FB, "<b id=k></b><b id=n></b>", { slotAssignment: "manual" });
+  const [k, n] = h.children;
+  show("manual, nothing assigned", h);
+  slot.assign(k, n);
+  show("manual", h);
+  k.remove();
+  show("manual, one gone", h);
+  n.remove();
+  show("manual, both gone", h);
+  h.append(n);
+  show("manual, one back", h);
+  h.textContent = "";
+  show("manual, textContent", h);
+}
+
+// ---- nested hosts ----
+{
+  const { h, r } = setup('<div id=inner class=host><slot id=o><u id=fb style="display:block;height:9px"></u></slot></div>', K);
+  const inner = r.getElementById("inner"), ir = inner.attachShadow({ mode: "open" });
+  ir.innerHTML = '<slot><u id=fi style="display:block;height:3px"></u></slot>';
+  const both = what => { show(what, h); log(`${what}, inner: ${box(ir.querySelector("u"))}`); };
+  both("nested");
+  h.firstChild.remove();
+  both("nested, the outer host empty");
+  inner.firstChild.remove();
+  both("nested, the outer slot gone");
+  inner.append(make("slot"));
+  both("nested, a slot without fallback content");
+  h.append(make("b", { id: "k" }));
+  both("nested, a node again");
+}
+
+// ---- several changes before one layout ----
+{
+  const { h, r, slot } = setup(FB, K);
+  const k = h.firstChild;
+  show("one layout", h);
+  k.remove(); h.append(k);
+  show("gone and back", h);
+  k.remove(); h.append(k); k.remove();
+  show("gone, back, gone", h);
+  h.append(k); k.remove();
+  show("back and gone", h);
+  h.append(k); k.slot = "n";
+  show("back and renamed", h);
+  k.remove(); slot.remove();
+  show("gone, and its slot", h);
+  r.prepend(slot); k.slot = ""; h.append(k);
+  show("both back", h);
+  slot.textContent = ""; k.remove();
+  show("no fallback content any more", h);
+  slot.innerHTML = '<u id=new style="display:block;height:6px"></u>';
+  show("new fallback content", h);
+}
+if (Element.prototype.moveBefore) {
+  const { h } = setup(FB, K);
+  show("before moveBefore", h);
+  area.moveBefore(h.firstChild, null);
+  show("moveBefore out", h);
+  h.moveBefore(area.lastChild, null);
+  show("moveBefore in", h);
+}
+</script>

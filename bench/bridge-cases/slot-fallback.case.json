@@ -1,0 +1,3 @@
+{
+  "about": "a slot's fallback content when the last of its nodes leaves the host, and when the first one comes (GAPS B648): remove(), innerHTML, textContent, replaceChildren, moves, text and comments, several nodes, named and manual slots, nested hosts, display: contents hosts, inherited style, several changes before one layout"
+}

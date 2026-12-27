@@ -4427,6 +4427,19 @@ impl nsCSSFrameConstructor {
         FlatChildIterator { mParent: aParent, mChildren: children, mIndex: if aStartAtBeginning { -1 } else { n }, mShadowDOMInvolved: shadowDOMInvolved }
     }
 
+    // ADAPTER: the children of a shadow host or a slot that may have frames StyleChildren does not lead
+    // to, as it lists the flattened children of the DOM now: those that are in no slot any more, a
+    // slot's fallback content that its nodes replaced, and those whose frame is still where their old
+    // slot was. (Gecko destroys these frames before the slot changes: PresShell::
+    // DestroyFramesForAndRestyle, SlotAssignmentWillChange.)
+    fn ChildrenOutOfTheirSlot(&self, aContent: ContentId) -> Vec<ContentId> {
+        let dom = &self.sd().tree.dom;
+        if aContent >= kGeneratedContentBase || !(dom.is_slot(aContent) || dom.shadow_root(aContent) != NONE) {
+            return Vec::new();
+        }
+        dom.children(aContent).filter(|&c| self.GetPrimaryFrame(c).is_some() || dom.flattened_parent(c) == NONE).collect()
+    }
+
     // Gecko: StyleChildrenIterator: the ::before, the flattened children and the ::after of aContent
     // (::marker: NOT PORTED here, a display: contents element has none).
     fn StyleChildren(&self, aContent: ContentId) -> Vec<ContentId> {
@@ -5340,7 +5353,9 @@ impl nsCSSFrameConstructor {
                 // ADAPTER: the children are those of the DOM now (a removal of one of them since
                 // came as its own removal, and has destroyed its frames).
                 let removal = self.mRemoval.take();
-                for c in self.StyleChildren(aChild) {
+                let mut children = self.ChildrenOutOfTheirSlot(aChild);
+                children.extend(self.StyleChildren(aChild));
+                for c in children {
                     if self.GetPrimaryFrame(c).is_some() || CouldHaveBeenDisplayContents(self, c) {
                         let didReconstruct = self.ContentWillBeRemoved(c, aKind);
                         if didReconstruct {
