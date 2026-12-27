@@ -24311,17 +24311,21 @@
   // SecurityError. This lets Schwab's login frame redirect its same-site top after a slow login
   // request (task 058f4). No sandbox flags and no pop-up permission here.
   function navigationFrom(caller, u, toTop) {
-    const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
-    const source = mrt.navigationSource();
-    let url;
-    try { url = parseURL(resolve(source.spec(u), source.base)).href; }
-    catch (e) { throw mrt.makeException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
+    const { mrt, source, url } = urlFrom(caller, u);
     if (/^javascript:/i.test(url)) return null;
     if (toTop !== false && !source.activated && !sameSiteTopNavigation(toTop, source.origin, url)) {
       mrt.reportFramebusting();
       throw mrt.makeException("The operation is insecure.", "SecurityError");
     }
     return { url, referrer: source.referrer, activated: !!source.activated };
+  }
+  // The URL `u` that the script of window `caller` gave to another window's location, resolved for the
+  // caller's document, with the caller's `__mrt` and navigationSource(). Throws for a bad URL.
+  function urlFrom(caller, u) {
+    const mrt = caller && caller !== global && caller.__mrt && typeof caller.__mrt.navigationSource === "function" ? caller.__mrt : global.__mrt;
+    const source = mrt.navigationSource();
+    try { return { mrt, source, url: parseURL(resolve(source.spec(u), source.base)).href }; }
+    catch (e) { throw mrt.makeException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
   }
   // Firefox 164's same-site exemption: the top's origin and the caller's are each of `url`'s site
   // (BasePrincipal::IsSameSite on both documents' principals; an opaque origin has no site)
@@ -24539,39 +24543,30 @@
     if (!w) auxWindows.set(id, w = { closed: false, proxy: null });
     return w;
   }
+  // The WindowProxy of window `id`. A same-origin frame can use it too (parent.w): an error is of the
+  // calling window's realm, and a URL is resolved for the caller's document.
   function auxiliaryWindow(id) {
     const w = auxState(id);
     if (w.proxy) return w.proxy;
-    const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
-    const navigate = u => {
-      let url;
-      try { url = parseURL(resolveInDocument(u)).href; }
-      catch (e) { throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError"); }
-      const reply = w.closed ? null : bridge("windowNavigate", { to: id, url, referrer: referrerURL() });
-      if (reply && reply.refused) throw new DOMException("Property access denied.", "SecurityError");
+    // (a javascript: URL goes to the other driver too, which knows whether both windows are of one origin)
+    const navigate = (u, caller) => {
+      const { mrt, source, url } = urlFrom(caller, u);
+      const reply = w.closed ? null : mrt.askAuxiliary("windowNavigate", { to: id, url, referrer: source.referrer });
+      if (reply && reply.refused) throw mrt.makeException("Property access denied.", "SecurityError");
     };
     const methods = {
       __proto__: null,
-      postMessage(message, options = "/") {
-        let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
-        if (targetOrigin === "/") targetOrigin = global.origin;
-        else if (targetOrigin !== "*") {
-          try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
-        }
-        let data;
-        try { data = CODEC.encode(message, cloneOptions); } catch (e) {
-          if (e === CLONE_FAIL) throw new DOMException("The object could not be cloned.", "DataCloneError");
-          throw e;
-        }
-        if (!w.closed) bridge("windowMessage", { to: id, origin: global.origin, data, targetOrigin });
-      },
+      postMessage: __mrtWithIncumbent((caller, message, options) => {
+        const mrt = hereFor(caller), request = mrt.auxiliaryMessage(message, options);
+        if (!w.closed) mrt.askAuxiliary("windowMessage", { to: id, ...request });
+      }, "postMessage", 1),
       // (only a window this one opened: an opener is not closed by the window it opened)
       close() { if (!w.closed && id !== "opener") { try { bridge("windowClose", { to: id }); } catch (e) {} } },
       focus() {}, blur() {},
     };
     const location = crossOriginLocation(navigate);
     const proxy = new Proxy(objectCreate(null), {
-      get(_, name) {
+      get: __mrtWithIncumbent((caller, _, name) => {
         if (name in methods) return methods[name];
         if (name === "closed") return w.closed;
         if (name === "length") return 0;
@@ -24579,16 +24574,16 @@
         if (name === "opener") return null;
         if (name === "location") return location;
         if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
-        throw deny(name);
-      },
-      set(_, name, value) {
-        if (name === "location") { navigate(value); return true; }
-        throw deny(name);
-      },
-      has(_, name) {
+        throw deniedProperty(caller, name);
+      }, "get", 3),
+      set: __mrtWithIncumbent((caller, _, name, value) => {
+        if (name === "location") { navigate(String(value), caller); return true; }
+        throw deniedProperty(caller, name);
+      }, "set", 4),
+      has: __mrtWithIncumbent((caller, _, name) => {
         if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name)) return true;
-        throw deny(name);
-      },
+        throw deniedProperty(caller, name);
+      }, "has", 2),
     });
     w.proxy = proxy;
     remoteWindows.add(proxy);
@@ -25582,6 +25577,21 @@
       bridge("frameMessage", { to: route.to, frame: route.frame, window: from, origin: global.origin, data, targetOrigin, time: performance.now() });
       portsSentToRuntime(data);
     },
+    // What the driver needs to know of `message`, which this window's script posts to a top-level window of
+    // another runtime (auxiliaryWindow)
+    auxiliaryMessage(message, options = "/") {
+      let targetOrigin = typeof options === "string" ? options : (options && options.targetOrigin) || "/";
+      if (targetOrigin === "/") targetOrigin = global.origin;
+      else if (targetOrigin !== "*") {
+        try { targetOrigin = parseURL(targetOrigin).origin; } catch (e) { throw new DOMException("The string did not match the expected pattern.", "SyntaxError"); }
+      }
+      try { return { origin: global.origin, data: CODEC.encode(message, cloneOptions), targetOrigin }; } catch (e) {
+        if (e === CLONE_FAIL) throw new DOMException("The object could not be cloned.", "DataCloneError");
+        throw e;
+      }
+    },
+    // this window's request about such a window: the driver takes the origin from the window that asks
+    askAuxiliary: (op, args) => bridge(op, args),
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its
     // requests are served in its frame's <iframe> in the bridge tab
     becomeRootFrame(frameId, context) {

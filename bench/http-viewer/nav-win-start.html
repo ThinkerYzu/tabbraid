@@ -17,9 +17,11 @@
 <script>
 sessionStorage.setItem("k", "opener");
 document.cookie = "shared=opener; Path=/";
-let w = null, count = 0;
+// (w and show are for nav-win-frame.html too)
+var w = null;
+let count = 0;
 const log = [];
-const show = entry => { log.push(entry); document.getElementById("log").textContent = JSON.stringify(log); };
+var show = entry => { log.push(entry); document.getElementById("log").textContent = JSON.stringify(log); };
 const on = (id, f) => document.getElementById(id).addEventListener("click", f);
 addEventListener("message", e => {
   show({ data: e.data, origin: e.origin, fromChild: e.source === w });
@@ -43,6 +45,11 @@ on("denied", () => {
   for (const name of ["postMessage", "closed", "location", "then", Symbol.toStringTag, Symbol.hasInstance])
     allowed[String(name)] = [outcome(() => typeof far[name]), outcome(() => name in far)];
   show({ denied, allowed });
+  // (and what it denies a frame of this origin, which uses it through its parent)
+  w = far;
+  const frame = document.createElement("iframe");
+  frame.src = "/nav-win-frame";
+  document.body.append(frame);
 });
 // (an await after the click: the activation is still valid, as in Firefox)
 on("later", () => { setTimeout(() => show({ later: window.open("/nav-win-child?step=later", "_blank", "noopener") === null }), 300); });

@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -10262,6 +10262,16 @@ onmessage = e => {{
             "postMessage": ["function", "true"], "closed": ["boolean", "true"], "location": ["object", "true"],
             "then": ["undefined", "true"], "Symbol(Symbol.toStringTag)": ["undefined", "true"],
             "Symbol(Symbol.hasInstance)": ["undefined", "true"]})
+        # (task 8a53ff12) a frame of the opener's origin that uses the window: each error is of the frame's
+        # realm, and a relative URL is resolved for its document, which is the referrer (as in Firefox 162)
+        log = self.opener_log(lambda log: any("frame" in e for e in log))
+        self.assertEqual([e["frame"] for e in log if "frame" in e], [{
+            **dict.fromkeys(("get", "set", "in", "symbol", "locationGet"), "SecurityError"),
+            **dict.fromkeys(("badLocation", "badHref", "badReplace", "badTarget"), "SyntaxError"),
+            "badData": "DataCloneError", "goodMessage": "no error", "goodLocation": "no error"}])
+        self.until(lambda: self.requests_for("relative"))
+        r = self.requests_for("relative")[-1]
+        self.assertEqual((r["path"], r["Referer"]), ("/nav-win-child?step=relative", f"http://localhost:{self.server.server_port}/nav-win-frame"))
 
     def test_windows(self):
         port = self.server.server_port

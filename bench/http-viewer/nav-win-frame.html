@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A frame that uses its parent's window</title>
+<base href="/nav-win-child">
+<script>
+// `w`, a window of another site that the parent opened, used by this window's script. Each error must be
+// of this window's realm, and a URL is resolved with this document's base.
+const w = parent.w;
+const outcome = f => {
+  try { f(); return "no error"; } catch (e) {
+    return e instanceof DOMException ? e.name : e instanceof parent.DOMException ? "the parent's " + e.name : "not a DOMException: " + e;
+  }
+};
+const frame = {
+  get: outcome(() => w.foo), set: outcome(() => { w.foo = 1; }), in: outcome(() => "foo" in w), symbol: outcome(() => w[Symbol.iterator]),
+  locationGet: outcome(() => w.location.foo), badLocation: outcome(() => { w.location = "http://a b/"; }),
+  badHref: outcome(() => { w.location.href = "http://a b/"; }), badReplace: outcome(() => w.location.replace("http://a b/")),
+  badTarget: outcome(() => w.postMessage(1, "http://a b/")), badData: outcome(() => w.postMessage(() => {}, "*")),
+  goodMessage: outcome(() => w.postMessage("from the frame", "*")), goodLocation: outcome(() => { w.location = "?step=relative"; }),
+};
+parent.show({ frame });
+</script>

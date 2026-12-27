@@ -353,6 +353,7 @@ bench/http-viewer/module-credentials.html
 bench/http-viewer/nav-echo.html
 bench/http-viewer/nav-start.html
 bench/http-viewer/nav-win-child.html
+bench/http-viewer/nav-win-frame.html
 bench/http-viewer/nav-win-start.html
 bench/http-viewer/navigation-api.firefox.txt
 bench/http-viewer/navigation-api.html
