@@ -13689,6 +13689,18 @@
         if (win && win.__mrt && win.__mrt.setBlankBase) win.__mrt.setBlankBase(documentBase());
       } catch (e) {}
     };
+    // Gives the initial about:blank document of `el`'s new frame the URL `url`, about:blank with the
+    // src's query and fragment (prelude.js's startFrameNavigation; GAPS B627). Its base URL stays.
+    global.__mrt.setInitialURL = (el, url) => {
+      const win = frameWindowOf(el);
+      if (win && win.__mrt && win.__mrt.takeInitialURL) win.__mrt.takeInitialURL(url);
+    };
+    // (the frame's side: nothing once a document was loaded there)
+    global.__mrt.takeInitialURL = url => {
+      if (!isBlankFrame() || global.__mrt.holdsDocument()) return;
+      setPageURL(parseURL(url));
+      if (historyState.entries !== null) historyState.entries[historyState.index].url = pageURL.href;
+    };
     global.__mrt.openerURL = () => openedURL ?? pageURL.href;
   }
   // The URL a document's <base href> resolves against, and its URLs when it has no <base> and inherits
@@ -23714,6 +23726,8 @@
     load.replaces = !completelyLoaded() || (win.__mrt.holdsDocument() && (!!load.firing || !win.__mrt.completelyLoaded()));
     frameLoads.set(el, load);
   };
+  // Whether the navigation that the attributes of `el` started last takes the current entry's place
+  global.__mrt.frameLoadReplaces = el => !!(frameLoads.get(el) || {}).replaces;
   // The frame element's load event, after its window's (`firing`: for frameNavigationStarts)
   global.__mrt.frameLoadEvent = el => {
     const load = frameLoads.get(el) || {};
@@ -23728,7 +23742,7 @@
     const win = crossFrameOf.has(el) ? null : frameWindowOf(el);
     let same = false;
     try { same = !!win && (html === null ? resolve(url, pageURL.href) : url) === win.__mrt.documentURL(); } catch (e) {}
-    return same || !!(frameLoads.get(el) || {}).replaces;
+    return same || global.__mrt.frameLoadReplaces(el);
   }
   // The value of header `name`, in lower case, of a response's `headers`; "" when it has none
   function headerOf(headers, name) {

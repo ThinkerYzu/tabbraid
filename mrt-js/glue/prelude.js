@@ -3766,11 +3766,13 @@
   // against `base`, else the document's base URL now (nsFrameLoader::LoadFrame: the lazy-load
   // state's base URI first, then the element's); a javascript: URL's script in a task of the frame's
   // window. At insertion, a frame left at its initial about:blank fires that document's load at once,
-  // as Gecko does. On an attribute change,
+  // as Gecko does, after the document took the src's query and fragment (nsDocShell's
+  // CompleteInitialAboutBlankLoad; GAPS B627). On an attribute change,
   // about:blank loads a new, empty about:blank document of this window's origin and fires load,
   // whatever the frame had (a cross-origin document in another runtime, which ends, a same-origin
-  // one, or about:blank itself; GAPS B258), as Firefox navigates to it; nothing for an about:blank
-  // that only changes the fragment of the frame's about:blank (a fragment navigation; GAPS B52).
+  // one, or about:blank itself; GAPS B258), as Firefox navigates to it. An about:blank that only
+  // changes the fragment of the frame's about:blank is a fragment navigation of the frame's window: the
+  // document stays, and no load fires (GAPS B52, B627).
   // A removed or empty src, and a URL that does not parse, are about:blank (LoadFrame; GAPS B541).
   // A frame that loads blocks its parent document's load event from now until its own load (the
   // frame's docshell blocks it when its load starts, nsDocShell); loadFrame is handed the unblocking.
@@ -3803,8 +3805,11 @@
     } else if (nav.kind === "javascript") {
       runFrameJavascriptURL(el, nav.url, initial);
     } else if (initial) {
+      if (nav.kind === "blank") global.__mrt.setInitialURL(el, url.trim());
       el.dispatchEvent(trustEvent(new Event("load")));
-    } else if (!blankFragmentOnly(el, url.trim())) {
+    } else if (blankFragmentOnly(el, url.trim())) {
+      el.contentWindow.__mrt.navigateByName(url.trim(), { replace: global.__mrt.frameLoadReplaces(el) });
+    } else {
       const unblock = global.__mrt.blockOnload(nav.label);
       global.__mrt.queueTask(frameLoadTask(el, "", url.trim(), unblock, takeFrameTurn(el)));
     }

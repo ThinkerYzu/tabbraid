@@ -1,0 +1,3 @@
+{
+  "about": "the URL of a new frame whose src is about:blank with a query or fragment (GAPS B627): parsed and made by script, in its load event, lazy, sandboxed, moved, and after later navigations"
+}

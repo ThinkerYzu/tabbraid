@@ -29,7 +29,7 @@ const bases = (name, d) => {
 </script>
 <iframe id="p1"></iframe><script>bases("parsed", p1.contentDocument);</script>
 <iframe id="p2" src="about:blank"></iframe><script>bases("parsed src", p2.contentDocument);</script>
-<iframe id="p3" src="about:blank?q#f"></iframe><script>report("parsed src?q#f", p3.contentDocument);</script>
+<iframe id="p3" src="about:blank?q#f"></iframe><script>report("parsed src?q#f", p3.contentDocument); L("parsed src?q#f URL", p3.contentDocument.URL);</script>
 <iframe id="p4"></iframe><script>report("kept, parsing", p4.contentDocument);</script>
 <iframe id="p5" src=""></iframe><script>report("parsed empty src", p5.contentDocument);</script>
 <iframe id="p6" src="javascript:void 0"></iframe><script>report("parsed javascript:", p6.contentDocument);</script>

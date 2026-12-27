@@ -1,0 +1,69 @@
+<!doctype html>
+<!-- The URL of a new frame's document whose src is about:blank with a query or fragment, against
+     release Firefox: bench/compare_bridge.py frame-blank-url (GAPS B627). -->
+<html><head><meta charset="utf-8"><title>frame-blank-url</title></head><body><p>frame blank url</p>
+<script>
+const log = window.__log = [];
+const L = (...a) => log.push(a.join(" "));
+const rel = v => String(v).split(new URL(".", location.href).href).join("~/").split(location.origin).join("~");
+// what the frame's document and window say of its URL, and its base URL, which stays the page's
+const report = (name, f) => {
+  const w = f.contentWindow, d = f.contentDocument;
+  if (!d) { L(name, "| no document"); return; }
+  L(name, "| URL", d.URL, "| documentURI", d.documentURI, "| href", w.location.href, "| search", w.location.search, "| hash", w.location.hash,
+    "| base", rel(d.baseURI), "| state", d.readyState, "| origin", w.origin === origin, "| history", w.history.state);
+};
+</script>
+<iframe id="p1" src="about:blank?q#f" onload="report('parsed, load', this)"></iframe><script>report("parsed", p1);</script>
+<iframe id="p2" src="about:blank#f"></iframe><script>report("parsed #f", p2);</script>
+<iframe id="p3" src="about:blank?q" loading="lazy"></iframe><script>report("parsed lazy", p3);</script>
+<iframe id="p4" src="about:blank?q" sandbox></iframe><script>report("parsed sandbox", p4);</script>
+<iframe id="p5" src="about:blank?q" sandbox="allow-same-origin"></iframe><script>report("parsed sandbox same origin", p5);</script>
+<iframe id="p6" src="about:blank?q" srcdoc="<p>s"></iframe><script>report("parsed srcdoc", p6);</script>
+<script>
+const frame = (src, set) => { const f = document.createElement("iframe"); if (src !== undefined) f.src = src; if (set) set(f); document.body.appendChild(f); return f; };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const made = (name, src) => report(name, frame(src, f => { f.onload = () => report(name + ", load", f); }));
+made("made", "about:blank?q#f");
+made("made plain", "about:blank");
+made("made ?", "about:blank?");
+made("made #", "about:blank#");
+made("made case and spaces", "  ABOUT:blank?Q r#F g \n");
+made("made non-ASCII", "about:blank?\u00e9#\u00e9");
+made("made javascript:", "javascript:void 0");
+addEventListener("load", () => setTimeout(async () => {
+  report("loaded", p1);
+  report("srcdoc loaded", p6);
+  made("made after load", "about:blank?q#f");
+  // the lazy frame starts when it stops being lazy
+  p3.onload = () => report("lazy, load", p3); p3.loading = "eager"; report("lazy, eager", p3); await wait(200);
+  // put in the document again
+  document.body.appendChild(p1); report("moved", p1);
+  // within the document, then to another one
+  const f = frame("about:blank?q#f"), w = f.contentWindow, d = f.contentDocument;
+  const events = []; w.addEventListener("hashchange", e => events.push("hashchange " + e.oldURL + " " + e.newURL)); f.onload = () => events.push("load");
+  w.location.hash = "g"; await wait(200); report("hash", f); L("hash", events.splice(0).join(", "), "| same document", d === f.contentDocument);
+  f.src = "about:blank?q#h"; await wait(200); report("src #h", f); L("src #h", events.splice(0).join(", "), "| same document", d === f.contentDocument);
+  f.src = "about:blank?q#h"; await wait(200); report("src #h again", f); L("src #h again", events.splice(0).join(", "));
+  f.src = "about:blank?r"; await wait(200); report("src ?r", f); L("src ?r", events.splice(0).join(", "), "| same document", d === f.contentDocument);
+  // a src that adds a fragment to the plain about:blank: at once, and no load
+  { const g = frame(), d = g.contentDocument; g.onload = () => L("plain to fragment: load"); g.src = "about:blank#x"; report("plain to fragment, at once", g); await wait(200); report("plain to fragment", g); L("plain to fragment, same document", d === g.contentDocument); }
+  { const g = frame("style.css"); await wait(300); g.src = "about:blank?z"; await wait(300); const d = g.contentDocument, n = g.contentWindow.history.length; g.src = "about:blank?z#1"; await wait(200); report("loaded blank to fragment", g); L("loaded blank to fragment, same document", d === g.contentDocument, "| entries", g.contentWindow.history.length - n); }
+  { const g = frame("about:blank?q#f"), before = g.contentDocument; g.contentWindow.location.reload(); await wait(300); report("reloaded", g); L("reloaded, same document", before === g.contentDocument); }
+  { const g = frame("about:blank?q#f"); try { g.contentWindow.history.replaceState(1, "", "about:blank?q#s"); L("replaceState ok"); } catch (e) { L("replaceState", e.name); } report("replaceState", g); }
+  { const g = frame("about:blank?q#f"); try { g.contentWindow.history.pushState(1, "", null); L("pushState ok"); } catch (e) { L("pushState", e.name); } report("pushState", g); }
+  // the Navigation API of a frame at such a URL
+  for (const src of ["about:blank", "about:blank?q"]) {
+    const g = frame(src), n = g.contentWindow.navigation;
+    if (!n) { L("no navigation"); break; }
+    L("navigation", src, n.currentEntry && n.currentEntry.url, n.entries().length);
+    const r = n.navigate("about:blank?q#n", { history: "push" }); let result = "pending";
+    r.committed.then(() => { result = "committed"; }, e => { result = e.name; }); r.finished.catch(() => {});
+    await wait(200); L("navigate push from", src, result);
+  }
+  // a frame made in a frame, and a legacy frame's document
+  { const o = frame("about:blank?outer"), g = o.contentDocument.createElement("iframe"); g.src = "about:blank?inner#i"; o.contentDocument.body.appendChild(g); report("nested", g); }
+  { const o = frame("about:blank?set"); const s = o.contentDocument.createElement("frameset"), g = o.contentDocument.createElement("frame"); g.src = "about:blank?legacy"; s.append(g); o.contentDocument.body.replaceWith(s); report("legacy frame", g); }
+  L("done");
+}, 100));
+</script></body></html>
