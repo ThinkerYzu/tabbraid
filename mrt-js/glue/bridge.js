@@ -8205,7 +8205,10 @@
   // inputEvents), or the one the page's focus() moved it to; once it has left the document, the body.
   // A focus() or blur() of the page's numbers itself (`seq`) and goes to the tab (mirrorFlush's
   // "focus" op); until the tab has it, its input does not take the focus back (fireInput).
-  const focus = { element: null, seq: 0, sent: 0 };
+  // For the focus fixup (below): `looked` was looked at last, when the DOM had the generation
+  // `generation`; `shown` is that element if it was visible then, and `able` if it was focusable;
+  // `lost` lost the focus to the fixup and did not get it again.
+  const focus = { element: null, seq: 0, sent: 0, looked: null, generation: -1, shown: null, able: null, lost: null };
   // (task 9f3f1) the focused element and its number, which a persistent checkpoint saves (capture.js)
   // and its loader puts back once the page's nodes exist; the tab is told again at the next flush
   if (!isWorker) {
@@ -8243,16 +8246,19 @@
   // An element inside an <svg> has no box here (the runtime lays out only the outer <svg>): it has a
   // frame when the outer <svg> has one and neither it nor an SVG ancestor is display: none or in a
   // subtree SVG never renders directly (Gecko makes no frames there)
+  // (a computed value, without the page's getComputedStyle: the fixup reads it at many ticks)
+  const ownComputedStyle = isWorker ? null : global.getComputedStyle;
+  const ownStyleValue = (el, name) => reflectApply(ownComputedStyle, global, [el])[name];
   const SVG_UNRENDERED = new Set(["defs", "symbol", "clipPath", "mask", "pattern", "marker", "linearGradient", "radialGradient", "filter"]);
   const hasFrame = el => {
     for (let e = el; ; e = e.parentElement) {
       if (!e.parentElement || e.parentElement.namespaceURI !== "http://www.w3.org/2000/svg") return __mrtBorderBox(e) !== null;
-      if (SVG_UNRENDERED.has(e.localName) || e.ownerDocument.defaultView?.getComputedStyle(e).display === "none") return false;
+      if (SVG_UNRENDERED.has(e.localName) || ownStyleValue(e, "display") === "none") return false;
     }
   };
-  const isFocusable = el => {
-    if (!el.isConnected || !hasFrame(el)) return false;
-    if (el.ownerDocument.defaultView?.getComputedStyle(el).visibility !== "visible") return false;
+  const isShown = el => el.isConnected && hasFrame(el) && ownStyleValue(el, "visibility") === "visible";
+  const isFocusable = el => isShown(el) && takesFocus(el);
+  const takesFocus = el => {
     if (formControlNative(8, el) || (isCustomControl(el) && isDisabledControl(el))) return false;
     if (/^\s*[+-]?\d/.test(readAttribute(el, "tabindex") ?? "")) return true;
     if (el.namespaceURI === "http://www.w3.org/2000/svg") return el.localName === "a" && (hasAttribute(el, "href") || el.hasAttributeNS("http://www.w3.org/1999/xlink", "href"));
@@ -8309,12 +8315,71 @@
   const moveFocus = to => {
     const from = focusedElement();
     const old = from !== global.document.body ? from : null;
+    // (the callers looked at `to` just now)
+    lookedAtFocus(to, true, true);
     if (old) commitTyped(old);
     focus.element = to;
     focus.seq++;
     if (old) { fireFocus(old, "blur", to); fireFocus(old, "focusout", to); }
     if (to) { fireFocus(to, "focus", old); fireFocus(to, "focusin", old); }
   };
+  const lookedAtFocus = (el, shown, able) => {
+    focus.shown = shown ? el : null;
+    focus.able = able ? el : null;
+    if (focus.lost === el) focus.lost = null;
+    focus.looked = el;
+    focus.generation = __mrtRefresh(1);
+  };
+  // nsIFrame::IsFocusableDueToScrollFrame: an element the owner can scroll needs nothing else
+  const scrollsForUser = el => {
+    if (el.namespaceURI !== XHTML_NS || !isScrollContainer(el)) return false;
+    if (ownStyleValue(el, "overflowX") === "hidden" && ownStyleValue(el, "overflowY") === "hidden") return false;
+    return clampElementScroll(el, Infinity, Infinity).some(range => range > 0);
+  };
+  // (the window in frame element `el`, or null when it is closed or of another origin)
+  const readableFrameWindow = el => {
+    const win = el && frameWindowOf(el);
+    return win && !crossOriginWindowsHeld.has(win) && !__mrtWindows(5, win) ? win : null;
+  };
+  // HTML's focus fixup (B643): a focused element that is no longer focusable loses the focus in the
+  // refresh tick, after the ResizeObservers.
+  //
+  // It is looked at again only after a change of the DOM, and the page is laid out for that only when
+  // the change can have hidden it. Only what the element had at the last look can make it lose the
+  // focus: the tab's Firefox may have given it for a reason takesFocus does not know (an <object>).
+  //
+  // A frame element that is not displayed keeps the focus, and so does all that is focused in it, as in
+  // Firefox, where such a frame has no PresShell. In one that is only hidden, the element with the
+  // focus gets the events.
+  //
+  // Gecko: layout/base/PresShell.cpp PresShell::NeedsFocusFixUp and FixUpFocus, called by
+  // Document::DetermineProximityToViewportAndNotifyResizeObservers.
+  if (!isWorker) shared.focusFixups?.docs.push({
+    win: global,
+    wanted() {
+      const el = focusedElement();
+      return el !== null && el !== global.document.body && (el !== focus.looked || __mrtRefresh(1) !== focus.generation);
+    },
+    // (`resized`: the window's size or color scheme changed, which can hide an element too)
+    run(resized) {
+      const el = focusedElement();
+      if (el === null || el === global.document.body) return;
+      const { shown: wasShown, able: wasAble } = focus;
+      const shown = (!resized && __mrtComputed(25, el, "", "") === "1") || isShown(el), able = takesFocus(el);
+      const loses = shown ? wasAble === el && !able && !scrollsForUser(el) : wasShown === el;
+      const frame = !shown && isFrameWindow ? ownFrame() : null;
+      if (frame && __mrtBorderBox(frame) === null) { focus.looked = el; focus.generation = __mrtRefresh(1); return; }
+      lookedAtFocus(el, shown, able);
+      if (!loses) return;
+      if (el.localName !== "iframe" && el.localName !== "frame") {
+        moveFocus(null);
+        focus.lost = el;
+      } else if (__mrtBorderBox(el) !== null) {
+        if (readableFrameWindow(el)) global.__mrt.leaveFocus(null);
+        if (focus.element === el) { focus.element = null; focus.seq++; }
+      }
+    },
+  });
   // HTMLOrSVGElement focus(): a focusable element of the window's document takes the focus; unless
   // `preventScroll`, an axis on which no part of it is in the viewport scrolls to its center
   // (nsFocusManager::ScrollIntoView: ScrollAxis(Center, IfNotVisible), less the line size). Nothing
@@ -19342,7 +19407,7 @@
   // them to the frame's window and document, which the runtime does not fire: GAPS B153).
   if (!isWorker) realmMember(null, "Window.focusFrame", el => {
     if (el.ownerDocument !== global.document || !isFocusable(el)) return;
-    if (focusedElement() !== el) { focus.element = el; focus.seq++; }
+    if (focusedElement() !== el) { focus.element = el; focus.seq++; lookedAtFocus(el, true, true); }
   });
   define(global, "focus", { focus() {
     if (isWorker) return;
@@ -22278,6 +22343,7 @@
   // Whether `ev` is an event of a cancelled press that Firefox would not have fired
   function droppedPress(ev, target) {
     const { press } = mirror, moves = FOCUS_EVENTS.has(ev.type);
+    if (moves && (mirror.windows.get(target) || global).__mrt.focusFixedUp(ev.type, target)) { input.dropped++; return true; }
     if (press.refusing && (moves || ev.type === "change")) {
       input.dropped++;
       // (the field keeps the focus, so its change is still due)
@@ -23610,16 +23676,23 @@
     oweChange(field) { typedField = { field, value: null }; },
     // the focused element of this window, or of the focused frame; the body when there is none
     focusedInside() {
-      const el = focusedElement(), win = el && frameWindowOf(el);
-      if (win && !crossOriginWindowsHeld.has(win) && !__mrtWindows(5, win)) return win.__mrt.focusedInside();
+      const el = focusedElement(), win = readableFrameWindow(el);
+      if (win) return win.__mrt.focusedInside();
       return el || document.body;
+    },
+    // whether the tab's focus event `type` at `target` is the echo of a focus fixup: its Firefox made
+    // the same one in the copy, and the page has had the events
+    focusFixedUp(type, target) {
+      if (focus.lost !== target) return false;
+      if (type === "focus" || type === "focusin") { focus.lost = null; return false; }
+      return focusedElement() !== target;
     },
     // takes the focus from this window's focused element, or from the one in the focused frame, for
     // `to` (or nothing), with its change, blur and focusout. The id of the element, or null when there
     // is none or it is of another document than `to`
     leaveFocus(to) {
-      const old = focusedElement(), win = old && frameWindowOf(old);
-      if (win && !crossOriginWindowsHeld.has(win) && !__mrtWindows(5, win)) return win.__mrt.leaveFocus(to);
+      const old = focusedElement(), win = readableFrameWindow(old);
+      if (win) return win.__mrt.leaveFocus(to);
       if (!old || old === document.body || old === to) return null;
       const related = to && to.ownerDocument === old.ownerDocument ? to : null;
       focus.element = null;

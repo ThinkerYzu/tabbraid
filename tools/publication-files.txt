@@ -70,6 +70,8 @@ bench/bridge-cases/fetch-integrity-worker.js
 bench/bridge-cases/fetch-integrity.html.in
 bench/bridge-cases/fetch-keepalive-worker.js
 bench/bridge-cases/fetch-keepalive.html.in
+bench/bridge-cases/focus-fixup.case.json
+bench/bridge-cases/focus-fixup.html
 bench/bridge-cases/html-members.case.json
 bench/bridge-cases/html-members.firefox.json
 bench/bridge-cases/html-members.html
@@ -330,6 +332,7 @@ bench/http-viewer/canvas2d.js
 bench/http-viewer/demo.css
 bench/http-viewer/demo.html
 bench/http-viewer/editable.html
+bench/http-viewer/focus-fixup.html
 bench/http-viewer/form-target.html
 bench/http-viewer/fragment-scroll.html
 bench/http-viewer/frame-churn-child.html

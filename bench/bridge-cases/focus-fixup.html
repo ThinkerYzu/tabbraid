@@ -1,0 +1,150 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>focus-fixup</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .none { display: none; }
+  .invisible { visibility: hidden; }
+  #scroller { overflow: auto; height: 40px; }
+  #tall { height: 400px; }
+</style>
+<!-- HTML's focus fixup (B643, task 7647b): an element that has the focus and can no longer have it
+     loses it when Firefox has laid the page out for the next frame. Logged for each way to do that: the
+     active element right after the change, in an animation frame callback, in a ResizeObserver's
+     callback of the same frame and after it, and the focus events. Then what keeps the focus, what a
+     blur listener does during it, a shadow tree and frames. -->
+<div id="page"></div>
+<script>
+window.__log = [];
+const log = s => window.__log.push(s);
+const page = document.getElementById("page");
+const desc = n => !n ? String(n) : n.nodeType === 9 ? "document" : n.id ? "#" + n.id : n.localName;
+let phase = "";
+const listen = (doc, name) => {
+  for (const type of ["focus", "blur", "focusin", "focusout", "change"]) {
+    doc.addEventListener(type, e => e.target.nodeType === 1 &&
+      log(`  ${name}${type} target=${desc(e.target)} related=${desc(e.relatedTarget)} active=${desc(doc.activeElement)} isTrusted=${e.isTrusted} ${phase}`), true);
+  }
+};
+listen(document, "");
+const frame = () => new Promise(r => requestAnimationFrame(r));
+const task = () => new Promise(r => setTimeout(r, 0));
+// the next frame, with the active element at each of its steps
+const nextFrame = async () => {
+  await new Promise(done => {
+    requestAnimationFrame(() => {
+      phase = "in rAF";
+      log(`  rAF active=${desc(document.activeElement)}`);
+      const ro = new ResizeObserver(() => {
+        ro.disconnect();
+        log(`  ResizeObserver active=${desc(document.activeElement)}`);
+        phase = "after ResizeObserver";
+      });
+      ro.observe(document.documentElement);
+      requestAnimationFrame(() => { phase = ""; done(); });
+    });
+  });
+  log(`  next frame active=${desc(document.activeElement)}`);
+};
+const step = async (name, html, focused, change) => {
+  page.innerHTML = html;
+  await frame(); await task();
+  log(name);
+  const el = document.querySelector(focused);
+  el.focus({ preventScroll: true });
+  log(`  focused active=${desc(document.activeElement)}`);
+  await frame(); await task();
+  change(el);
+  log(`  changed active=${desc(document.activeElement)}`);
+  await nextFrame();
+  if (document.activeElement !== document.body) document.activeElement.blur();
+  await task();
+};
+const button = `<div id="box"><button id="b">b</button></div>`;
+(async () => {
+  await new Promise(r => addEventListener("load", r));
+  await task();
+  await step("display: none", button, "#b", b => { b.className = "none"; });
+  await step("an ancestor's display: none", button, "#b", b => { b.parentNode.className = "none"; });
+  await step("visibility: hidden", button, "#b", b => { b.className = "invisible"; });
+  await step("an ancestor's visibility: hidden", button, "#b", b => { b.parentNode.className = "invisible"; });
+  await step("the hidden attribute", button, "#b", b => { b.hidden = true; });
+  await step("a rule added", button, "#b", () => { page.insertAdjacentHTML("beforeend", "<style>#b { display: none }</style>"); });
+  await step("a rule inserted", button, "#b", () => { document.styleSheets[0].insertRule("#b { display: none }", 0); });
+  document.styleSheets[0].deleteRule(0);
+  await step("a sheet's text", `<style id="s"></style>${button}`, "#b", () => { document.getElementById("s").textContent = "#b { visibility: hidden }"; });
+  await step("a sheet removed", `<style>.x { display: block !important }</style><div class="none x"><button id="b">b</button></div>`, "#b", () => { page.firstChild.remove(); });
+  await step("an adopted sheet", button, "#b", () => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("#box { display: none }");
+    document.adoptedStyleSheets = [sheet];
+  });
+  document.adoptedStyleSheets = [];
+  await step("a sibling's class", `<style>.off + #box { display: none } .off ~ div i { color: red }</style><p id="p">p</p>${button}`, "#b", () => { document.getElementById("p").className = "off"; });
+  await step("a details closed", `<details open><summary>s</summary><button id="b">b</button></details>`, "#b", b => { b.parentNode.open = false; });
+  await step("the ancestor moved into a hidden one", `<div id="hidden" class="none"></div>${button}`, "#b", b => { document.getElementById("hidden").moveBefore(b.parentNode, null); });
+  await step("changes elsewhere", `<p id="p">p</p>${button}<ul id="u"></ul>`, "#b", () => {
+    document.getElementById("p").firstChild.data = "q";
+    document.getElementById("u").innerHTML = "<li class=none>1</li><li>2</li>";
+  });
+  await step("disabled", button, "#b", b => { b.disabled = true; });
+  await step("a disabled fieldset", `<fieldset id="set"><input id="i"></fieldset>`, "#i", i => { i.parentNode.disabled = true; });
+  await step("type=hidden", `<input id="i">`, "#i", i => { i.type = "hidden"; });
+  await step("no tabindex", `<div id="d" tabindex="0">d</div>`, "#d", d => { d.removeAttribute("tabindex"); });
+  await step("no contenteditable", `<div id="e" contenteditable="true">e</div>`, "#e", e => { e.contentEditable = "false"; });
+  await step("no href", `<a id="a" href="#x">a</a>`, "#a", a => { a.removeAttribute("href"); });
+  await step("removed", button, "#b", b => { b.remove(); });
+  await step("hidden and shown again before the frame", button, "#b", b => { b.className = "none"; b.getBoundingClientRect(); b.className = ""; });
+  await step("opacity: 0, no size", button, "#b", b => { b.style.cssText = "opacity: 0; width: 0; height: 0; padding: 0; border: 0"; });
+  await step("tabindex=-1 stays", `<div id="d" tabindex="0">d</div>`, "#d", d => { d.tabIndex = -1; });
+  await step("a scroller with no tabindex", `<div id="scroller" tabindex="0"><div id="tall"></div></div>`, "#scroller", s => { s.removeAttribute("tabindex"); });
+  await step("a popover hidden without the focus going back", `<div id="p" popover="manual"><button id="b">b</button></div>`, "#p", p => { p.showPopover(); p.firstChild.focus(); p.hidePopover(); });
+  await step("a listener focuses another", `${button}<button id="c">c</button>`, "#b", b => {
+    b.addEventListener("blur", () => document.getElementById("c").focus(), { once: true });
+    b.className = "none";
+  });
+  await step("a listener hides the one it focuses", `${button}<button id="c">c</button>`, "#b", b => {
+    b.addEventListener("blur", () => { const c = document.getElementById("c"); c.focus(); c.className = "none"; }, { once: true });
+    b.className = "none";
+  });
+  await frame();
+  log(`  a frame later active=${desc(document.activeElement)}`);
+
+  log("a shadow tree");
+  page.innerHTML = `<div id="host"></div>`;
+  const root = document.getElementById("host").attachShadow({ mode: "open" });
+  root.innerHTML = `<button id="inner">b</button>`;
+  await frame(); await task();
+  root.firstChild.focus();
+  log(`  focused active=${desc(document.activeElement)} inner=${desc(root.activeElement)}`);
+  document.getElementById("host").className = "none";
+  await nextFrame();
+  log(`  inner=${desc(root.activeElement)}`);
+
+  for (const [name, change] of [
+    ["a frame's element hidden", (f, el) => { el.className = "none"; el.style.display = "none"; }],
+    ["a frame with the focus, display: none", f => { f.className = "none"; }],
+    ["a frame with the focus, visibility: hidden", f => { f.className = "invisible"; }],
+  ]) {
+    page.innerHTML = `<iframe id="f" srcdoc="<!doctype html><button id=fb>b</button>"></iframe>`;
+    const f = document.getElementById("f");
+    await new Promise(r => { f.onload = r; });
+    const doc = f.contentDocument, el = doc.getElementById("fb");
+    listen(doc, "frame ");
+    await frame(); await task();
+    log(name);
+    // (the window first: the runtime does not move the page's focus to the frame for the element's, B153)
+    f.contentWindow.focus();
+    el.focus();
+    log(`  focused active=${desc(document.activeElement)} frame's=${desc(doc.activeElement)}`);
+    await frame(); await task();
+    change(f, el);
+    await nextFrame();
+    await frame();
+    log(`  frame's=${desc(doc.activeElement)}`);
+    // (not blur(): the runtime fires its events at the frame element, B153)
+    f.remove();
+  }
+  log("done");
+})();
+</script>

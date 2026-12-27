@@ -690,6 +690,9 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("prelude.js shared.reveals.docs", "rebuild"),
     ("prelude.js reveals.at", "rebuild"),
     ("prelude.js shared.reveals.at", "rebuild"),
+    // (task 7647b) the windows' focus fixups, made with each window
+    ("prelude.js focusFixups.docs", "rebuild"),
+    ("bridge.js shared.focusFixups.docs", "rebuild"),
     ("prelude.js viewTransitions.docs", "rebuild"),
     ("prelude.js viewTransitions.suppressed", "busy:active view transition"),
     ("bridge.js shared.viewTransitions.docs", "rebuild"),

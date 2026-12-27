@@ -7943,13 +7943,14 @@ NATIVE(Global_mrtStyle) {
 // ops 14 to 17 and 19 the active view transition, what it captures and its animations, op 20 the
 // document's @view-transition rule (bridge.js, view transitions), op 18 a CSS animation's keyframes,
 // op 21 cancels a CSS animation or transition, op 22 is a CSS animation's playState, op 23 is op 0 with
-// the animations of Element.animate() that are in effect, op 24 the value that commitStyles() writes.
+// the animations of Element.animate() that are in effect, op 24 the value that commitStyles() writes, op 25
+// whether an element is visible for sure, with no layout (bridge.js, the focus fixup).
 NATIVE(Global_mrtComputed) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int32_t op = 0;
   if (!JS::ToInt32(cx, args.get(0), &op)) return false;
   uint32_t id = 0;
-  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 24)) && !ArgNode(cx, args, 1, &id)) return false;
+  if ((op == 0 || op == 9 || op == 11 || (op >= 13 && op <= 25)) && !ArgNode(cx, args, 1, &id)) return false;
   std::string pseudo, name;
   if (!ArgUTF8(cx, args.get(2), pseudo) || !ArgUTF8(cx, args.get(3), name)) return false;
   const char* out = nullptr;

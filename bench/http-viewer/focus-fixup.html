@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><title>Focus fixup</title>
+<style>body{margin:0;font:16px sans-serif} #f{border:0;width:300px;height:60px;display:block}</style>
+<div id="box"><input id="q"><button id="close">Close</button></div>
+<button id="open">Open</button><input id="other">
+<iframe id="f" srcdoc="<!doctype html><input id=fq>"></iframe>
+<div id="scroller" style="overflow:auto;width:200px;height:50px"><div style="height:400px">scroller</div></div>
+<script>
+// Task 7647b (B643): the page hides the element the owner has the focus in. The runtime takes the
+// focus from it, and so does the viewer's Firefox in its copy: the page gets one blur and one focusout.
+const $=id=>document.getElementById(id), name=n=>n.id||n.localName;
+const listen=(doc,at)=>{
+ for(const type of ['focus','blur','focusin','focusout'])doc.addEventListener(type,e=>{if(e.target.nodeType===1)console.log(at+type.toUpperCase()+' '+name(e.target));},true);
+ doc.addEventListener('keydown',e=>console.log(at+'KEY '+e.key+' '+name(e.target)+' '+name(doc.activeElement)),true);
+};
+listen(document,'');
+const box=$('box');
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter')box.hidden=true;});
+$('close').onclick=()=>{box.hidden=true;};
+$('open').onclick=()=>{box.hidden=false;$('q').focus();};
+$('f').onload=()=>{
+ const doc=$('f').contentDocument, fq=doc.getElementById('fq');
+ listen(doc,'FRAME ');
+ fq.addEventListener('keydown',e=>{if(e.key==='Enter')fq.hidden=true;});
+ console.log('LOADED');
+};
+</script>

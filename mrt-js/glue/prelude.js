@@ -414,6 +414,9 @@
   // Gecko's Document::PerformPendingViewTransitionOperations, and hidden()), and those whose animation
   // frames wait for a transition's update callback (Document::RenderingSuppressedForViewTransitions).
   const viewTransitions = share("viewTransitions", () => ({ docs: [], suppressed: new Set() }));
+  // The windows whose focused element may have to lose the focus (bridge.js, the focus fixup: each
+  // entry's wanted() and run())
+  const focusFixups = share("focusFixups", () => ({ docs: [] }));
   // The windows with a document that no animation frame has shown yet (bridge.js: each entry's
   // wanted(), false in a restored page that was shown before and in a closed window, and run(), Gecko's
   // Document::Reveal), and when the tick that reveals them runs (-1: none queued)
@@ -1209,7 +1212,7 @@
   // and a frame window listens for `resize`, when an observe() asked for one, or when the DOM changed
   // and a document has ResizeObservers or IntersectionObservers (the layout phase is only for them: a
   // flush per tick otherwise changes nothing a page sees). The ResizeObserver loop runs after the
-  // resize steps, then the view transitions' operations, then the intersection observations are updated. A hibernated page has no tick
+  // resize steps, then the focus fixup, then the view transitions' operations, then the intersection observations are updated. A hibernated page has no tick
   // (its documents have no PresShell, so no refresh driver) but for the cross-origin frames inserted
   // meanwhile, whose runtimes still start.
   function refreshWanted() {
@@ -1225,6 +1228,7 @@
     if (resizeObservers.scheduled) return true;
     if (resizeObservers.docs.some(d => d.observers.length > 0) && __mrtRefresh(1) !== resizeObservers.generation) return true;
     if (viewTransitions.docs.some(d => d.wanted())) return true;
+    if (focusFixups.docs.some(d => d.wanted())) return true;
     if (intersectionObservers.scheduled) return true;
     if (intersectionObservers.docs.some(d => d.observers.length > 0) && __mrtRefresh(1) !== intersectionObservers.generation) return true;
     return refresh.watchers > 0 && __mrtRefresh(1) !== refresh.generation;
@@ -1235,6 +1239,8 @@
       for (const open of refresh.opens.splice(0)) open();
       return;
     }
+    // (a new size or color scheme can hide the focused element with no change of the DOM)
+    const resized = __mrtRefresh(0);
     __mrtRefresh(3);
     // the animation timeline at the tick's time: the documents with animations restyled at it,
     // then the events of their changes of state (HTML's "update animations and send events")
@@ -1260,6 +1266,9 @@
       if (d.observers.length > 0) d.notify();
     }
     resizeObservers.generation = __mrtRefresh(1);
+    // the focus fixup, after the ResizeObservers (Gecko's PresShell::FixUpFocus)
+    focusFixups.docs = focusFixups.docs.filter(d => !windowClosed(d.win));
+    for (const d of focusFixups.docs.slice()) if (resized || d.wanted()) d.run(resized);
     // the view transition operations, document by document
     if (viewTransitions.docs.length > 0) {
       viewTransitions.docs = viewTransitions.docs.filter(d => !windowClosed(d.win));

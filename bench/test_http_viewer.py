@@ -2612,6 +2612,8 @@ class Runtime(unittest.TestCase):
             page = "element-scroll.html"
         if self._testMethodName == "test_browser_page_focus":
             page = "page-focus.html"
+        if self._testMethodName == "test_browser_focus_fixup":
+            page = "focus-fixup.html"
         if self._testMethodName == "test_browser_label_focus":
             page = "label-focus.html"
         if self._testMethodName == "test_browser_label_focus_closed":
@@ -9587,6 +9589,58 @@ onmessage = e => {{
         self.proc.wait(timeout=20)
         result = json.loads((self.root / "result.json").read_text())["demo"]
         self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_focus_fixup(self):
+        # Task 7647b (B643): the page hides the element that has the owner's focus. Both the runtime
+        # and the viewer's Firefox take the focus from it; the page gets the events once, and the
+        # owner's next key at its body. The same in a frame. An element shown again takes the focus.
+        from marionette_driver.marionette import Marionette
+        from marionette_driver.keys import Keys
+        import firefox_exit
+        log = self.root / "logs" / "demo.log"
+        logged = lambda: re.findall(r"\b((?:FRAME )?(?:FOCUS|BLUR|FOCUSIN|FOCUSOUT|KEY) .*)", log.read_text())
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        status = 'return document.getElementById("status").textContent'
+        active = 'return document.activeElement.id || document.activeElement.localName'
+        press = lambda key: browser.actions.sequence("key", "keyboard_id").send_keys(key).perform()
+
+        def step(act, end, want):
+            """The page's log of `act`, which `end` ends, with no event more a little later"""
+            before = len(logged())
+            act()
+            self.until(lambda: any(line.startswith(end) for line in logged()[before:]))
+            time.sleep(0.5)
+            self.assertEqual([line.strip() for line in logged()[before:]], want)
+
+        lost = lambda id, at="": [f"{at}BLUR {id}", f"{at}FOCUSOUT {id}"]
+        got = lambda id, at="": [f"{at}FOCUS {id}", f"{at}FOCUSIN {id}"]
+        try:
+            browser.set_context("content"); browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script(status).startswith("Connected"))
+            browser.switch_to_frame(browser.find_element("id", "page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+            self.until(lambda: "LOADED" in log.read_text())
+            click = lambda id: browser.find_element("id", id).click()
+            step(lambda: click("q"), "FOCUSIN", got("q"))
+            step(lambda: press(Keys.ENTER), "FOCUSOUT", ["KEY Enter q q", *lost("q")])
+            self.assertEqual(browser.execute_script(active), "body")
+            step(lambda: press("a"), "KEY", ["KEY a body body"])
+            step(lambda: click("open"), "FOCUSIN q", [*got("open"), *lost("open"), *got("q")])
+            self.assertEqual(browser.execute_script(active), "q")
+            step(lambda: press("b"), "KEY", ["KEY b q q"])
+            step(lambda: click("close"), "FOCUSOUT close", [*lost("q"), *got("close"), *lost("close")])
+            step(lambda: press("c"), "KEY", ["KEY c body body"])
+            browser.switch_to_frame(browser.find_element("id", "f"))
+            step(lambda: click("fq"), "FRAME FOCUSIN", got("fq", "FRAME "))
+            step(lambda: press(Keys.ENTER), "FRAME FOCUSOUT", ["FRAME KEY Enter fq fq", *lost("fq", "FRAME ")])
+            step(lambda: press("d"), "FRAME KEY", ["FRAME KEY d body body"])
+        except Exception:
+            print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
 
     def canceled_scroll(self, own):
         # Task e8782 (B255): the page cancels ArrowDown, Space and PageDown at its document. The

@@ -76,6 +76,18 @@ pub struct RestyleRecorder {
     restyled_as_whole_container: HashSet<NodeId>,
 }
 
+/// Whether `root` or a node in it is a `<style>` or can have a linked sheet.
+fn has_sheet_owner(dom: &Dom, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if dom.is_html_element(n, "style") || dom.is_linked_sheet_owner(n) {
+            return true;
+        }
+        stack.extend(dom.children(n));
+    }
+    false
+}
+
 /// The ops kept before the log becomes `Everything`.
 const MAX_OPS: usize = 1 << 16;
 
@@ -99,6 +111,21 @@ impl RestyleRecorder {
     /// Whether nothing was recorded since the last style build.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
+    }
+
+    /// Whether the ops since the last style build can change a style of `ancestors`: an element and all
+    /// its ancestors in the flat tree of `dom`. A change of an attribute or state can restyle siblings
+    /// too (`+`, `~`, `:nth-child(of)`), and so what is in them. A sheet that came or went with a
+    /// subtree can change every style.
+    pub fn may_restyle(&self, dom: &Dom, ancestors: &HashSet<NodeId>) -> bool {
+        let parents: HashSet<NodeId> = ancestors.iter().map(|&n| dom.node(n).parent).filter(|&n| n != NONE).collect();
+        self.ops.iter().any(|op| match op {
+            RestyleOp::Everything => true,
+            RestyleOp::MetaChanged => false,
+            RestyleOp::Hint(n, _) => ancestors.contains(n),
+            RestyleOp::ClearSubtree(n) | RestyleOp::Inserted(n) => ancestors.contains(n) || has_sheet_owner(dom, *n),
+            RestyleOp::Snapshot(n, _) => ancestors.contains(n) || parents.contains(&dom.node(*n).parent),
+        })
     }
 
     /// The ops since the last style build; the recorder starts a new log.

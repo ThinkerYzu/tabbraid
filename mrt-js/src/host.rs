@@ -98,6 +98,8 @@ pub struct Host {
     /// element got a new sheet since (`sheet_replaced`): its CSSStyleSheet object is made again then,
     /// as Gecko's `sheet` is a new object.
     sheet_generations: HashMap<NodeId, u32>,
+    /// How many times a style sheet of any document was replaced or edited, which no `RestyleOp` says.
+    sheet_changes: u64,
     /// The layout of each document with a window, by document: the page's (`DOCUMENT`), and one per
     /// frame window's document (DESIGN, "The frames' layout (S5)"), as Gecko has a PresShell per
     /// document. Computed results, not page state.
@@ -287,6 +289,8 @@ struct PresShell {
     frame_ops: Vec<FrameOp>,
     /// How many of `frame_ops` the layout thread's side tables have already (`sync_unstyled`).
     synced_frame_ops: usize,
+    /// `Host::sheet_changes` at the last flush.
+    flushed_sheet_changes: u64,
     /// How many of `frame_ops`, from the first, are known to leave style and frames as they are: each is
     /// looked at once, however many flushes are skipped before one that takes them.
     quiet_frame_ops: usize,
@@ -378,6 +382,7 @@ impl PresShell {
             restyle: RestyleRecorder::default(),
             frame_ops: Vec::new(),
             synced_frame_ops: 0,
+            flushed_sheet_changes: 0,
             quiet_frame_ops: 0,
             layout_thread: None,
             kept_sheets: None,
@@ -426,6 +431,7 @@ impl Host {
             cssom: HashMap::new(),
             cssom_read: None,
             sheet_generations: HashMap::new(),
+            sheet_changes: 0,
             shells,
             root_scroll: (0, 0),
             element_scroll: Default::default(),
@@ -802,6 +808,7 @@ impl Host {
     /// and when a link loads again: what script did to the old sheet (its rules, `disabled`) goes,
     /// and bridge.js's next `sheet` is a new object.
     fn sheet_replaced(&mut self, owner: NodeId) {
+        self.sheet_changes += 1;
         self.dom.drop_owner_sheet(owner);
         self.dom.bases.styles.remove(&owner);
         self.cssom.remove(&SheetKey::Owner(owner));
@@ -880,6 +887,12 @@ impl Host {
             }
         }
         self.generation += 1;
+    }
+
+    /// A sheet in use was edited, disabled or adopted.
+    fn sheets_edited(&mut self) {
+        self.sheet_changes += 1;
+        self.changed();
     }
 
     /// A change of attribute `name` of an element, and of nothing else in the tree.
@@ -1094,6 +1107,7 @@ impl Host {
                 }
             }
             if !reply.computed.is_empty() { self.animation_events.push(reply.computed); }
+            shell.flushed_sheet_changes = self.sheet_changes;
             shell.animation_time = self.animation_time;
             shell.animating = reply.animating;
             shell.throttled_until = reply.throttled_until;
@@ -1321,6 +1335,33 @@ impl Host {
         let (dom, boxes) = thread.boxes(std::mem::take(&mut self.dom), Some(node));
         self.dom = dom;
         Some(boxes.contains_key(&node))
+    }
+
+    /// Whether element `node`, as the last flush left it, has a frame and is visible, and no change of
+    /// the DOM since then can have changed that. No layout is done; false when only a flush can tell.
+    fn is_surely_visible(&mut self, node: NodeId) -> bool {
+        let Some(doc) = self.layout_document(node) else { return false };
+        if !self.dom.in_flat_tree(node) { return false; }
+        let mut ancestors = std::collections::HashSet::new();
+        let mut n = node;
+        while n != NONE && ancestors.insert(n) { n = self.dom.flattened_parent(n); }
+        let shell = &self.shells[&doc];
+        if shell.flushed_sheet_changes != self.sheet_changes || !shell.restyle.is_styled(node) || shell.restyle.may_restyle(&self.dom, &ancestors) {
+            return false;
+        }
+        // (what hides or shows with no change of style: a closed <details>, another slot)
+        let reframed = shell.frame_ops.iter().any(|op| match op {
+            FrameOp::AttrChanged(n, name) => matches!(name.as_str(), "open" | "slot" | "name") && ancestors.contains(n),
+            FrameOp::Reframe(n) => ancestors.contains(n),
+            _ => false,
+        });
+        if reframed || self.has_frame_unflushed(node) != Some(true) {
+            return false;
+        }
+        let Some(thread) = &self.shells[&doc].layout_thread else { return false };
+        let (dom, visibility) = thread.computed_value(std::mem::take(&mut self.dom), node, None, "visibility", ValueRead::Resolved);
+        self.dom = dom;
+        visibility == "visible"
     }
 
     /// The attached viewer resized the top-level viewport. The next flush updates
@@ -4645,7 +4686,7 @@ extern "C" fn mrt_dom_set_sheet(h: *mut c_void, id: u32, s: *const c_char, len: 
     let h = unsafe { host(h) };
     h.dom.set_constructed_sheet(id, unsafe { text(s, len) });
     if h.dom.adopted_sheets.values().any(|ids| ids.contains(&id)) {
-        h.changed();
+        h.sheets_edited();
     }
 }
 
@@ -4706,7 +4747,7 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
                         SheetKey::Constructed(id) => h.dom.push_constructed_sheet_op(id, op),
                     }
                     if applies(h) {
-                        h.changed();
+                        h.sheets_edited();
                     }
                     json
                 }
@@ -4719,7 +4760,7 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
                 SheetKey::Constructed(id) => h.dom.constructed_sheets[id as usize].disabled = disabled,
             }
             if applies(h) {
-                h.changed();
+                h.sheets_edited();
             }
             String::new()
         }
@@ -4736,7 +4777,7 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
             h.dom.set_constructed_sheet(id, text);
             h.cssom.remove(&key);
             if applies(h) {
-                h.changed();
+                h.sheets_edited();
             }
             String::new()
         }
@@ -4759,7 +4800,7 @@ extern "C" fn mrt_cssom_op(h: *mut c_void, op: i32, owner: i32, id: u32, s: *con
                                 }
                                 SheetKey::Constructed(id) => h.dom.push_constructed_sheet_op(id, op),
                             }
-                            if applies(h) { h.changed(); }
+                            if applies(h) { h.sheets_edited(); }
                         }
                         result
                     }
@@ -4793,7 +4834,7 @@ extern "C" fn mrt_dom_set_adopted(h: *mut c_void, node: u32, ids: *const u32, n:
     }
     let ids = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ids, n) } };
     h.dom.set_adopted_sheets(node, ids);
-    h.changed();
+    h.sheets_edited();
 }
 
 /// DOMParser: `html` parsed as a new document; returns the document.
@@ -5218,6 +5259,8 @@ extern "C" fn mrt_dom_computed_style(
             Ok(number) if valid(h, id) => h.animation_play_state(id, number),
             _ => "idle".into(),
         },
+        // "1" when element `id` has a frame and is visible for sure, with no flush (`is_surely_visible`)
+        25 => if valid(h, id) && h.is_surely_visible(id) { "1".into() } else { String::new() },
         // the animation events the flushes reported since the last call
         3 => {
             let changes = std::mem::take(&mut h.animation_events);

@@ -1,0 +1,4 @@
+{
+  "about": "HTML's focus fixup (GAPS B643, task 7647b): a focused element that is hidden, disabled or no longer focusable loses the focus after the next frame's ResizeObservers, with blur and focusout; what keeps it, listeners that move it, shadow trees and frames",
+  "probe_every": 10
+}
