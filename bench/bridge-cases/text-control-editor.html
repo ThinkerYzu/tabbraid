@@ -1,0 +1,144 @@
+<!doctype html>
+<!-- When setting the value of a text control queues a selectionchange event, against release Firefox:
+     bench/compare_bridge.py text-control-editor (GAPS B624). Firefox queues one only if the control has
+     an editor, which it makes when the first event reaches the control, but for a few mouse events.
+     Each case has new controls. Logged: the caret, and the events seen until two tasks later. -->
+<html><head><meta charset="utf-8"><title>text-control-editor</title></head><body><p>text controls</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const tick = () => new Promise(r => setTimeout(r, 5));
+  const seen = [];
+  for (const type of ["select", "selectionchange"]) addEventListener(type, e => { if (e.target !== document) seen.push(type); }, true);
+  const make = { input: () => document.createElement("input"), textarea: () => document.createElement("textarea") };
+  for (const type of ["password", "search", "email", "number"]) make[type] = () => Object.assign(document.createElement("input"), { type });
+  const caret = el => { try { return `${el.selectionStart},${el.selectionEnd}`; } catch (e) { return e.name; } };
+  const flush = () => document.body.offsetHeight;
+  const text = (el, n) => (el.type === "number" ? "123456789" : "abcdefghi").slice(0, n);
+  const here = document.getElementById("here");
+  const add = async (kinds, name, run) => {
+    for (const kind of kinds) {
+      const el = make[kind](), notes = [];
+      here.appendChild(el);
+      flush();
+      const step = async (what, act) => {
+        await tick(); seen.length = 0;
+        act();
+        const at = caret(el);
+        await tick(); await tick();
+        notes.push(`${what} ${at} [${seen.splice(0)}]`);
+      };
+      try { await run(el, step); } catch (e) { notes.push("threw " + e); }
+      log.push(`${kind}, ${name}: ${notes.join(" | ")}`);
+      el.remove();
+    }
+  };
+  const all = Object.keys(make), two = ["input", "textarea"];
+  const set = (el, n) => () => { el.value = text(el, n); };
+
+  await add(all, "new", async (el, step) => {
+    await step("first", set(el, 6)); await step("second", set(el, 3)); await step("empty", set(el, 0));
+  });
+  await add(two, "in the markup", async (el, step) => {
+    here.insertAdjacentHTML("beforeend", el.localName === "input" ? '<input value="xy">' : "<textarea>xy</textarea>");
+    const made = here.lastChild; flush();
+    await step("first", set(made, 6)); await step("second", set(made, 3));
+    made.remove();
+  });
+  await add(all, "after focus()", async (el, step) => {
+    el.focus();
+    await step("first", set(el, 6)); await step("second", set(el, 3)); await step("same length", () => { el.value = el.type === "number" ? "987" : "xyz"; });
+    el.blur();
+    await step("blurred", set(el, 5));
+  });
+  await add(two, "after setSelectionRange()", async (el, step) => {
+    await step("value", set(el, 6));
+    await step("range, then value", () => { el.setSelectionRange(1, 2); el.value = "abc"; });
+    await step("value", set(el, 5));
+  });
+  await add(two, "in a listener", async (el, step) => {
+    el.addEventListener("x", set(el, 6));
+    await step("dispatch", () => { el.dispatchEvent(new Event("x")); });
+  });
+  const mouse = type => () => new MouseEvent(type, { bubbles: true });
+  const events = {
+    "Event x": () => new Event("x"),
+    "Event mousemove": () => new Event("mousemove"),
+    "MouseEvent mousemove": mouse("mousemove"),
+    "MouseEvent mouseover": mouse("mouseover"),
+    "MouseEvent mouseout": mouse("mouseout"),
+    "MouseEvent mouseenter": mouse("mouseenter"),
+    "MouseEvent mousedown": mouse("mousedown"),
+    "PointerEvent pointermove": () => new PointerEvent("pointermove"),
+    "KeyboardEvent keydown": () => new KeyboardEvent("keydown", { key: "a" }),
+  };
+  for (const [name, event] of Object.entries(events)) {
+    await add(two, name, async (el, step) => { el.dispatchEvent(event()); await step("value", set(el, 6)); });
+  }
+  await add(two, "event at its parent", async (el, step) => { here.dispatchEvent(new Event("x")); await step("value", set(el, 6)); });
+  await add(two, "disabled", async (el, step) => { 
+    el.disabled = true; el.dispatchEvent(new Event("x")); await step("value", set(el, 6));
+    await step("range", () => el.setSelectionRange(1, 3));
+    el.disabled = false; await step("enabled", set(el, 3));
+  });
+  await add(two, "event in no document", async (el, step) => {
+    el.remove(); el.dispatchEvent(new Event("x")); await step("still in none", set(el, 6));
+    here.appendChild(el); flush(); await step("inserted", set(el, 3));
+  });
+  await add(two, "removed and inserted", async (el, step) => {
+    el.dispatchEvent(new Event("x")); await step("value", set(el, 6));
+    el.remove(); await step("removed", set(el, 3));
+    here.appendChild(el); flush(); await step("inserted", set(el, 5));
+  });
+  await add(two, "not displayed", async (el, step) => {
+    el.style.display = "none"; flush();
+    el.dispatchEvent(new Event("x")); await step("event while hidden", set(el, 6));
+    el.style.display = ""; flush(); await step("shown", set(el, 3));
+    el.dispatchEvent(new Event("x")); await step("event while shown", set(el, 5));
+    el.style.display = "none"; flush(); await step("hidden", set(el, 2));
+    el.style.display = ""; flush(); await step("shown again", set(el, 4));
+  });
+  await add(two, "copy", async (el, step) => {
+    el.dispatchEvent(new Event("x"));
+    const copy = el.cloneNode(); here.appendChild(copy); flush();
+    await step("copy", set(copy, 6)); await step("original", set(el, 6));
+    copy.remove();
+  });
+  await add(["input"], "type changes", async (el, step) => {
+    el.dispatchEvent(new Event("x"));
+    el.type = "password"; flush(); await step("password", set(el, 6));
+    el.type = "checkbox"; flush(); el.type = "text"; flush(); await step("checkbox and back", set(el, 3));
+    el.dispatchEvent(new Event("x")); await step("event", set(el, 5));
+  });
+  await add(["input"], "checkbox with an event", async (el, step) => {
+    el.type = "checkbox"; flush(); el.dispatchEvent(new Event("x"));
+    el.type = "text"; flush(); await step("text", set(el, 6));
+  });
+  await add(two, "caret inside", async (el, step) => {
+    el.dispatchEvent(new Event("x"));
+    await step("value", set(el, 6)); await step("range", () => el.setSelectionRange(3, 3));
+    await step("value that ends at the caret", set(el, 3));
+    await step("range", () => el.setSelectionRange(1, 1)); await step("longer", set(el, 5));
+  });
+  await add(two, "setRangeText", async (el, step) => {
+    await step("value", set(el, 6)); await step("setRangeText", () => el.setRangeText("ZZ", 0, 1, "end"));
+    await step("value", set(el, 3));
+  });
+  await add(two, "reset", async (el, step) => {
+    const form = document.createElement("form"); here.appendChild(form); form.appendChild(el); flush();
+    await step("value", set(el, 6)); await step("reset", () => form.reset());
+    el.dispatchEvent(new Event("x"));
+    await step("value", set(el, 6)); await step("reset", () => form.reset());
+    form.remove();
+  });
+  await add(two, "reset to a longer default value", async (el, step) => {
+    const form = document.createElement("form"); here.appendChild(form); form.appendChild(el);
+    el.defaultValue = "default"; flush();
+    el.dispatchEvent(new Event("x"));
+    await step("value", set(el, 3)); await step("reset", () => form.reset());
+    form.remove();
+  });
+  log.push("done");
+})();
+</script></body></html>

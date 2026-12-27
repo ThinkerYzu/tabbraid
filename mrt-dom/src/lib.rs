@@ -4276,9 +4276,10 @@ mod tests {
         let find = |d: &Dom, tag: &str| (0..d.nodes.len() as NodeId).filter(|&n| d.node(n).kind == Kind::Element && d.tag(n) == tag).collect::<Vec<_>>();
         let (inputs, p, template, option) = (find(&d, "input"), find(&d, "p")[0], find(&d, "template")[0], find(&d, "option")[0]);
         d.set_form_state(inputs[0], FORM_VALUE_DIRTY, FORM_VALUE_DIRTY);
-        d.set_form_state(inputs[1], FORM_STATE_ALL, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CUSTOM_ERROR);
+        d.set_form_state(inputs[1], FORM_STATE_ALL, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_CUSTOM_ERROR | FORM_TEXT_EDITOR);
         d.set_form_state(inputs[2], FORM_STATE_ALL, FORM_CHECKED_SET | FORM_CHECKED | FORM_INDETERMINATE);
         d.set_form_state(option, FORM_STATE_ALL, FORM_SELECTED_SET | FORM_SELECTED);
+        assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").form_state, d.form_state);
         let (copy, values) = d.clone_node_with_values(p, true);
         let copies: Vec<_> = d.children(copy).collect();
         assert_eq!(values, [(inputs[1], copies[0])]);

@@ -307,6 +307,10 @@ int32_t mrt_dom_attr_index(void* host, uint32_t id, const char* name, size_t nam
 void mrt_dom_set_target(void* host, uint32_t doc, uint32_t element);
 // A form control's state bits (FORM_* in mrt-dom's forms.rs): those of `mask` set to `bits`.
 void mrt_dom_set_form_state(void* host, uint32_t id, uint32_t mask, uint32_t bits);
+// An event is about to be dispatched along these nodes: the displayed text controls get their editor.
+void mrt_dom_event_reaches(void* host, const uint32_t* ids, size_t n);
+// Whether a text control has an editor in use, so that setting its value queues a selectionchange event.
+int32_t mrt_dom_has_text_editor(void* host, uint32_t id);
 // Gives an input or textarea its dirty value, with the FORM_VALUE_* bits of it.
 void mrt_dom_set_dirty_value(void* host, uint32_t id, uint32_t bits, const char* value, size_t len);
 // What is wrong with a control: the FORM_* bits, 1 << 17 for valueMissing, and the other validity flags

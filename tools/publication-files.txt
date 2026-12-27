@@ -1897,6 +1897,8 @@ bench/bridge-cases/svelte-apis.case.json
 bench/bridge-cases/svg-geometry.case.json
 bench/bridge-cases/tag-names.case.json
 bench/bridge-cases/text-reuse.case.json
+bench/bridge-cases/text-control-editor.case.json
+bench/bridge-cases/text-control-editor.html
 bench/bridge-cases/text-selection.case.json
 bench/bridge-cases/textarea-wrap.case.json
 bench/bridge-cases/touch-events.case.json

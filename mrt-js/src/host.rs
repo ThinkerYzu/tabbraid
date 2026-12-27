@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 use crate::flushrec::FrameOp;
 use mrt_layout::driver::{BoundingClientRectInCSSPixels, ClientAreaAndScrollSize, ConstructFramesTrackingMode, DestroyFrameTree, IntersectionMargin, PresShellFrames, ReflowFrames, ResolveIntersectionMargin};
 use mrt_layout::{nsPoint, nsRect, nsSize};
-use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN, NONE};
+use mrt_style::mrt_dom::{Dom, Kind, NodeId, FORM_MODAL, FORM_POPOVER_OPEN, FORM_SHOWN, FORM_TEXT_EDITOR, NONE};
 use mrt_style::restyle::{RestyleOp, RestyleRecorder};
 use mrt_style::style::queries::values::PrefersColorScheme;
 use mrt_style::{element_state_bits, match_selector, query_selector, SheetCache, StyleDom};
@@ -1260,6 +1260,23 @@ impl Host {
         };
         cached.2.insert(node, b);
         b
+    }
+
+    /// Whether `node` has a frame now, as the last flush left it: no layout is done. None when its
+    /// document has no layout to ask, before its first flush and after `hibernate`.
+    fn has_frame_unflushed(&mut self, node: NodeId) -> Option<bool> {
+        let Some(doc) = self.layout_document(node) else { return Some(false) };
+        let shell = &self.shells[&doc];
+        if shell.viewport.is_none() {
+            return Some(false);
+        }
+        if let Some(cached) = shell.boxes.as_ref().filter(|_| shell.boxes_complete) {
+            return Some(matches!(cached.2.get(&node), Some(Some(_))));
+        }
+        let thread = shell.layout_thread.as_ref()?;
+        let (dom, boxes) = thread.boxes(std::mem::take(&mut self.dom), Some(node));
+        self.dom = dom;
+        Some(boxes.contains_key(&node))
     }
 
     /// The attached viewer resized the top-level viewport. The next flush updates
@@ -3476,6 +3493,34 @@ extern "C" fn mrt_dom_set_form_state(h: *mut c_void, id: u32, mask: u32, bits: u
     if h.dom.is_custom_control(id) {
         h.mirror_touch(id);
     }
+}
+
+/// An event is about to be dispatched along the `n` nodes of `ids`: a displayed text control among them
+/// has an editor from now on (`FORM_TEXT_EDITOR`), as Gecko's `GetEventTargetParent` makes one. The
+/// caller leaves out the mouse events that make none. No selector or layout follows the bit.
+///
+/// Layout is brought up to date only for a control that has no frame in the last one: Firefox lays out
+/// at each refresh, the runtime when something asks, so a control shown long ago may have no frame yet.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_event_reaches(h: *mut c_void, ids: *const u32, n: usize) {
+    let h = unsafe { host(h) };
+    for &id in unsafe { std::slice::from_raw_parts(ids, n) } {
+        if !valid(h, id) || !h.dom.is_text_control(id) || h.dom.form_state(id) & FORM_TEXT_EDITOR != 0 {
+            continue;
+        }
+        if h.has_frame_unflushed(id) == Some(true) || h.layout_box(id).is_some() {
+            h.dom.set_form_state(id, FORM_TEXT_EDITOR, FORM_TEXT_EDITOR);
+        }
+    }
+}
+
+/// Whether text control `id` has an editor in use: it was given one, and is displayed (Gecko drops the
+/// editor with the frame and takes it back with the next one). Without a layout to ask it counts as
+/// displayed, as it was when it got the editor.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_has_text_editor(h: *mut c_void, id: u32) -> i32 {
+    let h = unsafe { host(h) };
+    (valid(h, id) && h.dom.form_state(id) & FORM_TEXT_EDITOR != 0 && h.has_frame_unflushed(id) != Some(false)) as i32
 }
 
 /// Gives element `id`, an input or textarea, the dirty value `value`, whose `FORM_VALUE_*` bits are `bits`.

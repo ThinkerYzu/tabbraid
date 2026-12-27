@@ -406,7 +406,7 @@ fn range_value(limits: &Limits) -> Option<Decimal> {
 
 /// Whether an input of type `t` is a line of text, which `pattern` and the length limits apply to: also
 /// month and week, which are text here as in Firefox, and an unknown type.
-fn is_single_line_text(t: &str) -> bool {
+pub(crate) fn is_single_line_text(t: &str) -> bool {
     matches!(t, "text" | "search" | "url" | "tel" | "email" | "password" | "month" | "week") || !is_known_input_type(t)
 }
 

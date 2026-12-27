@@ -63,7 +63,10 @@ pub const FORM_SET_VALUE_MISSING: u32 = 1 << 18;
 /// typeMismatch, patternMismatch, tooLong, tooShort, rangeUnderflow, rangeOverflow, stepMismatch and
 /// badInput, in this order.
 pub const FORM_SET_OTHER_ERRORS: u32 = 0xff << 19;
-pub const FORM_STATE_ALL: u32 = ((1 << 16) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS;
+/// A text control for which Firefox has made an editor (the host's `mrt_dom_event_reaches`): from then on
+/// a value that moves its caret queues a `selectionchange` event, while the control is displayed.
+pub const FORM_TEXT_EDITOR: u32 = 1 << 27;
+pub const FORM_STATE_ALL: u32 = ((1 << 16) - 1) | FORM_SET_VALUE_MISSING | FORM_SET_OTHER_ERRORS | FORM_TEXT_EDITOR;
 
 /// What a copy of an input or textarea keeps (HTML's cloning steps; Gecko's HTMLInputElement::Clone and
 /// HTMLTextAreaElement::CopyInnerTo): not a custom error, nor an option's selectedness.
@@ -380,6 +383,19 @@ impl Dom {
     /// An element's `FORM_*` bits (0 for none).
     pub fn form_state(&self, id: NodeId) -> u32 {
         self.form_state.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Whether `id` is an HTML textarea or an input edited as a line of text (Gecko's
+    /// `IsSingleLineTextControl`).
+    pub fn is_text_control(&self, id: NodeId) -> bool {
+        match self.html_tag(id) {
+            Some("textarea") => true,
+            Some("input") => {
+                let t = self.input_type(id);
+                t == "number" || crate::validity::is_single_line_text(&t)
+            }
+            _ => false,
+        }
     }
 
     /// Replaces the bits of `mask` in an element's `FORM_*` bits with those of `bits`.

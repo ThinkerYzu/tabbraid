@@ -267,8 +267,8 @@ var interfacesFixture = (() => {
       .then(info => runtimeLog.push("decodingInfo " + typeof info.supported));
     canvas.toBlob(blob => runtimeLog.push("toBlob " + blob));
     // (task 3c5e4) an image's error for its current request; a details toggle whose first task a
-    // second click dropped (the old state kept); a text control's selectionchange (queued by the
-    // value setter) and select. The image's task is queued last, after a microtask.
+    // second click dropped (the old state kept); a text control's select and selectionchange (the
+    // value set before queues none: the control has no editor). The image's task is queued last, after a microtask.
     const brokenImage = document.createElement("img");
     document.body.append(brokenImage);
     brokenImage.addEventListener("error", e => runtimeLog.push("image error " + e.isTrusted + " " + brokenImage.complete));

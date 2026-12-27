@@ -8909,7 +8909,8 @@
   // selectedness: the state bits (FORM_*, as in forms.rs) and an input's dirty value.
   const FORM_VALUE_DIRTY = 1, FORM_VALUE_EMPTY = 2, FORM_CHECKED_SET = 4, FORM_CHECKED = 8, FORM_CUSTOM_ERROR = 16,
     FORM_SELECTED_SET = 32, FORM_SELECTED = 64, FORM_SELECT_NONE = 128, FORM_DEFAULT_PICK = 256, FORM_INDETERMINATE = 512,
-    FORM_POPOVER_OPEN = 2048, FORM_MODAL = 4096, FORM_SHOWN = 8192, FORM_VALUE_TYPED = 32768;
+    FORM_POPOVER_OPEN = 2048, FORM_MODAL = 4096, FORM_SHOWN = 8192, FORM_VALUE_TYPED = 32768,
+    FORM_TEXT_EDITOR = 1 << 27;
   const formStateOf = global.__mrtFormState, setFormState = global.__mrtSetFormState;
   // What the C++ layer knows of a form control (mrt_js.cpp's Global_mrtFormControl): its form owner,
   // whether it is a form-associated custom element (whose constructor has finished), whether the page
@@ -9096,16 +9097,15 @@
   // (an email or number input has a selection too, which select() makes, but does not show it)
   const keepsTextSelection = el => el.localName === "textarea" || SINGLE_LINE_TYPES.has(inputType(el));
   const controlText = el => reflectApply(valueGetters[el.localName], el, []);
-  const textSelection = el => {
-    const length = controlText(el).length, s = textSelections.get(el) || { start: 0, end: 0, backward: false };
+  const textSelection = (el, length = controlText(el).length) => {
+    const s = textSelections.get(el) || { start: 0, end: 0, backward: false };
     return { start: mathMin(s.start, length), end: mathMin(s.end, length), backward: s.backward };
   };
-  const fireTextSelectionEvent = (el, type) =>
-    el.dispatchEvent(trustEvent(new Event(type, { bubbles: true })));
   // (task 3c5e4: a maker whose scope capture.js savedTask knows, kind "selectionchange")
   const selectionChangeTask = selectionTaskElement => () => {
     selectionChangePending.delete(selectionTaskElement);
-    fireTextSelectionEvent(selectionTaskElement, "selectionchange");
+    // (a disabled control gets no such event: nsGenericHTMLFormElement::IsElementDisabledForEvents)
+    if (!isDisabledControl(selectionTaskElement)) selectionTaskElement.dispatchEvent(trustEvent(new Event("selectionchange", { bubbles: true })));
   };
   const queueSelectionChange = el => {
     if (selectionChangePending.has(el)) return;
@@ -9124,17 +9124,19 @@
     const backward = direction === "backward";
     if (old.start === start && old.end === end && old.backward === backward) return;
     textSelections.set(el, { start, end, backward });
-    realmMember(el, "TextControl.queueSelectionEvent")(el, "select");
+    if (!isDisabledControl(el)) realmMember(el, "TextControl.queueSelectionEvent")(el, "select");
     queueSelectionChange(el);
   };
-  // the value setter's (ValueSetterOption::MoveCursorToEndIfValueChanged): a caret that moves
-  // queues a selectionchange, not a select
+  // the value setter's (ValueSetterOption::MoveCursorToEndIfValueChanged): a caret that moves queues a
+  // selectionchange, not a select, and only for a control with an editor (GAPS B624): the C++ layer
+  // gives it one when the first event reaches it while it is displayed (FORM_TEXT_EDITOR)
   function textValueSet(el, old) {
     const value = controlText(el);
     if (value === old || !keepsTextSelection(el)) return;
-    const s = textSelection(el);
+    // (where the caret was in the old value, which may have been longer)
+    const s = textSelection(el, old.length);
     textSelections.set(el, { start: value.length, end: value.length, backward: false });
-    if (s.start !== value.length || s.end !== value.length || s.backward) queueSelectionChange(el);
+    if ((s.start !== value.length || s.end !== value.length || s.backward) && formControlNative(27, el)) queueSelectionChange(el);
   }
   // WebIDL unsigned long
   const toUint32 = v => Number(v) >>> 0;
@@ -9501,7 +9503,7 @@
       if (to !== "value") {
         textSelections.delete(el);
         inputValues.delete(el);
-        setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY, 0);
+        setFormState(el, FORM_VALUE_DIRTY | FORM_VALUE_EMPTY | FORM_TEXT_EDITOR, 0);
         return to !== "filename" && value !== "" ? value : undefined;
       }
       if (dirty) {
@@ -9509,7 +9511,10 @@
         inputChanged(el, wasTyped(el));
       }
       const was = knownType(oldType), is = knownType(newType);
-      if (!SINGLE_LINE_TYPES.has(is)) textSelections.delete(el);
+      if (!SINGLE_LINE_TYPES.has(is)) {
+        textSelections.delete(el);
+        setFormState(el, FORM_TEXT_EDITOR, 0);
+      }
       else if (SINGLE_LINE_TYPES.has(was) && !SELECTION_TYPES.has(was)) setTextSelection(el, 0, 0, "forward");
       return undefined;
     };

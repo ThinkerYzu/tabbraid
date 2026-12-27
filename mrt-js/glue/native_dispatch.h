@@ -337,6 +337,21 @@ static bool IsHTMLFormElement(uint32_t id) {
   return mrt_dom_name(tJs->host, id, &s, &len) == NS_HTML && std::string_view(s, len) == "form";
 }
 
+// Whether an event of this type gives a text control its editor when it reaches one (Gecko's
+// TextControlElement::NeedToInitializeEditorForEvent): not a MouseEvent, of no derived class, that
+// tells of the pointer's moves.
+static bool MakesTextEditor(JSContext* cx, JS::HandleValue event, JSString* type, bool* yes) {
+  *yes = true;
+  JSObject* obj = js::CheckedUnwrapStatic(&event.toObject());
+  if (!obj || JS::GetClass(obj) != &kEventClass || EventLeaf(obj) != IFACE_MouseEvent) return true;
+  JSLinearString* linear = JS_EnsureLinearString(cx, type);
+  if (!linear) return false;
+  for (const char* quiet : {"mousemove", "mouseover", "mouseout"}) {
+    if (JS_LinearStringEqualsAscii(linear, quiet)) *yes = false;
+  }
+  return true;
+}
+
 // The dispatch proper, after the record's dispatch flag is set (`EventTarget_dispatchEvent` clears
 // it whatever happens here).
 static bool DispatchAlongPath(JSContext* cx, JS::HandleValue targetValue, JS::HandleValue event, JS::HandleObject record,
@@ -362,7 +377,7 @@ static bool DispatchAlongPath(JSContext* cx, JS::HandleValue targetValue, JS::Ha
       relatedSet.push_back(1);
     }
   }
-  bool composed, load = false;
+  bool composed, load = false, makesTextEditor = true;
   if (!RecordBool(cx, record, "composed", &composed)) return false;
   {
     JS::RootedValue type(cx);
@@ -371,6 +386,7 @@ static bool DispatchAlongPath(JSContext* cx, JS::HandleValue targetValue, JS::Ha
       JSLinearString* linear = JS_EnsureLinearString(cx, type.toString());
       if (!linear) return false;
       load = JS_LinearStringEqualsAscii(linear, "load");
+      if (!MakesTextEditor(cx, event, type.toString(), &makesTextEditor)) return false;
     }
   }
   if (skip) {
@@ -453,6 +469,8 @@ static bool DispatchAlongPath(JSContext* cx, JS::HandleValue targetValue, JS::Ha
   }
   *clearTargets = NodeInShadowTree(DispatchNode(lastTarget)) || NodeInShadowTree(DispatchNode(lastRelated));
   if (skip) return true;
+  // (before the first listener, which may set the control's value)
+  if (makesTextEditor) mrt_dom_event_reaches(tJs->host, path.ids.data(), path.ids.size());
   // each entry's retargeted target, as the path was built (DOM's shadow-adjusted target), so a
   // listener that moves nodes changes neither; and whether it is an item in a shadow tree
   JS::RootedValueVector adjusted(cx);

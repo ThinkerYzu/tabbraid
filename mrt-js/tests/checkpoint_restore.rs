@@ -1495,7 +1495,7 @@ mod linux {
         const ANSWERS: &str = "/^(permission|estimate|persist|notification|position|watch|cleared)/";
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => !{ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
             "close true rv,fullscreenerror true true,pointerlockerror,addtrack true TrackEvent,hashchange HashChangeEvent true,decodingInfo boolean,toBlob null,\
-             toggle closed closed ToggleEvent,popover toggle closed open true,selectionchange 02,select true,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
+             toggle closed closed ToggleEvent,popover toggle closed open true,select true,selectionchange 02,storage runtime null 1 true true,javascript,module true,frame load srcdoc,sourcebuffer updatestart true,reader loadstart 0/6,databases db@1,\
              written load written complete,image error true true,locks query 0 0,javascript link,sourcebuffer update false,sourcebuffer updateend false,reader progress 6/6,\
              blob text abc,reader load 6/6,reader loadend 6/6 h\u{e9}llo 2");
         assert_eq!(page.eval_string(&format!("interfacesFixture.runtimeLog.filter(e => {ANSWERS}.test(e)).join()"), "checkpoint-interfaces-verify"),
@@ -4137,7 +4137,7 @@ mod linux {
             // (task 750b8) the runtime's tasks: events, a promise settled, a callback called
             let kinds: Vec<&str> = image["graph"]["timers"]["list"].as_array().unwrap().iter().filter_map(|t| t[1]["kind"].as_str()).collect();
             // (task 3c5e4) and two details toggles (the first dropped by the second click), a popover's (task 56a13), a
-            // selectionchange, a select event, two FileReader steps (the aborted reader's doing
+            // select event, a selectionchange, two FileReader steps (the aborted reader's doing
             // nothing), a Blob read's hop and an image's error
             // (task 9f3f1) and a storage event at the frame's window, a javascript: URL's navigation (and
             // task 0ae2a, a clicked javascript: link's), an
@@ -4147,7 +4147,7 @@ mod linux {
             // a written frame document's load events (and that frame's window's storage event), and seven
             // permission and geolocation answers (a cleared watch's among them)
             // (task 56a13) and before the others the toggles of a dialog that was opened and closed
-            assert_eq!(kinds, ["webTaskDelay", "toggle", "toggle", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "toggle", "selectionchange", "event",
+            assert_eq!(kinds, ["webTaskDelay", "toggle", "toggle", "event", "event", "event", "event", "event", "settle", "call", "toggle", "toggle", "toggle", "event", "selectionchange",
                 "storage", "storage", "navigate", "navigate", "insertedModule", "frameLoad", "event", "sourceBufferAppend", "readerStep", "readerStep", "blobRead", "settle",
                 "writtenLoad", "permission", "permission", "permission", "permission", "permission", "permission", "permission", "image", "settle"], "{}", image["graph"]["timers"]);
             // (task 9f3f1) the focused element, a node record, and the image cache's entry

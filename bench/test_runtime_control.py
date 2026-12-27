@@ -4280,6 +4280,55 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             return out;
         }""", "values")["value"], ["typed,typed,typed typed,typed,typed", "x,x,x x,x,x", "1-3", "x,x,x x,x,x"] * 2)
 
+    def test_text_control_editor(self):
+        """A value set on a text control queues a selectionchange event only once an event has reached the
+        control while it is displayed, as in Firefox (GAPS B624)."""
+        info = self.open("form.html")
+        self.value(info, """() => {
+            window.lines = [];
+            (async () => {
+                for (const tag of ['input', 'textarea']) {
+                    const el = document.createElement(tag), out = [];
+                    let count = 0;
+                    el.addEventListener('selectionchange', () => { count++; });
+                    document.body.append(el);
+                    const set = async (name, value) => {
+                        document.body.offsetHeight;
+                        el.value = value;
+                        await new Promise(r => setTimeout(r, 5));
+                        out.push(name + ' ' + count);
+                        count = 0;
+                    };
+                    await set('new', 'abcdef');
+                    el.dispatchEvent(new MouseEvent('mousemove'));
+                    await set('mousemove', 'abc');
+                    el.dispatchEvent(new Event('x'));
+                    await set('event', 'abcdef');
+                    await set('shorter', 'abc');
+                    el.style.display = 'none';
+                    await set('hidden', 'abcdef');
+                    el.style.display = '';
+                    await set('shown', 'abc');
+                    el.disabled = true;
+                    await set('disabled', 'abcdef');
+                    el.disabled = false;
+                    const copy = el.cloneNode();
+                    copy.addEventListener('selectionchange', () => { count++; });
+                    document.body.append(copy);
+                    document.body.offsetHeight;
+                    copy.value = 'copied';
+                    await set('copy and original', 'a');
+                    lines.push(out.join(', '));
+                }
+                window.done = true;
+            })();
+        }""", "start")
+        deadline = time.monotonic() + 10
+        while not self.value(info, "() => window.done === true", f"done-{time.monotonic_ns()}")["value"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.value(info, "() => lines", "lines")["value"],
+                         ["new 0, mousemove 0, event 1, shorter 1, hidden 0, shown 1, disabled 0, copy and original 1"] * 2)
+
     def test_form_submitted_again(self):
         """A form's submission in a later task, while its last one loads in a frame, is dropped, as in
         Firefox (GAPS B481): a frame of this origin, and one of another site, whose document runs in a

@@ -1,0 +1,3 @@
+{
+  "about": "when a value set on a text control queues a selectionchange event: only once an event has reached the control while it is displayed, which is when Firefox makes its editor (GAPS B624)"
+}

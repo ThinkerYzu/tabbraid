@@ -5073,6 +5073,7 @@ static bool CustomElementForMirror(JSContext* cx, uint32_t aElement, JS::Mutable
 //  24 (document): the element that gives its title, or null (TitleElement)
 //  25 (flags, value): the value of a color input for a string (mrt_dom_color_value)
 //  26 the default value of an input is computed again (mrt_dom_keep_color_scheme)
+//  27 whether it is a text control with an editor in use (mrt_dom_has_text_editor)
 NATIVE(Global_mrtFormControl) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   int op = args.get(0).isInt32() ? args[0].toInt32() : -1;
@@ -5208,6 +5209,7 @@ NATIVE(Global_mrtFormControl) {
     }
     case 24: return Wrap(cx, TitleElement(id), args.rval());
     case 26: mrt_dom_keep_color_scheme(tJs->host, id); return true;
+    case 27: args.rval().setBoolean(id && mrt_dom_has_text_editor(tJs->host, id)); return true;
     case 25: {
       std::string value;
       if (!ArgUTF8(cx, args.get(3), value)) return false;
