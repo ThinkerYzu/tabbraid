@@ -24148,6 +24148,24 @@
     const sender = caller && caller !== global && caller.__mrt && typeof caller.__mrt.sendFrameMessage === "function" ? caller : global;
     sender.__mrt.sendFrameMessage({ to: remoteTarget, frame: rootFrameId }, message, options, transfer);
   }
+  // The script of window `caller` navigates this window's embedder ("parent") or its frame `remoteTarget`
+  // to `u`: throws for a bad URL, and as navigationFrom does for the embedder
+  function navigateRemoteWindow(remoteTarget, u, caller, replace) {
+    const nav = navigationFrom(caller, u, remoteTarget === "parent" ? null : false);
+    if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
+  }
+  // Whether the script of window `caller` may navigate the frames of this window: it is this window or one
+  // above it in this runtime, or of the origin of one (nsContentUtils::CanNavigate)
+  function mayNavigateFramesHere(caller) {
+    const { origin } = caller.__mrt.navigationSource();
+    for (let mrt = global.__mrt; mrt; mrt = mrt.embedderHere())
+      if (mrt === caller.__mrt || (origin !== "null" && mrt.navigationSource().origin === origin)) return true;
+    return false;
+  }
+  // The `__mrt` of window `caller`, whose script uses a proxy or view that this window made; this window's
+  // when the caller is not known. An error made there is of the caller's realm, and a proxy for a window
+  // of another runtime is the one that the caller has already.
+  const hereFor = caller => (caller && caller.__mrt && typeof caller.__mrt.frameOfRemoteFrame === "function" ? caller.__mrt : global.__mrt);
   function crossOriginWindow(remoteTarget) {
     if (crossOriginWindows.has(remoteTarget)) return crossOriginWindows.get(remoteTarget);
     const isEmbedder = remoteTarget === "parent", isSibling = typeof remoteTarget === "string" && remoteTarget.startsWith(SIBLING);
@@ -24177,8 +24195,7 @@
         report("console", "warn", ["navigation of a window in another runtime not made"]);
         return;
       }
-      const nav = navigationFrom(caller, u, isEmbedder ? null : false);
-      if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
+      navigateRemoteWindow(remoteTarget, u, caller, replace);
     };
     const location = crossOriginLocation(navigate);
     const deny = name => new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
@@ -24194,8 +24211,14 @@
         if (name === "parent") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : isFar ? parentWindow(caller) : global;
         if (name === "opener") return null;
         if (name === "location") return location;
-        const frame = frameOfRemote(remoteTarget, name);
-        if (frame !== undefined) return windowFromDriver(caller, frame[1], frame[2], frame[4]);
+        // (a same-origin window's script gets the proxy that this window has too, but its own one for a frame of it)
+        if (typeof remoteTarget === "number") {
+          const frame = hereFor(caller).frameOfRemoteFrame(remoteTarget, name);
+          if (frame !== undefined) return frame;
+        } else {
+          const frame = frameOfRemote(remoteTarget, name);
+          if (frame !== undefined) return windowFromDriver(caller, frame[1], frame[2], frame[4]);
+        }
         if (name === "then" || typeof name === "symbol") return undefined;
         throw deny(name);
       },
@@ -24532,6 +24555,8 @@
     // (the viewed window navigates, as a same-origin script's setting of its location would make
     // it, with the caller's URL and referrer: a frame's top.location, GAPS B443)
     const navigate = (u, caller, replace) => {
+      const remote = remoteFrameOwner(viewedWindow);
+      if (remote) { remote.mrt.navigateRemoteFrame(remote.id, u, caller || global, replace); return; }
       const top = viewedWindow.__mrt.isTopWindow();
       const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
       if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated);
@@ -24540,52 +24565,46 @@
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
     const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
-    // This window's proxy for the viewed one while it is a frame of this window that runs in another
-    // runtime, or undefined.
-    //
-    // A sandboxed frame begins with an about:blank of an opaque origin, so the page has this view of it and
-    // keeps it when the frame's document comes: from then on the view stands for that document's window.
-    const remoteHere = () => {
-      const remote = remoteFrameOwner(viewedWindow);
-      return remote && remote.mrt === global.__mrt ? crossOriginWindow(remote.id) : undefined;
-    };
+    // (what the view gives is made in the calling window: the windows of one origin share the view)
+    const deny = (caller, name) => hereFor(caller).securityError(`Permission denied to access property "${String(name)}" on cross-origin object`);
+    // The viewed window can be a frame whose document runs in another runtime now (remoteFrameOwner). Its
+    // window here is still the initial about:blank, with the frame's place but no frames: those come from
+    // the driver.
     crossView = new Proxy(objectCreate(null), {
-      get(_, name) {
+      get: __mrtWithIncumbent((caller, _, name) => {
         if (reachable()) return Reflect.get(viewedWindow, name);
-        const remote = remoteHere();
-        if (remote) return Reflect.get(remote, name);
         if (name in methods) return methods[name];
         if (name === "closed") return __mrtWindows(5, viewedWindow);
-        if (name === "length") return viewedWindow.length;
         if (name === "window" || name === "self" || name === "frames") return crossView;
         if (name === "top") return __mrtWindows(11, viewedWindow, true);
         if (name === "parent") return __mrtWindows(11, viewedWindow, false);
         if (name === "opener") return null;
         if (name === "location") return location;
+        const remote = remoteFrameOwner(viewedWindow);
+        if (name === "length") return remote ? hereFor(caller).lengthOfRemoteFrame(remote.id) : viewedWindow.length;
         // its frames by index, while the index is below its length (CrossOriginGetOwnPropertyHelper)
-        if (typeof name === "string" && /^(0|[1-9][0-9]*)$/.test(name)) {
-          const frame = __mrtWindows(13, viewedWindow, Number(name));
-          if (frame !== undefined) return frame;
-        }
+        const frame = remote ? hereFor(caller).frameOfRemoteFrame(remote.id, name) : isIndex(name) ? __mrtWindows(13, viewedWindow, Number(name)) : undefined;
+        if (frame !== undefined) return frame;
         if (name === "then" || typeof name === "symbol") return undefined;
         // its frames by name (CrossOriginGetOwnPropertyHelper's child navigable target names)
-        const child = typeof name === "string" ? viewedWindow.__mrt.namedFrame(name) : undefined;
+        const child = remote ? undefined : viewedWindow.__mrt.namedFrame(name);
         if (child !== undefined) return asSeenHere(child);
-        throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
-      },
-      set(_, name, value) {
+        throw deny(caller, name);
+      }, "get", 3),
+      set: __mrtWithIncumbent((caller, _, name, value) => {
         if (reachable()) return Reflect.set(viewedWindow, name, value);
-        const remote = remoteHere();
-        if (remote) return Reflect.set(remote, name, value);
-        if (name === "location") { navigate(String(value), undefined, false); return true; }
-        throw new DOMException(`Permission denied to access property "${String(name)}" on cross-origin object`, "SecurityError");
-      },
-      has(_, name) {
+        if (name === "location") { navigate(String(value), caller, false); return true; }
+        throw deny(caller, name);
+      }, "set", 4),
+      has: __mrtWithIncumbent((caller, _, name) => {
         if (reachable()) return name in viewedWindow;
-        const remote = remoteHere();
-        if (remote) return name in remote;
-        return CROSS_ORIGIN_ALLOWED.has(name) || (typeof name === "string" && viewedWindow.__mrt.namedFrame(name) !== undefined);
-      },
+        if (CROSS_ORIGIN_ALLOWED.has(name)) return true;
+        if (typeof name !== "string") return false;
+        const remote = remoteFrameOwner(viewedWindow);
+        if (!remote) return viewedWindow.__mrt.namedFrame(name) !== undefined;
+        if (hereFor(caller).frameOfRemoteFrame(remote.id, name) !== undefined) return true;
+        throw deny(caller, name);
+      }, "has", 2),
     });
     inProcessViews.set(viewedWindow, crossView);
     viewTargets.set(crossView, viewedWindow);
@@ -24726,10 +24745,11 @@
     const frameInserted = global.__mrt.frameInserted;
     objectAssign(global.__mrt, {
       frameInserted(el) { hasFrames = true; framesChanged(); return frameInserted(el); },
-      // a frame of this runtime by name, for another window's cross-origin view of this one
+      // a frame of this window by name, for another window's cross-origin view of this one. For a frame in
+      // another runtime, the window it has here, which that view shows as the frame's
       namedFrame(name) {
         const win = hasFrames ? framesByName().get(String(name)) : undefined;
-        return win === undefined || crossOriginWindowsHeld.has(win) ? undefined : win;
+        return win !== undefined && crossOriginWindowsHeld.has(win) ? windowOfFace(crossOriginTargets.get(win)) : win;
       },
       // The first frame named `name` below this window, for a link's or form's target (navigateTo's
       // frameTarget, which has the result's form): depth first, in tree order, then those of the
@@ -25221,6 +25241,21 @@
     },
     isRemoteFrame: (id, win) => windowOfFace(id) === win,
     postToRemoteFrame: postToRemoteWindow,
+    // What this window's script gets of frame `id`, which another window of this runtime embeds and which
+    // runs in another one: its number of frames, and the frame that `name` gives (frameOfRemote), or undefined
+    lengthOfRemoteFrame: id => framesOfRemote(id).length,
+    frameOfRemoteFrame(id, name) {
+      const frame = frameOfRemote(id, name);
+      return frame === undefined ? undefined : windowFromDriver(global, frame[1], frame[2], frame[4]);
+    },
+    securityError: message => new DOMException(message, "SecurityError"),
+    // the `__mrt` of the window that embeds this one, also of another origin, if it is in this runtime
+    embedderHere: () => (isFrameWindow ? __mrtWindows(20)?.ownerDocument.defaultView?.__mrt : undefined),
+    // The script of window `caller` navigates this window's frame `id`, which runs in another runtime
+    navigateRemoteFrame(id, u, caller, replace) {
+      if (!mayNavigateFramesHere(caller)) throw caller.__mrt.securityError("Property access denied.");
+      navigateRemoteWindow(id, u, caller, replace);
+    },
     // This window's script posts `message` to `target`, a window of this runtime of another origin
     // (crossOriginView)
     sendWindowMessage(target, message, options = "/", transfer = []) {

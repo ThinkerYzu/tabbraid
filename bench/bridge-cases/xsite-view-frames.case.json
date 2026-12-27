@@ -1,0 +1,5 @@
+{
+  "about": "a same-site window of another origin, and one of the page's origin, reach the frames of a frame of another site, plain and sandboxed: parent.far[n], names, `in`, parent, top, errors, and messages with their answers by e.source (9a35e45f)",
+  "url_suffix": "?other={other}",
+  "probe_every": 15
+}

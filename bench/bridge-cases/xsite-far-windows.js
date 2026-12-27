@@ -1,8 +1,9 @@
-// What xsite-far-windows.html and its frames share: each looks at windows two and more steps away, and posts to them.
+// What xsite-far-windows.html, xsite-view-frames.html and their frames share: each looks at windows two and more steps away, and posts to them.
 const result = f => { try { return String(f()); } catch (e) { return e.name; } };
-function add(name, src) {
+function add(name, src, sandboxed) {
   const frame = document.createElement("iframe");
   frame.name = name;
+  if (sandboxed) frame.sandbox = "allow-scripts";
   frame.src = src;
   const loaded = new Promise(resolve => { frame.onload = resolve; });
   document.body.append(frame);

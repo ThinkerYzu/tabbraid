@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>a frame of xsite-view-frames.html</title>
+<body><script src="xsite-far-windows.js"></script><script>
+// `?its frames`, as JSON: [name, host, its frames] for each
+const child = ([name, host, frames]) => add(name, `http://${host}/xsite-view-frames-child.html?${encodeURIComponent(JSON.stringify(frames))}`);
+JSON.parse(decodeURIComponent(location.search.slice(1))).forEach(child);
+const isOwn = result(() => typeof parent.document) === "object";
+const thrown = f => { try { return "gives " + String(f()); } catch (e) { return e.name + (isOwn ? "" : ", of my realm " + (e instanceof DOMException)); } };
+const steps = {
+  look(lines, { at }) {
+    for (const name of at) {
+      const win = parent[name];
+      lines.push(`${name} parent ${win.parent === parent}, top ${win.top === top}, self ${win.self === win && win.window === win && win.frames === win}, closed ${win.closed}, opener ${win.opener}`);
+      lines.push(`${name} get ${thrown(() => win.nosuch)}; document ${thrown(() => win.document)}; set ${thrown(() => { win.nosuch = 1; })}; in ${thrown(() => "nosuch" in win)}; past the end ${thrown(() => win[9])}`);
+      lines.push(`${name} length in ${"length" in win}, then ${win.then}, toStringTag ${String(win[Symbol.toStringTag])}`);
+      // (a window of the page's origin may navigate it: B52)
+      if (!isOwn) lines.push(`${name} location ${thrown(() => { win.location = "blank-frame.html"; })}, href ${result(() => { win.location.href = "blank-frame.html"; })}, replace ${result(() => win.location.replace("blank-frame.html"))}`);
+      walk(lines, name, win);
+    }
+  },
+  async post(lines, { to }) { for (const [name, i] of to) await ask(lines, `${name}[${i}]`, parent[name][i], "*"); },
+  async change(lines, { host }) { document.querySelector("[name=leaf]").remove(); await child(["late", host, []]); },
+};
+addEventListener("message", async ev => {
+  if (!ev.data.step) return;
+  const lines = [];
+  await steps[ev.data.step](lines, ev.data);
+  // (left out: for "own", far[2] is a frame of the page's site in its runtime. Its parent and top are the gap
+  // a051de8d, and `in` for a name it lacks is 2c20f520)
+  const known = line => isOwn && /^far\[2\](\.| past| parent)/.test(line);
+  ev.source.postMessage({ done: lines.filter(line => !known(line)) }, "*");
+});
+</script>

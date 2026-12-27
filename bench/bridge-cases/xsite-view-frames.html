@@ -1,0 +1,36 @@
+<!doctype html><meta charset="utf-8"><title>The frames of a sibling of another site, seen by a same-site window of another origin</title>
+<!-- A page on localhost with two frames of its site at the other port ("near", "near2"), one of its own
+     origin ("own"), and two frames of the site 127.0.0.1, one of them sandboxed ("far", "boxed"), which have
+     frames of their own. Each of the first three says what it sees of the last two and of their frames. -->
+<body><script src="xsite-far-windows.js"></script><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const near = `localhost:${other}`, far = `127.0.0.1:${port}`, third = `b.localhost:${port}`;
+const child = (name, host, frames, sandbox) => add(name, `http://${host}/xsite-view-frames-child.html?${encodeURIComponent(JSON.stringify(frames))}`, sandbox);
+let step = null;
+addEventListener("message", ev => { if (ev.data.done) step.resolve(ev.data.done); });
+async function tell(who, message) {
+  step = Promise.withResolvers();
+  window[who].postMessage(message, "*");
+  for (const line of await step.promise) __log.push(`${who}: ${line}`);
+}
+(async () => {
+  await child("near", near, []);
+  await child("far", far, [["leaf", far, []], ["tip", third, [["leaf", far, []]]], ["near", near, []]]);
+  await child("boxed", far, [["leaf", far, []], ["tip", third, []]], true);
+  await child("own", `localhost:${port}`, []);
+  await child("near2", near, []);
+  for (const who of ["near", "near2", "own"]) {
+    await tell(who, { step: "look", at: ["far", "boxed"] });
+    await tell(who, { step: "post", to: [["far", 0], ["far", 1], ["far", 2], ["boxed", 0]] });
+  }
+  __log.push("-- a frame added, one removed");
+  await tell("far", { step: "change", host: far });
+  await tell("near", { step: "look", at: ["far"] });
+  await tell("near2", { step: "look", at: ["far"] });
+  // (an ancestor may navigate the frame, also through a window of another origin; the URL navigates nothing)
+  await child("holder", near, [["leaf", far, []]]);
+  __log.push("holder[0] location " + result(() => { holder[0].location = "javascript:void 0"; }) + " " + result(() => holder[0].location.replace("javascript:void 0")));
+  __log.push("done");
+})();
+</script>
