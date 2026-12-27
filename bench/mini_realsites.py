@@ -2804,6 +2804,9 @@ class Frames:
         # (ask_to_send_form) the user's last agreement, until it is used: its number -> (the runtime that
         # may send a form again, the id of the answer to it)
         self.form_grant, self.form_grants = 0, {}
+        # (sent_navigation) the location changes that other tabs' windows made here: a token -> [the runtime
+        # that got it, the origin of the window that made it, whether its document was asked for]
+        self.sent_navigations = {}
         self.context_jobs = {}      # frameContext jobs in flight (context_job), by their API job's id
         self.ipc_denied = {}        # requests refused by Frames.authorize, by op (result `ipc_denied`)
         self.refused = []           # frames Firefox did not load (tracking protection)
@@ -4525,7 +4528,8 @@ class Frames:
           - frameSession changes the sessionStorage of the requesting window's origin only, and an
             opaque origin has none;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
-            request is rewritten to carry that window's origin.
+            request is rewritten to carry that window's origin; for a location change that a window of
+            another tab made, the origin is the one recorded then (sent_navigation).
         frameClose and framePort check their frame and port ownership themselves."""
         ctx = req.get("ctx")
         origin = self.window_origin(rt, ctx)
@@ -4542,9 +4546,18 @@ class Frames:
         # (GAPS B462) the window whose link or form navigates a frame, when it is not the frame's
         # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
         self.agreed_form(rt, req)
+        req.pop("initiatorSite", None)
+        token = req.pop("sent", None)
+        if op_ == "navigate" and token is not None:
+            sender = req["origin"] = self.navigation_sender(rt, token)
+            req["initiatorSite"] = (self.site(sender + "/") if sender != "null" else None) or sender
         initiator = req.pop("initiator", None)
         if initiator is not None:
-            by = self.window_origin(rt, initiator.get("ctx")) if isinstance(initiator, dict) else None
+            token = initiator.get("sent") if isinstance(initiator, dict) else None
+            if token is not None:
+                by = self.navigation_sender(rt, token, req.get("call"))
+            else:
+                by = self.window_origin(rt, initiator.get("ctx")) if isinstance(initiator, dict) else None
             if by is None or not (op_ in ("frameOpen", "frameContext") or (op_ == "fetch" and req.get("navigate") and req.get("frame"))):
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
@@ -4573,6 +4586,30 @@ class Frames:
             if self.site(req.get("url") or "") != (self.site(origin + "/") if origin != "null" else rt.site):
                 return "frameContext is for a window of the requesting window's site"
         return None
+
+    def sent_navigation(self, rt, change):
+        """`change`, a windowNavigate for runtime `rt`, with a token (`sent`) by which the request for the
+        document names the window that made the change (navigation_sender). Firefox sends Sec-Fetch-Site and
+        the SameSite cookies by that window's origin, which is not one of `rt`'s."""
+        sent = self.sent_navigations
+        for old in [t for t, (owner, _, _) in sent.items() if owner.done]:
+            del sent[old]
+        # (changes that never asked for a document; a token dropped here gives no origin, as a forged one)
+        while len(sent) >= 1000:
+            del sent[next(iter(sent))]
+        token = os.urandom(16).hex()
+        sent[token] = [rt, change.get("origin") or "null", False]
+        return {**change, "sent": token}
+
+    def navigation_sender(self, rt, token, call=None):
+        """The origin of the window that made the location change `token`, for the one request of its
+        document by runtime `rt`, and for the calls that poll or cancel that request. "null", an origin
+        that every site is foreign to, for any other token: never an origin of `rt`'s own."""
+        entry = self.sent_navigations.get(token) if isinstance(token, str) else None
+        if entry is None or entry[0] is not rt or entry[2] != (call in ("poll", "cancel")):
+            return "null"
+        entry[2] = True
+        return entry[1]
 
     def agreed_form(self, rt, req):
         """The form that `req` sends again, as its `postedForm` (the answer's id): only for a reload with
@@ -5019,8 +5056,8 @@ class Frames:
                 return {}, None
         elif not may_navigate_frame(sender, origins):
             return {"refused": True}, None
-        return {}, (rt, {"kind": "windowNavigate", "origin": sender, "url": url, "referrer": navigation.get("referrer") or "",
-                         "replace": bool(navigation.get("replace")), "activated": bool(navigation.get("activated")), **routed})
+        return {}, (rt, self.sent_navigation(rt, {"kind": "windowNavigate", "origin": sender, "url": url, "referrer": navigation.get("referrer") or "",
+                                                  "replace": bool(navigation.get("replace")), "activated": bool(navigation.get("activated")), **routed}))
 
     def move_frame_ports(self, sender, target, envelope):
         """Update ownership before queueing an envelope, including ports in its queued messages."""
@@ -6394,7 +6431,7 @@ def run(name, url, app=None):
                          "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [],
                          "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
-                         "initiatorSite": api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
+                         "initiatorSite": req.get("initiatorSite") or api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
             if req.get("postedForm"):
@@ -6699,6 +6736,8 @@ def run(name, url, app=None):
                         msg.get("origin"), target.origin, None if disowned else opener_origins[0], frames.site):
                     return
             with frames.serving:
+                if msg["kind"] == "windowNavigate":
+                    msg = frames.sent_navigation(target, msg)
                 # Every runtime of the tab may use the window that closed. The page's is one of them while
                 # its destination loads: it stays if that does not load.
                 told = [target, *(rt for rt in frames.runtimes if rt is not target and not rt.done)] if msg["kind"] == "windowClosed" else [target]

@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The requests of windows and frames that another tab navigates</title>
+<body>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// A page (localhost) has two frames of a third site (127.0.0.2). Its button "third" opens a window of that
+// site; then each sets a location, one after the other (`call`):
+//   home         the page moves the window to the page's own origin
+//   away         the page moves it back to the third site, also by window.open with its name ("named")
+//   frame        the window moves the page's first frame to the page's origin
+//   frame-self   the page's second frame moves itself there
+// The button "port" opens a window of the page's site on another port (`port2`), which moves the page to a
+// document of the page's origin ("opener"). The server records the requests, which have step=moved. Every
+// document sets cookies for its host, so that the requests show which SameSite cookies are sent.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const hosts = { own: `localhost:${port1}`, port: `localhost:${port2}`, third: `127.0.0.2:${port1}` };
+const at = (name, next, more = "") => `http://${hosts[name]}/nav-win-initiator?step=${next}&port1=${port1}&port2=${port2}${more}`;
+const moved = (name, call) => at(name, "moved", `&call=${call}`);
+document.cookie = "strict=1; SameSite=Strict; Path=/";
+document.cookie = "lax=1; SameSite=Lax; Path=/";
+const message = test => new Promise(done => addEventListener("message", function got(e) {
+  if (test(e.data)) { removeEventListener("message", got); done(e); }
+}));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+const report = entry => fetch("/nav-win-initiator?step=report&entry=" + encodeURIComponent(JSON.stringify(entry)));
+
+const steps = {
+  async page() {
+    for (let i = 0; i < 2; i++) {
+      const el = document.createElement("iframe");
+      const done = new Promise(done => { el.onload = done; });
+      el.src = at("third", "frame");
+      document.body.append(el);
+      await done;
+    }
+    let w = null;
+    // Runs `change`, and waits for the document it loads
+    const move = async (call, change) => { const done = message(data => data.moved === call); change(); await done; };
+    button("third", async () => {
+      const ready = message(data => data.ready);
+      w = window.open(at("third", "window"), "w");
+      await ready;
+      await move("frame", () => w.postMessage({ go: moved("own", "frame") }, "*"));
+      await move("frame-self", () => frames[1].postMessage({ go: moved("own", "frame-self") }, "*"));
+      await move("home", () => { w.location = moved("own", "home"); });
+      await move("away", () => { w.location = moved("third", "away"); });
+      report({ done: "third" });
+    });
+    button("named", async () => {
+      await move("named", () => window.open(moved("third", "named"), "w"));
+      report({ done: "named" });
+    });
+    button("port", () => { window.open(at("port", "window", "&opener=1"), "_blank"); });
+    report({ done: "page" });
+  },
+  frame() { addEventListener("message", e => { if (e.data.go) location = e.data.go; }); },
+  window() {
+    if (query.get("opener")) { opener.location = moved("own", "opener"); return; }
+    addEventListener("message", e => { if (e.data.go) opener[0].location = e.data.go; });
+    opener.postMessage({ ready: true }, "*");
+  },
+  moved() {
+    const call = query.get("call");
+    if (call === "opener") report({ done: "port" });
+    else (parent === self ? opener : parent).postMessage({ moved: call }, "*");
+  },
+};
+if (steps[step]) steps[step]();
+}
+</script>

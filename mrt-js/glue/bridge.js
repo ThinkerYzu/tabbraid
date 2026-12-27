@@ -14398,7 +14398,8 @@
   // its own task; throws: from this window's Location, whose caller gets the error of a blocked port;
   // source: the navigationSource() of the window whose document `u` is resolved for, when it is not this
   // one; blankBase: the base URL `u` was resolved against, when it is resolved already (null: not known);
-  // page: pageNavigation, of a link or form whose methods are the page's window's)
+  // page: pageNavigation, of a link or form whose methods are the page's window's;
+  // sent: the driver's token for a location change that a window of another tab made)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, a traversal (B673), and those of a frame its target names
@@ -14534,7 +14535,7 @@
     const nav = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, delta: opts.delta, link: !!opts.link, form: !!opts.form,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
       referrerPolicy: opts.referrerPolicy || "", user: !!opts.user || navigation.input > 0,
-      ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}), ...(api ? { state: api.nav } : {}), ...(opts.browser ? { browser: true } : {}) };
+      ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}), ...(opts.sent !== undefined ? { sent: opts.sent } : {}), ...(api ? { state: api.nav } : {}), ...(opts.browser ? { browser: true } : {}) };
     if (asks !== null) startEvents.set(nav, asks);
     if (nav.link) queueNavigationStep(nav); else startPageNavigation(nav);
     throwIfPortBlocked(url, opts);
@@ -24959,7 +24960,7 @@
   // runtime's first window.
   function deliverWindowEvent(m) {
     if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
-    if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
+    if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) { navigateTo(m.url, { referrer: m.referrer || "", sent: m.sent }); return; }
     const win = m.toFrame !== undefined ? windowNumbered(m.toFrame)
       : (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
     if (!win) return;
@@ -24969,18 +24970,14 @@
   // Another tab's window set the location of this window, a frame's (`m`, a windowNavigate). The driver has
   // checked that it may.
   //
-  // The document's request comes from the window that set it. The driver takes a request only from a window of
-  // this runtime: the nearest one here that is of the same origin stands for it, else this one does.
+  // The document's request comes from the window that set it, whose origin the driver has under `m.sent`.
   function navigateFromTab(m) {
     // (this window may have another document since the driver's check, and a script runs in the one there is)
     if (/^\s*javascript:/i.test(m.url) && (m.origin !== global.origin || m.origin === "null")) return;
     const el = isFrameWindow ? __mrtWindows(20) : null, mrt = el && mrtOf(el.ownerDocument.defaultView);
-    let from = global.__mrt;
-    while (from && from.navigationSource().origin !== m.origin) from = from.embedderHere();
-    from = from || global.__mrt;
-    navigateTo(m.url, { referrer: m.referrer, blankBase: null, location: true, replace: m.replace, activated: m.activated, elsewhere: m.origin !== global.origin,
+    navigateTo(m.url, { referrer: m.referrer, blankBase: null, location: true, replace: m.replace, activated: m.activated, elsewhere: m.origin !== global.origin, sent: m.sent,
       frame: mrt ? { el, mrt } : undefined,
-      initiator: { ctx: from.bridgeContext(), origin: from.navigationSource().origin, referrer: m.referrer, referrerPolicy: "", metaReferrer: "" } });
+      initiator: { sent: m.sent, origin: m.origin, referrer: m.referrer, referrerPolicy: "", metaReferrer: "" } });
   }
   // The `__mrt` of the window whose proxies of other tabs' windows this window's script gets: that of `first`,
   // the runtime's first window, if it is of this window's origin, so that both have one object (e.source ===

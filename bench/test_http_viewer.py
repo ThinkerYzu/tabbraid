@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-disown", "/nav-win-opener"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2665,11 +2665,13 @@ class Runtime(unittest.TestCase):
             page = "nav-win-far?step=page"
         if self._testMethodName == "test_windows_opener":
             page = "nav-win-opener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigate_disowned"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
             page = f"nav-win-navigate?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_windows_navigated_requests":
+                page = f"nav-win-initiator?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_encoded_urls":
@@ -10529,6 +10531,45 @@ onmessage = e => {{
             *({"at": "page", "by": by, "navigates": result, "done": True} for by, result in (("own", yes), ("port", no), ("third", yes), ("other", no)))]
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
+        # (task 896cb634) the origin of the window that set the location decides, not the frame's
+        self.assertEqual({parse_qs(urlsplit(r["path"]).query)["by"][0]: r["Sec-Fetch-Site"] for r in self.requests_for("moved")},
+                         {"own-0": "same-origin", "own-1": "cross-site", "third-1": "same-origin", "page-own": "same-origin", "page-third": "same-origin"})
+
+    def test_windows_navigated_requests(self):
+        """Task 896cb634: the request of a window or frame that a window of another tab navigates has the
+        Sec-Fetch-Site and, for a window, the SameSite cookies that the origin of that one gives. The
+        requests of nav-win-initiator.html's documents are Firefox 162's, but for the SameSite cookies of
+        a frame's, which are sent here"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+
+        def wait(name):
+            end = time.monotonic() + 20
+            while not any(json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0])["done"] == name for r in self.requests_for("report")):
+                self.assertLess(time.monotonic(), end, (name, [r["path"] for r in self.nav_requests]))
+                time.sleep(0.05)
+        wait("page")
+        for name in ("third", "named", "port"):
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+            wait(name)
+        local, third = f"http://localhost:{port}", f"http://127.0.0.2:{port}"
+        both, lax = {"strict=1", "lax=1"}, {"lax=1"}
+        expected = {"frame": ("cross-site", None, third + "/"), "frame-self": ("cross-site", None, third + "/"),
+                    "home": ("same-origin", both, f"{local}/nav-win-initiator?step=page&port2={port2}"),
+                    "away": ("cross-site", lax, local + "/"), "named": ("cross-site", lax, local + "/"),
+                    "opener": ("same-site", both, f"http://localhost:{port2}/")}
+        got = {}
+        for r in self.requests_for("moved"):
+            call = parse_qs(urlsplit(r["path"]).query)["call"][0]
+            cookies = set((r["Cookie"] or "").split("; ")) & both
+            got[call] = (r["Sec-Fetch-Site"], None if call.startswith("frame") else cookies, r["Referer"])
+        self.assertEqual(got, expected)
 
     def test_windows_navigate_disowned(self):
         """Task 4204a9f2: once a window set opener = null, the page that opened it and the frames there

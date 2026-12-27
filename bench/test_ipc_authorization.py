@@ -869,6 +869,46 @@ class Authorization(unittest.TestCase):
         for bad in (req("mrt-frame-1"), req("mrt-ctx-9"), req(None, frame=False), req(None, op="cookie")):
             self.assertIsNotNone(f.authorize(self.page, bad), bad)
 
+    def test_navigation_of_another_tab(self):
+        # (task 896cb634) the request for a location change that another tab's window made carries the origin
+        # recorded with the change: once, for the runtime that got it. Any other token gives no origin.
+        f = self.frames
+        change = lambda rt, origin="http://b.test": f.sent_navigation(rt, {"kind": "windowNavigate", "origin": origin})["sent"]
+        def sender(rt, token, op="fetch", **more):
+            req = {"op": op, "url": "http://a.test/", "navigate": True, "frame": True, "initiatorSite": "http://a.test"}
+            req.update({"sent": token} if op == "navigate" else {"initiator": {"sent": token, "ctx": None, "origin": "http://a.test"}}, **more)
+            self.assertIsNone(f.authorize(rt, req))
+            self.assertNotIn("sent", req)
+            if op == "navigate":
+                return req["origin"], req["initiatorSite"]
+            self.assertNotIn("initiatorSite", req)
+            return req["initiator"]["origin"]
+        token = change(self.page)
+        self.assertEqual(sender(self.b, token), "null")
+        self.assertEqual(sender(self.page, token, call="poll"), "null")
+        self.assertEqual(sender(self.page, token, call="start"), "http://b.test")
+        self.assertEqual([sender(self.page, token, call=call) for call in ("poll", "poll", "cancel")], ["http://b.test"] * 3)
+        self.assertEqual(sender(self.page, token, call="start"), "null")
+        for forged in ("", "x", 1, True, [token], {}):
+            self.assertEqual(sender(self.page, forged), "null")
+            self.assertEqual(sender(self.page, forged, op="navigate"), ("null", "null"))
+        self.assertEqual(sender(self.page, change(self.page), op="frameOpen"), "http://b.test")
+        self.assertEqual(sender(self.page, change(self.page, "http://x.b.test:81"), op="navigate"), ("http://x.b.test:81", site("http://x.b.test:81/")))
+        self.assertEqual(sender(self.page, change(self.page, None), op="navigate"), ("null", "null"))
+        # a runtime names its own window's origin, or none, without a token
+        own = {"op": "navigate", "url": "http://b.test/", "origin": "http://a.test", "initiatorSite": "http://b.test"}
+        self.assertIsNone(f.authorize(self.page, own))
+        self.assertEqual((own["origin"], own.get("initiatorSite")), ("http://a.test", None))
+        self.assertIsNotNone(f.authorize(self.page, dict(own, origin="http://b.test")))
+        # the changes of a runtime that ended are forgotten, and so are the oldest of very many
+        old, first = change(self.b), change(self.page)
+        self.b.done = True
+        change(self.page)
+        self.assertNotIn(old, f.sent_navigations)
+        for _ in range(1100):
+            change(self.page)
+        self.assertEqual((len(f.sent_navigations), sender(self.page, first)), (1000, "null"))
+
     def test_kept_frame_controls(self):
         # the states of the frames of other sites a page names as it is left (B495): only of a frame
         # the naming runtime embeds, and only for a URL of the frame's own origin
