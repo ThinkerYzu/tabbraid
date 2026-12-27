@@ -24827,6 +24827,13 @@
       return frame && auxiliaryWindow(id, frame[1]);
     };
     const parentWindow = () => (place === undefined ? proxy : auxiliaryWindow(id, auxiliaryFrames(id, place).parent ?? undefined));
+    // its opener, as window `caller` sees it: only this tab's page opens windows, and the window may give it
+    // up at any time. A frame has none. (An opener's own opener, in a third tab, is null here too)
+    const openerFor = caller => {
+      if (place !== undefined || id === "opener" || isClosed()) return null;
+      const mrt = hereFor(caller);
+      try { return mrt.askAuxiliary("windowOpener", { to: id }) ? mrt.topWindow() : null; } catch (e) { return null; }
+    };
     const proxy = new Proxy(objectCreate(null), {
       get: __mrtWithIncumbent((caller, _, name) => {
         if (name in methods) return methods[name];
@@ -24835,7 +24842,7 @@
         if (name === "window" || name === "self" || name === "frames") return proxy;
         if (name === "top") return auxiliaryWindow(id);
         if (name === "parent") return parentWindow();
-        if (name === "opener") return null;
+        if (name === "opener") return openerFor(caller);
         if (name === "location") return location;
         const frame = frameCalled(name);
         if (frame !== undefined) return frame;
@@ -25923,6 +25930,8 @@
     // script when it is a frame's
     hasPageOpener: () => hasPageOpener,
     pageOpener: () => auxiliaryHolder(shared.firstFrameWindow).auxiliaryWindow("opener"),
+    // the page's window as this window sees it
+    topWindow: () => global.top,
     // this window's request about such a window: the driver takes the origin from the window that asks
     askAuxiliary: (op, args) => bridge(op, args),
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its

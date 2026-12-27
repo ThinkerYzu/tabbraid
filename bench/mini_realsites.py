@@ -4625,7 +4625,7 @@ class Frames:
                 "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
-                "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
+                "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowOpener", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
             self.unsupported_ops[kind] = self.unsupported_ops.get(kind, 0) + 1
             return {"err": f"NO_FIREFOX=1: {kind} requires the Firefox bridge"}
@@ -4639,7 +4639,7 @@ class Frames:
                     self.control_results[req.get("id")] = {k: v for k, v in req.items() if k in ("value", "error", "message")}
                     self.control_cv.notify_all()
             return {"ok": None}
-        if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowDisown"):
+        if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowOpener", "windowDisown"):
             # Any window of the tab may use the windows of other tabs. To open one, to close this one and
             # to give up the opener is for the page, or the document replacing it, whose scripts run
             # before it is the page.
@@ -6754,6 +6754,9 @@ def run(name, url, app=None):
                 if to == "opener":
                     return {"ok": OPENER_LINK.ask(*asked) if OPENER_LINK is not None and WINDOW.get("opener") else None}
                 return {"ok": windows.ask(to, *asked) if windows is not None and isinstance(to, int) else None}
+            if kind == "windowOpener":
+                # (whether a window that the page opened still has the page as its opener)
+                return {"ok": windows is not None and isinstance(to, int) and not windows.disowned(to)[0]}
             if to == "self":
                 if kind == "windowClose" and OPENER_LINK is not None:
                     closed_itself = True

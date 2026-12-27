@@ -777,7 +777,7 @@ class Authorization(unittest.TestCase):
         self.assertIn("not authorized", self.refused(self.page, dict(message, window=11))["err"])
         self.assertEqual(self.frames.place_of(self.b, 0), {"source": "window:0:11"})
         self.assertEqual(self.frames.handle(self.b, {"op": "windowNavigate", "to": 1, "url": "/"}), {"ok": "http://b.test"})
-        for op in ({"op": "windowFrames", "to": "opener"}, {"op": "windowClose", "to": 1}):
+        for op in ({"op": "windowFrames", "to": "opener"}, {"op": "windowOpener", "to": 1}, {"op": "windowClose", "to": 1}):
             self.assertIn("ok", self.frames.handle(self.b, op), op)
         for op in ({"op": "openWindow", "url": "/"}, {"op": "windowClose", "to": "self"}, {"op": "windowDisown"}):
             self.assertIn("err", self.frames.handle(self.b, op), op)

@@ -1,0 +1,120 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The opener of a window that the page opened</title>
+<body>
+<script>
+// A page (localhost) has a frame of its own origin and one of a third site (127.0.0.2). Its buttons "own" and
+// "other" open a window (step=window), `by`, of its origin or of another site (127.0.0.1), which has a frame
+// too. The page and its frames compare the window's `opener` with the page's window as each one sees it: once
+// the window's document is there, after it set opener = null, after window.open used its name again ("again-*",
+// which opens a new window for "other": another site's window is not found then) and once that one closed. "nest" opens a window with a button
+// "inner" for a window of its own, which reads opener.opener. Each reports to the server what it saw, as a
+// request with step=report.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), by = query.get("by");
+const at = (host, next, more = "") => `http://${host}:${location.port}/nav-win-opener?step=${next}${more}`;
+const report = entry => fetch("/nav-win-opener?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, ...entry })));
+// What `f` gives: "page" for the page's window as this document sees it
+const seen = f => { try { const v = f(); return v === top ? "page" : v === null ? null : typeof v; } catch (e) { return e instanceof DOMException ? e.name : String(e); } };
+const message = test => new Promise(done => addEventListener("message", function got(e) {
+  if (test(e.data)) { removeEventListener("message", got); done(e); }
+}));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+const addFrame = src => new Promise(done => {
+  const el = document.createElement("iframe");
+  el.onload = done;
+  el.src = src;
+  document.body.append(el);
+});
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+// The window and its frame tell the page and its two frames to look at the window, at time `when`
+const tellToLook = (page, when) => { for (const win of [page[0], page[1], page]) win.postMessage({ look: when, by, from: step }, "*"); };
+// A document of the page's tab looks at the source of such a message, and says so to the page
+const look = answer => addEventListener("message", e => {
+  if (!e.data.look) return;
+  const { look: when, by, from } = e.data;
+  report({ by, when, from, opener: seen(() => e.source.opener), topOpener: seen(() => e.source.top.opener), has: "opener" in e.source });
+  answer({ looked: when, from });
+});
+
+const steps = {
+  async page() {
+    await addFrame(at("localhost", "own-frame"));
+    await addFrame(at("127.0.0.2", "far-frame"));
+    look(data => postMessage(data, "*"));
+    // Resolves once the page and its frames looked at what the window's documents `from` sent at time `when`
+    const allLooked = (when, from) => {
+      const missing = from.length * 3;
+      return new Promise(done => {
+        let count = 0;
+        addEventListener("message", e => { if (e.data.looked === when && from.includes(e.data.from) && ++count === missing) done(); });
+      });
+    };
+    for (const [name, host] of [["own", "localhost"], ["other", "127.0.0.1"]]) {
+      button(name, async () => {
+        let looked = allLooked("open", ["window", "window-frame"]);
+        window.w = window.open(at(host, "window", `&by=${name}`), "name-" + name);
+        report({ by: name, when: "at once", opener: seen(() => w.opener), parentW: seen(() => frames[0].read()) });
+        await looked;
+        looked = allLooked("disowned", ["window", "window-frame"]);
+        w.postMessage("disown", "*");
+        await looked;
+        report({ by: name, done: true });
+      });
+      // (a click of its own, as each new window needs one)
+      button("again-" + name, async () => {
+        const looked = allLooked("again", ["again"]);
+        const again = window.open(at(host, "again", `&by=${name}`), "name-" + name);
+        report({ by: name, when: "opened again", same: again === w });
+        w = again;
+        await looked;
+        w.close();
+        while (!w.closed) await sleep(50);
+        await sleep(1000);
+        report({ by: name, when: "closed", opener: seen(() => w.opener), parentW: seen(() => frames[0].read()), closed: true });
+      });
+    }
+    button("nest", () => window.open(at("127.0.0.1", "nest"), "_blank"));
+    report({ ready: true });
+  },
+  // (the page calls it: the window that the page opened, used by a script of this frame)
+  "own-frame"() {
+    window.read = () => parent.w.opener;
+    look(data => parent.postMessage(data, "*"));
+  },
+  "far-frame"() { look(data => parent.postMessage(data, "*")); },
+  async window() {
+    const page = opener;
+    await addFrame(at(location.hostname, "window-frame", `&by=${by}`));
+    report({ by, openerOpener: seen(() => page.opener) });
+    tellToLook(page, "open");
+    await message(data => data === "disown");
+    opener = null;
+    tellToLook(page, "disowned");
+    frames[0].postMessage("disowned", "*");
+  },
+  "window-frame"() {
+    const page = top.opener;
+    tellToLook(page, "open");
+    addEventListener("message", e => { if (e.data === "disowned") tellToLook(page, "disowned"); });
+  },
+  again() { tellToLook(opener, "again"); },
+  nest() {
+    button("inner", () => window.open(at("localhost", "inner"), "_blank"));
+    addEventListener("message", e => { opener = null; e.source.postMessage("disowned", "*"); });
+    report({ ready: true });
+  },
+  async inner() {
+    const nest = opener, first = seen(() => nest.opener);
+    nest.postMessage("disown", "*");
+    await message(data => data === "disowned");
+    report({ openerOpener: first, disowned: seen(() => nest.opener), done: true });
+  },
+};
+if (steps[step]) steps[step]();
+</script>

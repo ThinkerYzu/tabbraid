@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-disown"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-disown", "/nav-win-opener"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2663,6 +2663,8 @@ class Runtime(unittest.TestCase):
             page = "nav-win-start"
         if self._testMethodName == "test_windows_of_far_frames":
             page = "nav-win-far?step=page"
+        if self._testMethodName == "test_windows_opener":
+            page = "nav-win-opener?step=page"
         if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigate_disowned"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
@@ -10448,6 +10450,44 @@ onmessage = e => {{
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
         self.assertEqual(self.requests_for("refused"), [])
+
+    def test_windows_opener(self):
+        """Task b641e7c4: the opener of a window that the page opened is the page, also for the page's frames,
+        until the window sets it to null or closes. Each document of nav-win-opener.html reports what it saw;
+        Firefox 162 gives the same reports"""
+        port = self.server.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.addCleanup(far.shutdown)
+        threading.Thread(target=far.serve_forever, daemon=True).start()
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(test):
+            end = time.monotonic() + 30
+            while not any(test(r) for r in reports()):
+                self.assertLess(time.monotonic(), end, reports())
+                time.sleep(0.05)
+        wait(lambda r: r.get("ready"))
+        expected = [{"at": "page", "ready": True}]
+        for by in ("own", "other"):
+            for name, end in ((by, "done"), ("again-" + by, "closed")):
+                a, seq, el = self.document()
+                self.send_input(a, seq, el[name])
+                wait(lambda r: r.get(end) and r["by"] == by)
+            expected += [
+                {"at": "page", "by": by, "done": True},
+                {"at": "page", "by": by, "when": "at once", "opener": "page", "parentW": "page"},
+                {"at": "window", "by": by, "openerOpener": None},
+                {"at": "page", "by": by, "when": "opened again", "same": by == "own"},
+                {"at": "page", "by": by, "when": "closed", "opener": None, "parentW": None, "closed": True}]
+            # (when, the document that sent the message, its opener, that of its top)
+            for when, sender, opener, top_opener in (("open", "window", "page", "page"), ("open", "window-frame", None, "page"),
+                                                     ("disowned", "window", None, None), ("disowned", "window-frame", None, None),
+                                                     ("again", "again", "page", "page")):
+                expected += [{"at": at, "by": by, "when": when, "from": sender, "opener": opener, "topOpener": top_opener, "has": True}
+                             for at in ("page", "own-frame", "far-frame")]
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
 
     def test_windows_navigate_frames(self):
         """Task a3eae432: a window sets the location of a frame of another tab if it is of the origin of the
