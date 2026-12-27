@@ -4098,11 +4098,21 @@
     reflectAs("wrap", ["string", "wrap"]);
     onHTMLInterface("HTMLOptGroupElement", ({ prototype: proto }) => nativeReflect(proto, "label", ["string", "label"]));
   }
-  const STRING_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: "crossorigin", integrity: "integrity",
+  // The enumerated ones among them, with Gecko's tables (kDirTable, kReferrerPolicyTable,
+  // kCORSAttributeTable, kAsAttributeTable, kLoadingTable; GAPS B635). crossOrigin is null without the
+  // attribute, and "anonymous" for a value that is not a keyword.
+  const ENUM_ATTRS = {
+    dir: ["enum", "dir", "ltr rtl auto", ""],
+    referrerPolicy: ["enum", "referrerpolicy", "no-referrer origin origin-when-cross-origin no-referrer-when-downgrade unsafe-url strict-origin same-origin strict-origin-when-cross-origin", ""],
+    crossOrigin: ["nullable-enum", "crossorigin", "anonymous use-credentials", "", "anonymous"],
+    as: ["enum", "as", "audio font image script style track video fetch json text", ""],
+    loading: ["enum", "loading", "eager lazy", "eager"],
+  };
+  // property: the content attribute of a string, or the spec of another kind, in the prototypes' key order
+  const REFLECTED_ATTRS = { type: "type", rel: "rel", charset: "charset", crossOrigin: ENUM_ATTRS.crossOrigin, integrity: "integrity",
     nonce: "nonce", name: "name", content: "content", httpEquiv: "http-equiv", media: "media", alt: "alt", title: "title", lang: "lang",
-    target: "target", value: "value", placeholder: "placeholder", width: "width", height: "height", as: "as", referrerPolicy: "referrerpolicy",
-    loading: "loading", dir: "dir", slot: "slot", srcdoc: "srcdoc" };
-  // (crossOrigin: null without the attribute, removed when set to null)
+    target: "target", value: "value", placeholder: "placeholder", width: "width", height: "height", as: ENUM_ATTRS.as, referrerPolicy: ENUM_ATTRS.referrerPolicy,
+    loading: ENUM_ATTRS.loading, dir: ENUM_ATTRS.dir, slot: "slot", srcdoc: "srcdoc" };
   // `type` is an enumerated attribute on input and button (Gecko's kInputTypeTable and
   // kButtonTypeTable: the keyword lowercased, "text" or "submit" when missing or invalid; React
   // handles onChange only for an input whose type is a text type, task ff330: Outlook's search box
@@ -4114,8 +4124,8 @@
     HTMLButtonElement: ["enum", "type", "submit reset button", "submit", "submit", "command commandfor", "button"],
   };
   const FIXED_TYPES = { HTMLTextAreaElement: "textarea", HTMLOutputElement: "output", HTMLFieldSetElement: "fieldset" };
-  if (!isWorker) for (const [prop, attr] of objectEntries(STRING_ATTRS)) {
-    if (prop !== "type") { reflectAs(prop, [prop === "crossOrigin" ? "nullable" : "string", attr]); continue; }
+  if (!isWorker) for (const [prop, attr] of objectEntries(REFLECTED_ATTRS)) {
+    if (prop !== "type") { reflectAs(prop, typeof attr === "string" ? ["string", attr] : attr); continue; }
     for (const n of HTML_ATTRIBUTE_OWNERS.type) onHTMLInterface(n, ({ prototype: proto }) => {
       if (Object.prototype.hasOwnProperty.call(proto, "type")) return;
       if (FIXED_TYPES[n]) lazyMember(proto, "type", "getter", 0, LAZY_HTML_MEMBERS);

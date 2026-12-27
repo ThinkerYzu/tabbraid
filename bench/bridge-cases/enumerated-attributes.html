@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Enumerated reflected attributes (GAPS B635)</title>
+<div id="root"></div>
+<script>
+const L = window.__log = [];
+const show = v => typeof v === "string" ? JSON.stringify(v) : String(v);
+const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+const POLICIES = ["no-referrer", "origin", "origin-when-cross-origin", "no-referrer-when-downgrade", "unsafe-url", "strict-origin",
+  "same-origin", "strict-origin-when-cross-origin"];
+// [tags, property, keywords and words that may be keywords]
+const ATTRIBUTES = [
+  ["div html input bdo", "dir", ["ltr", "rtl", "auto"]],
+  ["a area iframe img link script", "referrerPolicy", POLICIES],
+  ["audio video img link script", "crossOrigin", ["anonymous", "use-credentials"]],
+  ["link", "as", ["audio", "document", "embed", "fetch", "font", "image", "json", "manifest", "object", "report", "script", "sharedworker",
+    "style", "text", "track", "video", "worker", "xslt"]],
+  ["img iframe", "loading", ["eager", "lazy", "auto"]],
+];
+// Values that are not keywords; the last two become ASCII letters in a lowercasing that is not ASCII's
+const OTHERS = ["", "xyz", " ltr ", "a b", "auto\0", "\ud800", "anonymou\u017f", "\u212a"];
+// The accessor of the prototype that has it, and what it does for another object
+const accessor = (el, prop) => {
+  let o = el;
+  while (o && !Object.hasOwn(o, prop)) o = Object.getPrototypeOf(o);
+  if (!o) return "none";
+  const d = Object.getOwnPropertyDescriptor(o, prop);
+  return `${o.constructor.name} ${typeof d.get} ${typeof d.set} ${d.enumerable} ${d.configurable} ${attempt(() => d.get.call(document))}`;
+};
+for (const [tags, prop, keywords] of ATTRIBUTES) for (const tag of tags.split(" ")) {
+  const el = document.createElement(tag), attr = prop.toLowerCase();
+  L.push(`${tag}.${prop}: ${accessor(el, prop)} ${show(el[prop])}`);
+  const read = v => { el.setAttribute(attr, v); return show(el[prop]); };
+  L.push(`${tag}.${prop} keywords: ` + keywords.map(k => `${k} ${read(k)} ${read(k.toUpperCase())} ${read(k + " ")} ${read(k.slice(1))}`).join(", "));
+  L.push(`${tag}.${prop} others: ` + OTHERS.map(v => `${show(v)} ${read(v)}`).join(", "));
+  el.removeAttribute(attr);
+  L.push(`${tag}.${prop} set: ` + [keywords[0].toUpperCase(), "xyz", "", 7, true, undefined, null, {}].map(v => {
+    el[prop] = v;
+    return `${show(v)} ${show(el[prop])}/${show(el.getAttribute(attr))}`;
+  }).join(", "));
+  L.push(`${tag}.${prop} throws: ` + attempt(() => { el[prop] = Symbol(); return "no"; }));
+}
+// Firefox has none of these
+L.push("without: " + [["audio", "loading"], ["video", "loading"], ["audio", "referrerPolicy"], ["div", "as"], ["iframe", "crossOrigin"]]
+  .map(([tag, prop]) => `${tag}.${prop} ${prop in document.createElement(tag)}`).join(", "));
+// Each set makes a record, also one of the same value; null makes one only if there is an attribute
+{
+  const img = document.createElement("img"), o = new MutationObserver(() => {});
+  o.observe(img, { attributes: true, attributeOldValue: true });
+  img.crossOrigin = "USE-credentials"; img.crossOrigin = "xyz"; img.crossOrigin = null; img.crossOrigin = null;
+  img.dir = "RTL"; img.dir = "RTL"; img.loading = "Lazy"; img.referrerPolicy = null;
+  L.push("records: " + o.takeRecords().map(r => `${r.attributeName} ${show(r.oldValue)}`).join(", "));
+  L.push("markup: " + img.outerHTML);
+}
+// The other nullable strings: undefined is null for them too
+{
+  const div = document.createElement("div");
+  L.push("nullable: " + [["role", "role"], ["ariaLabel", "aria-label"]].map(([prop, attr]) => ["x", undefined, "", null].map(v => {
+    div[prop] = v;
+    return `${prop} ${show(v)} ${show(div[prop])}/${show(div.getAttribute(attr))}`;
+  }).join(", ")).join(", "));
+}
+L.push("end");
+</script>

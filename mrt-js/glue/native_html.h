@@ -133,13 +133,14 @@ static bool Global_mrtEventHandlers(JSContext* cx, unsigned argc, JS::Value* vp)
 //
 //   string    the attribute, "" when absent; the setter sets ToString(v),
 //             with "usv" a USVString (U+FFFD for a lone surrogate), with "null-empty" "" for null
-//   nullable  the attribute or null; the setter removes it for null (crossOrigin, role, aria-*)
+//   nullable  the attribute or null; the setter removes it for null and undefined (role, aria-*)
 //   url       "" when absent, else resolved against the page's URL by the adapter __mrt.reflectURL
 //             (with encode: non-ASCII percent-encoded as the URL serializer gives it); the setter sets.
 //             With "document", the document's URL when absent or empty (a form's action)
 //   bool      whether the attribute is present; the setter sets "" or removes it
 //   enum      the keyword the value matches ASCII case-insensitively, else `invalid`; `missing` when absent
 //             (both `otherDefault` when the element has one of the attributes `otherAttrs`: a button's type)
+//   nullable-enum  the same, but null when absent, and the setter removes it for null and undefined (crossOrigin)
 //   long      Gecko's integer parse (ParseHTMLInteger and its non-negative, positive and dimension
 //             forms), else the default; the setter writes ToInt32(v), with the limited length checks
 //             (maxLength/minLength against `other`: IndexSizeError)
@@ -162,6 +163,7 @@ struct ReflectSpec {
   std::vector<std::string> keywords;    // (enum, lowercase; tokens: the supported tokens)
   bool hasSupported = false;            // (tokens: whether the attribute has supported tokens)
   std::string missing, invalid;         // (enum)
+  bool nullable = false;                // (enum: null instead of `missing`, and null and undefined remove the attribute)
   std::vector<std::string> otherAttrs;  // (enum: with any of these attributes, the default is `otherDefault`)
   std::string otherDefault;
   ReflectParse parse = RP_INT;          // (long, unsigned)
@@ -313,6 +315,10 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
       args.rval().setBoolean(v.has_value());
       return true;
     case RK_ENUM: {
+      if (!v && spec->nullable) {
+        args.rval().setNull();
+        return true;
+      }
       if (v) {
         std::string lower = *v;
         for (char& c : lower) c = char(tolower(static_cast<unsigned char>(c)));
@@ -373,7 +379,7 @@ static bool Reflected_set(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::HandleValue v = args.get(0);
   switch (spec->kind) {
     case RK_NULLABLE:
-      if (v.isNull()) {
+      if (v.isNullOrUndefined()) {
         ReflectRemove(cx, el, spec->attr);
         return true;
       }
@@ -381,6 +387,10 @@ static bool Reflected_set(JSContext* cx, unsigned argc, JS::Value* vp) {
     case RK_STRING:
     case RK_URL:
     case RK_ENUM: {
+      if (spec->nullable && v.isNullOrUndefined()) {
+        ReflectRemove(cx, el, spec->attr);
+        return true;
+      }
       std::string s;
       bool empty = spec->nullToEmpty && v.isNull();
       if (!empty && !(spec->usv ? ArgUTF8(cx, v, s) : ArgDOMString(cx, v, s))) return false;
@@ -470,8 +480,9 @@ static int InternReflectSpec(JSContext* cx, JS::HandleObject arr) {
       at = sp + 1;
     }
   }
-  else if (kind == "enum") {
+  else if (kind == "enum" || kind == "nullable-enum") {
     s.kind = RK_ENUM;
+    s.nullable = kind == "nullable-enum";
     std::string k = part(2);
     for (size_t at = 0; at <= k.size();) {
       size_t sp = k.find(' ', at);
