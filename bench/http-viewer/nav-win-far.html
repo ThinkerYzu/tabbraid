@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frames of a third site and the windows of another tab</title>
+<button id="open">Open</button>
+<script>
+// Documents that use each other across two tabs, by `step`: a page (localhost) opens a window of
+// another site (127.0.0.1), and each has a frame of a third site (127.0.0.2), "page-frame" and
+// "window-frame". The page's frame then navigates the window, and closes it. Every one reports to the server what it saw, as a request with step=report.
+const step = new URL(location.href).searchParams.get("step");
+const at = (host, next) => `http://${host}:${location.port}/nav-win-far?step=${next}`;
+const report = entry => fetch("/nav-win-far?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, ...entry })));
+const outcome = f => { try { return f(); } catch (e) { return e instanceof DOMException ? e.name : "not a DOMException: " + e; } };
+const frame = src => { const el = document.createElement("iframe"); el.src = src; document.body.append(el); return el; };
+let w = null;               // the window, for the page and its frame
+let saved = null;           // top.opener, for the window's frame
+
+const steps = {
+  page() {
+    frame(at("127.0.0.2", "page-frame"));
+    document.getElementById("open").addEventListener("click", () => { w = window.open(at("127.0.0.1", "window"), "_blank"); });
+    addEventListener("message", e => report({ got: e.data, origin: e.origin, fromFrame: e.source === w[0] }));
+  },
+  window() {
+    frame(at("127.0.0.2", "window-frame")).addEventListener("load", () => opener[0].postMessage("from the window", "*"));
+    addEventListener("message", e => {
+      if (e.data !== "moved?") report({ got: e.data, origin: e.origin, fromFrame: e.source === opener[0] });
+    });
+  },
+  "page-frame"() {
+    let asking = 0;
+    addEventListener("message", e => {
+      if (e.data === "from the window") {
+        w = e.source;
+        report({ got: e.data, origin: e.origin, source: outcome(() => typeof w.postMessage), length: outcome(() => w.length), top: outcome(() => w.top === w),
+          parent: outcome(() => w[0].parent === w), closed: outcome(() => w.closed), denied: outcome(() => w.document), topOpener: top.opener });
+        w.postMessage("from the page's frame", "*");
+        w.postMessage("to another origin", "http://localhost");
+        w[0].postMessage("to the window's frame", "*");
+      } else if (e.data === "from the window's frame") report({ got: e.data, origin: e.origin, fromFrame: e.source === w[0] });
+      else if (e.data === "navigate") {
+        report({ got: e.data, navigates: outcome(() => { w.location = "?step=moved"; return true; }) });
+        asking = setInterval(() => w.postMessage("moved?", "*"), 100);
+      } else if (e.data === "moved" && asking) {
+        clearInterval(asking);
+        asking = 0;
+        report({ got: e.data, fromWindow: e.source === w, length: w.length });
+        w.close();
+        const timer = setInterval(() => { if (w.closed) { clearInterval(timer); report({ closed: true }); } }, 50);
+      }
+    });
+  },
+  "window-frame"() {
+    addEventListener("message", e => {
+      if (e.data === "to the window's frame") {
+        saved = top.opener;
+        report({ got: e.data, origin: e.origin, opener: outcome(() => typeof saved.postMessage), same: top.opener === saved, length: outcome(() => saved.length),
+          fromFrame: outcome(() => e.source === saved[0]), parent: outcome(() => e.source.parent === saved), denied: outcome(() => saved.document),
+          navigates: outcome(() => { saved.location = "?step=refused"; return true; }) });
+        outcome(() => saved.postMessage("from the window's frame", "*"));
+        e.source.postMessage("from the window's frame", "*");
+        outcome(() => saved[0].postMessage("navigate", "*"));
+      }
+    });
+  },
+  // (the window's next document, to which the page's frame navigated it. It gives up its opener)
+  moved() {
+    report({ opener: opener && typeof opener.postMessage, referrer: document.referrer });
+    frame(at("127.0.0.1", "moved-frame"));
+    addEventListener("message", e => {
+      if (e.data !== "disown") return;
+      opener = null;
+      report({ got: e.data, opener });
+      e.source.postMessage("disowned", "*");
+      addEventListener("message", e => { if (e.data === "moved?") e.source.postMessage("moved", "*"); });
+    });
+  },
+  "moved-frame"() {
+    saved = top.opener;
+    parent.postMessage("disown", "*");
+    addEventListener("message", e => {
+      report({ got: e.data, opener: outcome(() => typeof saved.postMessage), topOpener: top.opener });
+      outcome(() => saved.postMessage("after disowning", "*"));
+    });
+  },
+};
+if (steps[step]) steps[step]();
+</script>

@@ -589,8 +589,8 @@ class Authorization(unittest.TestCase):
         to = lambda place, origin="*": self.frames.message_from_tab(self.page, place, origin, message)
         # the page's runtime checks the origin of its own frame
         self.assertEqual(to("window:0:12", "http://x.test"), (self.page, {**message, "toFrame": 12}))
-        # one in a runtime of its own cannot use the sender's window, so it gets no source
-        self.assertEqual(to("window:0:11", "http://b.test"), (self.b, {**message, "to": 1, "source": None}))
+        # the driver checks that of a frame in a runtime of its own, which gets the source too (task 396c7482)
+        self.assertEqual(to("window:0:11", "http://b.test"), (self.b, {**message, "to": 1}))
         self.assertIsNone(to("window:0:11", "http://a.test"))
         self.assertIsNone(to("window:0:99"))
         self.assertIsNone(to("parent"))
@@ -644,7 +644,7 @@ class Authorization(unittest.TestCase):
         self.assertEqual(sent, ["http://a.test", "http://a.test", "null", "http://x.a.test"])
 
     def test_window_ops_of_a_loading_document(self):
-        # the document that is replacing the page may use the windows; another runtime may not
+        # the document that is replacing the page may use the windows; a runtime of no document here may not
         self.frames.window_op = lambda rt, req: {"ok": req["origin"]}
         msg = {"op": "windowMessage", "to": "opener", "data": {}, "targetOrigin": "*"}
         new = runtime(None, "http://d.test")
@@ -652,7 +652,35 @@ class Authorization(unittest.TestCase):
         self.frames.loading = new
         self.assertEqual(self.frames.handle(new, dict(msg)), {"ok": "http://d.test"})
         self.assertEqual(self.frames.handle(self.page, dict(msg)), {"ok": "http://a.test"})
-        self.assertIn("err", self.frames.handle(self.b, dict(msg)))
+
+    def test_window_ops_of_a_frame_runtime(self):
+        """Task 396c7482: a frame in a runtime of its own uses the windows of other tabs as its page does,
+        with its own origin and as itself; it opens none, and does not close or change its page's"""
+        self.tell_frames()
+        self.frames.window_op = lambda rt, req: {"ok": req.get("origin")}
+        message = {"op": "windowMessage", "to": "opener", "data": {}, "targetOrigin": "*", "window": 0}
+        self.assertEqual(self.frames.handle(self.b, dict(message)), {"ok": "http://b.test"})
+        self.assertIn("not authorized", self.refused(self.b, dict(message, origin="http://a.test"))["err"])
+        self.assertIn("not authorized", self.refused(self.page, dict(message, window=11))["err"])
+        self.assertEqual(self.frames.place_of(self.b, 0), {"source": "window:0:11"})
+        self.assertEqual(self.frames.handle(self.b, {"op": "windowNavigate", "to": 1, "url": "/"}), {"ok": "http://b.test"})
+        for op in ({"op": "windowFrames", "to": "opener"}, {"op": "windowClose", "to": 1}):
+            self.assertIn("ok", self.frames.handle(self.b, op), op)
+        for op in ({"op": "openWindow", "url": "/"}, {"op": "windowClose", "to": "self"}, {"op": "windowDisown"}):
+            self.assertIn("err", self.frames.handle(self.b, op), op)
+            self.assertIn("ok", self.frames.handle(self.page, op), op)
+
+    def test_opener_of_the_page_as_a_frame_has_it(self):
+        self.tell_far_frames()
+        has = lambda rt, to, **fields: self.frames.handle(rt, {"op": "frameOpener", "to": to, **fields})["ok"]
+        self.assertFalse(has(self.b, "parent"))
+        self.frames.has_opener = lambda: True
+        self.assertTrue(has(self.b, "parent"))
+        self.assertTrue(has(self.d, "window:0:0"))
+        # only the page's window has one
+        for rt, to in ((self.d, "parent"), (self.b, "sibling:12"), (self.d, "window:0:12"), (self.d, "window:9:9")):
+            self.assertFalse(has(rt, to), to)
+        self.assertIsNone(self.refused(self.c, {"op": "frameOpener", "to": "parent", "frame": 1})["ok"])
 
     def test_opener_that_hears_a_closed_window(self):
         hears = NS["hears_closed_window"]

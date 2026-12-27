@@ -2531,7 +2531,7 @@ def frame_submission(req, headers=()):
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession",
-             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName")
+             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName")
 
 
 def is_javascript_url(url):
@@ -2861,6 +2861,8 @@ class Frames:
         # the HTTP viewer's top-level windows (run()'s handler of openWindow and the window ops,
         # bench/viewer_windows.py)
         self.window_op = None
+        # whether the page has an opener, a window of another tab, which it has not given up
+        self.has_opener = lambda: False
         # page.clear_history's (run(); runtime_control.py): forget the tab's earlier documents, close
         # the windows and return (how many, those still running), and which windows are running
         self.forget_history = lambda: None
@@ -4504,7 +4506,8 @@ class Frames:
           - frameList tells of frames that `rt` embeds only (frame_list), as the frames of a window
             that runs in `rt`; frameSiblings, frameEmbedder and frameAncestors ask about the windows
             above a frame that runs in `rt`, and frameChildren and frameParent about a frame that `rt`
-            embeds or, by its number, another window of the tab;
+            embeds or, by its number, another window of the tab; frameOpener tells only whether a window
+            is the page's and has an opener;
           - frameName names a frame that runs in `rt` or that `rt` embeds;
           - frameSession changes the sessionStorage of the requesting window's origin only, and an
             opaque origin has none;
@@ -4533,7 +4536,7 @@ class Frames:
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
@@ -4606,10 +4609,10 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
-                "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
+                "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
             self.unsupported_ops[kind] = self.unsupported_ops.get(kind, 0) + 1
             return {"err": f"NO_FIREFOX=1: {kind} requires the Firefox bridge"}
@@ -4623,9 +4626,12 @@ class Frames:
                     self.control_results[req.get("id")] = {k: v for k, v in req.items() if k in ("value", "error", "message")}
                     self.control_cv.notify_all()
             return {"ok": None}
-        if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames"):
-            # (the page, or the document replacing it, whose scripts run before it is the page)
-            if self.window_op is None or (rt is not self.page and rt is not self.loading):
+        if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowDisown"):
+            # Any window of the tab may use the windows of other tabs. To open one, to close this one and
+            # to give up the opener is for the page, or the document replacing it, whose scripts run
+            # before it is the page.
+            of_page = req["op"] in ("openWindow", "windowDisown") or req.get("to") == "self"
+            if self.window_op is None or (rt is not self.page and rt is not self.loading and (of_page or rt not in self.runtimes)):
                 return {"err": "new windows need the HTTP viewer's page (VIEWER_HTTP; GAPS B188)"}
             return self.window_op(rt, req)
         if req["op"] == "frameSession":
@@ -4640,7 +4646,7 @@ class Frames:
                 return {"err": "no document is loaded again without the HTTP viewer"}
             return self.kept_files.handle(self.window_origin(rt, req.get("ctx")), req)
         answer = {"frameList": self.frame_list, "frameSiblings": self.frame_siblings, "frameChildren": self.frames_of_frame,
-                  "frameParent": self.parent_of_frame, "frameEmbedder": self.frame_embedder, "frameAncestors": self.frame_ancestors, "frameName": self.frame_name}.get(req["op"])
+                  "frameParent": self.parent_of_frame, "frameOpener": self.opener_of_frame, "frameEmbedder": self.frame_embedder, "frameAncestors": self.frame_ancestors, "frameName": self.frame_name}.get(req["op"])
         if answer:
             with self.serving:
                 return {"ok": answer(rt, req)}
@@ -4846,6 +4852,12 @@ class Frames:
         up = None if window is None else self.window_parent(window)
         return None if up is None else self.window_entry(rt, asker, up)
 
+    def opener_of_frame(self, rt, req):
+        """frameOpener: whether the window that `rt` calls `to` has an opener: only the page's can."""
+        asker = self.asking_frame(rt, req)
+        window = self.window_parent(asker) if req["to"] == "parent" else self.window_called(rt, asker, req["to"])
+        return window == (self.page_of(rt), 0) and self.has_opener()
+
     def frame_siblings(self, rt, req):
         """frameSiblings: the frames of the window that embeds `rt`'s frame `frame` (None: the one `rt` was
         started for), in the order of their indexes (frames_for): `rt` learns no more of the others."""
@@ -4898,10 +4910,7 @@ class Frames:
     def message_from_tab(self, page, place, target_origin, message):
         """The runtime that gets `message` of another tab for the frame at `place`, and the message as it
         gets it; None if there is no such frame or its origin is not `target_origin`. A window that runs in
-        its embedder's runtime checks that itself (message_to_window).
-
-        Only the page's runtime may use the windows of other tabs, so a frame that runs in another one
-        gets no source."""
+        its embedder's runtime checks that itself (message_to_window)."""
         window = self.window_called(page, None, place) if self.window_numbers(place) else None
         if isinstance(window, tuple):
             rt, routed = window[0], {"toFrame": window[1]}
@@ -4911,7 +4920,7 @@ class Frames:
                 return None
         if rt is None or rt.done:
             return None
-        return rt, {**message, **routed, **({} if rt is page else {"source": None})}
+        return rt, {**message, **routed}
 
     def move_frame_ports(self, sender, target, envelope):
         """Update ownership before queueing an envelope, including ports in its queued messages."""
@@ -6397,7 +6406,7 @@ def run(name, url, app=None):
                 new.kept_frames = dict(kept_frames)
             if WINDOW is not None:
                 # (a window keeps its opener across its navigations; its name is not carried)
-                new.navigation.update(auxiliary=True, opener=bool(WINDOW.get("opener")))
+                new.navigation.update(auxiliary=True, opener=frames.has_opener())
             # (the replacing document's own env: its viewport, CSP and navigation state)
             env_grant(env, new_api, api_site(new), top_of(new), new, frames.gen)
             new.proc = start_realsite(args, open(os.path.join(OUT_DIR, f"{name}-nav{n}.log"), "w"), env)
@@ -6545,6 +6554,7 @@ def run(name, url, app=None):
         # the document other windows reach. A navigation's destination is it from the start of its
         # scripts, as in Firefox, where it is committed by then; here it is the page only later
         window_page = page
+        disowned = False            # this window's page set opener = null, which lasts across its navigations
         closed_itself = False       # this window's page called close(); its script may still run
 
         def reach(rt):
@@ -6579,10 +6589,11 @@ def run(name, url, app=None):
                 if msg["from"] != "opener" and not may_navigate_opener(msg.get("origin"), target.origin, opener_origins[0], frames.site):
                     return
             with frames.serving:
-                target.queue.append(dict(msg, time=0.0))
-                if msg["kind"] == "windowClosed" and target is not frames.page:
-                    # (the page stays if the destination does not load, and must know too)
-                    frames.page.queue.append(dict(msg, time=0.0))
+                # Every runtime of the tab may use the window that closed. The page's is one of them while
+                # its destination loads: it stays if that does not load.
+                told = [target, *(rt for rt in frames.runtimes if rt is not target and not rt.done)] if msg["kind"] == "windowClosed" else [target]
+                for rt in told:
+                    rt.queue.append(dict(msg, time=0.0))
             frames.viewer.wake()
 
         def frames_here(place):
@@ -6602,8 +6613,12 @@ def run(name, url, app=None):
             page opened) "opener" or "self". A location change the opener refuses answers
             {"refused": True}, a SecurityError in the page. `place`: a frame of that window (windowMessage,
             windowFrames)."""
-            nonlocal windows, closed_itself
+            nonlocal windows, closed_itself, disowned
             kind, to = req["op"], req.get("to")
+            if kind == "windowDisown":
+                # (a proxy of the opener that script kept still works, as in Firefox)
+                disowned = True
+                return {"ok": None}
             if kind == "openWindow":
                 if windows is None:
                     import viewer_windows
@@ -6624,7 +6639,7 @@ def run(name, url, app=None):
                 if OPENER_LINK is not None and WINDOW.get("opener"):
                     if kind == "windowMessage":
                         # (Firefox still makes a location change set after close(), whatever the site)
-                        if closed_itself and not hears_closed_window(rt.origin, opener_origins[0], frames.site):
+                        if closed_itself and not hears_closed_window(req["origin"], opener_origins[0], frames.site):
                             return {"ok": None}
                         OPENER_LINK.send(message_between_tabs(rt, req))
                     elif kind == "windowNavigate":
@@ -6661,6 +6676,7 @@ def run(name, url, app=None):
 
         if frames.viewer:
             frames.window_op = window_op
+            frames.has_opener = lambda: bool(WINDOW and WINDOW.get("opener")) and not disowned
             frames.forget_history = forget_history
             frames.close_windows = lambda timeout: windows.close_open(timeout) if windows is not None else (0, [])
             frames.running_windows = lambda: windows.running() if windows is not None else []

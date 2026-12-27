@@ -24679,6 +24679,12 @@
     const isFar = typeof remoteTarget === "string" && remoteTarget.startsWith(FAR);
     // the window that embeds the one the driver calls `target`, as windowFromDriver's arguments, or null for the page's
     const parentOf = target => { try { return bridge("frameParent", { to: target, ...askingWindow() }) || null; } catch (e) { return null; } };
+    // the window of another tab that opened this one, if this is the page's: only that has an opener, and
+    // the page may give it up at any time
+    const openerFor = caller => {
+      if (!isEmbedder && !isFar) return null;
+      try { return bridge("frameOpener", { to: remoteTarget, ...askingWindow() }) ? hereFor(caller).pageOpener() : null; } catch (e) { return null; }
+    };
     const methods = {
       __proto__: null,
       postMessage: __mrtWithIncumbent((caller, message, options, transfer) => {
@@ -24718,7 +24724,7 @@
         if (name === "window" || name === "self" || name === "frames") return faceOf(remoteProxy);
         if (name === "top") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : global.top;
         if (name === "parent") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : isFar ? parentWindow(caller) : global;
-        if (name === "opener") return null;
+        if (name === "opener") return openerFor(caller);
         if (name === "location") return location;
         // (a same-origin window's script gets the proxy that this window has too, but its own one for a frame of it)
         if (typeof remoteTarget === "number") {
@@ -24940,7 +24946,7 @@
   // location change of this window.
   //
   // A message can be for a frame: `toFrame`, the window of that number here, whose origin the driver does not
-  // know, or `to`, the driver's id of a frame that runs in this runtime.
+  // know, or `to`, the driver's id of a frame that runs in this runtime. This runs in the runtime's first window.
   function deliverWindowEvent(m) {
     if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
     if (m.kind === "windowNavigate") { navigateTo(m.url, { referrer: m.referrer || "" }); return; }
@@ -24948,12 +24954,14 @@
       : (m.to !== undefined && share("rootWindows", () => new Map()).get(m.to)) || global;
     if (win) win.__mrt.receiveWindowMessage(m, global);
   }
-  // The message `m` of another top-level window, for this window. Its source is the proxy that window `page`,
-  // the page's, has of the sender, if that is of this window's origin: script here compares it with parent.w.
-  function receiveWindowMessage(m, page) {
+  // The `__mrt` of the window whose proxies of other tabs' windows this window's script gets: that of `first`,
+  // the runtime's first window, if it is of this window's origin, so that both have one object (e.source ===
+  // parent.w), else this window's.
+  const auxiliaryHolder = first => (global.origin !== "null" && first && first.origin === global.origin ? first.__mrt : global.__mrt);
+  // The message `m` of another top-level window, for this window; `first` is the runtime's first window.
+  function receiveWindowMessage(m, first) {
     if (m.toFrame !== undefined && m.targetOrigin !== "*" && (m.targetOrigin !== global.origin || m.targetOrigin === "null")) return;
-    const holder = global.origin !== "null" && page.origin === global.origin ? page.__mrt : global.__mrt;
-    const source = m.source === null ? null : holder.auxiliaryWindow(m.from, m.source);
+    const source = m.source === null ? null : auxiliaryHolder(first).auxiliaryWindow(m.from, m.source);
     let data;
     try { data = CODEC.decode(m.data, global, cloneMakers); } catch (e) {
       global.dispatchEvent(trustEvent(new global.MessageEvent("messageerror", { origin: m.origin, source })));
@@ -24961,10 +24969,19 @@
     }
     global.dispatchEvent(trustEvent(new global.MessageEvent("message", { data, origin: m.origin, source, ports: [] })));
   }
-  // this window's opener and name, when the driver opened it for another window
+  // This window's opener and name, when the driver opened it for another window. Setting opener to null gives
+  // it up for the whole tab (nsGlobalWindowInner::SetOpener): the driver keeps that for the tab's frames and
+  // its later documents. Another value only hides it here.
+  let hasPageOpener = false;
   if (!isWorker && navigable && env.navigation && env.navigation.auxiliary) {
     let opener = env.navigation.opener ? auxiliaryWindow("opener") : null;
-    getter(global, "opener", () => opener, v => { opener = v; });
+    hasPageOpener = opener !== null;
+    getter(global, "opener", () => opener, v => {
+      opener = v;
+      if (v !== null || !hasPageOpener) return;
+      hasPageOpener = false;
+      try { bridge("windowDisown", {}); } catch (e) {}
+    });
     if (env.navigation.name) setContextName(global, env.navigation.name);
   }
   // A URL's site (scheme and registrable domain), as Firefox's eTLD service gives it, or null; asked
@@ -25127,7 +25144,7 @@
         if (name === "window" || name === "self" || name === "frames") return crossView;
         if (name === "top") return __mrtWindows(11, viewedWindow, true);
         if (name === "parent") return __mrtWindows(11, viewedWindow, false);
-        if (name === "opener") return null;
+        if (name === "opener") return viewedWindow.__mrt.hasPageOpener() ? hereFor(caller).pageOpener() : null;
         if (name === "location") return location;
         const remote = remoteFrameOwner(viewedWindow);
         if (name === "length") return remote ? hereFor(caller).lengthOfRemoteFrame(remote.id) : viewedWindow.length;
@@ -25865,6 +25882,10 @@
     },
     auxiliaryWindow,
     receiveWindowMessage,
+    // whether this window is the page's and has an opener in another tab, and that window for this window's
+    // script when it is a frame's
+    hasPageOpener: () => hasPageOpener,
+    pageOpener: () => auxiliaryHolder(shared.firstFrameWindow).auxiliaryWindow("opener"),
     // this window's request about such a window: the driver takes the origin from the window that asks
     askAuxiliary: (op, args) => bridge(op, args),
     // a root window (openRootWindow): its parent and top are its embedder in another runtime; its

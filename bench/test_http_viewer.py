@@ -2129,7 +2129,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far"):
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -2659,6 +2659,8 @@ class Runtime(unittest.TestCase):
             page = self.transitions.path[1:] + "?cases=" + ",".join(self.TRANSITION_CASES[self._testMethodName])
         if self._testMethodName in ("test_windows", "test_windows_denied", "test_browser_windows"):
             page = "nav-win-start"
+        if self._testMethodName == "test_windows_of_far_frames":
+            page = "nav-win-far?step=page"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -10368,6 +10370,42 @@ onmessage = e => {{
         self.until(lambda: self.requests_for("relative"))
         r = self.requests_for("relative")[-1]
         self.assertEqual((r["path"], r["Referer"]), ("/nav-win-child?step=relative", f"http://localhost:{self.server.server_port}/nav-win-frame"))
+
+    def test_windows_of_far_frames(self):
+        """Task 396c7482: a frame of a third site, in a runtime of its own, uses the windows of another tab:
+        the source of a message from there and top.opener, until the page gives that up. Each document of
+        nav-win-far.html reports what it saw; Firefox 162 gives the same reports"""
+        port = self.server.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.addCleanup(far.shutdown)
+        threading.Thread(target=far.serve_forever, daemon=True).start()
+        self.until(lambda: self.requests_for("page-frame"))
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["open"])
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+        end = time.monotonic() + 40
+        while time.monotonic() < end and not any(r.get("closed") is True for r in reports()):
+            time.sleep(0.1)
+        window, third = (f"http://{host}:{port}" for host in ("127.0.0.1", "127.0.0.2"))
+        expected = [
+            {"at": "page-frame", "got": "from the window", "origin": window, "source": "function", "length": 1, "top": True, "parent": True,
+             "closed": False, "denied": "SecurityError", "topOpener": None},
+            {"at": "window", "got": "from the page's frame", "origin": third, "fromFrame": True},
+            {"at": "window-frame", "got": "to the window's frame", "origin": third, "opener": "function", "same": True, "length": 1,
+             "fromFrame": True, "parent": True, "denied": "SecurityError", "navigates": "SecurityError"},
+            {"at": "page", "got": "from the window's frame", "origin": third, "fromFrame": True},
+            {"at": "page-frame", "got": "from the window's frame", "origin": third, "fromFrame": True},
+            {"at": "page-frame", "got": "navigate", "navigates": True},
+            {"at": "moved", "opener": "function", "referrer": f"{third}/nav-win-far?step=page-frame"},
+            {"at": "moved", "got": "disown", "opener": None},
+            {"at": "moved-frame", "got": "disowned", "opener": "function", "topOpener": None},
+            {"at": "page", "got": "after disowning", "origin": window, "fromFrame": True},
+            {"at": "page-frame", "got": "moved", "fromWindow": True, "length": 1},
+            {"at": "page-frame", "closed": True}]
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
+        self.assertEqual(self.requests_for("refused"), [])
 
     def test_windows(self):
         port = self.server.server_port
