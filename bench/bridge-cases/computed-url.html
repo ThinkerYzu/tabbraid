@@ -73,6 +73,24 @@
     add(p + " url(" + u + ")", () => value(make("", p + ": url(" + u + ")" + (p === "cursor" ? ", auto" : "")), p));
   }
 
+  // filter: a list, in which a URL can be anywhere (B639)
+  for (const p of ["filter", "backdrop-filter", "-webkit-filter"]) for (const v of ["url(#f)", "url(x.svg#f)", "url('')", "url('http://[')", "url(#f) blur(1px)", "blur(1px) url(x.svg#f) url('#g') opacity(50%)",
+    "url(#f), blur(1px)", "url(#f) none", "none url(#f)", "url(#f) bogus(1)", "url()", "URL(a.svg#A)", "src('#f')", "drop-shadow(1px 2px red) url(#f)"]) {
+    add(p + ": " + v, () => { const el = make("", p + ": " + v); return value(el, p) + " | " + el.style.cssText + " | " + CSS.supports(p, v); });
+  }
+  add("filter in a sheet", () => { const s = sheet(".filter { filter: url(sheet.svg#f) blur(1px) }"); return value(make("filter"), "filter") + " " + s.sheet.cssRules[0].cssText; });
+  add("filter by var()", () => value(make("", "--f: url(v.svg#f); filter: var(--f) blur(1px)"), "filter"));
+  add("filter set by script", () => { const el = make(); el.style.filter = "url(#s)"; const first = value(el, "filter"); el.style.filter = "url(s.svg#t)"; return first + " " + value(el, "filter") + " " + el.style.filter; });
+  add("filter inherited", () => value(make("", "filter: inherit", make("", "filter: url(i.svg#f)")), "filter"));
+  for (const f of ["none", "url(#missing)"]) add("fixed box in filter: " + f, () => {
+    const outer = make("", "position: absolute; left: 40px; top: 30px; width: 50px; height: 50px; margin: 0; filter: " + f), inner = make("", "position: fixed; left: 5px; top: 6px; margin: 0", outer);
+    const box = inner.getBoundingClientRect();
+    outer.remove();
+    return box.left + " " + box.top;
+  });
+  sheet("@keyframes filters { from { filter: url(#from) } to { filter: url(to.svg#to) blur(1px) } }");
+  for (const delay of ["0s", "-4s", "-6s"]) add("filter animated, " + delay, () => value(make("", "filter: url(#a); animation: filters 10s linear paused " + delay), "filter"));
+
   // the texts stay as written
   const attr = make("", image("w.png"));
   add("style.backgroundImage", () => attr.style.backgroundImage);
