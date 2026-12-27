@@ -2531,7 +2531,7 @@ def frame_submission(req, headers=()):
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession",
-             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameName")
+             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName")
 
 
 def is_javascript_url(url):
@@ -4501,9 +4501,9 @@ class Frames:
             message says it comes from (`window`) must be one that runs in `rt`;
           - frameContext opens a window of the requesting window's own site only;
           - frameList tells of frames that `rt` embeds only (frame_list), as the frames of a window
-            that runs in `rt`; frameSiblings and frameEmbedder ask about the embedder of a frame that
-            runs in `rt`, and frameChildren and frameParent about a frame that `rt` embeds or, by its
-            number, another window of the tab;
+            that runs in `rt`; frameSiblings, frameEmbedder and frameAncestors ask about the windows
+            above a frame that runs in `rt`, and frameChildren and frameParent about a frame that `rt`
+            embeds or, by its number, another window of the tab;
           - frameName names a frame that runs in `rt` or that `rt` embeds;
           - frameSession changes the sessionStorage of the requesting window's origin only, and an
             opaque origin has none;
@@ -4532,7 +4532,7 @@ class Frames:
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameName"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
@@ -4605,7 +4605,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameName",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameEmbedder", "frameAncestors", "frameName",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
@@ -4639,7 +4639,7 @@ class Frames:
                 return {"err": "no document is loaded again without the HTTP viewer"}
             return self.kept_files.handle(self.window_origin(rt, req.get("ctx")), req)
         answer = {"frameList": self.frame_list, "frameSiblings": self.frame_siblings, "frameChildren": self.frames_of_frame,
-                  "frameParent": self.parent_of_frame, "frameEmbedder": self.frame_embedder, "frameName": self.frame_name}.get(req["op"])
+                  "frameParent": self.parent_of_frame, "frameEmbedder": self.frame_embedder, "frameAncestors": self.frame_ancestors, "frameName": self.frame_name}.get(req["op"])
         if answer:
             with self.serving:
                 return {"ok": answer(rt, req)}
@@ -4861,6 +4861,17 @@ class Frames:
             return self.frame_parent.get(fid), self.frame_places[fid][1]
         mine = embedder(req.get("frame"))
         return next((i for i, fid in enumerate(req.get("others") or []) if mine is not None and embedder(fid) == mine), None)
+
+    def frame_ancestors(self, rt, req):
+        """frameAncestors: the numbers of the windows above `rt`'s frame `frame` (None: the one `rt` was
+        started for) that run in `rt` too, the nearest first: `rt` learns nothing of the others."""
+        numbers, window = [], self.window_parent(req["frame"] if req.get("frame") is not None else rt.id)
+        while window is not None:
+            runs_in, number = window if isinstance(window, tuple) else (self.frame_host.get(window), self.frame_windows.get(window))
+            if runs_in is rt and number is not None:
+                numbers.append(number)
+            window = self.window_parent(window)
+        return numbers
 
     def move_frame_ports(self, sender, target, envelope):
         """Update ownership before queueing an envelope, including ports in its queued messages."""

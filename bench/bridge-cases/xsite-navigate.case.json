@@ -1,0 +1,5 @@
+{
+  "about": "which windows may set the location of a window of another origin: siblings, a parent, frames of each other and an ancestor above a frame of another site, by href, location = and replace(), with the error's realm and which frames loaded (372b5af6)",
+  "url_suffix": "?other={other}",
+  "probe_every": 20
+}

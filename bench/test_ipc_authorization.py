@@ -290,6 +290,22 @@ class Authorization(unittest.TestCase):
         self.assertIsNone(up(self.d, "window:0:0"))
         self.refused(self.c, {"op": "frameParent", "to": 1})
 
+    def test_windows_of_a_runtime_above_its_own_frame(self):
+        """frameAncestors (task 372b5af6): D's window embeds frame 8, which runs in the page's runtime:
+        above it are D's, B's and the page's window. Frame 9 is below it, in D's runtime."""
+        self.tell_far_frames()
+        ancestors = lambda rt, **fields: self.frames.handle(rt, {"op": "frameAncestors", **fields})["ok"]
+        self.assertEqual(ancestors(self.d), [])
+        f = self.frames
+        f.frame_host[8], f.frame_parent[8], f.frame_origin[8] = self.page, self.d, "http://a.test:81"
+        f.handle(self.d, {"op": "frameList", "own": True, "window": 0, "frames": [[32, 8, ""]], "askers": [[8, 32]]})
+        self.assertEqual(ancestors(self.page, frame=8), [0])
+        f.frame_host[9], f.frame_parent[9], f.frame_origin[9] = self.d, self.page, self.d.origin
+        f.handle(self.page, {"op": "frameList", "own": True, "frame": 8, "window": 16, "frames": [[17, 9, ""]], "askers": [[9, 17]]})
+        self.assertEqual(ancestors(self.d, frame=9), [0])
+        for rt, frame in ((self.c, 8), (self.b, 8), (self.page, 9)):
+            self.assertIsNone(self.refused(rt, {"op": "frameAncestors", "frame": frame})["ok"])
+
     def test_messages_between_windows_further_away(self):
         self.tell_far_frames()
         self.frames.handle(self.page, self.message("window:1:22", window=0, targetOrigin="http://b.test"))

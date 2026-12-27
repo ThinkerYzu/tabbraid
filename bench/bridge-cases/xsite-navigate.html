@@ -1,0 +1,71 @@
+<!doctype html><meta charset="utf-8"><title>Who may navigate a window of another origin</title>
+<!-- A page on localhost with frames of its site at both ports, one of them sandboxed, and one of 127.0.0.1 ("mid")
+     that has a frame of the page's site ("deep") with one of 127.0.0.1 ("leaf"). One window after the other
+     sets the location of another one. Firefox lets a window navigate a frame that is of its origin, or below
+     itself or a window of its origin (nsContentUtils::CanNavigate). -->
+<body><script src="xsite-navigate.js"></script><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const own = `localhost:${port}`, near = `localhost:${other}`, far = `127.0.0.1:${port}`;
+const tree = [
+  { name: "own", host: own, frames: [{ name: "tip", host: near, frames: [] }] },
+  { name: "near", host: near, frames: [{ name: "inner", host: own, frames: [] }] },
+  { name: "boxed", host: own, sandboxed: true, frames: [] },
+  { name: "mid", host: far, frames: [{ name: "deep", host: near, frames: [{ name: "leaf", host: far, frames: [] }] }] },
+];
+// [the window that navigates, how it reaches the target, the target's path]
+const refused = [
+  ["near", "parent.own", "own"], ["near", "parent.boxed", "boxed"], ["near", "parent.mid", "mid"],
+  ["boxed", "parent.own", "own"], ["boxed", "parent.near", "near"], ["boxed", "parent.own.tip", "own.tip"],
+  ["boxed", "parent.near.inner", "near.inner"], ["boxed", "parent.mid.deep", "mid.deep"],
+  ["boxed", "parent.mid.deep.0", "mid.deep.leaf"],
+  ["own.tip", "parent", "own"], ["own.tip", "parent.parent.boxed", "boxed"],
+];
+const allowed = [
+  ["own", "parent.near", "near"], ["own", "parent.boxed", "boxed"], ["own", "tip", "own.tip"],
+  ["own", "parent.mid.deep", "mid.deep"], ["near", "inner", "near.inner"], ["near.inner", "parent", "near"],
+  ["", "near", "near"], ["", "boxed", "boxed"], ["", "own.tip", "own.tip"],
+  ["", "mid.deep", "mid.deep"], ["", "mid.deep.0", "mid.deep.leaf"],
+];
+// The frames that another document is loaded into. The others get a fragment of their own URL, as the runtime
+// does not make another document in a frame of another origin (B52). Nor does it navigate "leaf", which
+// runs in another runtime: only whether that is refused is looked at.
+const LOADS = ["boxed"], NOT_MADE = ["mid.deep.leaf"];
+const loads = new Map(), waiting = new Map();
+let did = null, step = 0;
+addEventListener("message", ({ data }) => {
+  if (data.up === "did") return did(data.result);
+  const path = data.path.join(".");
+  if (!loads.has(path)) loads.set(path, []);
+  loads.get(path).push(data.step);
+  if (waiting.has(data.step)) waiting.get(data.step)();
+});
+const frameAt = path => path.split(".").reduce((at, name) => at.frames.find(frame => frame.name === name), { frames: tree });
+async function make([who, target, path], how, loadsIt) {
+  step++;
+  const documentURL = at => frameURL(frameAt(path), path.split("."), at);
+  const url = LOADS.includes(path) ? documentURL(step) : documentURL(0) + "#" + step, order = { target, how, url };
+  const loaded = new Promise(resolve => { waiting.set(step, () => resolve("loaded")); });
+  let result;
+  if (who === "") result = navigate(order);
+  else {
+    const to = who.split("."), answer = new Promise(resolve => { did = resolve; });
+    window[to[0]].postMessage({ ...order, to: to.slice(1) }, "*");
+    result = await answer;
+  }
+  let line = `${step} ${who || "page"}: ${target} ${how}: ${result}`;
+  if (loadsIt && !NOT_MADE.includes(path)) line += ", " + await Promise.race([loaded, new Promise(resolve => setTimeout(resolve, 2000, "not loaded"))]);
+  __log.push(line);
+}
+(async () => {
+  await addFrames(tree, []);
+  for (const entry of refused) for (const how of ["href", "location", "replace"]) await make(entry, how, false);
+  // (a javascript: URL does nothing, also in a window that may not be navigated)
+  for (const entry of [refused[0], refused[2], refused[4], refused[9]]) await make(entry, "javascript", false);
+  for (const entry of allowed) for (const how of ["href", "location", "replace"]) await make(entry, how, true);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  for (const path of NOT_MADE) loads.delete(path);
+  for (const path of [...loads.keys()].sort()) __log.push(`${path} loaded by ${loads.get(path)}`);
+  __log.push("done");
+})();
+</script>

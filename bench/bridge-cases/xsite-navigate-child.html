@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>a frame of xsite-navigate.html</title>
+<body><script src="xsite-navigate.js"></script><script>
+const mine = JSON.parse(new URLSearchParams(location.search).get("frame"));
+addEventListener("message", ev => {
+  if (ev.data.up) return parent.postMessage(ev.data, "*");
+  // an order for this window or for one below it
+  const { to, ...order } = ev.data;
+  if (to.length) return window[to[0]].postMessage({ ...order, to: to.slice(1) }, "*");
+  parent.postMessage({ up: "did", result: navigate(order) }, "*");
+});
+// (a navigation within this document, whose fragment is the step)
+addEventListener("hashchange", () => parent.postMessage({ up: "loaded", path: mine.path, step: Number(location.hash.slice(1)) }, "*"));
+addFrames(mine.frames, mine.path).then(() => parent.postMessage({ up: "loaded", path: mine.path, step: mine.step }, "*"));
+</script>

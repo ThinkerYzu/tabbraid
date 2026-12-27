@@ -24172,13 +24172,24 @@
     const nav = navigationFrom(caller, u, remoteTarget === "parent" ? null : false);
     if (nav) bridge("frameNavigate", { to: remoteTarget, frame: rootFrameId, url: nav.url, referrer: nav.referrer, replace, activated: nav.activated });
   }
-  // Whether the script of window `caller` may navigate the frames of this window: it is this window or one
-  // above it in this runtime, or of the origin of one (nsContentUtils::CanNavigate)
-  function mayNavigateFramesHere(caller) {
-    const { origin } = caller.__mrt.navigationSource();
-    for (let mrt = global.__mrt; mrt; mrt = mrt.embedderHere())
-      if (mrt === caller.__mrt || (origin !== "null" && mrt.navigationSource().origin === origin)) return true;
-    return false;
+  // Throws unless the script of window `caller` may navigate this window, which is not the top, or a frame
+  // of it: `caller` is this window or one above it, or of the origin of one (nsContentUtils::CanNavigate).
+  //
+  // Windows above it that run in another runtime are passed over: their sites are not the caller's, except in
+  // the HTTP viewer, where each frame of another site has a runtime of its own.
+  function checkMayNavigate(caller) {
+    const asking = hereFor(caller), { origin } = asking.navigationSource();
+    const allows = mrt => mrt === asking || (origin !== "null" && mrt.navigationSource().origin === origin);
+    let mrt = global.__mrt, root;
+    for (; mrt; mrt = mrt.embedderHere()) {
+      if (allows(mrt)) return;
+      root = mrt;
+    }
+    for (const number of root.windowsAboveRoot()) {
+      const above = mrtOf(windowNumbered(number));
+      if (above && allows(above)) return;
+    }
+    throw asking.makeException("Property access denied.", "SecurityError");
   }
   // The `__mrt` of window `caller`, whose script uses a proxy or view that this window made; this window's
   // when the caller is not known. An error made there is of the caller's realm, and a proxy for a window
@@ -24580,6 +24591,8 @@
       if (remote) { remote.mrt.navigateRemoteFrame(remote.id, u, caller || global, replace); return; }
       const top = viewedWindow.__mrt.isTopWindow();
       const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
+      // (a removed frame's window navigates nothing and refuses nobody: LocationBase::Navigate)
+      if (nav && !top && !__mrtWindows(5, viewedWindow)) viewedWindow.__mrt.checkMayNavigate(caller || global);
       if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated);
     };
     const location = crossOriginLocation(navigate);
@@ -25277,9 +25290,17 @@
     embedderHere: () => (isFrameWindow ? __mrtWindows(20)?.ownerDocument.defaultView?.__mrt : undefined),
     // The script of window `caller` navigates this window's frame `id`, which runs in another runtime
     navigateRemoteFrame(id, u, caller, replace) {
-      navigationFrom(caller, u, false);    // (throws for a bad URL, which is refused first)
-      if (!mayNavigateFramesHere(caller)) throw hereFor(caller).makeException("Property access denied.", "SecurityError");
+      // (a bad URL is refused first, and a javascript: URL does nothing, also where the navigation is refused)
+      if (navigationFrom(caller, u, false) === null) return;
+      checkMayNavigate(caller);
       navigateRemoteWindow(id, u, caller, replace);
+    },
+    checkMayNavigate,
+    // the numbers of the windows of this runtime above this one, whose embedder is in another runtime;
+    // none for the page's window
+    windowsAboveRoot() {
+      if (!isFrameRuntime) return [];
+      try { return bridge("frameAncestors", { frame: rootFrameId }) || []; } catch (e) { return []; }
     },
     // This window's script posts `message` to `target`, a window of this runtime of another origin
     // (crossOriginView)
