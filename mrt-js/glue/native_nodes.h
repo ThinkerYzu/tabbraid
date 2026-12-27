@@ -800,13 +800,29 @@ static void CallNodeHook(JSContext* cx, JS::HandleObject global, const char* hoo
   }
   CallWindowHook(cx, global, hook, JS::HandleValueArray(v));
 }
+static bool IsScriptingDocument(uint32_t doc);
+// Prepares the connected script `el` in the window of its document (Gecko: the OwnerDoc's script loader),
+// whichever window's method inserted it. One in a document without a window, or whose frame is gone, does
+// not run and is not fetched.
+static void PrepareInsertedScript(JSContext* cx, uint32_t el) {
+  uint32_t doc = mrt_dom_node_document(tJs->host, el);
+  JS::RootedObject window(cx, IsScriptingDocument(doc) ? WindowGlobalForDoc(doc) : nullptr);
+  if (!window) return;
+  MrtJs::FrameWindow* frame = FrameWindowOf(window);
+  if (!frame || !frame->Gone()) CallNodeHook(cx, window, "insertedScript", el);
+}
+// Starts the load of the connected <link> or <?xml-stylesheet?> PI `node`, in the window of its document
+// (Gecko: the OwnerDoc's css::Loader); in `global`, the inserting method's, when it has none.
+static void LoadInsertedLink(JSContext* cx, JS::HandleObject global, uint32_t node) {
+  JS::RootedObject window(cx, WindowGlobalForDoc(mrt_dom_node_document(tJs->host, node)));
+  if (!window) window = global;
+  CallNodeHook(cx, window, "insertedLink", node);
+}
 // HTML's children changed steps of a script element (HTML #script-processing-model): a connected
-// script of the window's document that has not started is prepared when its children change
+// script of a window's document that has not started is prepared when its children change
 // (__mrt.insertedScript decides; one already started does not run again).
-static void ScriptChildrenChanged(JSContext* cx, JS::HandleObject global, uint32_t el) {
-  if (IsHTMLNamed(el, "script") && IsNodeConnected(el) && mrt_dom_node_document(tJs->host, el) == DocumentOfWindowGlobal(global)) {
-    CallNodeHook(cx, global, "insertedScript", el);
-  }
+static void ScriptChildrenChanged(JSContext* cx, uint32_t el) {
+  if (IsHTMLNamed(el, "script") && IsNodeConnected(el)) PrepareInsertedScript(cx, el);
 }
 
 // HTML's insertion steps around one insertion, as DOM's insert orders them (#concept-node-insert,
@@ -819,11 +835,13 @@ static void ScriptChildrenChanged(JSContext* cx, JS::HandleObject global, uint32
 //    left alone.
 // 2. The parent's children changed steps (ScriptChildrenChanged).
 // 3. The post-connection steps of each inserted node and its descendants, in tree order, each only
-//    while it is still connected: a script of the window's document is prepared
+//    while it is still connected: a script of a window's document is prepared there
 //    (__mrt.insertedScript), a frame gets its window (FrameInserted; the insertion defers them, and
 //    FlushDeferredFrames makes the rest). So a script sees the nodes inserted with it, but not the
 //    windows of the frames after it, and a script removed by an earlier one does not run.
-// A script runs only in the window's own document: one without a browsing context
+// Scripts and links load in the window of the document they are in, not in `global`, the window of the
+// method called: they differ for an element that one window made and put in the other's document.
+// A script runs only in a window's document: one without a browsing context
 // (createHTMLDocument's, new Document()'s) has its script loader disabled, as in Gecko.
 template <typename Insert>
 static bool WithInsertionSteps(JSContext* cx, JS::HandleObject global, uint32_t parent, uint32_t node, Insert insert) {
@@ -846,25 +864,23 @@ static bool WithInsertionSteps(JSContext* cx, JS::HandleObject global, uint32_t 
   // (an <?xml-stylesheet?> PI as a link: XMLStylesheetProcessingInstruction::BindToTree)
   for (size_t i = 0; i < inserted.size(); i++) {
     uint32_t n = inserted[i];
-    if (n && NodeTypeOf(n) == 7 && IsNodeConnected(n) && !moved[i]) CallNodeHook(cx, global, "insertedLink", n);
+    if (n && NodeTypeOf(n) == 7 && IsNodeConnected(n) && !moved[i]) LoadInsertedLink(cx, global, n);
   }
   for (size_t i : elements) {
     uint32_t n = inserted[i];
     if (IsHTMLNamed(n, "link")) {
-      CallNodeHook(cx, global, "insertedLink", n);
+      LoadInsertedLink(cx, global, n);
     } else if (!moved[i] && FirstElementChild(n)) {
       std::vector<uint32_t> links;
       for (uint32_t d = NextInLightTree(n, n); d; d = NextInLightTree(d, n)) {
         if (IsHTMLNamed(d, "link")) links.push_back(d);
       }
-      for (uint32_t link : links) CallNodeHook(cx, global, "insertedLink", link);
+      for (uint32_t link : links) LoadInsertedLink(cx, global, link);
     }
   }
-  ScriptChildrenChanged(cx, global, parent);
-  uint32_t windowDoc = DocumentOfWindowGlobal(global);
+  ScriptChildrenChanged(cx, parent);
   for (size_t i : elements) {
     uint32_t n = inserted[i];
-    bool scripting = mrt_dom_node_document(tJs->host, n) == windowDoc;
     std::vector<uint32_t> candidates{n};
     if (FirstElementChild(n)) {
       for (uint32_t d = NextInLightTree(n, n); d; d = NextInLightTree(d, n)) {
@@ -874,7 +890,7 @@ static bool WithInsertionSteps(JSContext* cx, JS::HandleObject global, uint32_t 
     for (uint32_t el : candidates) {
       if (!IsNodeConnected(el)) continue;
       if (IsHTMLNamed(el, "script")) {
-        if (scripting) CallNodeHook(cx, global, "insertedScript", el);
+        PrepareInsertedScript(cx, el);
       } else if (IsHTMLNamed(el, "iframe")) {
         FrameInserted(cx, el);
       }
@@ -1038,8 +1054,7 @@ NATIVE(Node_set_textContent) {
   // (HTMLStyleElement::SetTextContentInternal keeps its text node; a <script>'s textContent does not)
   if (IsHTMLNamed(self, "style")) SetTextContentReusingText(cx, self, text);
   else SetTextContent(cx, self, text);
-  JS::RootedObject global(cx, MemberGlobal(args));
-  ScriptChildrenChanged(cx, global, self);
+  ScriptChildrenChanged(cx, self);
   args.rval().setUndefined();
   return true;
 }
@@ -1750,13 +1765,12 @@ static bool ReplaceChildrenWithMarkup(JSContext* cx, uint32_t self, const std::s
 NATIVE(InnerHTML_set) {
   THIS_NODE;
   AutoCEReaction ceReaction(cx);
-  JS::RootedObject global(cx, MemberGlobal(args));
   std::string html;
   if (!args.get(0).isNull() && !ArgDOMString(cx, args.get(0), html)) return false;
   args.rval().setUndefined();
   if (IsRawTextHTML(self)) {
     SetTextContentReusingText(cx, self, html);
-    ScriptChildrenChanged(cx, global, self);
+    ScriptChildrenChanged(cx, self);
     return true;
   }
   return ReplaceChildrenWithMarkup(cx, self, html, MarkupOrder::RemoveFirst);

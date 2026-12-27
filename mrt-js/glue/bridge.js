@@ -18199,8 +18199,11 @@
     // the queued task delays the document's load until it runs (ImageLoadTask's BlockOnload), so a
     // frame's load cannot fire before its images start loading
     const unblock = blockOnload("image task");
+    // (in the window of the document the image is in by then: a script that sets the src and puts the
+    // image in a frame has it loaded there, by the frame's base URL; GAPS B629)
     promiseResolve().then(() => {
-      if (st.task) runImageTask(el, st.force);
+      const win = el.ownerDocument.defaultView;
+      if (st.task) (win && win !== global && win.__mrt ? win.__mrt : global.__mrt).runImageTask(el, st.force);
       unblock();
     });
   };
@@ -18219,6 +18222,7 @@
   if (!isWorker) {
     // (`force` is false for an input whose type changed)
     global.__mrt.imageSrcChanged = (el, force = true) => { if (el.localName === "input") runImageTask(el, force); else queueImageTask(el, force); };
+    global.__mrt.runImageTask = runImageTask;
     // inserted with a src the parser or innerHTML set: loads unless it already has that URL
     global.__mrt.imageInserted = el => { if (hasAttribute(el, "src")) global.__mrt.imageSrcChanged(el, false); };
     // (native stand-ins over the piece "images": native_html.h, task bd9f6)

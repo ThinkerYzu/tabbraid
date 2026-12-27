@@ -2867,7 +2867,7 @@ NATIVE(CharacterData_set_data) {
 }
 // (native_nodes.h: the script children changed steps follow)
 static bool Node_set_textContent(JSContext* cx, unsigned argc, JS::Value* vp);
-static void ScriptChildrenChanged(JSContext* cx, JS::HandleObject global, uint32_t el);
+static void ScriptChildrenChanged(JSContext* cx, uint32_t el);
 static std::string OwnText(uint32_t element);
 static uint32_t TitleElement(uint32_t document);
 
@@ -5193,9 +5193,7 @@ NATIVE(Global_mrtFormControl) {
       std::string text;
       if (!ArgDOMString(cx, args.get(2), text)) return false;
       SetTextContentReusingText(cx, id, text);
-      // (not MemberGlobal: the return value set above took the callee's slot)
-      JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx));
-      ScriptChildrenChanged(cx, global, id);
+      ScriptChildrenChanged(cx, id);
       return true;
     }
     case 21: {

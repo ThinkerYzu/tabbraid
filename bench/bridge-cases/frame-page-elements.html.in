@@ -1,0 +1,114 @@
+<!doctype html>
+<!-- Loads of elements that the page's document made and put in a same-origin frame, against release
+     Firefox: bench/compare_bridge.py frame-page-elements (GAPS B629).
+     The page's <base> is one server and the frame's is another, so the server that a relative address
+     reaches tells whose base URL it got; the page is in UTF-8 and the frame in windows-1252, so the bytes
+     of the address's é tell whose encoding (ws_echo.py's rq=1). -->
+<html><head><meta charset="utf-8"><title>frame-page-elements</title><base href="http://localhost:@WS_PORT@/"></head>
+<body><p>frame page elements</p>
+<script>
+const log = [], servers = { page: "http://localhost:@WS_PORT@/", frame: "http://localhost:@WS2_PORT@/" };
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+// (the servers keep the requests of the other browser's run too)
+const run = Math.random().toString(36).slice(2) + " ";
+const ids = [], events = {}, ran = {};
+window.note = (id, win) => { (ran[id] ??= []).push(win === window ? "page" : "frame"); };
+const pause = ms => new Promise(r => setTimeout(r, ms));
+// the relative address of what `kind` loads, counted as `id`
+const address = (id, kind) => {
+  const body = { image: "type=image/png&body64=" + encodeURIComponent(PNG), sheet: "type=text/css&body=" + encodeURIComponent("p{color:red}"),
+    script: "type=text/javascript&body=" + encodeURIComponent(`top.note("${id}",window)`) }[kind];
+  return `h?rq=1&acao=*&id=${encodeURIComponent(run + id)}&${body}&q=é`;
+};
+const watch = (id, el) => { events[id] = []; for (const t of ["load", "error"]) el.addEventListener(t, () => events[id].push(t)); };
+// each kind: [its element, the attributes but the address, the address's attribute, what it loads]
+const KINDS = {
+  "img": ["img", {}, "src", "image"],
+  "input image": ["input", { type: "image" }, "src", "image"],
+  "script": ["script", {}, "src", "script"],
+  "ordered script": ["script", { ordered: true }, "src", "script"],
+  "module": ["script", { type: "module" }, "src", "script"],
+  "sheet": ["link", { rel: "stylesheet" }, "href", "sheet"],
+  "preload": ["link", { rel: "preload", as: "image" }, "href", "image"],
+};
+const make = (variant, kind) => {
+  const [tag, attrs, name, what] = KINDS[kind], id = `${variant}: ${kind}`, el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) if (k === "ordered") el.async = false; else el.setAttribute(k, v);
+  ids.push(id);
+  watch(id, el);
+  return { el, set: () => el.setAttribute(name, address(id, what)) };
+};
+// (not the image input: Firefox drops the load that its src started before it was moved, unsent, and
+// the runtime has sent it)
+const each = f => { for (const kind of Object.keys(KINDS)) if (kind !== "input image") f(kind); };
+const newFrame = () => new Promise(r => {
+  const f = document.createElement("iframe");
+  f.onload = () => { const d = f.contentDocument, b = d.createElement("base"); b.href = servers.frame; d.head.append(b); r(d); };
+  f.src = new URL("frame-page-elements-child.html", location.href).href;
+  document.body.append(f);
+});
+addEventListener("load", async () => {
+  const d = await newFrame();
+  // in the page's own document, to compare with
+  each(kind => { const { el, set } = make("page", kind); set(); document.body.append(el); });
+  // with its address, put in the frame in the same task, and in a later one
+  each(kind => { const { el, set } = make("put", kind); set(); d.body.appendChild(el); });
+  const later = Object.keys(KINDS).map(kind => { const m = make("put later", kind); m.set(); return m; });
+  await pause(500);
+  for (const { el } of later) d.body.appendChild(el);
+  // put in an element that the page made and that is in the frame, whose methods are the page's
+  const holder = document.createElement("div");
+  d.body.appendChild(holder);
+  each(kind => { const { el, set } = make("in a page's element", kind); set(); holder.appendChild(el); });
+  each(kind => { const { el, set } = make("insertBefore", kind); set(); holder.insertBefore(el, holder.firstChild); });
+  each(kind => { const { el, set } = make("append", kind); set(); holder.append(el); });
+  // in a subtree
+  each(kind => { const { el, set } = make("subtree", kind); set(); const p = document.createElement("p"); p.append(el); holder.appendChild(p); });
+  // the page's method on the frame's node
+  each(kind => { const { el, set } = make("page's appendChild", kind); set(); Node.prototype.appendChild.call(d.body, el); });
+  // the frame's method on the page's document
+  each(kind => { const { el, set } = make("frame's appendChild", kind); set(); d.defaultView.Node.prototype.appendChild.call(document.body, el); });
+  // the address set once it is in the frame
+  // (not a classic script or a link: the runtime loads none whose address comes when it is in a document)
+  for (const kind of ["img", "input image", "module"]) { const { el, set } = make("set there", kind); holder.appendChild(el); set(); }
+  // parsed into it
+  holder.insertAdjacentHTML("beforeend", ["img", "sheet"].map(kind => {
+    const id = `innerHTML: ${kind}`; ids.push(id);
+    return kind === "img" ? `<img src="${address(id, "image")}">` : `<link rel=stylesheet href="${address(id, "sheet")}">`;
+  }).join(""));
+  // an <?xml-stylesheet?> instruction, which loads nothing in an HTML document, and inline scripts
+  for (const [variant, parent] of [["page", document.body], ["put", d.body], ["in a page's element", holder]]) {
+    let id = `${variant}: xml-stylesheet`; ids.push(id);
+    parent.appendChild(document.createProcessingInstruction("xml-stylesheet", `type="text/css" href="${address(id, "sheet").replace(/&/g, "&amp;")}"`));
+    for (const type of ["", "module"]) {
+      id = `${variant}: inline ${type || "script"}`; ids.push(id);
+      const inline = document.createElement("script"); if (type) inline.type = type;
+      inline.textContent = type ? `top.note("${id}", window); top.note("${id} base " + import.meta.url.replace(/.*:\\d+/, ""), window)` : `top.note("${id}", window)`;
+      parent.appendChild(inline);
+    }
+    // (a script whose text comes when it is there)
+    id = `${variant}: text later`; ids.push(id);
+    const empty = document.createElement("script"); parent.appendChild(empty); empty.append(`top.note("${id}", window)`);
+  }
+  // scripts in the document of a frame that is gone
+  const goneFrame = document.createElement("iframe");
+  document.body.append(goneFrame);
+  const gone = goneFrame.contentDocument, goneHolder = document.createElement("div");
+  gone.body.appendChild(goneHolder);
+  goneFrame.remove();
+  for (const kind of ["script", "ordered script", "module"]) {
+    for (const [variant, parent] of [["gone frame", goneHolder], ["gone frame's appendChild", gone.body]]) { const { el, set } = make(variant, kind); set(); parent.appendChild(el); }
+  }
+  for (const [variant, parent] of [["gone frame", goneHolder], ["gone frame's appendChild", gone.body]]) {
+    const id = `${variant}: inline script`, inline = document.createElement("script"); ids.push(id);
+    inline.textContent = `top.note("${id}", window)`; parent.appendChild(inline);
+  }
+  await pause(3000);
+  const seen = {};
+  for (const [name, url] of Object.entries(servers))
+    for (const e of await (await fetch(url + "log")).json()) (seen[e.id] ??= []).push(name + " " + /&q=(.*)$/.exec(e.query)[1]);
+  for (const id of ids) log.push(`${id} | asked ${(seen[run + id] || ["nothing"]).join(", ")} | events ${(events[id] || []).join(" ")} | ran ${(ran[id] || []).join(" ")}`);
+  for (const id of Object.keys(ran)) if (!ids.includes(id)) log.push(`${id} | ran ${ran[id].join(" ")}`);
+  window.__log = log;
+});
+</script></body></html>

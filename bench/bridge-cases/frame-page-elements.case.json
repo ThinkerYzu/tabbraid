@@ -1,0 +1,4 @@
+{
+  "about": "what an image, script or stylesheet that the page's document made loads once it is in a same-origin frame's document (GAPS B629): the base URL and encoding of its address, the window a script runs in, and its events",
+  "probe_every": 12
+}

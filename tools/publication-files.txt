@@ -2603,3 +2603,6 @@ bench/bridge-cases/xsite-frame-names.html
 bench/bridge-cases/xsite-siblings-child.html
 bench/bridge-cases/xsite-siblings.case.json
 bench/bridge-cases/xsite-siblings.html
+bench/bridge-cases/frame-page-elements-child.html
+bench/bridge-cases/frame-page-elements.case.json
+bench/bridge-cases/frame-page-elements.html.in
