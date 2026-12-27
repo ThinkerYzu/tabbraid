@@ -4260,6 +4260,24 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             '[Exception... "Failure"  nsresult: "0x80004005 (NS_ERROR_FAILURE)"  data: no] NS_ERROR_FAILURE 2147500037',
             "undefined", "undefined"])
 
+    def test_submit_to_a_url_the_page_may_not_load_throws(self):
+        """form.submit() throws a DOMException for an action such as file: that the page may not load;
+        requestSubmit() and clicks do not (GAPS B630)."""
+        info = self.open("form.html")
+        self.assertEqual(self.value(info, """() => {
+            const attempt = (action, act) => {
+                document.body.insertAdjacentHTML('beforeend', `<form action="${action}"><button>x</button></form>`);
+                const form = document.body.lastElementChild;
+                try { return String(act(form)); } catch (e) { return `${e} ${e.code} ${e instanceof DOMException}`; }
+            };
+            const denied = 'file:///nothing';
+            return [attempt(denied, f => f.submit()), attempt('about:config', f => f.submit()), attempt('nosuchscheme:x', f => f.submit()),
+                    attempt(denied, f => f.requestSubmit()), attempt(denied, f => f.lastChild.click())];
+        }""", "submits")["value"], [
+            "NS_ERROR_DOM_BAD_URI: Access to restricted URI denied 1012 true",
+            "NS_ERROR_DOM_BAD_URI: Access to restricted URI denied 1012 true",
+            "undefined", "undefined", "undefined"])
+
     def test_control_values_across_windows(self):
         """A same-origin frame's members find the value, default value and selection of the page's controls,
         and the page's those a frame's members set; a reset by either drops them (GAPS B538)."""

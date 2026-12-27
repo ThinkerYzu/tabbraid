@@ -1,0 +1,8 @@
+{
+  "about": "a form whose action the page may not load, such as file: or chrome: (GAPS B630): submit() throws a DOMException NS_ERROR_DOM_BAD_URI, requestSubmit(), clicks and events do not",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 16
+}

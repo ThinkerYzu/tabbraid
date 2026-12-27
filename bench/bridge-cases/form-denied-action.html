@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- A form whose action parses but may not be loaded by its page (file:, chrome:, ...), against release Firefox:
+     bench/compare_bridge.py form-denied-action (GAPS B630). Only form.submit() throws. Loaded from ws_echo.py,
+     as form-bad-action is (form-denied-action.case.json). -->
+<html><head><meta charset="utf-8"><title>form-denied-action</title></head><body><p>form denied action</p>
+<script>
+// (a wrong navigation can load this page in a frame)
+if (parent === window) (async function () {
+  const log = window.__log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const DENIED = "file:///nothing";
+  let title = "";
+  const note = text => log.push(title + ": " + text);
+  const describe = e => [Object.prototype.toString.call(e), e.name, JSON.stringify(e.message), "code " + e.code,
+    "instanceof Error " + (e instanceof Error), "DOMException " + (e instanceof DOMException), String(e).replace(/ {2}location.*/, ""), "own " + Object.getOwnPropertyNames(e)].join(" | ");
+  const attempt = f => { try { note("returned " + f()); } catch (e) { note("threw " + describe(e)); } };
+  const brief = f => { try { note("returned " + f()); } catch (e) { note("threw " + e.name + " " + e.code); } };
+  addEventListener("error", e => note("window error " + (e.error ? e.error.name : e.message)));
+  addEventListener("unhandledrejection", e => note("rejection"));
+
+  const box = document.body.appendChild(document.createElement("div"));
+  // a form of `doc`'s body: its events are noted
+  const make = (action, { attributes = "", controls = "", doc = document } = {}) => {
+    const d = doc.createElement("div");
+    d.innerHTML = `<form target="nothing" ${attributes}><input name="n" value="1">${controls}</form>`;
+    const form = d.firstChild;
+    if (action !== null) form.setAttribute("action", action);
+    (doc === document ? box : doc.body).appendChild(form);
+    for (const type of ["submit", "formdata"]) form.addEventListener(type, () => note(type + " event"));
+    return form;
+  };
+  const target = document.body.appendChild(document.createElement("iframe"));
+  target.name = "nothing";
+  const BUTTON = '<button name="s" value="B">go</button>';
+  const run = async (name, f) => { title = name; await f(); await sleep(20); };
+
+  // every way to submit
+  await run("submit()", () => attempt(() => make(DENIED).submit()));
+  await run("submit(), post", () => attempt(() => make(DENIED, { attributes: 'method="post"' }).submit()));
+  await run("requestSubmit()", () => attempt(() => make(DENIED).requestSubmit()));
+  await run("button.click()", () => attempt(() => make(DENIED, { controls: BUTTON }).querySelector("button").click()));
+  await run("formaction, click", () => attempt(() => { const b = make("/frame", { controls: BUTTON }).querySelector("button"); b.setAttribute("formaction", DENIED); b.click(); }));
+  await run("a submit event", () => attempt(() => make(DENIED).dispatchEvent(new Event("submit", { cancelable: true }))));
+  await run("submit() in a click listener", () => attempt(() => { const f = make(DENIED, { controls: BUTTON }), b = f.querySelector("button"); b.addEventListener("click", e => { e.preventDefault(); attempt(() => f.submit()); }); b.click(); }));
+  await run("submit() not caught in a listener", () => attempt(() => { const f = make(DENIED); f.addEventListener("submit", e => { e.preventDefault(); f.submit(); }); f.requestSubmit(); }));
+  await run("not in a document", () => attempt(() => { const f = make(DENIED); f.remove(); f.submit(); }));
+  await run("corrected by formdata", () => attempt(() => { const f = make(DENIED); f.addEventListener("formdata", () => f.setAttribute("action", "about:blank#x")); f.submit(); }));
+  await run("method dialog", () => attempt(() => make(DENIED, { attributes: 'method="dialog"' }).submit()));
+  for (const action of [DENIED, "http://a b/"]) await run("method dialog, in a dialog, " + action, () => attempt(() => { const f = make(action, { attributes: 'method="dialog"' }), d = document.createElement("dialog"); box.appendChild(d).appendChild(f); f.submit(); }));
+  await run("new DOMException", () => note(new DOMException("x", "NS_ERROR_DOM_BAD_URI").code));
+  await run("no target", () => attempt(() => { const f = make(DENIED); f.removeAttribute("target"); f.submit(); }));
+  await run("target _blank", () => attempt(() => { const f = make(DENIED); f.target = "_blank"; f.submit(); }));
+
+  // the form in a frame's document, and the exception's realm
+  const frame = document.body.appendChild(document.createElement("iframe"));
+  const thrown = f => { try { f(); note("returned"); } catch (e) { note("threw " + e.name + " of the " + (e instanceof DOMException ? "page" : e instanceof frame.contentWindow.DOMException ? "frame" : "neither")); } };
+  await run("in a frame, the page's form", () => thrown(() => frame.contentDocument.body.appendChild(make(DENIED)).submit()));
+  await run("in a frame, the frame's form", () => thrown(() => make(DENIED, { doc: frame.contentDocument }).submit()));
+  await run("in the page, the frame's submit()", () => thrown(() => frame.contentWindow.HTMLFormElement.prototype.submit.call(make(DENIED))));
+
+  // which actions
+  const own = URL.createObjectURL(new Blob(["x"], { type: "text/plain" }));
+  const ACTIONS = ["file:", "file://h/a", "FILE:///a", "chrome://browser/content/", "chrome://global/skin/global.css", "resource://gre/", "resource://content-accessible/plaintext.css",
+    "view-source:http://a/", "view-source:nosuchscheme:x", "view-source:about:blank", "about:blank", "about:blank#x", "about:blank?x", "about:BLANK", "about:srcdoc", "about:config", "about:support", "about:mozilla", "about:license", "about:neterror", "about:home", "about:newtab",
+    "about:reader?url=http://a/", "about:nosuchpage", "about:", "about:CONFIG", "about:config?x", "about:config#x",
+    "moz-extension://00000000-0000-0000-0000-000000000000/a", "moz-icon://.txt?size=16", "moz-icon:file:///a.txt", "moz-src:///a", "moz-page-thumb://thumbnails/", "page-icon:http://a/", "moz-safe-about:blank", "moz-safe-about:config", "moz-newtab-wallpaper://a", "moz-cached-ogp://a", "moz-cached-ohttp://a", "cached-favicon:http://a/", "moz-newtab-remote-renderer://a", "moz-nullprincipal:{a}", "indexeddb://a/", "moz-storage:x", "moz-remote-page://a/",
+    "jar:file:///a.jar!/b", "jar:http://a/b.jar!/c", "blob:http://a/00000000-0000-0000-0000-000000000000", "blob:nothing", "blob:null/x", "OWN BLOB", "blob:ORIGIN/00000000-0000-0000-0000-000000000000",
+    "data:text/plain,x", "javascript:void 0", "mailto:a@b", "tel:1", "ftp://a/", "ws://a/", "wss://a/", "nosuchscheme:x", "android:x", "web+a:x", "cid:x", "mid:x", "news:x", "sms:1", "x-moz-ews:a", "smb://a/", "filesystem:http://a/", "feed:http://a/", "pcast:http://a/", "wyciwyg://a", "rtsp://a/", "gopher://a/", "imap://a/", "javascript:chrome://a/"];
+  const actual = a => (a === "OWN BLOB" ? own : a.replace("ORIGIN", location.origin));
+  for (const action of ACTIONS) await run("action " + action, () => brief(() => make(actual(action)).submit()));
+
+  // a base the page may not load, and a relative action
+  const base = document.head.appendChild(document.createElement("base"));
+  for (const href of ["file:///a/", "chrome://browser/content/", "resource://gre/"]) {
+    base.setAttribute("href", href);
+    await run("base " + href + ", action b", () => brief(() => make("b").submit()));
+    await run("base " + href + ", no action", () => brief(() => make(null).submit()));
+  }
+  base.remove();
+
+  // a frame with an opaque origin, and a srcdoc one
+  const inside = `<script>onmessage = e => { const out = []; for (const a of e.data) { document.body.innerHTML = '<iframe name="n"></iframe><form target="n"></form>'; const f = document.forms[0]; f.setAttribute("action", a === "MINE" ? URL.createObjectURL(new Blob(["x"])) : a);
+    try { out.push(a + " returned " + f.submit()); } catch (x) { out.push(a + " threw " + x.name + " " + x.code); } } parent.postMessage(out, "*"); };<\/script><body>`;
+  const answers = (el, name) => run(name, async () => {
+    await new Promise(r => { el.onload = r; document.body.appendChild(el); });
+    const got = new Promise(r => addEventListener("message", e => r(e.data), { once: true }));
+    el.contentWindow.postMessage(["file:///a", "chrome://browser/content/", "about:config", "about:blank", own, "MINE", "nosuchscheme:x"], "*");
+    for (const line of await Promise.race([got, sleep(5000).then(() => ["no answer"])])) note(line.replaceAll(own, "OWN BLOB"));
+  });
+  const sandboxed = document.createElement("iframe");
+  sandboxed.setAttribute("sandbox", "allow-scripts allow-forms");
+  sandboxed.srcdoc = inside;
+  await answers(sandboxed, "opaque origin");
+  const srcdoc = document.createElement("iframe");
+  srcdoc.srcdoc = inside;
+  await answers(srcdoc, "srcdoc");
+
+  title = "end";
+  note("the page is " + (document.querySelector("p") ? "here" : "gone"));
+  log.push("done");
+})();
+</script></body></html>

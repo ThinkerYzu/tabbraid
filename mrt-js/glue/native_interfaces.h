@@ -76,14 +76,14 @@ static_assert(SLOT_COUNT < kNativeSlotBase, "global slots and registry indexes o
 enum { EXC_NAME, EXC_MESSAGE, EXC_CODE, EXC_QUOTA, EXC_REQUESTED, EXC_SLOTS };
 static const JSClass kExceptionStateClass = {"DOMExceptionState", JSCLASS_HAS_RESERVED_SLOTS(EXC_SLOTS)};
 
-// The error names table's legacy codes (#dfn-error-names-table).
+// The error names table's legacy codes (#dfn-error-names-table), and that of a name of Gecko's own (domerr.msg).
 static const NativeConst kDOMExceptionNameCodes[] = {
     {"IndexSizeError", 1}, {"HierarchyRequestError", 3}, {"WrongDocumentError", 4}, {"InvalidCharacterError", 5},
     {"NoModificationAllowedError", 7}, {"NotFoundError", 8}, {"NotSupportedError", 9}, {"InUseAttributeError", 10},
     {"InvalidStateError", 11}, {"SyntaxError", 12}, {"InvalidModificationError", 13}, {"NamespaceError", 14},
     {"InvalidAccessError", 15}, {"TypeMismatchError", 17}, {"SecurityError", 18}, {"NetworkError", 19},
     {"AbortError", 20}, {"URLMismatchError", 21}, {"QuotaExceededError", 22}, {"TimeoutError", 23},
-    {"InvalidNodeTypeError", 24}, {"DataCloneError", 25}, {nullptr, 0}};
+    {"InvalidNodeTypeError", 24}, {"DataCloneError", 25}, {"NS_ERROR_DOM_BAD_URI", 1012}, {nullptr, 0}};
 static const NativeConst kDOMExceptionConsts[] = {
     {"INDEX_SIZE_ERR", 1}, {"DOMSTRING_SIZE_ERR", 2}, {"HIERARCHY_REQUEST_ERR", 3}, {"WRONG_DOCUMENT_ERR", 4},
     {"INVALID_CHARACTER_ERR", 5}, {"NO_DATA_ALLOWED_ERR", 6}, {"NO_MODIFICATION_ALLOWED_ERR", 7},

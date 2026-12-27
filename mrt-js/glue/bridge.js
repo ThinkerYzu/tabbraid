@@ -15334,8 +15334,20 @@
       return reflectApply(ownDispatch, form, [trustEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter }))]);
     } finally { submitEvents.delete(form); }
   }
+  // Whether this document may submit a form to `url`: Gecko's CheckLoadURIWithPrincipal in GetActionURL
+  // (GAPS B630). A scheme that Firefox does not know is allowed.
+  const DENIED_SCHEMES = new Set(["chrome:", "resource:", "view-source:", "ws:", "wss:", "jar:", "indexeddb:", "page-icon:", "cached-favicon:",
+    "moz-extension:", "moz-icon:", "moz-src:", "moz-page-thumb:", "moz-newtab-wallpaper:", "moz-newtab-remote-renderer:", "moz-cached-ohttp:"]);
+  function maySubmitTo(url) {
+    const { protocol } = url;
+    if (protocol === "about:") return ["blank", "srcdoc"].includes(url.pathname.toLowerCase());
+    if (protocol === "file:") return !opaqueOrigin && parseURL(cookiePrincipal()).protocol === "file:";
+    // (blob:null/... is any opaque origin's: this window's own is one that still exists)
+    if (protocol === "blob:") return url.origin === global.origin && (!opaqueOrigin || __mrtBlobURL(3, url.href));
+    return !DENIED_SCHEMES.has(protocol);
+  }
   // The submission of `entries`, by the URL, base and target of this window's document, which has the form.
-  // Returns undefined, or geckoException's arguments for the error with which Gecko's BuildSubmission
+  // Returns undefined, or [name, nsresult, message] of the error with which Gecko's BuildSubmission
   // fails (GAPS B544): the caller makes the exception, in the window whose submit() was called
   function sendForm(form, submitter, { user, encoding, entries, page }) {
     const attr = (name, formName) => (submitter && hasAttribute(submitter, formName) ? readAttribute(submitter, formName) : readAttribute(form, name));
@@ -15354,11 +15366,16 @@
       let dialog = form;
       do dialog = reflectApply(nodeParent, dialog, []); while (dialog && !(isHTMLElement(dialog) && dialog.localName === "dialog"));
       if (!dialog) return ["NS_ERROR_FAILURE", 0x80004005, "Failure"];
+      // (its action is not looked at: GetFromForm)
+      return refuseNavigation(pageURL.href, "form method dialog not supported");
     }
     // (the action's own query is in the document's encoding, whatever accept-charset says: GetActionURL)
     try { url = parseURL(resolveInDocument(action, documentBase(), form.ownerDocument)); }
     catch (e) { return ["NS_ERROR_MALFORMED_URI", 0x804b000a, "The URI is malformed"]; }
-    if (method === "dialog") return refuseNavigation(url.href, "form method dialog not supported");
+    if (!maySubmitTo(url)) {
+      refuseNavigation(url.href, "a page may not submit a form to this URL");
+      return ["NS_ERROR_DOM_BAD_URI", 0x805303f4, "Access to restricted URI denied"];
+    }
     // (made now, or kept while a click of one of the form's controls is under way; a dialog's is not kept)
     const held = heldForms.get(form);
     const submit = go => { if (held) held.submission = go; else go(); };
@@ -15435,7 +15452,10 @@
       defM("HTMLFormElement", "reset", function reset() { resetForm(this, true); });
       defM("HTMLFormElement", "submit", function submit() {
             const failure = submitForm(this, null, { request: false, user: false });
-            if (failure) throw geckoException(...failure);
+            if (!failure) return;
+            const [name, result, message] = failure;
+            // (an nsresult of Gecko's DOM module, 0x8053...., is a DOMException)
+            throw result >>> 16 === 0x8053 ? new DOMException(message, name) : geckoException(name, result, message);
           });
       defM("HTMLFormElement", "requestSubmit", function requestSubmit(submitter) {
             if (submitter !== undefined && submitter !== null) {
