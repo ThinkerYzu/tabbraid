@@ -1293,6 +1293,13 @@
   const workers = share("workers", () => new Map());
   function runWorkerTask(id) {
     const out = jsonParse(__mrtWorker(3, id));
+    // Each item carries the worker's time (`at`), kept no later than now on this clock.
+    //
+    // A global's clock leaves out its own waits for the bridge, so the worker's can be ahead of this
+    // one: an answer already here would wait for the difference. bridge.js's workerReceive does the
+    // same for what comes to a worker.
+    const now = clockNow();
+    for (const item of out) item.at = mathMin(item.at, now);
     const deliver = workers.get(id);
     if (deliver) deliver(out);
   }

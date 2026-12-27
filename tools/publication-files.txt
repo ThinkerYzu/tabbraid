@@ -262,6 +262,7 @@ bench/bridge-cases/worker-apis-child.js
 bench/bridge-cases/worker-apis-data.txt
 bench/bridge-cases/worker-apis-worker.js
 bench/bridge-cases/worker-apis.html
+bench/bridge-cases/worker-clock-skew.html
 bench/bridge-cases/worker-helper.js
 bench/bridge-cases/worker-import-other.js
 bench/bridge-cases/worker-import-throw.js

@@ -26043,8 +26043,12 @@
       // a message from the parent (an envelope as JSON): a task at the parent's time, or waiting for
       // the script. A shared worker's is a connection ({connect}). A message for a port ({port, m})
       // goes to the port, or waits for it (routePort).
-      workerReceive(json, at) {
+      workerReceive(json, sentAt) {
         if (closing) return;
+        // `sentAt` is on the sender's clock, which can be ahead of this one: by the time this worker took
+        // to start, and by its waits for the bridge. What was sent is never due later than now
+        // (prelude.js's runWorkerTask does the same for the page).
+        const at = mathMin(sentAt, clockNow());
         const data = jsonParse(json);
         if ("port" in data) { routePort(data.port, data.m, true, at); return; }
         if ("locks" in data) { global.__mrt.queueAt(() => locksFromHub(data.locks), at); return; }

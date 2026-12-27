@@ -1,0 +1,64 @@
+<!doctype html>
+<!-- Messages between a page and its workers when their clocks differ, against release Firefox:
+     bench/compare_bridge.py worker-clock-skew. In the runtime each global's clock leaves out its own waits
+     for the bridge, so the clocks drift apart; here one is moved ahead by seconds (`skew`, nothing in
+     Firefox). Each line says whether an answer came at once: over the Worker, over a port, from a nested
+     worker, over a port between two workers, and from a shared worker. -->
+<html><head><meta charset="utf-8"><title>worker-clock-skew</title></head><body><script>
+(async function () {
+  const log = window.__log = [];
+  const skew = ms => { if (typeof __mrt !== "undefined") __mrt.setClock(__mrt.clockNow() + ms); };
+  const source = `
+    const skew = ${skew};
+    let port = null, nested = null;
+    self.onmessage = e => {
+      const d = e.data;
+      if (d.cmd === "skew") { skew(d.ms); postMessage("skewed"); }
+      else if (d.cmd === "port") { port = e.ports[0]; port.onmessage = m => port.postMessage(m.data); postMessage("port"); }
+      else if (d.cmd === "peer") { port = e.ports[0]; port.onmessage = m => postMessage(m.data); postMessage("peer"); }
+      else if (d.cmd === "to peer") port.postMessage("peer answer");
+      else if (d.cmd === "nest") {
+        nested = new Worker(URL.createObjectURL(new Blob(["onmessage = e => postMessage(e.data); postMessage('nested')"])));
+        nested.onmessage = m => postMessage(m.data);
+      } else if (d.cmd === "to nested") nested.postMessage("nested answer");
+      else postMessage(d);
+    };`;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  const answer = (from, send) => new Promise(r => {
+    from.addEventListener("message", e => r(e.data), { once: true });
+    send();
+  });
+  // whether the answer came within a second of real time: the clocks differ by 4 s or more
+  const check = async (what, from, send) => {
+    const before = Date.now();
+    const got = await answer(from, send);
+    log.push(what + ": " + JSON.stringify(got) + (Date.now() - before < 1000 ? " at once" : " late"));
+  };
+  const w = new Worker(url), a = new Worker(url);
+  const channel = new MessageChannel(), between = new MessageChannel();
+  channel.port1.start();
+  await answer(w, () => w.postMessage({ cmd: "port" }, [channel.port2]));
+  await answer(w, () => w.postMessage({ cmd: "nest" }));
+  const b = new Worker(url);
+  await answer(a, () => a.postMessage({ cmd: "peer" }, [between.port1]));
+  await answer(b, () => b.postMessage({ cmd: "peer" }, [between.port2]));
+  const shared = new SharedWorker(URL.createObjectURL(new Blob(["onconnect = e => { const p = e.ports[0]; p.onmessage = m => p.postMessage(m.data); }"])));
+  shared.port.start();
+  await answer(shared.port, () => shared.port.postMessage("ready"));
+  const all = async when => {
+    await check(when + ", worker", w, () => w.postMessage("echo"));
+    await check(when + ", port", channel.port1, () => channel.port1.postMessage("echo"));
+    await check(when + ", nested", w, () => w.postMessage({ cmd: "to nested" }));
+    await check(when + ", a to b", b, () => a.postMessage({ cmd: "to peer" }));
+    await check(when + ", b to a", a, () => b.postMessage({ cmd: "to peer" }));
+    await check(when + ", shared", shared.port, () => shared.port.postMessage("echo"));
+  };
+  skew(4000);
+  await all("page ahead");
+  await check("skew w", w, () => w.postMessage({ cmd: "skew", ms: 12000 }));
+  await check("skew a", a, () => a.postMessage({ cmd: "skew", ms: 20000 }));
+  await all("workers ahead");
+  w.terminate(); a.terminate(); b.terminate();
+  log.push("done");
+})().catch(e => window.__log.push("case threw " + e));
+</script></body></html>
