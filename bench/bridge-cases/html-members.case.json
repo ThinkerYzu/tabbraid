@@ -1,0 +1,3 @@
+{
+  "about": "members of HTML element interfaces that are not plain reflected attributes (GAPS B638): the media constants, map.areas, iframe.getSVGDocument, a script's own innerText and textContent, and selectedcontent as a plain HTMLElement"
+}

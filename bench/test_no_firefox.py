@@ -813,6 +813,21 @@ log(rel(document.baseURI), rel(a.href), rel(img.src));
         self.assertEqual(want[-1], "end")
         self.assertEqual(lines[-1], want)
 
+    def test_html_members(self):
+        """Task 0fd656e0 (B638): the media constants, map.areas, iframe.getSVGDocument, a script's own innerText
+        and textContent and selectedcontent, as in Firefox 162 (html-members.firefox.json, the log of
+        compare_bridge.py html-members)."""
+        name = "html-members.html"
+        self.root.joinpath(name).write_bytes((HERE / "bridge-cases" / name).read_bytes())
+        result, data = self.run_page("html-members")
+        self.assert_standalone(result, data)
+        log = (self.root / "logs" / "html-members.log").read_text()
+        lines = [json.loads(line.split("CASELOG ", 1)[1]) for line in log.splitlines() if "CASELOG [" in line]
+        self.assertTrue(lines, log[-2000:])
+        want = json.loads((HERE / "bridge-cases/html-members.firefox.json").read_text())
+        self.assertEqual(want[-1], "end")
+        self.assertEqual(lines[-1], want)
+
     def test_cell_nowrap_quirks(self):
         """Task 4144a7b4 (B591): nowrap on a cell with a width, in quirks mode, as in Firefox 162
         (cell-nowrap-quirks.firefox.json, the log of compare_bridge.py cell-nowrap-quirks)."""

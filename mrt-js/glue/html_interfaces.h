@@ -2,7 +2,7 @@
 // dom/webidl/HTML*Element.webidl. Do not edit; run the script again when the tree moves.
 
 // The HTML element interfaces below HTMLElement, parents before children.
-static const int HTML_INTERFACE_COUNT = 71;
+static const int HTML_INTERFACE_COUNT = 70;
 static const char* const kHTMLInterfaceNames[HTML_INTERFACE_COUNT] = {
     "HTMLAnchorElement",
     "HTMLUnknownElement",
@@ -59,7 +59,6 @@ static const char* const kHTMLInterfaceNames[HTML_INTERFACE_COUNT] = {
     "HTMLProgressElement",
     "HTMLScriptElement",
     "HTMLSelectElement",
-    "HTMLSelectedContentElement",
     "HTMLSlotElement",
     "HTMLSourceElement",
     "HTMLSpanElement",
@@ -133,7 +132,6 @@ static const int kHTMLInterfaceParents[HTML_INTERFACE_COUNT] = {
     -1,  // HTMLProgressElement
     -1,  // HTMLScriptElement
     -1,  // HTMLSelectElement
-    -1,  // HTMLSelectedContentElement
     -1,  // HTMLSlotElement
     -1,  // HTMLSourceElement
     -1,  // HTMLSpanElement
@@ -264,33 +262,33 @@ static const struct {
     {"search", -1},
     {"section", -1},
     {"select", 54},
-    {"selectedcontent", 55},
+    {"selectedcontent", -1},
     {"small", -1},
-    {"slot", 56},
-    {"source", 57},
-    {"span", 58},
+    {"slot", 55},
+    {"source", 56},
+    {"span", 57},
     {"strike", -1},
     {"strong", -1},
-    {"style", 59},
+    {"style", 58},
     {"sub", -1},
     {"sup", -1},
-    {"table", 60},
-    {"tbody", 61},
-    {"td", 62},
-    {"textarea", 63},
-    {"tfoot", 61},
-    {"th", 62},
-    {"thead", 61},
-    {"template", 64},
-    {"time", 65},
-    {"title", 66},
-    {"tr", 67},
-    {"track", 68},
+    {"table", 59},
+    {"tbody", 60},
+    {"td", 61},
+    {"textarea", 62},
+    {"tfoot", 60},
+    {"th", 61},
+    {"thead", 60},
+    {"template", 63},
+    {"time", 64},
+    {"title", 65},
+    {"tr", 66},
+    {"track", 67},
     {"tt", -1},
     {"u", -1},
-    {"ul", 69},
+    {"ul", 68},
     {"var", -1},
-    {"video", 70},
+    {"video", 69},
     {"wbr", -1},
     {"xmp", 38},
 };

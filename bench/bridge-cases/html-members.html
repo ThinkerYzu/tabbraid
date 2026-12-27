@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Members of HTML elements that are not plain reflected attributes (GAPS B638)</title>
+<div id="root"></div>
+<script>
+const L = window.__log = [], root = document.getElementById("root");
+const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+const show = v => typeof v === "string" ? JSON.stringify(v) : String(v);
+const own = (o, k) => {
+  const d = Object.getOwnPropertyDescriptor(o, k);
+  if (!d) return "none";
+  return "value" in d ? `${typeof d.value === "function" ? `function ${d.value.name} ${d.value.length}` : d.value} ${d.writable} ${d.enumerable} ${d.configurable}`
+    : `${d.get && d.get.name} ${d.set && d.set.name} ${d.enumerable} ${d.configurable}`;
+};
+// The media constants, on the interface object and its prototype
+for (const k of ["NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE", "HAVE_NOTHING", "HAVE_METADATA", "HAVE_CURRENT_DATA",
+  "HAVE_FUTURE_DATA", "HAVE_ENOUGH_DATA"]) L.push(`${k}: ${own(HTMLMediaElement, k)}, ${own(HTMLMediaElement.prototype, k)}`);
+{
+  const v = document.createElement("video");
+  L.push(`video: ${v.readyState === v.HAVE_NOTHING} ${v.networkState === v.NETWORK_EMPTY} ${HTMLVideoElement.HAVE_ENOUGH_DATA} ${"HAVE_NOTHING" in new Audio()}`);
+}
+// map.areas: live, the same object, only the map's own children, only those of HTML
+{
+  const map = document.createElement("map");
+  L.push(`areas: ${own(HTMLMapElement.prototype, "areas")} ${attempt(() => Object.getOwnPropertyDescriptor(HTMLMapElement.prototype, "areas").get.call(root))}`);
+  const areas = map.areas, ids = () => `${areas.length} ${Array.from(areas, a => a.id)}`;
+  L.push(`empty: ${Object.prototype.toString.call(areas)} ${ids()} ${areas === map.areas}`);
+  map.innerHTML = "<area id=a name=first><p><area id=deep></p><area id=b><a id=no></a><area id=c>";
+  L.push(`filled: ${ids()} ${attempt(() => areas[1].id)} ${attempt(() => areas.item(2).id)} ${areas[3]} ${attempt(() => areas.namedItem("first").id)} ${attempt(() => areas.b.id)}`);
+  map.append(document.createElementNS("http://www.w3.org/2000/svg", "area"), document.createElementNS("http://www.w3.org/1999/xhtml", "AREA"));
+  L.push(`other: ${ids()}`);
+  map.firstChild.remove();
+  L.push(`removed: ${ids()} ${areas === map.areas} ${document.createElement("map").areas === areas}`);
+  map.areas = 1;
+  L.push(`set: ${areas === map.areas}`);
+}
+// A script's own innerText and textContent
+{
+  const P = HTMLScriptElement.prototype, s = document.createElement("script");
+  s.type = "text/plain";
+  for (const k of ["innerText", "textContent"]) {
+    const d = Object.getOwnPropertyDescriptor(P, k), out = [];
+    for (const v of ["a\nb", null, undefined, "", 7]) { s[k] = v; out.push(`${show(s[k])}/${show(s.text)}/${s.childNodes.length}`); }
+    L.push(`${k}: ${own(P, k)} ${attempt(() => d.get.call(root))} ${attempt(() => d.set.call(root, "x"))}: ${out.join(" ")}`);
+  }
+  s.innerHTML = ""; s.append("one ", document.createElement("b"), "two");
+  s.querySelector("b").textContent = "bold ";
+  L.push(`mixed: ${show(s.text)} ${show(s.textContent)} ${show(s.innerText)}`);
+  root.append(s);
+  L.push(`in the page: ${show(s.innerText)} ${show(s.textContent)}`);
+  const run = document.createElement("script");
+  root.append(run);
+  run.textContent = "window.ran = (window.ran || 0) + 1";
+  L.push(`runs: ${window.ran}`);
+  const run2 = document.createElement("script");
+  run2.innerText = "window.ran += 1";
+  root.append(run2);
+  L.push(`runs: ${window.ran}`);
+  root.textContent = "";
+}
+// selectedcontent has no interface of its own
+{
+  const el = document.createElement("selectedcontent");
+  root.innerHTML = "<selectedcontent>x</selectedcontent>";
+  L.push(`selectedcontent: ${typeof window.HTMLSelectedContentElement} ${el} ${root.firstChild} ${Object.getPrototypeOf(el) === HTMLElement.prototype}`);
+  root.textContent = "";
+}
+// iframe.getSVGDocument: the frame's document, whatever its type
+{
+  const f = document.createElement("iframe"), P = HTMLIFrameElement.prototype;
+  L.push(`getSVGDocument: ${own(P, "getSVGDocument")} ${"getSVGDocument" in document.createElement("frame")} ${attempt(() => P.getSVGDocument.call(root))} ${f.getSVGDocument()}`);
+  root.append(f);
+  L.push(`about:blank: ${f.getSVGDocument() === f.contentDocument} ${f.getSVGDocument()}`);
+  const g = document.createElement("iframe"), h = document.createElement("iframe");
+  g.srcdoc = "<p>text"; h.srcdoc = "<p>text"; h.sandbox = "";
+  let left = 2;
+  g.onload = h.onload = () => {
+    if (--left) return;
+    L.push(`srcdoc: ${g.getSVGDocument() === g.contentDocument} ${show(g.getSVGDocument().body.textContent)}`);
+    L.push(`sandboxed: ${h.getSVGDocument()} ${h.contentDocument}`);
+    g.remove();
+    L.push(`removed: ${g.getSVGDocument()}`);
+    L.push("end");
+  };
+  root.append(g, h);
+}
+</script>

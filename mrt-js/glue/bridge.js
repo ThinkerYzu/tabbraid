@@ -5234,6 +5234,11 @@
   // (a native stand-in over the piece "html-misc", over the reflected accessor taken here)
   const scriptAsync = isWorker ? undefined : objectGetOwnPropertyDescriptor(HTMLScriptElement.prototype, "async");
   if (!isWorker) lazyMember(HTMLScriptElement.prototype, "async", "accessor", 0, LAZY_MISC);
+  // map.areas and iframe.getSVGDocument(), over the same piece (GAPS B638)
+  if (!isWorker) {
+    onHTMLInterface("HTMLMapElement", ({ prototype: proto }) => lazyMember(proto, "areas", "getter", 0, LAZY_MISC));
+    onHTMLInterface("HTMLIFrameElement", ({ prototype: proto }) => lazyMember(proto, "getSVGDocument", "method", 0, LAZY_MISC));
+  }
   // dataset: Gecko's nsDOMStringMap, the C++ layer's (native_lists.h, task e9dce): a legacy platform
   // object with a named getter, setter and deleter over the element's data-* attributes, one per
   // element. The interface's name goes on the global here, where the global's key order has it.
@@ -5248,6 +5253,8 @@
   // (native stand-ins over the piece "html-text", below; native_html.h, task bd9f6)
   if (!isWorker) for (const name of ["HTMLAnchorElement", "HTMLScriptElement", "HTMLTitleElement"]) onHTMLInterface(name, C => {
     lazyMember(C.prototype, "text", "accessor", 0, LAZY_HTML_TEXT);
+    // (a script has its own of these two, for Trusted Types: HTMLScriptElement.webidl, GAPS B638)
+    if (name === "HTMLScriptElement") for (const own of ["innerText", "textContent"]) lazyMember(C.prototype, own, "accessor", 0, LAZY_HTML_TEXT);
   });
 
   // ---- DOM APIs written in JS over the native ones (DESIGN "The DOM APIs"; phase 2 moves the
@@ -5355,13 +5362,15 @@
         text.appendData(next.data);
         next.remove();
       };
-      def("HTMLElement", "innerText", function () {
+      for (const name of ["HTMLElement", "HTMLScriptElement"]) def(name, "innerText", function () {
         checkThis(this, "get innerText");
         return __mrtInnerText(this);
       }, ceReactions(function (v) {
         checkThis(this, "set innerText");
         __mrtReplaceChildren(this, textToNode(this.ownerDocument, domString(v)));
       }));
+      const nodeText = objectGetOwnPropertyDescriptor(Node.prototype, "textContent");
+      def("HTMLScriptElement", "textContent", nodeText.get, nodeText.set);
       def("HTMLElement", "outerText", function () {
         checkThis(this, "get outerText");
         return __mrtInnerText(this);
@@ -11736,6 +11745,11 @@
   if (!isWorker) for (const [name, kind, length] of [["play", "promise", 0], ["pause", "method", 0], ["load", "method", 0], ["canPlayType", "method", 1]]) {
     lazyMember(HTMLMediaElement.prototype, name, kind, length, LAZY_MEDIA);
   }
+  // the constants of networkState and readyState (HTMLMediaElement.webidl; GAPS B638)
+  if (!isWorker) objectEntries({ NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+    HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 }).forEach(([k, v]) => {
+    for (const o of [HTMLMediaElement, HTMLMediaElement.prototype]) defineOwn(o, k, { value: v, enumerable: true });
+  });
   // MediaError (dom/html/MediaError.cpp): what a media element's `error` is; nothing loads here, so
   // none is ever made, but its constants are read by players
   class MediaError {
@@ -20289,8 +20303,8 @@
       setterSink(HTMLScriptElement.prototype, "src", "TrustedScriptURL", "HTMLScriptElement src");
       setterSink(HTMLScriptElement.prototype, "text", "TrustedScript", "HTMLScriptElement text");
       // HTMLScriptElement's own textContent and innerText (HTMLScriptElement.webidl)
-      for (const [name, from] of [["textContent", Node.prototype], ["innerText", HTMLElement.prototype]]) {
-        const d = objectGetOwnPropertyDescriptor(from, name);
+      for (const name of ["textContent", "innerText"]) {
+        const d = objectGetOwnPropertyDescriptor(HTMLScriptElement.prototype, name);
         if (d) defineOwn(HTMLScriptElement.prototype, name, { ...d, set: { [name](v) {
           const s = checked(v, "TrustedScript", "HTMLScriptElement " + name, `HTMLScriptElement.${name} setter`);
           within(() => d.set.call(this, s));
@@ -26215,6 +26229,14 @@
         return crossFrameOf.has(this) ? null : frameContent.document.get.call(this);
       });
     }
+    // (HTMLIFrameElement::GetSVGDocument: the frame's document, of any type)
+    lazyDefM("HTMLIFrameElement", "getSVGDocument", function () { return lazyImpls["HTMLIFrameElement.get contentDocument"].call(this); });
+    // (HTMLMapElement::Areas: the map's own HTML area children, not those deeper in it, which the
+    // standard counts too; one live list per map)
+    lazyDef("HTMLMapElement", "areas", function () {
+      return sameObject(this, "areas", () => liveList(HTMLCollection, () => arrayFrom(this.childNodes).filter(c =>
+        c.nodeType === 1 && c.localName === "area" && c.namespaceURI === "http://www.w3.org/1999/xhtml"), { depends: LIST_TREE }));
+    });
     lazyDef("HTMLScriptElement", "async", scriptAsync.get, function (v) { global.__mrt.scriptAsyncSet(this); scriptAsync.set.call(this, v); });
     // @END html-misc
   };

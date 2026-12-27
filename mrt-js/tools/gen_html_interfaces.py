@@ -26,11 +26,16 @@ def strip_comments(text):
 
 # ---- the tag list ----
 
+# interfaces behind a preference that is off in Firefox 162 (dom.select.customizable_select.enabled):
+# their tags are plain HTMLElements there
+DISABLED = {"HTMLSelectedContentElement"}
+
 tags = []  # (tag, interface name or None for HTMLElement)
 for line in open(os.path.join(TREE, "parser/htmlparser/nsHTMLTagList.inc")):
     m = re.match(r"HTML_TAG\((\w+),\s*\w+,\s*(\w+)\)", line)
     if m:
-        tags.append((m.group(1), "HTML%sElement" % m.group(2)))
+        name = "HTML%sElement" % m.group(2)
+        tags.append((m.group(1), None if name in DISABLED else name))
         continue
     m = re.match(r"HTML_HTMLELEMENT_TAG\((\w+)\)", line)
     if m:
