@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 43;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 54;
+pub const REGISTRY_VERSION: u64 = 55;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -948,6 +948,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     ("bridge.js pageURL", "frameURL"),
     ("bridge.js principalURL", "rebuild"),
     ("bridge.js loadGeneration", "save"),
+    // (task 23805dc2) the frame's navigation its document came from, compared with prelude.js's frameTurns
+    ("bridge.js documentTurn", "save"),
     // (task 64af4) a window of another origin: the driver's context its requests are served in, and
     // whether an ancestor is of another site (setBridgeContext)
     ("bridge.js bridgeContext", "save"),
@@ -974,7 +976,7 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
 /// 65c24): the loader calls the restored window's frameNavigated, which moves them from it, also for a
 /// frame that never loaded a document. Each needs a "save" rule. What else frameNavigated sets is the
 /// baseline's value, so a slot that differs is saved as any other.
-pub const FRAME_RESETS: &[&str] = &["bridge.js readyState", "bridge.js loadGeneration"];
+pub const FRAME_RESETS: &[&str] = &["bridge.js readyState", "bridge.js loadGeneration", "bridge.js documentTurn"];
 
 /// The object whose members a save writes for every window even when they equal the baseline (task
 /// a4a55e0e): loading the runtime sets them from the document's response and the clock, before the

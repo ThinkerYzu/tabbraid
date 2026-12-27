@@ -2962,14 +2962,15 @@
         }
       };
       // A navigation of the frame ends the request without an error event. Only in a frame of that frame
-      // is there an abort event (XMLHttpRequestMainThread::OnStopRequest, the "navigation" reason; B562).
+      // is there an abort event (XMLHttpRequestMainThread::OnStopRequest, the "navigation" reason; B562),
+      // and when document.open ends it (B565).
       const generation = this._fetchGeneration = {};
-      const load = trackOtherLoad(nested => {
+      const load = trackOtherLoad(aborts => {
         if (this._aborted || this._fetchGeneration !== generation) return;
         this._fetchGeneration = null;
         this.readyState = 4;
         resetResponse(this);
-        for (const type of nested ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
+        for (const type of aborts ? ["readystatechange", "abort", "loadend"] : ["readystatechange", "loadend"]) {
           this.dispatchEvent(trustEvent(new Event(type)));
         }
       });
@@ -6481,14 +6482,18 @@
   // A navigation of the frame ends them too (B562).
   const otherLoads = new Set();
   // Adds a load to otherLoads, as trackLoad does. `cancelled` tells the page that it was cancelled, given
-  // whether that was in a frame of the navigated one; `unblock` lets the load event go on. The function
-  // returned may get `stopped`, called when it is cancelled, before any event, and `last`, whether its
-  // event comes after the others'.
+  // whether an XMLHttpRequest gets an abort event (in a frame of the navigated one, or by document.open);
+  // `unblock` lets the load event go on. The function returned may get `stopped`, called when it is
+  // cancelled, before any event, and `last`, whether its event comes after the others'.
   function trackOtherLoad(cancelled, unblock = () => {}) {
     const end = trackLoad(isFrameWindow ? otherLoads : new Set(), unblock, null, null);
     end.cancelled = cancelled;
     return end;
   }
+  // This frame's navigation (frameTurn) that its document came from, or that ended without a new one:
+  // while the frame's count is another, a navigation has started that has no document yet.
+  let documentTurn = ownFrameTurn();
+  const frameNavigates = () => isFrameWindow && ownFrameTurn() !== documentTurn;
   function ownFrameTurn() {
     if (!isFrameWindow) return 0;
     try {
@@ -6506,6 +6511,24 @@
     for (const end of [...writtenLoads]) end.drop();
   }
   function dropOtherLoads() { for (const end of [...otherLoads]) end.drop(); }
+  // document.open ends them when it stops the document's own load, or a navigation that has started
+  // (`navigates`). Unlike a navigation it gives an XMLHttpRequest its abort event, but one that started
+  // before the navigation was ended by that (nsDocShell::Stop after InternalLoad's; B565).
+  //
+  // The page hears of it in a task, as Firefox's channels end after document.open.
+  function endOpenedLoads(navigates) {
+    const opened = document, turn = ownFrameTurn(), ended = [...otherLoads];
+    if (ended.length === 0) return;
+    for (const end of ended) end.drop();
+    global.__mrt.queueTask(() => {
+      for (const end of ended) if (end.stopped) end.stopped();
+      for (const end of ended) {
+        if (document !== opened) return;
+        global.__mrt.enterCallback();
+        try { end.cancelled(!navigates || end.turn === turn); } finally { global.__mrt.leaveCallback(); }
+      }
+    });
+  }
   // The same for what scripts inserted
   function dropInsertedLoads() {
     orderedScripts.length = 0;
@@ -6639,6 +6662,7 @@
       if (end !== null && parseEnd === end) runParseEnd(end);
     });
     return () => {
+      if (turn !== null) documentTurn = turn;
       for (const stay of stays) if (stay) stay();
       if (!written || document !== stopped || writtenParsing || writtenEnded || readyState !== "interactive") return;
       if (!loadArmed) loadFired = true;
@@ -14159,7 +14183,7 @@
     const owner = isFrameWindow ? frameOwner() : null;
     if (!owner) return;
     owner.mrt.frameSubmission(owner.el);
-    owner.mrt.takeFrameTurn(owner.el);
+    documentTurn = owner.mrt.takeFrameTurn(owner.el);
     owner.mrt.stopFrameLoad(owner.el);
   }
   // Ends the navigation of the page's own window that has started, for stop() and document.open
@@ -22826,6 +22850,7 @@
       answerRedirected = !!answer && answer.endsWith(" redirected");
       documentAnswer = answer ? answer.replace(" redirected", "") + " " + withoutFragment(pageURL.href) : null;
       readyState = "loading";
+      documentTurn = ownFrameTurn();
       dropParserBlock();
       dropWrittenLoads();
       dropInsertedLoads();
@@ -22955,6 +22980,8 @@
     // (`caller`: the window whose script opened it)
     documentOpened(doc, caller) {
       if (doc !== document) return;
+      // (the initial about:blank document of a frame, not opened before)
+      const initial = isFrameWindow && principalURL === null && openedURL === null;
       if (isBlankFrame()) {
         try { openedURL = caller.__mrt.openerURL().replace(caller === global ? "" : /#.*$/s, ""); } catch (e) {}
         tellDocumentBase();
@@ -22962,14 +22989,24 @@
       // Document::Open's Stop also ends the window's navigation, or its answer would replace what is
       // written (B581, B600). A form or a reload that has not started yet is none, and loads afterwards; so
       // does a clicked link, whose navigation starts in a task of its own.
-      const waiting = navigation.pending;
+      // (a reload that has not started ends with the document's own load, though)
+      const waiting = navigation.pending, starts = !!waiting && (waiting.form || waiting.reload), navigates = !starts && frameNavigates();
+      const ownLoad = !writtenParsing && !writtenEnded && loadArmed && !loadFired;
+      // Its Stop ends what the document loads too, but only when the document is still in its own load, as
+      // the initial one counts to be, or a navigation has started; otherwise all that goes on
+      // (nsDocShell::GetIsAttemptingToNavigate; B565)
+      if (navigates || initial) {
+        endOpenedLoads(navigates);
+        dropInsertedLoads();
+        dropWrittenLoads();
+      }
       if (!isFrameWindow) endPageNavigation(true);
-      else if (!(waiting && (waiting.form || waiting.reload))) endFrameNavigation();
+      else if (!starts || (waiting.reload && ownLoad)) endFrameNavigation();
       stopParserBlock();
       // A document opened during its own load ends that load, without its load event (Document::Open's
       // Stop): what scripts inserted is dropped. (The embedder is told in a task: what is written and
       // closed in this one blocks the embedder's load by then.)
-      if (!writtenParsing && !writtenEnded && loadArmed && !loadFired) {
+      if (ownLoad) {
         const then = onLoaded;
         onLoaded = null;
         loadFired = true;
@@ -22977,8 +23014,12 @@
         loadGeneration++;
         onloadBlockCount = 0;
         onloadBlockers.clear();
+        endOpenedLoads(false);
         if (then) global.__mrt.queueTask(() => then(true));
-      } else if (parserWait !== null || (parseEnd !== null && !parseEnd.running)) dropInsertedLoads();
+      } else if (parserWait !== null || (parseEnd !== null && !parseEnd.running)) {
+        dropInsertedLoads();
+        endOpenedLoads(false);
+      }
       // (what a parser that reached its end left loading still runs, the deferred scripts after the
       // new parser's end: ScriptLoader::BeginDeferringScripts)
       if (writtenParsing) dropWrittenLoads();

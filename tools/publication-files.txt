@@ -2253,6 +2253,8 @@ bench/bridge-cases/number-language.html
 bench/bridge-cases/number-language.html.headers
 bench/bridge-cases/other-loads-navigated.case.json
 bench/bridge-cases/other-loads-navigated.html
+bench/bridge-cases/other-loads-opened.case.json
+bench/bridge-cases/other-loads-opened.html
 bench/bridge-cases/own-window-navigation-order.firefox.txt
 bench/bridge-cases/own-window-navigation-order.html
 bench/bridge-cases/own-window-open-loading.firefox.txt
