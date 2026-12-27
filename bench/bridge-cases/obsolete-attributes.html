@@ -91,5 +91,52 @@ for (const [tag, prop, values] of [["td", "scope", "row COL RowGroup colgroup ce
   L.push(`style: ${s.paddingLeft} ${s.paddingTop} ${t.borderSpacing} ${s.whiteSpace} ${getComputedStyle(hr).color}`);
   L.push("markup: " + root.innerHTML);
 }
+// The document's members that reflect its body's colors and its root element's dir (GAPS B636)
+{
+  const COLORS = { fgColor: "text", linkColor: "link", vlinkColor: "vlink", alinkColor: "alink", bgColor: "bgcolor" };
+  const parse = (markup, type = "text/html") => new DOMParser().parseFromString(markup, type);
+  for (const [prop, attr] of Object.entries(COLORS)) {
+    const doc = parse("<body>"), out = [show(doc[prop])];
+    for (const v of ["x", null, undefined, "", " Red ", 7]) {
+      doc[prop] = v;
+      out.push(`${show(doc[prop])}/${show(doc.body.getAttribute(attr))}`);
+    }
+    doc.body.setAttribute(attr, "ABC");
+    out.push(show(doc[prop]));
+    const d = Object.getOwnPropertyDescriptor(Document.prototype, prop);
+    L.push(`document.${prop}: ${prop in document} ${typeof d?.get} ${typeof d?.set} ${d?.enumerable} ${d?.configurable} ${attempt(() => d.get.call(root))} ${attempt(() => d.set.call(root, ""))}: ${out.join(" ")}`);
+  }
+  // a document without a body, or with another root, ignores what is set, after its conversion to a string
+  const removed = parse("<body bgcolor=a>"), second = parse("<body bgcolor=a>"), frames = parse("<frameset bgcolor=a>");
+  removed.body.remove();
+  second.documentElement.append(Object.assign(second.createElement("body"), { bgColor: "b" }));
+  const docs = { removed, second, frames, svg: parse("<svg xmlns='http://www.w3.org/2000/svg'><body xmlns='http://www.w3.org/1999/xhtml' bgcolor='a'/></svg>", "image/svg+xml"),
+    xhtml: parse("<html xmlns='http://www.w3.org/1999/xhtml' dir='RTL'><body bgcolor='a'/></html>", "application/xhtml+xml"), empty: new Document() };
+  for (const [name, doc] of Object.entries(docs)) {
+    const out = [show(doc.bgColor), show(doc.dir)];
+    let conversions = 0;
+    doc.bgColor = { toString() { conversions++; return "c"; } };
+    doc.dir = "ltr";
+    out.push(conversions, show(doc.bgColor), show(doc.dir), attempt(() => { doc.bgColor = Symbol(); return "set"; }), attempt(() => { doc.dir = Symbol(); return "set"; }));
+    L.push(`${name}: ${out.join(" ")} ${doc.documentElement ? new XMLSerializer().serializeToString(doc.documentElement) : "none"}`);
+  }
+  // the conversion comes before the body is looked up
+  const moved = parse("<body>"), other = moved.createElement("body");
+  moved.bgColor = { toString() { moved.body.replaceWith(other); return "late"; } };
+  L.push(`replaced while set: ${show(moved.bgColor)} ${show(other.getAttribute("bgcolor"))}`);
+  // dir
+  const doc = parse("<html dir=RTL>"), d = Object.getOwnPropertyDescriptor(Document.prototype, "dir"), out = [show(doc.dir)];
+  for (const v of ["LTR", "auto", "xyz", "", null, undefined, "rtl"]) {
+    doc.dir = v;
+    out.push(`${show(doc.dir)}/${show(doc.documentElement.getAttribute("dir"))}`);
+  }
+  L.push(`document.dir: ${"dir" in document} ${typeof d?.get} ${typeof d?.set} ${d?.enumerable} ${d?.configurable} ${attempt(() => d.get.call(root))}: ${out.join(" ")}`);
+  // the page's own document: mutation records and style
+  const o = new MutationObserver(() => {});
+  o.observe(document, { attributes: true, subtree: true, attributeOldValue: true });
+  document.bgColor = "#0a0b0c"; document.fgColor = "red"; document.linkColor = "blue"; document.dir = "rtl";
+  L.push("document records: " + o.takeRecords().map(r => `${r.target.localName}.${r.attributeName} ${show(r.oldValue)}`).join(", "));
+  L.push(`document style: ${getComputedStyle(document.body).backgroundColor} ${getComputedStyle(document.body).direction}`);
+}
 L.push("end");
 </script>

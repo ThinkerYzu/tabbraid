@@ -4167,6 +4167,9 @@
     for (const [prop, attr] of objectEntries({ imageSrcset: "imagesrcset", imageSizes: "imagesizes" })) reflectAs(prop, ["string", attr, "usv"]);
     for (const [prop, attr] of objectEntries({ compact: "compact", noShade: "noshade", noWrap: "nowrap", noHref: "nohref",
       declare: "declare", trueSpeed: "truespeed" })) reflectAs(prop, ["bool", attr]);
+    // a document's colors are its body's attributes (native_html.h's ReflectedElement; GAPS B636)
+    for (const [prop, attr] of objectEntries({ fgColor: "text", linkColor: "link", vlinkColor: "vlink", alinkColor: "alink",
+      bgColor: "bgcolor" })) nativeReflect(Document.prototype, prop, ["string", attr, "null-empty"]);
     reflectAs("codeBase", ["url", "codebase", "true"]);
     reflectAs("scope", ["enum", "scope", "row col rowgroup colgroup", ""]);
     reflectAs("kind", ["enum", "kind", "subtitles captions descriptions chapters metadata", "subtitles", "metadata"]);
@@ -8009,6 +8012,8 @@
   }
 
   if (!isWorker) lazyMember(Document.prototype, "title", "accessor", 0, LAZY_MISC);
+  // (the dir of its root <html> element, as a keyword)
+  if (!isWorker) nativeReflect(Document.prototype, "dir", ["enum", "dir", "ltr rtl auto", ""]);
   // the focused element: the bridge tab's, as the owner's input moves it (realsite --interactive,
   // inputEvents), or the one the page's focus() moved it to; once it has left the document, the body.
   // A focus() or blur() of the page's numbers itself (`seq`) and goes to the tab (mirrorFlush's

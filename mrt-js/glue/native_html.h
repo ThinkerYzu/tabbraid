@@ -242,8 +242,21 @@ static void ReflectRemove(JSContext* cx, uint32_t el, const std::string& attr) {
   RemoveAttrNS(cx, el, "", attr);
 }
 
+// The element whose attribute a reflected member of `node` reads and writes, or 0: `node` itself, except
+// for a Document's members. Those reflect the first <body> child of its <html> element (not a <frameset>:
+// Document::GetBodyElement), and `dir` the <html> element (Document::GetDir; GAPS B636).
+static uint32_t ReflectedElement(uint32_t node, const ReflectSpec& spec) {
+  if (NodeTypeOf(node) != 9) return node;
+  uint32_t html = FirstElementChild(node);
+  if (!html || !IsHTMLNamed(html, "html")) return 0;
+  if (spec.attr == "dir") return html;
+  uint32_t child = FirstChild(html);
+  while (child && !IsHTMLNamed(child, "body")) child = NextSibling(child);
+  return child;
+}
+
 enum { RF_SPEC, RF_CHECK };
-// The accessor's spec and element, `this` checked against its prototype's interface; null spec
+// The accessor's spec and node, `this` checked against its prototype's interface; null spec
 // (and the TypeError thrown) when `this` is not one.
 static const ReflectSpec* ReflectReceiver(JSContext* cx, const JS::CallArgs& args, uint32_t* el) {
   JSObject* callee = &args.callee();
@@ -265,7 +278,8 @@ static bool Reflected_get(JSContext* cx, unsigned argc, JS::Value* vp) {
   uint32_t el;
   const ReflectSpec* spec = ReflectReceiver(cx, args, &el);
   if (!spec) return false;
-  std::optional<std::string> v = NodeAttr(el, spec->attr.c_str());
+  el = ReflectedElement(el, *spec);
+  std::optional<std::string> v = el ? NodeAttr(el, spec->attr.c_str()) : std::nullopt;
   switch (spec->kind) {
     case RK_STRING:
       return ReflectedString(cx, v, args.rval());
@@ -368,12 +382,11 @@ static bool Reflected_set(JSContext* cx, unsigned argc, JS::Value* vp) {
     case RK_URL:
     case RK_ENUM: {
       std::string s;
-      if (spec->nullToEmpty && v.isNull()) {
-        ReflectWrite(cx, el, spec->attr, s);
-        return true;
-      }
-      if (!(spec->usv ? ArgUTF8(cx, v, s) : ArgDOMString(cx, v, s))) return false;
-      ReflectWrite(cx, el, spec->attr, s);
+      bool empty = spec->nullToEmpty && v.isNull();
+      if (!empty && !(spec->usv ? ArgUTF8(cx, v, s) : ArgDOMString(cx, v, s))) return false;
+      // (after the conversion, which can run the page's code and change a document's body)
+      el = ReflectedElement(el, *spec);
+      if (el) ReflectWrite(cx, el, spec->attr, s);
       return true;
     }
     case RK_BOOL:
