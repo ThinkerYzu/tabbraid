@@ -162,6 +162,8 @@ bench/bridge-cases/link-sheets-print.css
 bench/bridge-cases/link-sheets.html
 bench/bridge-cases/live-lists.html
 bench/bridge-cases/location-child.html
+bench/bridge-cases/location-removed-frame.case.json
+bench/bridge-cases/location-removed-frame.html
 bench/bridge-cases/location.html
 bench/bridge-cases/media-a.mp4
 bench/bridge-cases/media-plain.mp4

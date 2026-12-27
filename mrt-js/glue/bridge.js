@@ -807,11 +807,17 @@
   // A URL given to href, assign() or replace() is resolved for the calling window's document, with its
   // base URL and encoding (LocationBase::SetHref's source and entry documents), so these members are
   // native functions that know their caller (__mrtWithIncumbent).
-  const locationNavigate = (caller, u, opts) => {
+  // `member`: the member that was called, for the message about a bad URL
+  const locationNavigate = (caller, u, opts, member = "href setter") => {
     let source = null;
     try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
-    navigateTo(String(u), { ...opts, throws: true, ...(source ? { source } : {}) });
+    navigateTo(String(u), { ...opts, member, throws: true, ...(source ? { source } : {}) });
   };
+  // The URL that location's members read. A window whose frame was removed has none (Location::GetURI
+  // finds no docshell), so all its parts are empty (GAPS B634).
+  const NO_URL = { href: "", origin: "", protocol: "", host: "", hostname: "", port: "", pathname: "", search: "", hash: "" };
+  const frameRemoved = () => !isWorker && __mrtWindows(5, global);
+  const locationURL = () => (frameRemoved() ? NO_URL : pageURL);
   const LONG_MAX = 2n ** 63n - 1n;
   const atLongLimit = n => (n > LONG_MAX ? LONG_MAX : n < -LONG_MAX ? -LONG_MAX - 1n : n);
   // The port Location::SetPort reads from `v`: the number `v` starts with, after a colon or not, as C's
@@ -837,6 +843,7 @@
   };
   const LOCATION_ERRORS = {
     NS_ERROR_FAILURE: [0x80004005, "Failure"],
+    NS_ERROR_ILLEGAL_VALUE: [0x80070057, "Illegal value"],
     NS_ERROR_UNEXPECTED: [0x8000ffff, "Unexpected error"],
     NS_ERROR_MALFORMED_URI: [0x804b000a, "The URI is malformed"],
     NS_ERROR_PORT_ACCESS_NOT_ALLOWED: [0x804b0013, "Establishing a connection to an unsafe or otherwise banned port was prohibited"],
@@ -858,8 +865,12 @@
   // others navigate nowhere. A protocol other than http(s) navigates nowhere either.
   const navigateToPart = (part, v) => {
     v = `${v}`;
-    // (a removed frame's window has no URL to change, and a worker's location is read-only)
-    if (isWorker || __mrtWindows(5, global)) return;
+    if (isWorker) return; // (read-only)
+    if (frameRemoved()) {
+      // (no URL to change: only Location::SetSearch does not check for that)
+      if (part === "search") throw locationError("NS_ERROR_ILLEGAL_VALUE");
+      return;
+    }
     const isHostPart = part === "host" || part === "hostname", isHTTP = pageURL.host !== "";
     if (part === "port" && isHTTP) {
       v = locationPort(v);
@@ -879,32 +890,36 @@
   defineOwn(Location.prototype, Symbol.toStringTag, { value: "Location", configurable: true });
   if (!isWorker) define(global, "Location", Location);
   const location = brand(objectSetPrototypeOf({
-    get href() { return pageURL.href; },
-    get origin() { return pageURL.origin; },
-    get protocol() { return pageURL.protocol; },
+    get href() { return locationURL().href; },
+    get origin() { return locationURL().origin; },
+    get protocol() { return locationURL().protocol; },
     set protocol(v) { navigateToPart("protocol", v); },
-    get host() { return pageURL.host; },
+    get host() { return locationURL().host; },
     set host(v) { navigateToPart("host", v); },
-    get hostname() { return pageURL.hostname; },
+    get hostname() { return locationURL().hostname; },
     set hostname(v) { navigateToPart("hostname", v); },
-    get port() { return pageURL.port; },
+    get port() { return locationURL().port; },
     set port(v) { navigateToPart("port", v); },
-    get pathname() { return pageURL.pathname; },
+    get pathname() { return locationURL().pathname; },
     set pathname(v) { navigateToPart("pathname", v); },
-    get search() { return pageURL.search; },
+    get search() { return locationURL().search; },
     set search(v) { navigateToPart("search", v); },
-    get hash() { return pageURL.hash; },
+    get hash() { return locationURL().hash; },
     // (Location::SetHash: a fragment navigation. Setting the fragment the URL has, or none where it has
     // none, does nothing, for pages that set it as they scroll)
     set hash(h) {
       h = String(h);
+      if (frameRemoved()) return;
       const href = pageURL.href.replace(/#.*$/s, "") + "#" + (h.startsWith("#") ? h.slice(1) : h);
       if (parseURL(href).hash !== pageURL.hash) navigateTo(href, { location: true });
     },
-    assign: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { location: true }), "assign", 1),
-    replace: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { replace: true }), "replace", 1),
-    reload() { navigateTo(pageURL.href, { replace: true, reload: true }); },
-    toString() { return pageURL.href; },
+    assign: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { location: true }, "assign"), "assign", 1),
+    replace: isWorker ? undefined : __mrtWithIncumbent((caller, u) => locationNavigate(caller, u, { replace: true }, "replace"), "replace", 1),
+    reload() {
+      if (frameRemoved()) throw locationError("NS_ERROR_FAILURE");
+      navigateTo(pageURL.href, { replace: true, reload: true });
+    },
+    toString() { return locationURL().href; },
   }, Location.prototype));
   if (!isWorker) defineOwn(location, "href", { ...objectGetOwnPropertyDescriptor(location, "href"),
     set: __mrtWithIncumbent((caller, v) => locationNavigate(caller, v, { location: true }), "set href", 1) });
@@ -912,12 +927,17 @@
   defineOwn(location, Symbol.toPrimitive, { value: undefined, writable: false, enumerable: false, configurable: false });
   // (`caller`: from guardGlobal's setter)
   getter(global, "location", () => location, (v, caller) => locationNavigate(caller, v, { location: true }));
-  // a document without a browsing context (createHTMLDocument's, DOMParser's) has no location
-  if (!isWorker) getter(Document.prototype, "location", function () { return this === global.document ? location : null; },
+  // a document without a browsing context (createHTMLDocument's, DOMParser's, a removed frame's) has no location
+  if (!isWorker) getter(Document.prototype, "location", function () { return this === global.document && !frameRemoved() ? location : null; },
     __mrtWithIncumbent(function (caller, v) {
       // (guardInterface leaves a native function as it is, so the receiver is checked here)
       if (!implementsInterface(this, "Document")) throw new TypeError("'set location' called on an object that does not implement interface Document.");
-      if (this === global.document) locationNavigate(caller, v, { location: true });
+      // ([PutForwards=href]: a document without a location has nothing to set)
+      if (this !== global.document || frameRemoved()) {
+        const name = Object.prototype.toString.call(this).slice(8, -1);
+        throw new TypeError(`${name}.location setter: ${name}.location is not an object.`);
+      }
+      locationNavigate(caller, v, { location: true });
     }, "set location", 1));
   // a document createHTMLDocument, createDocument or new Document() made is at about:blank
   // (DOC_ABOUT_BLANK, 32), one made from the page (DOMParser's, XHR's) at the page's URL
@@ -13866,9 +13886,9 @@
     const base = opts.blankBase !== undefined ? opts.blankBase : opts.reload ? blankBase : opts.source ? opts.source.base : opts.base ?? documentBase();
     try { url = parseURL(opts.source ? resolve(opts.source.spec(u), opts.source.base) : resolveInDocument(u, opts.base)); }
     catch (e) {
-      // (nor does a removed frame's window go anywhere)
-      if (opts.link || __mrtWindows(5, global)) return;
-      throw new DOMException(`Location.href: '${u}' is not a valid URL.`, "SyntaxError");
+      // (nor does a removed frame's window go anywhere, but its location refuses a bad URL)
+      if (opts.link || (!opts.member && __mrtWindows(5, global))) return;
+      throw new DOMException(`Location.${opts.member || "href"}: '${u}' is not a valid URL.`, "SyntaxError");
     }
     const rawTarget = opts.target || "";
     const target = rawTarget.toLowerCase();

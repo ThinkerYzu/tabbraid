@@ -1,0 +1,121 @@
+<!doctype html>
+<!-- The location of a window whose frame was removed: bench/compare_bridge.py location-removed-frame
+     (GAPS B634). What each getter gives, what each setter and method does or throws, a fragment that was
+     read before the removal, and the location of a document that its frame has left. -->
+<html><head><title>location of a removed frame</title><meta charset="utf-8"></head>
+<body><script>
+window.__log = [];
+(async () => {
+  const log = window.__log;
+  const show = v => typeof v === "string" ? JSON.stringify(v.replaceAll(location.host, "HOST").replaceAll(location.port || "PORT", "PORT")) : String(v);
+  const add = (name, f) => { let r; try { r = show(f()); } catch (e) { r = `throws ${e.name} ${e.message}` + (e.name.startsWith("NS_") ? ` ${e.result}` : ""); } log.push(`${name}: ${r}`); };
+  const PARTS = ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"];
+  const frameAt = async src => {
+    const f = document.createElement("iframe"), loaded = new Promise(r => f.onload = r);
+    if (src !== null) f.src = src;
+    document.body.append(f);
+    if (src !== null) await loaded;
+    return f;
+  };
+  const read = (name, l) => {
+    for (const part of PARTS) add(`${name} ${part}`, () => l[part]);
+    add(`${name} toString`, () => l.toString());
+    add(`${name} String`, () => `${l}`);
+  };
+  try {
+    const page = "url-file-frame.html?q=1#f";
+    for (const src of [page, null, "about:blank?q#f", "data:text/html,x"]) {
+      const f = await frameAt(src), w = f.contentWindow;
+      let l;
+      try { l = w.location; l.href; } catch (e) { log.push(`${src} is of another origin`); f.remove(); continue; }
+      const d = f.contentDocument;
+      f.remove();
+      read(`removed ${src}`, l);
+      add(`${src} same object`, () => w.location === l);
+      add(`${src} document.location`, () => d.location === null ? "null" : d.location === l);
+      add(`${src} document.URL`, () => d.URL);
+      add(`${src} document.documentURI`, () => d.documentURI);
+      add(`${src} document.baseURI`, () => d.baseURI);
+      add(`${src} document.location = x`, () => { d.location = "x"; return "ok"; });
+    }
+    // Read before the removal
+    for (const src of [page, null]) {
+      const f = await frameAt(src), l = f.contentWindow.location;
+      for (const part of PARTS) l[part];
+      f.remove();
+      read(`read before, ${src}`, l);
+    }
+    {
+      const f = await frameAt(page), l = f.contentWindow.location;
+      l.hash;
+      l.hash = "second";
+      f.remove();
+      add("fragment changed after it was read", () => l.hash);
+    }
+    {
+      const f = await frameAt(page), l = f.contentWindow.location;
+      l.hash;
+      f.contentWindow.history.replaceState(null, "", "?r#third");
+      f.remove();
+      add("replaceState after the fragment was read", () => l.hash);
+    }
+    // Setters and methods
+    const values = {
+      href: ["x", "https://h.example/", "https://h.example:22/", "http://a b/", ""], protocol: ["http", "1x"], host: ["h.example", "a b"], hostname: ["h.example", ""],
+      port: ["80", "x"], pathname: ["x", ""], search: ["x", ""], hash: ["x", ""],
+    };
+    for (const src of [page, null]) {
+      const f = await frameAt(src), w = f.contentWindow, l = w.location;
+      f.remove();
+      for (const part in values) for (const v of values[part]) {
+        add(`${src} ${part} = ${v}`, () => { l[part] = v; return "ok"; });
+        add(`${src} ${part} then`, () => l[part]);
+      }
+      for (const method of ["assign", "replace", "reload"]) for (const v of ["x", "https://h.example:22/", "http://a b/"]) add(`${src} ${method}(${v})`, () => l[method](v));
+      add(`${src} window.location = x`, () => { w.location = "x"; return l.href; });
+    }
+    // The same bad URLs while the frame is there
+    {
+      const f = await frameAt(page), w = f.contentWindow, bad = "http://a b/";
+      add("bad href", () => { w.location.href = bad; });
+      add("bad assign", () => w.location.assign(bad));
+      add("bad replace", () => w.location.replace(bad));
+      add("bad window.location", () => { w.location = bad; });
+      add("bad document.location", () => { w.document.location = bad; });
+      f.remove();
+    }
+    // Other documents without a window
+    for (const [name, d] of [["HTML", document.implementation.createHTMLDocument("")], ["XML", document.implementation.createDocument(null, "a")],
+                             ["new", new Document()], ["parsed", new DOMParser().parseFromString("<a/>", "text/xml")]]) {
+      add(`${name} document.location`, () => String(d.location));
+      add(`${name} document.location = x`, () => { d.location = "x"; return "ok"; });
+    }
+    // Inserted again: a new window; and removed with an ancestor
+    {
+      const f = await frameAt(page), l = f.contentWindow.location, box = document.createElement("div");
+      f.remove();
+      const loaded = new Promise(r => f.onload = r);
+      box.append(f);
+      document.body.append(box);
+      await loaded;
+      read("inserted again, old", l);
+      const again = f.contentWindow.location;
+      add("inserted again, new", () => again.href);
+      box.remove();
+      add("removed with its parent", () => again.href);
+    }
+    // The document's frame went on to another document
+    {
+      const f = await frameAt(page), l = f.contentWindow.location, d = f.contentDocument;
+      const loaded = new Promise(r => f.onload = r);
+      f.src = "url-file-frame.html?next#n";
+      await loaded;
+      read("navigated away, old", l);
+      add("navigated away, old document.location", () => String(d.location));
+      f.remove();
+      read("navigated away and removed, old", l);
+    }
+  } catch (e) { log.push("failed: " + e); }
+  log.push("end");
+})();
+</script></body></html>
