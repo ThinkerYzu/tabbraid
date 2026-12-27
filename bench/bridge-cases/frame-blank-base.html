@@ -12,11 +12,11 @@ const background = d => {
   const image = d.defaultView ? d.defaultView.getComputedStyle(t).backgroundImage : "no window"; t.remove(); return image;
 };
 // a frame document's base, and what a link and an image the page made resolve to in it
-const report = (name, d, styled = true) => {
+const report = (name, d) => {
   const a = d.createElement("a"); a.setAttribute("href", "z"); d.body.appendChild(a);
   const i = d.createElement("img"); i.setAttribute("src", "i.png");
   const own = document.createElement("a"); own.setAttribute("href", "z"); d.body.appendChild(own);
-  L(name, "| base", rel(d.baseURI), "| a", rel(a.href), "| page's a", rel(own.href), "| img", rel(i.src), ...(styled ? ["| background", rel(background(d))] : []));
+  L(name, "| base", rel(d.baseURI), "| a", rel(a.href), "| page's a", rel(own.href), "| img", rel(i.src), "| background", rel(background(d)));
   a.remove(); own.remove();
 };
 const addBase = (d, href) => { const b = d.createElement("base"); b.setAttribute("href", href); d.head.appendChild(b); return b; };
@@ -62,8 +62,27 @@ addEventListener("load", () => setTimeout(async () => {
   const sd = frame(undefined, f => { f.srcdoc = "<p>s"; }); await loaded(sd); report("srcdoc under parent base", sd.contentDocument);
   pb.remove();
   report("parent base gone", during.contentDocument); report("nested, parent base gone", src.contentDocument);
-  report("srcdoc, parent base gone", sd.contentDocument, false);
-  { const d = sd.contentDocument, b = addBase(d, "q/"); report("srcdoc +base", d, false); b.remove(); report("srcdoc -base", d, false); }
+  report("srcdoc, parent base gone", sd.contentDocument);
+  { const d = sd.contentDocument, b = addBase(d, "q/"); report("srcdoc +base", d); b.remove(); report("srcdoc -base", d); }
+  // a srcdoc frame, and one in it, follow the parent's base; what was set before a change stays
+  {
+    const d = sd.contentDocument;
+    const inner = d.createElement("iframe"); inner.srcdoc = "<p>i"; const ready = loaded(inner); d.body.appendChild(inner); await ready;
+    const n = inner.contentDocument, blank = d.createElement("iframe"); d.body.appendChild(blank);
+    const make = (d, v) => { const t = d.createElement("table"); t.setAttribute("background", v + ".png"); t.style.listStyleImage = "url(" + v + "l.png)"; d.body.appendChild(t); return t; };
+    const made = [];
+    const step = name => {
+      made.push([name, make(d, "s" + made.length), make(n, "n" + made.length)]);
+      report("srcdoc " + name, d); report("nested srcdoc " + name, n); report("blank in srcdoc " + name, blank.contentDocument);
+    };
+    step("plain");
+    document.head.appendChild(pb); step("parent +base");
+    pb.setAttribute("href", "/pc/"); step("parent base changed");
+    const b = addBase(d, "/own/"); step("own base"); pb.setAttribute("href", "/pd/"); step("own base, parent base changed"); b.remove(); step("own base gone");
+    pb.remove(); step("parent -base");
+    const was = location.href; history.replaceState(null, "", "/moved/page"); step("parent replaceState"); history.replaceState(null, "", was); step("parent replaceState back");
+    for (const [name, ...ts] of made) L("set at", name, ...ts.map(t => { const c = t.ownerDocument.defaultView.getComputedStyle(t); return rel(c.backgroundImage) + " " + rel(c.listStyleImage); }));
+  }
   // moved in the tree: a new window
   document.body.appendChild(p4); report("moved", p4.contentDocument);
   // document.open and write

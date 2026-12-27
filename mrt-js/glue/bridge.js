@@ -742,9 +742,10 @@
     tellDocumentBase();
   }
   // The style of the document's background attributes needs what its URLs resolve against without a
-  // <base>, and what a <base href> does (GAPS B511, B543). Call it when either changes.
+  // <base>, and what a <base href> does (GAPS B511, B543). Call it when either changes, but not when the
+  // base URL of a srcdoc frame's parent does: the host passes that on (parent_base_changed; B626).
   function tellDocumentBase() {
-    if (!isWorker && global.document) documentURLNative(global.document, fallbackBase(), inheritedBase() ?? "");
+    if (!isWorker && global.document) documentURLNative(global.document, fallbackBase(), inheritedBase() ?? "", hasParentBase());
   }
   // (the pieces' view of it as it is now)
   const currentPageURL = () => pageURL;
@@ -13694,9 +13695,11 @@
   // no base URL (Document::GetFallbackBaseURI): its own URL, about:blank too; for an about:srcdoc
   // frame's document its parent document's base URL, as it is now.
   function fallbackBase() {
-    if (!isFrameWindow || pageURL.protocol !== "about:") return pageURL.href;
-    return isBlankFrame() ? openedURL ?? pageURL.href : parentBase() ?? pageURL.href;
+    if (hasParentBase()) return parentBase() ?? pageURL.href;
+    return isBlankFrame() ? openedURL ?? pageURL.href : pageURL.href;
   }
+  // Whether the fallback is the parent document's base URL
+  function hasParentBase() { return isFrameWindow && pageURL.protocol === "about:" && !isBlankFrame(); }
   // The document's base URL: its first <base href>, else the one it inherits, else its fallback base URL
   // above (Document::GetDocBaseURI).
   //

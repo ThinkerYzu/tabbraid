@@ -13,6 +13,11 @@ pub struct BaseUrls {
     /// The base URL of each document with a window, as it is now. Not saved: a restored window gives it
     /// again.
     pub documents: HashMap<NodeId, Arc<str>>,
+    /// The base URL that `style` attributes still get in a srcdoc frame's document whose own base URL
+    /// followed its parent's to another one (GAPS B626). Not saved: `save_bases` gives it to each
+    /// attribute.
+    // Gecko: Document::mCachedURLData, which only the document's own <base> and URL clear
+    pub attribute_documents: HashMap<NodeId, Arc<str>>,
     /// The URL of each linked sheet that loaded, by its `<link>` or `<?xml-stylesheet?>`.
     pub links: HashMap<NodeId, Arc<str>>,
     /// The base URL each constructed sheet was made with, by its id.
@@ -44,6 +49,7 @@ impl BaseUrls {
         let bases = |t: HashMap<u32, (Box<str>, Arc<str>)>| t.into_iter().map(|(key, (_, base))| (key, base)).collect();
         Some(BaseUrls {
             documents: HashMap::new(),
+            attribute_documents: HashMap::new(),
             links: bases(table(&is_node)?),
             constructed: bases(table(&|id| (id as usize) < sheets)?),
             styles: bases(table(&is_element)?),
@@ -51,9 +57,14 @@ impl BaseUrls {
         })
     }
 
+    /// The base URL that a `style` attribute parsed now in document `doc` gets.
+    pub fn for_attributes(&self, doc: NodeId) -> Option<&Arc<str>> {
+        self.attribute_documents.get(&doc).or_else(|| self.documents.get(&doc))
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         // (the URLs are shared by the entries of one base)
-        (self.documents.capacity() + self.links.capacity() + self.constructed.capacity() + self.styles.capacity()) * 25
+        (self.documents.capacity() + self.attribute_documents.capacity() + self.links.capacity() + self.constructed.capacity() + self.styles.capacity()) * 25
             + self.links.values().map(|u| u.len() + 16).sum::<usize>()
             + self.attributes.values().map(|(text, _)| text.len() + 41).sum::<usize>()
     }
@@ -65,7 +76,7 @@ impl Dom {
     /// it on their way to the document they are parsed for.)
     pub fn keep_style_bases(&mut self, root: NodeId, doc: NodeId) {
         let old = self.node_document(root);
-        let Some(base) = self.bases.documents.get(&old).filter(|_| old != doc).cloned() else { return };
+        let Some(base) = self.bases.for_attributes(old).filter(|_| old != doc).cloned() else { return };
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             stack.extend(self.children(id));
@@ -98,7 +109,23 @@ impl Dom {
         for bases in [&self.bases.links, &self.bases.constructed, &self.bases.styles] {
             table(bases.iter().map(|(&key, base)| (key, "", &**base)).collect());
         }
-        table(self.bases.attributes.iter().map(|(&key, (text, base))| (key, &**text, &**base)).collect());
+        let mut attributes: Vec<(u32, &str, &str)> = self.bases.attributes.iter().map(|(&key, (text, base))| (key, &**text, &**base)).collect();
+        if !self.bases.attribute_documents.is_empty() {
+            for id in (0..self.nodes.len() as NodeId).filter(|&id| id != NONE && self.node(id).kind == Kind::Element) {
+                let Some(base) = self.bases.attribute_documents.get(&self.node_document(id)) else { continue };
+                let Some(text) = self.attr_in(id, 0, "style") else { continue };
+                // (an entry of another text is out of date, and each element has one)
+                match self.bases.attributes.get(&id) {
+                    Some((of, _)) if **of == *text => {}
+                    Some(_) => {
+                        attributes.retain(|entry| entry.0 != id);
+                        attributes.push((id, text, base));
+                    }
+                    None => attributes.push((id, text, base)),
+                }
+            }
+        }
+        table(attributes);
     }
 }
 
@@ -123,6 +150,13 @@ mod tests {
         let expected = d.bases.clone();
         d.bases.documents.insert(DOCUMENT, "http://h/3".into());
         assert_eq!(Dom::from_bytes(&d.to_bytes()).expect("restores").bases, expected);
+        // a base URL that only the document's `style` attributes keep: each attribute without one gets it
+        let other = d.create_element("i");
+        d.set_attribute(other, "style", "background: url(b)");
+        d.bases.attribute_documents.insert(DOCUMENT, "http://h/4".into());
+        let restored = Dom::from_bytes(&d.to_bytes()).expect("restores").bases;
+        assert_eq!(restored.attributes.get(&p), expected.attributes.get(&p));
+        assert_eq!(restored.attributes.get(&other), Some(&("background: url(b)".into(), "http://h/4".into())));
         // an entry of something that is not there
         for wrong in [|d: &mut Dom| d.bases.constructed.insert(9, "x".into()), |d: &mut Dom| d.bases.styles.insert(DOCUMENT, "x".into()), |d: &mut Dom| d.bases.links.insert(9999, "x".into())] {
             let mut bad = d.clone();

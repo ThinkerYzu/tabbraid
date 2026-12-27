@@ -13,6 +13,17 @@ use mrt_style::restyle::{RestyleOp, RestyleRecorder};
 use mrt_style::style::queries::values::PrefersColorScheme;
 use mrt_style::{element_state_bits, match_selector, query_selector, SheetCache, StyleDom};
 
+/// What the base URL of a document comes from (`Host::document_urls`).
+#[derive(PartialEq)]
+struct DocumentUrls {
+    /// The URL that its `<base href>` resolves against, and its base URL without one.
+    url: String,
+    /// The base URL that it has only until its first `<base href>`; "" for none.
+    inherited: String,
+    /// Whether `url` is the base URL of the parent's document, as it is now: a srcdoc frame's.
+    follows_parent: bool,
+}
+
 /// The Rust half of a page: the DOM and what the callbacks need between calls.
 pub struct Host {
     pub dom: Dom,
@@ -68,10 +79,10 @@ pub struct Host {
     /// The sheet of each stylesheet `<link>` whose load succeeded, by element: an entry of
     /// `LINKED_SHEETS`. Node-id state outside the arena (DESIGN, "Page state outside the arena").
     pub link_sheets: HashMap<NodeId, Arc<str>>,
-    /// The URL of each document with a window and the base URL it inherits ("" for none), by
-    /// document, as bridge.js gives them (`mrt_dom_document_url`): what a `background` attribute is
-    /// resolved against, and the URLs of its styles (GAPS B511, B543, B546). A restored window gives them again.
-    document_urls: HashMap<NodeId, (String, String)>,
+    /// The URLs that the base URL of each document with a window comes from, by document, as bridge.js
+    /// gives them (`mrt_dom_document_url`): what a `background` attribute is resolved against, and the
+    /// URLs of its styles (GAPS B511, B543, B546). A restored window gives them again.
+    document_urls: HashMap<NodeId, DocumentUrls>,
     /// The parsed rules of the sheets a script changed through the CSSOM (insertRule, deleteRule), by
     /// sheet (`SheetKey`): Gecko keeps a StyleSheet's parsed rules, and so insertRule parses one rule.
     /// Computed from the page state (the owner's text or linked sheet, the rules in the arena, a
@@ -657,6 +668,7 @@ impl Host {
         self.window_closed(old);
         self.document_urls.remove(&old);
         self.dom.bases.documents.remove(&old);
+        self.dom.bases.attribute_documents.remove(&old);
         let mut shell = PresShell::new(frame, viewport);
         shell.color_scheme = color_scheme;
         shell.resize_size = None;
@@ -1132,8 +1144,29 @@ impl Host {
 
     /// `doc`'s base URL, for the URLs of its styles, as its URL and its `<base>` elements give it now.
     fn update_base(&mut self, doc: NodeId) {
-        if let Some((url, inherited)) = self.document_urls.get(&doc) {
-            mrt_style::base_url::update_base(&mut self.dom, doc, url, inherited);
+        if let Some(urls) = self.document_urls.get(&doc) {
+            if mrt_style::base_url::update_base(&mut self.dom, doc, &urls.url, &urls.inherited) {
+                self.parent_base_changed(doc);
+            }
+        }
+    }
+
+    /// The base URL of `parent` changed: the documents of its srcdoc frames, and of those in them, follow
+    /// it now, because what is set in them from here on resolves against the new one (GAPS B626).
+    fn parent_base_changed(&mut self, parent: NodeId) {
+        let Some(base) = self.dom.bases.documents.get(&parent).cloned() else { return };
+        let follows = |doc: &NodeId| self.document_urls.get(doc).is_some_and(|urls| urls.follows_parent);
+        let frames: Vec<NodeId> = self.shells.iter()
+            .filter(|(doc, s)| s.frame != NONE && self.dom.node_document(s.frame) == parent && follows(doc))
+            .map(|(&doc, _)| doc).collect();
+        for doc in frames {
+            // (with the old one first: a <base href> set since the last flush keeps the URL it resolves to)
+            self.update_base(doc);
+            let Some(urls) = self.document_urls.get_mut(&doc) else { continue };
+            urls.url = base.to_string();
+            if mrt_style::base_url::follow_parent_base(&mut self.dom, doc, &urls.url, &urls.inherited) {
+                self.parent_base_changed(doc);
+            }
         }
     }
 
@@ -5498,15 +5531,15 @@ extern "C" fn mrt_dom_window_document_changed(h: *mut c_void, old_doc: u32, doc:
     h.window_document_changed(old_doc, doc);
 }
 
-/// The URL of document `doc` is `url` and the base URL it inherits `inherited` from now on
-/// (`Host::document_urls`): the sheets and the style and background attributes from before keep the old one.
+/// The URLs of document `doc` are these from now on (`DocumentUrls`, `Host::document_urls`): the sheets
+/// and the style and background attributes from before keep the old base URL.
 #[unsafe(no_mangle)]
-extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char, url_len: usize, inherited: *const c_char, inherited_len: usize) {
+extern "C" fn mrt_dom_document_url(h: *mut c_void, doc: u32, url: *const c_char, url_len: usize, inherited: *const c_char, inherited_len: usize, follows_parent: bool) {
     let h = unsafe { host(h) };
     if !valid(h, doc) || h.dom.node(doc).kind != Kind::Document {
         return;
     }
-    let urls = unsafe { (text(url, url_len).to_string(), text(inherited, inherited_len).to_string()) };
+    let urls = unsafe { DocumentUrls { url: text(url, url_len).to_string(), inherited: text(inherited, inherited_len).to_string(), follows_parent } };
     if h.document_urls.get(&doc) == Some(&urls) {
         return;
     }

@@ -608,9 +608,10 @@ impl Tree {
         }
     }
 
-    /// Take the document's base URL as it is now (base_url.rs) for what is parsed from here on.
+    /// Take the base URL of the document's `style` attributes as it is now (base_url.rs) for those parsed
+    /// from here on.
     fn sync_base(&mut self) {
-        let base = base_url::of_document(&self.dom, self.doc);
+        let base = base_url::for_attributes(&self.dom, self.doc);
         if base != self.base {
             self.url_data = base_url::url_data(&base);
             self.base = base;
