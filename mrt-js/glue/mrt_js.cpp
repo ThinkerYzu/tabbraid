@@ -7712,13 +7712,26 @@ static bool ProcessArguments(JSContext* aCx, const JS::CallArgs& aData, JS::Root
 // console.log and the others: the arguments after Gecko's format processing, each converted to a
 // string and joined with spaces, as Firefox's stored console events read; an argument's stack on the
 // lines after (as Firefox's console shows an Error's).
+//
+// A conversion that throws, as that of a window of another origin does, does not reach the page, as Gecko
+// processes the arguments after the call: such an argument reads "[object Object]", and a call whose format
+// string fails writes nothing. A script that is being ended has no exception and stops here.
 NATIVE(Console_log) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setUndefined();
   JS::RootedValueVector values(cx);
-  if (!ProcessArguments(cx, args, values)) return false;
+  if (!ProcessArguments(cx, args, values)) {
+    if (!JS_IsExceptionPending(cx)) return false;
+    JS_ClearPendingException(cx);
+    return true;
+  }
   std::string line, part, stacks;
   for (size_t i = 0; i < values.length(); i++) {
-    if (!ArgUTF8(cx, values[i], part)) return false;
+    if (!ArgUTF8(cx, values[i], part)) {
+      if (!JS_IsExceptionPending(cx)) return false;
+      JS_ClearPendingException(cx);
+      part = "[object Object]";
+    }
     if (i) line += ' ';
     line += part;
     // any argument with a string `stack` (there is no public test for an Error object)
@@ -7731,7 +7744,6 @@ NATIVE(Console_log) {
   }
   line += stacks;
   mrt_console(tJs->host, line.data(), line.size());
-  args.rval().setUndefined();
   return true;
 }
 

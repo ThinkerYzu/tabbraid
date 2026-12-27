@@ -24008,7 +24008,10 @@
   // element's load event as it arrives (MaybeFireEmbedderLoadEvents), so it comes before a message the
   // frame posted during its load.
   const CROSS_ORIGIN_ALLOWED = new Set(["postMessage", "closed", "length", "frames", "top", "parent", "window", "self", "location", "opener",
-    "close", "focus", "blur", "then", Symbol.toPrimitive, Symbol.toStringTag]);
+    "close", "focus", "blur"]);
+  // What code that is given any object may ask of a window or location of another origin: there for `in`, undefined
+  // for a get. Every other symbol is denied as a string is (xpc::IsCrossOriginWhitelistedProp).
+  const CROSS_ORIGIN_UNDEFINED = new Set(["then", Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
   const crossOriginWindows = new Map();
   // (the proxies above: windows of other runtimes)
   const crossOriginWindowsHeld = new WeakSet();
@@ -24040,7 +24043,7 @@
     return brand(new Proxy(objectCreate(null), {
       get: __mrtWithIncumbent((caller, _, name) => {
         if (name === "replace") return replace;
-        if (name === "then" || typeof name === "symbol") return undefined;
+        if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
         throw deniedProperty(caller, name);
       }, "get", 3),
       set: __mrtWithIncumbent((caller, _, name, value) => {
@@ -24048,9 +24051,8 @@
         throw deniedProperty(caller, name);
       }, "set", 4),
       has: __mrtWithIncumbent((caller, _, name) => {
-        if (name === "href" || name === "replace" || name === "then" || name === Symbol.toStringTag) return true;
-        if (typeof name === "string") throw deniedProperty(caller, name);
-        return false;
+        if (name === "href" || name === "replace" || CROSS_ORIGIN_UNDEFINED.has(name)) return true;
+        throw deniedProperty(caller, name);
       }, "has", 2),
     }));
   }
@@ -24251,7 +24253,7 @@
           const frame = frameOfRemote(remoteTarget, name);
           if (frame !== undefined) return windowFromDriver(caller, frame[1], frame[2], frame[4]);
         }
-        if (name === "then" || typeof name === "symbol") return undefined;
+        if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
         throw deniedProperty(caller, name);
       },
       set(caller, name, value) {
@@ -24259,10 +24261,9 @@
         throw deniedProperty(caller, name);
       },
       has(caller, name) {
-        if (CROSS_ORIGIN_ALLOWED.has(name) || frameOfRemote(remoteTarget, name) !== undefined) return true;
+        if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name) || frameOfRemote(remoteTarget, name) !== undefined) return true;
         // (what is neither is denied, not absent: RemoteOuterWindowProxy::getOwnPropertyDescriptor)
-        if (typeof name === "string") throw deniedProperty(caller, name);
-        return false;
+        throw deniedProperty(caller, name);
       },
     };
     if (isEmbedder) embedderAccess = access;
@@ -24332,14 +24333,14 @@
         if (name === "window" || name === "self" || name === "frames" || name === "top" || name === "parent") return proxy;
         if (name === "opener") return null;
         if (name === "location") return location;
-        if (name === "then" || typeof name === "symbol") return undefined;
+        if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
         throw deny(name);
       },
       set(_, name, value) {
         if (name === "location") { navigate(value); return true; }
         throw deny(name);
       },
-      has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name); },
+      has(_, name) { return CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name); },
     });
     w.proxy = proxy;
     remoteWindows.add(proxy);
@@ -24619,9 +24620,9 @@
         // its frames by index, while the index is below its length (CrossOriginGetOwnPropertyHelper)
         const frame = remote ? hereFor(caller).frameOfRemoteFrame(remote.id, name) : isIndex(name) ? __mrtWindows(13, viewedWindow, Number(name)) : undefined;
         if (frame !== undefined) return frame;
-        if (name === "then" || typeof name === "symbol") return undefined;
+        if (CROSS_ORIGIN_UNDEFINED.has(name)) return undefined;
         // its frames by name (CrossOriginGetOwnPropertyHelper's child navigable target names)
-        const child = remote ? undefined : viewedWindow.__mrt.namedFrame(name);
+        const child = remote || typeof name === "symbol" ? undefined : viewedWindow.__mrt.namedFrame(name);
         if (child !== undefined) return asSeenHere(child);
         throw deniedProperty(caller, name);
       }, "get", 3),
@@ -24632,8 +24633,8 @@
       }, "set", 4),
       has: __mrtWithIncumbent((caller, _, name) => {
         if (reachable()) return name in viewedWindow;
-        if (CROSS_ORIGIN_ALLOWED.has(name)) return true;
-        if (typeof name !== "string") return false;
+        if (CROSS_ORIGIN_ALLOWED.has(name) || CROSS_ORIGIN_UNDEFINED.has(name)) return true;
+        if (typeof name === "symbol") throw deniedProperty(caller, name);
         const remote = remoteFrameOwner(viewedWindow);
         const frame = remote ? hereFor(caller).frameOfRemoteFrame(remote.id, name)
           : isIndex(name) ? __mrtWindows(13, viewedWindow, Number(name)) : viewedWindow.__mrt.namedFrame(name);

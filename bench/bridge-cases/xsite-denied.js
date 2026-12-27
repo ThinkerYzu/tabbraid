@@ -25,4 +25,17 @@ function look(lines, who, win) {
   say("set location.href to a bad URL", () => { where.href = "http://a b/"; });
   say("location.replace of a bad URL", () => where.replace("http://a b/"));
   say("set location to a bad URL", () => { win.location = "http://a b/"; });
+  // Of the symbols, only three can be read (as undefined) and are there for `in`: @@toStringTag, @@hasInstance and
+  // @@isConcatSpreadable.
+  for (const [what, object] of [["window", win], ["location", where]]) {
+    for (const symbol of [Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable, Symbol.iterator, Symbol.toPrimitive, Symbol.unscopables, Symbol("own")]) {
+      say(`${what} get ${String(symbol)}`, () => object[symbol]);
+      say(`${what} ${String(symbol)} in`, () => { if (!(symbol in object)) throw new RangeError("absent"); });
+    }
+    say(`${what} as a string`, () => `${object}`);
+    say(`${what} in console.log`, () => { console.log(object); console.log("%s", object); });
+    say(`${what} spread`, () => [...object]);
+    say(`${what} in concat`, () => [].concat(object));
+    say(`${what} tag`, () => { if (Object.prototype.toString.call(object) !== "[object Object]") throw new RangeError("another tag"); });
+  }
 }
