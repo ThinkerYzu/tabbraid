@@ -321,6 +321,14 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     // --frame: becomeFrameRuntime)
     ("bridge.js isFrameRuntime", "rebuild"),
     ("bridge.js shared.frameProcess", "rebuild"),
+    ("bridge.js shared.firstFrameWindow", "rebuild"),
+    // (each window's proxy of its embedder is a record; made again, it is in the list again)
+    ("bridge.js embedderProxies", "rebuild"),
+    ("bridge.js shared.embedderProxies", "rebuild"),
+    ("bridge.js embedderAccess", "rebuild"),
+    // (whether the driver still has to be told of the window's frames: sent before the save's own request,
+    // and the driver's manifest has what was sent)
+    ("bridge.js frameListChanged", "rebuild"),
     // (each frame element's count of document loads: it drops an open queued before a newer load,
     // and a save refuses a queued open as a runtime task)
     ("bridge.js crossFrameLoads", "rebuild"),
@@ -1389,7 +1397,8 @@ pub mod types {
     /// shows. Made again by the viewer's bridge.js (windowView), as the C++ layer asks for it.
     pub const CROSS_ORIGIN_VIEW: u16 = 75;
     /// (task 64af4) A window's proxy of a window of another runtime (bridge.js's crossOriginWindow):
-    /// `target` the driver's id of the frame, or "parent" (a frame runtime's embedder). Made again by
+    /// `target` the driver's id of the frame, "parent" (a frame runtime's embedder), or "sibling:N"
+    /// (the embedder's frame of number N, when it runs in another runtime too). Made again by
     /// the record realm's bridge.js (remoteWindow).
     pub const REMOTE_WINDOW: u16 = 76;
     /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
@@ -4336,9 +4345,11 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     return Err(invalid());
                 }
             }
-            // (task 64af4) a window of another runtime: the driver's id of its frame, or "parent"
+            // (task 64af4) a window of another runtime: the driver's id of its frame, "parent" or "sibling:N"
             types::REMOTE_WINDOW => {
-                if record["target"] != "parent" && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
+                let sibling = record["target"].as_str().and_then(|t| t.strip_prefix("sibling:"))
+                    .is_some_and(|n| (1..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+                if record["target"] != "parent" && !sibling && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
                     return Err(invalid());
                 }
             }

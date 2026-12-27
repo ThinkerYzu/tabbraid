@@ -1,0 +1,4 @@
+{
+  "about": "frames of another site reach their siblings by index: parent.length, parent[n] and a call of a same-origin sibling's function, also from a nested frame and after the page removed and added frames (7f4cfbed)",
+  "url_suffix": "?other={other}"
+}

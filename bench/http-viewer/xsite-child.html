@@ -3,7 +3,7 @@
 <link rel="stylesheet" href="xsite-child.css">
 <p id="child-state">child</p>
 <p id="child-name"></p>
-<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html?next">Next</a> <a id="child-same" href="">Same</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output>
+<button id="child-send">Send</button> <a id="child-next" href="xsite-child.html?next">Next</a> <a id="child-same" href="">Same</a> <output id="child-got">none</output> <output id="child-size"></output> <output id="child-scheme"></output> <output id="child-siblings"></output>
 <script>
 document.getElementById("child-state").textContent = "child " + location.origin + " top " + (window.top === window.parent) + " " + (function () {
   try { parent.document; return "open"; } catch (e) { return e.name; }
@@ -22,6 +22,11 @@ document.getElementById("child-send").addEventListener("click", e => parent.post
 addEventListener("message", e => {
   document.getElementById("child-got").textContent = e.origin + " " + JSON.stringify(e.data);
   if (e.data.ping !== 1) return;
+  // (task 7f4cfbed) the page's frames as this one sees them: which is itself, and what the others deny
+  document.getElementById("child-siblings").textContent = Array.from({ length: parent.length }, (_, i) => {
+    try { return parent[i] === window ? "me" : typeof parent[i].document; }
+    catch (err) { return err.name + (parent[i] === parent[i] && parent[i].parent === parent && !parent[i].closed); }
+  }).join(" ");
   const channel = new MessageChannel();
   channel.port1.onmessage = request => {
     if (request.data === "show") channel.port1.postMessage("creative ready");

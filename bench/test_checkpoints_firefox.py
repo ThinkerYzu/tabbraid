@@ -59,12 +59,16 @@ const go = () => { if (++loaded < 2) return;
 a.addEventListener('load', go); b.addEventListener('load', go);
 </script>"""
 CHILD = """<!doctype html><p>child</p><script>
-const who = location.search.slice(1); let n = 0, port = null;{hold}
+const who = location.search.slice(1); let n = 0, port = null, other = null;{hold}
 addEventListener('message', e => {
   if (e.ports.length) { port = e.ports[0]; return; }
   n++; console.log('FRAME ' + who + ' n ' + n + ' ask ' + e.data.ask + ' ' + location.origin);
   parent.postMessage({ who, count: n, ask: e.data.ask }, '*');
   if (port) port.postMessage({ count: n });
+  // (task 7f4cfbed) the other frame, by its index in the page, whose parent is this frame's
+  const now = parent[who === 'a' ? 1 : 0];
+  other ??= now;
+  if (n % 10 === 0) console.log('FRAME ' + who + ' other ' + (other === now && other.parent === parent && parent.length === 2));
 });
 </script>"""
 
@@ -167,6 +171,8 @@ class FirefoxCheckpoints(unittest.TestCase):
             self.assertEqual([int(g[3]) for g in got], list(range(first_n, first_n + len(got))))
             self.assertEqual([int(g[5]) for g in got], list(range(first_ask, first_ask + len(got))))
             self.assertEqual({g[6] for g in got}, {g[6] for g in (l.split() for l in frame if l.startswith(f"FRAME {who} n "))})
+            others = [l for l in frame2 if l.startswith(f"FRAME {who} other ")]
+            self.assertEqual(set(others), {f"FRAME {who} other true"}, frame2[-10:])
             # the page gets the answers, each from its frame's WindowProxy
             answers = [l.split() for l in top2 if l.startswith(f"TOP got {who} ")]
             self.assertTrue(answers and all(a[-1] == "true" for a in answers), (who, top2[-5:]))

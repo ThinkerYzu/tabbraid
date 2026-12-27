@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><title>The siblings of a frame of another site</title>
+<!-- A page on localhost with frames of the site 127.0.0.1, at two ports (two origins), and one of its own
+     origin between them. xsite-siblings-child.html says what each check is; the answers are logged by
+     frame, as the order in which the frames answer is not fixed. -->
+<body><script>
+window.__log = [];
+const port = location.port, other = new URLSearchParams(location.search).get("other");
+const child = (p, who) => `http://127.0.0.1:${p}/xsite-siblings-child.html?${who}`;
+const loads = [];
+function add(src) {
+  const frame = document.createElement("iframe");
+  loads.push(new Promise(resolve => { frame.onload = resolve; }));
+  frame.src = src;
+  document.body.append(frame);
+  return frame;
+}
+const answers = new Map();
+addEventListener("message", ev => {
+  const key = ev.data.round + " " + ev.data.who;
+  answers.get(key).resolve(ev.data.lines.map(line => key + ": " + line));
+});
+async function ask(round, frames) {
+  await Promise.all(loads);
+  const names = frames.flatMap(([, who]) => who === "one" ? ["one", "nested"] : [who]);
+  for (const who of names) answers.set(round + " " + who, Promise.withResolvers());
+  for (const [frame] of frames) frame.contentWindow.postMessage({ round }, "*");
+  for (const who of names) __log.push(...await answers.get(round + " " + who).promise);
+}
+(async () => {
+  const one = add(child(port, "one&" + other)), own = add("blank-frame.html"), two = add(child(port, "two"));
+  const far = add(child(other, "far"));
+  await ask("first", [[one, "one"], [two, "two"], [far, "far"]]);
+  own.remove();
+  const three = add(child(port, "three"));
+  await ask("second", [[one, "one"], [three, "three"], [far, "far"]]);
+  document.body.append(two);     // (a new browsing context, the last)
+  loads.push(new Promise(resolve => { two.onload = resolve; }));
+  await ask("third", [[one, "one"], [far, "far"]]);
+  __log.push("done");
+})();
+</script>

@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>a frame that looks at its siblings</title>
+<body><script>
+// A frame of xsite-siblings.html (`?who`), and one of the other origin of the site nested in "one".
+const [who, other] = location.search.slice(1).split("&");
+function whoIs() { return who; }
+const result = f => { try { return String(f()); } catch (e) { return e.name; } };
+function look(round) {
+  const lines = [];
+  const say = (what, f) => lines.push(what + " " + result(f));
+  const length = top.length;
+  lines.push("length " + length);
+  for (let i = 0; i < length; i++) {
+    say(i + " is me", () => top[i] === window);
+    say(i + " answers", () => top[i].whoIs());
+    say(i + " document", () => typeof top[i].document);
+    say(i + " same object", () => top[i] === top[i] && top.frames[String(i)] === top[i]);
+    say(i + " parent, top", () => top[i].parent === top && top[i].top === top);
+    say(i + " closed", () => top[i].closed);
+    say(i + " in", () => i in top);
+  }
+  say("past the end", () => top[length]);
+  say("past the end in", () => length in top);
+  say("negative", () => top[-1]);
+  say("parent", () => parent === top ? "is top" : parent.document);
+  window.top.postMessage({ round, who, lines }, "*");
+}
+addEventListener("message", ev => {
+  if (nested) nested.contentWindow.postMessage(ev.data, "*");
+  look(ev.data.round);
+});
+let nested = null;
+if (other) {
+  nested = document.createElement("iframe");
+  nested.src = `http://127.0.0.1:${other}/xsite-siblings-child.html?nested`;
+  document.body.append(nested);
+}
+</script>

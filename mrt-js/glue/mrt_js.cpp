@@ -12646,7 +12646,9 @@ static bool SetGlobal(JSContext* cx, JSObject* aGlobal, JS::MutableHandleValue r
 // is `target` (bridge.js's cross-origin proxy), or no longer (null): the other windows' accesses
 // through the frame's WindowProxy go to `target`; returns whether the frame has a WindowProxy; 17
 // (domain): the current window's origin domain becomes `domain` (document.domain's setter); 18: that
-// origin domain, or null; 19: a key of the current window's origin-domain, or null for an opaque origin.
+// origin domain, or null; 19: a key of the current window's origin-domain, or null for an opaque origin;
+// 21: an array of the current window's number (`creation`; 0 for the page's first window), then each of its
+// frames' element and number.
 // Ops 0, 2, 4, 7, 11 and 12 and window[i] give a window of another origin as the current window's
 // cross-origin view of it (ViewOfWindow); op 1 gives null for its document.
 static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
@@ -12898,6 +12900,20 @@ static bool Global_mrtWindows(JSContext* cx, unsigned argc, JS::Value* vp) {
       args.rval().setUndefined();
       return true;
     }
+  }
+  if (op == 21) {
+    // (the number stays the frame's while its document changes, and a checkpoint keeps it)
+    std::vector<MrtJs::FrameWindow*> frames = ChildWindows(self ? self->doc : 1);
+    JS::RootedObject array(cx, JS::NewArrayObject(cx, 1 + frames.size() * 2));
+    if (!array || !JS_SetElement(cx, array, 0, self ? double(self->creation) : 0.0)) return false;
+    for (size_t i = 0; i < frames.size(); i++) {
+      double creation = double(frames[i]->creation);
+      JS::RootedValue el(cx);
+      if (!Wrap(cx, frames[i]->frame, &el) || !JS_SetElement(cx, array, 1 + i * 2, el) ||
+          !JS_SetElement(cx, array, 2 + i * 2, creation)) return false;
+    }
+    args.rval().setObject(*array);
+    return true;
   }
   if (op == 20) {
     // the current window's frame element whatever its embedder's origin, or null: op 3 for the

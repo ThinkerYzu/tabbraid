@@ -4867,6 +4867,8 @@ onmessage = e => {{
         self.assertEqual(elements["child-got"]["text"], f'http://localhost:{port} {{"ping":1}}')
         self.assertEqual(elements["got"]["text"], f'same http://localhost:{port2} {{"same":1,"trusted":true}}')
         self.assertEqual(elements["port-result"]["text"], "creative ready")
+        # (task 7f4cfbed) the page's frames by index: itself, and the one that runs in the page's runtime
+        self.assertEqual(elements["child-siblings"]["text"], "me SecurityErrortrue")
         # the frame laid out at a new size resizes its runtime's viewport (its content box: 420x150, then 500x180)
         self.assertEqual((elements["child-size"]["text"], elements["child-scheme"]["text"]), ("420x150", "light"))
         self.call("input", {"session": a, "ack": batches[-1]["seq"], "events": [click("grow", 4, "grow")]})

@@ -63,11 +63,13 @@ setTimeout(tick, 20);
 </script>"""
 
 # A frame runtime's page (realsite --frame): it holds its embedder's proxy, answers each message
-# from it with the count of messages so far, and logs each with whether its source is that proxy.
+# from it with the count of messages so far, and logs each with whether its source is that proxy. It also
+# holds the proxy of a sibling in another runtime (parent[1]), and logs whether that is still parent[1].
 FRAME = """<!doctype html><p>frame</p><script>
-const up = parent; const got = [];
+const up = parent, sibling = up[1]; const got = [];
 addEventListener('message', e => { got.push(e.data.ask); up.postMessage({ count: got.length }, '*');
-  console.log('GOT ' + e.data.ask + ' ' + (e.source === up) + ' ' + (up === parent) + ' ' + (top === up) + ' ' + got.length); });
+  console.log('GOT ' + e.data.ask + ' ' + (e.source === up) + ' ' + (up === parent) + ' ' + (top === up) + ' ' +
+    (sibling === up[1] && sibling.parent === up && up.length === 2) + ' ' + got.length); });
 </script>"""
 
 
@@ -116,6 +118,9 @@ class Runtime:
                     self.saved.append(request)
                 elif op == "frameMessage":
                     self.posted.append(request)
+                elif op == "frameSiblings":
+                    # (the embedder's frames: this one, which runs here, and another one, which does not)
+                    reply = {"ok": [[3, 1, True], [5, None, False]]}
                 elif op == "fetch" and request.get("frame"):
                     self.fetched.append(request)
                     reply = {"ok": {"status": 200, "url": request["url"], "headers": [["content-type", "text/html"]], "body": "<p>answer",
@@ -333,7 +338,7 @@ onload = () => setTimeout(tick, 20);
         restored = Runtime(args + ["--restore", str(image)], restored_plan).run()
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         got = [line.split("GOT ", 1)[1] for line in restored.stderr.splitlines() if "GOT " in line]
-        self.assertEqual(got, ["r3 true true true 3"], restored.stderr[-2000:])
+        self.assertEqual(got, ["r3 true true true true 3"], restored.stderr[-2000:])
         self.assertEqual([(p["to"], p["targetOrigin"]) for p in restored.posted], [("parent", "*")])
         self.assertEqual(restored.posted[0]["data"], {"d": ["o", 0, {"count": 3}], "t": []})
 
@@ -374,7 +379,7 @@ onload = () => setTimeout(tick, 20);
         self.assertEqual(restored.code, 0, restored.stderr[-2000:])
         self.assertIn("realsite: restored from", restored.stderr)
         got = [line.split("GOT ", 1)[1] for line in restored.stderr.splitlines() if "GOT " in line]
-        self.assertEqual(got, ["r3 true true true 3"], restored.stderr[-2000:])
+        self.assertEqual(got, ["r3 true true true true 3"], restored.stderr[-2000:])
         self.assertEqual(restored.posted[0]["data"], {"d": ["o", 0, {"count": 3}], "t": []})
 
     def test_refused_image(self):

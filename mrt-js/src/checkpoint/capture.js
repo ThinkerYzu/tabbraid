@@ -690,12 +690,12 @@
         if (native && native.kind === "window") return windowValue(native.realm);
       }
       // (task 64af4) a window's proxy of a window of another runtime (a frame's, by the driver's id,
-      // or "parent", a frame runtime's embedder): made again by that window's bridge.js
+      // "parent", a frame runtime's embedder, or "sibling:N", that one's frame of number N): made again by that window's bridge.js
       if (isProxy) {
         const hooks = realmOf(object).remote;
         const target = hooks && hooks.target ? hooks.target(object.unsafeDereference()) : undefined;
         if (target !== undefined) {
-          if (!(target === "parent" || (Number.isSafeInteger(target) && target >= 0))) throw new Error("window of another runtime");
+          if (!(target === "parent" || /^sibling:[0-9]{1,15}$/.test(target) || (Number.isSafeInteger(target) && target >= 0))) throw new Error("window of another runtime");
           // (and its cross-origin Location, a proxy its closures hold)
           counted("Proxy");
           counted("Proxy");
@@ -3947,7 +3947,13 @@
         if (!Number.isSafeInteger(id) || id < 0 || ref[0] !== "r" || !Number.isFinite(w) || !Number.isFinite(h) || typeof dark !== "boolean") throw new Error("frame of another runtime");
         remoteFrames.push([id, ref, [w, h, dark], realm.index]);
       }
-      for (const target of Array.from(hooks.targets())) reference(debuggee(hooks.window(target)));
+      for (const target of Array.from(hooks.targets())) {
+        const proxy = hooks.window(target);
+        reference(debuggee(proxy));
+        // (task 7f4cfbed) windows with one embedder share its proxy, which one of them made. Each has a
+        // Location of its own for it, a proxy that is made again with the window's access
+        if (checkpointRealmOf(proxy) !== realm.index) counted("Proxy");
+      }
     }
     // (task 64af4) the root windows this runtime runs for embedders in other runtimes: [the driver's
     // frame id, the window's realm, its requests' context]
