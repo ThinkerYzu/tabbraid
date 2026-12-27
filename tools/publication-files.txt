@@ -1823,6 +1823,8 @@ bench/bridge-cases/frame-blank-base.case.json
 bench/bridge-cases/frame-blank-base.html
 bench/bridge-cases/frame-blank-url.case.json
 bench/bridge-cases/frame-blank-url.html
+bench/bridge-cases/open-named-frame.case.json
+bench/bridge-cases/open-named-frame.html
 bench/bridge-cases/frame-changes.case.json
 bench/bridge-cases/frame-fallback-base.case.json
 bench/bridge-cases/frame-first-close.case.json

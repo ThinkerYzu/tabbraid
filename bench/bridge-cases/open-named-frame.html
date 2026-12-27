@@ -1,0 +1,131 @@
+<!doctype html>
+<!-- window.open with the name of a frame, against release Firefox: bench/compare_bridge.py
+     open-named-frame (GAPS B628). Loaded from ws_echo.py, whose /frame is a document that tells the
+     page what request it was made for (open-named-frame.case.json). -->
+<html><head><meta charset="utf-8"><title>open-named-frame</title></head><body><p>open named frame</p>
+<div id="here"></div>
+<script>
+(async function () {
+  const log = window.__log = [];
+  const site = `http://localhost:${new URLSearchParams(location.search).get("ws2")}`;   // this site, another origin
+  const other = `http://127.0.0.1:${location.port}`;                                    // another site
+  const ports = s => String(s).replaceAll(new URL(site).port, "P2").replaceAll(location.port, "P1");
+  const L = (...a) => log.push(ports(a.join(" ")));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const here = document.getElementById("here");
+  const messages = [];
+  addEventListener("message", e => { if (e.data && e.data.request) messages.push(`[${e.data.name}] ${e.origin} ${JSON.stringify(e.data.request)}`); });
+  const doc = f => {
+    let d; try { d = f.contentDocument; } catch (e) { return e.name; }
+    return d ? `${d.URL} base=${d.body && d.body.textContent === "from js" ? "-" : d.baseURI} ref=${d.referrer} text=${d.body ? d.body.textContent.trim().slice(0, 12) : "-"}` : "null";
+  };
+  const frame = (name, attrs = {}, parent = here) => {
+    const f = parent.ownerDocument.createElement("iframe");
+    if (name !== null) f.name = name;
+    Object.assign(f, attrs);
+    f.loads = 0;
+    f.addEventListener("load", () => f.loads++);
+    parent.appendChild(f);
+    return f;
+  };
+  // what open() returns, and the frame's document at once and later
+  const step = async (title, f, run, ms = 250) => {
+    const n = f.loads, before = f.contentDocument;
+    let w = "threw";
+    try { w = run(); } catch (e) { L(title, "threw", e.name); }
+    L(title, "| returns", w === null ? "null" : w === "threw" ? w : w === f.contentWindow ? "the frame" : w === window ? "the page" : "another", "| at once", doc(f));
+    await sleep(ms);
+    L(title, "| later", doc(f), "| new document", before !== f.contentDocument, "| loads", f.loads - n, "| returned", w && w !== "threw" ? (f.name === "x" || f.name === "box" ? "a window" : w === f.contentWindow) : "-", "|", messages.splice(0).join(" ") || "no request");
+  };
+  if (document.readyState !== "complete") await new Promise(r => addEventListener("load", r, { once: true }));
+  await sleep(100);
+
+  // about:blank, over a srcdoc frame named by its window, a loaded frame and a new one
+  const sd = frame(null, { srcdoc: "<p>srcdoc" });
+  await sleep(200);
+  sd.contentWindow.name = "named";
+  await step("srcdoc to blank", sd, () => open("about:blank", "named"));
+  const out = frame("out", { src: "/frame?src" });
+  await sleep(300); messages.length = 0;
+  await step("loaded to blank", out, () => open("about:blank", "out"));
+  await step("blank to blank", out, () => open("about:blank", "out"));
+  await step("blank with query", out, () => open("about:blank?q#f", "out"));
+  const fresh = frame("fresh");
+  await step("new to blank", fresh, () => open("about:blank", "fresh"));
+
+  // http, relative, a fragment, no content, an empty URL and none
+  await step("http", out, () => open("/frame?http", "out"));
+  await step("fragment", out, () => open("/frame?http#part", "out"));
+  await step("204", out, () => open("/frame?status=204", "out"));
+  await step("empty", out, () => open("", "out"));
+  await step("undefined", out, () => open(undefined, "out"));
+  await step("null", out, () => open(null, "out"));
+  await step("features", out, () => open("/frame?features", "out", "width=100,height=100"));
+  await step("noreferrer=0", out, () => open("/frame?nr0", "out", "noreferrer=0"));
+  await step("bad URL", out, () => open("http://[", "out"));
+  await step("javascript:", out, () => open("javascript:void(parent.ran = name)", "out"));
+  L("javascript ran", window.ran);
+  await step("javascript: string", out, () => open("javascript:'<p>from js'", "out"));
+  await step("twice", out, () => { open("/frame?first", "out"); return open("/frame?last", "out"); });
+
+  // the first of two of a name, one in a shadow tree, one whose name differs in case
+  const twin = frame("out");
+  await step("first of two", out, () => open("/frame?two", "out"));
+  L("twin", twin.loads, doc(twin));
+  twin.remove();
+
+  // from a frame: its own name, _self, a sibling, one below, the page by name
+  await step("from page, below", out, () => { const n = frame("nested", {}, out.contentDocument.body); n.remove(); return open("/frame?host", "out"); });
+  const inner = out.contentWindow, nested = frame("nested", {}, out.contentDocument.body);
+  await step("nested from page", nested, () => open("/frame?nested", "nested"));
+  await step("nested from its parent", nested, () => inner.open("about:blank", "nested"));
+  await step("sibling", fresh, () => inner.open("/frame?sibling", "fresh"));
+  await step("sibling from nested", fresh, () => nested.contentWindow.open("about:blank", "fresh"));
+  window.name = "thepage";
+  await step("the page by name", out, () => inner.open("#by-name", "thepage"));
+  L("page", location.hash);
+  await step("the page by name, empty", out, () => inner.open("", "thepage"));
+  await step("own name, empty", out, () => inner.open("", "out"));
+  await step("own name", out, () => inner.open("/frame?own", "out"));
+  await step("own name to blank", out, () => out.contentWindow.open("about:blank", "out"));
+  await step("page's own name, empty", out, () => open("", "thepage"));
+
+  // from the frames' own scripts: the URL, the base URL and the referrer are the calling document's
+  await step("back to a document", out, () => open("/frame?again", "out"));
+  const own = out.contentWindow, below = frame("nested", {}, out.contentDocument.body);
+  const from = (w, code) => new Promise(r => { window.took = r; w.setTimeout("top.took((() => { try { return " + code + "; } catch (e) { return e.name; } })())"); });
+  for (const [title, w, f, code] of [
+    ["script, sibling", own, fresh, "open('frame?rel', 'fresh')"], ["script, sibling to blank", own, fresh, "open('about:blank', 'fresh')"],
+    ["script, page's open", own, fresh, "top.open('frame?rel2', 'fresh')"], ["script, below", own, below, "open('frame?below', 'nested')"],
+    ["script, bad URL", own, fresh, "open('http://[', 'fresh')"],
+    ["script, own name", below.contentWindow, below, "open('frame?mine', 'nested')"], ["script, own name to blank", below.contentWindow, below, "open('about:blank', 'nested')"],
+    ["script, parent's name", below.contentWindow, below, "open('about:blank', 'out')"],
+  ]) {
+    const n = f.loads, w1 = await from(w, code);
+    L(title, "| returns", w1 === f.contentWindow ? "the frame" : w1 === own ? "its parent" : typeof w1 === "string" ? w1 : w1 === null ? "null" : "another");
+    await sleep(250);
+    L(title, "| later", f.isConnected && f.contentWindow ? doc(f) : "gone", "| loads", f.loads - n, "|", messages.splice(0).join(" ") || "no request");
+  }
+
+  // other origins: of the site, of another site, and back (whether contentWindow stays the same object
+  // is GAPS B262)
+  const x = frame("x");
+  await step("same site", x, () => open(site + "/frame?ss", "x"), 700);
+  await step("same site, empty", x, () => open("", "x"));
+  await step("same site to blank", x, () => open("about:blank", "x"));
+  await step("other site", x, () => open(other + "/frame?os", "x"), 1500);
+  await step("other site, empty", x, () => open("", "x"));
+  await step("other site, javascript:", x, () => open("javascript:void(parent.ran = 'wrong')", "x"));
+  L("javascript ran", window.ran);
+  await step("other site to other site", x, () => open(other + "/frame?os2", "x"), 1500);
+  await step("other site to blank", x, () => open("about:blank", "x"), 1000);
+
+  // a removed frame, and a sandboxed one
+  const box = frame("box", { sandbox: "allow-scripts", src: "/frame?box" });
+  await sleep(300); messages.length = 0;
+  await step("sandboxed to blank", box, () => open("about:blank", "box"));
+  // what a window of another origin lets this one read
+  { const y = frame("y"); open(site + "/frame?view", "y"); await sleep(500); const w = open("", "y"); try { w.document; L("view: document read"); } catch (e) { L("view:", e.name); } L("view: is contentWindow", w === y.contentWindow); }
+  L("done");
+})();
+</script></body></html>

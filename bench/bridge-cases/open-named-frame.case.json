@@ -1,0 +1,9 @@
+{
+  "about": "window.open with the name of a frame (GAPS B628): about:blank, http, empty, fragment, javascript: and bad URLs, from the page and from frames, at frames of this origin, of the site and of another site",
+  "doc": true,
+  "url_suffix": "?ws2={ws2}",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 20
+}

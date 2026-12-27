@@ -14202,7 +14202,9 @@
       const load = () => {
         if (!el.isConnected || mrt.frameTurn(el) !== turn) { unblock(); return; }
         if (mrt.behindFrameLinks(el, load)) return;
-        mrt.loadFrame(el, null, url.href, unblock, frameRequest(opts, initiator, submission));
+        // (about:blank is a new empty document of the parent's origin, as in startNavigation)
+        const blank = /^about:blank([?#]|$)/i.test(url.href);
+        mrt.loadFrame(el, blank ? "" : null, url.href, unblock, frameRequest(opts, initiator, submission), blank ? opts.blankBase : null);
       };
       global.__mrt.queueTask(load);
       if (submission) global.__mrt.queueTask(submission.settle);
@@ -19027,7 +19029,9 @@
   define(global, "scrollBy", function scrollBy_() { scrollBy(arguments, "Window.scrollBy"); });
   define(global, "confirm", () => false);
   define(global, "prompt", () => null);
-  define(global, "open", function open(url, target, features) { return windowOpen(url, target, features); });
+  // (an arrow function: guardGlobal takes one with a prototype for an interface object. It puts a function
+  // that knows its caller in this one's place)
+  define(global, "open", (url, target, features) => windowOpen(undefined, url, target, features));
   define(global, "close", function close() { closeAuxiliarySelf(); });
 
   // ---- IndexedDB (dom/indexedDB), forwarded to Firefox (SPEC decision 12) ----
@@ -24098,11 +24102,22 @@
     if (reply.reused) auxState(reply.id).closed = false;
     return noopener ? null : auxiliaryWindow(reply.id);
   }
-  // window.open(url, target, features) (nsGlobalWindowOuter::OpenInternal): `features` only for
-  // noopener and noreferrer; every window is a tab. Not in a frame window or a worker.
-  function windowOpen(url, target, features) {
-    if (isWorker || !navigable || !env.httpViewer) return null;
-    const href = url === undefined || url === null ? "" : String(url);
+  // The URL `href` that window.open was given, resolved for this window's document
+  function parseOpened(href) {
+    try { return parseURL(resolveInDocument(href)); }
+    catch (e) { throw new DOMException(`Window.open: '${href}' is not a valid URL.`, "SyntaxError"); }
+  }
+  // Navigates `frame` (frameTarget's result) for a window.open that a script of this window called
+  if (!isWorker) global.__mrt.openInFrame = (frame, href) => navigateFrameTarget(frame, parseOpened(href), {});
+  // window.open(url, target, features) (nsGlobalWindowOuter::OpenInternal): the window it opened or
+  // navigated, or null. `features` only for noopener and noreferrer; every new window is a tab.
+  //
+  // A target that names a frame navigates that frame (GAPS B628), from a frame's window too and
+  // without the HTTP viewer; an empty URL only finds it. A new window needs the page's own window in
+  // the viewer. `caller`: the window whose script called it.
+  function windowOpen(caller, url, target, features) {
+    if (isWorker) return null;
+    const href = url === undefined ? "" : String(url);
     let rawTarget = target === undefined || target === null ? "_blank" : String(target);
     if (rawTarget === "") rawTarget = "_blank";
     const tokens = new Map();
@@ -24113,11 +24128,25 @@
     }
     const on = k => tokens.has(k) && (["", "yes", "true"].includes(tokens.get(k)) || (parseInt(tokens.get(k), 10) || 0) !== 0);
     const noReferrer = on("noreferrer"), noopener = on("noopener") || noReferrer;
-    let resolved;
-    try { resolved = parseURL(resolveInDocument(href === "" ? "about:blank" : href)); }
-    catch (e) { throw new DOMException(`Window.open: '${href}' is not a valid URL.`, "SyntaxError"); }
     const t = rawTarget.toLowerCase();
-    if (t === "_self" || t === "_top" || t === "_parent" || rawTarget === contextNames.byWindow.get(global)) {
+    const special = t === "_self" || t === "_top" || t === "_parent", own = rawTarget === contextNames.byWindow.get(global);
+    // (noopener finds no window by its name: WindowExists)
+    if (!noopener && !special && t !== "_blank") {
+      if (own && !isFrameWindow && href === "") return global;
+      const frame = !own ? frameTarget(rawTarget, null) : isFrameWindow ? { el: null, mrt: null, ...frameOwner(), window: global } : null;
+      if (frame) {
+        const found = asSeenHere(frame.window || frameWindowOf(frame.el));
+        // the URL is resolved for the calling window's document, which is the referrer too (the entry
+        // document in OpenInternal)
+        let from = global.__mrt;
+        try { if (caller && caller.__mrt && caller.__mrt.openInFrame) from = caller.__mrt; } catch (e) {}
+        if (href !== "") from.openInFrame(frame, href);
+        return found;
+      }
+    }
+    const resolved = parseOpened(href === "" ? "about:blank" : href);
+    if (!navigable || !env.httpViewer) return null;
+    if (special || own) {
       if (resolved.href !== "about:blank") navigateTo(resolved.href, { user: navigation.input > 0 });
       return noopener ? null : global;
     }
@@ -25929,8 +25958,10 @@
       } else if (typeof d.value === "function") {
         const f = d.value;
         if (typeof f.prototype === "object" && f.prototype !== null && f.prototype.constructor === f) continue;
-        const g = { [key](...args) { return reflectApply(f, self(this, key), args); } }[key];
-        defineOwn(g, "length", { __proto__: null, value: f.length, configurable: true });
+        // (open resolves its URL for the window that calls it)
+        const g = key === "open" ? __mrtWithIncumbent(function (caller, url, target, features) { self(this, key); return windowOpen(caller, url, target, features); }, key, 0)
+          : { [key](...args) { return reflectApply(f, self(this, key), args); } }[key];
+        defineOwn(g, "length", { __proto__: null, value: key === "open" ? 0 : f.length, configurable: true });
         defineOwn(global, key, { __proto__: null, value: g, writable: true, enumerable: true, configurable: true });
       } else if (WINDOW_REPLACEABLE.has(key) || WINDOW_READONLY.has(key) || WINDOW_STRINGS.has(key)) {
         windowValues[key] = d.value;
