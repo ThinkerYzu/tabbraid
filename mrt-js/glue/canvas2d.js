@@ -219,6 +219,11 @@
       // (task 6ba8a) with the proxy-resources option, the viewer loads it from its service
       const via = viewerImageVia(url, img);
       if (via !== undefined) def.via = via;
+      else {
+        // (without it, only if the viewer cannot load the image itself, B692)
+        const service = viewerImageService(url, img);
+        if (service !== undefined) def.service = service;
+      }
     }
     key = "i" + c2d.nextImage++;
     c2d.images.set(key, def);

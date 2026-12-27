@@ -1173,12 +1173,10 @@ class Viewer:
             return {"ok": {"url": f"{self.resource_base}/media/{handle}", "handle": handle}}
 
     def _proxy_context(self, req, context):
-        """(task 6ba8a) A runtime document's context handle for the proxy-resources option: what its
-        loads need of the document (origin, referrer and its policies, the driver's site, top and
-        doc), under one handle whose URL bridge.js and proxy_css extend with a resource's payload.
-        Refused without the option. Called with the lock held."""
-        if not self.proxy_resources:
-            return {"err": "The viewer does not fetch resources through TabBraid"}
+        """(task 6ba8a) A runtime document's context handle: what its loads need of the document
+        (origin, referrer and its policies, the driver's site, top and doc), under one handle whose
+        URL bridge.js and proxy_css extend with a resource's payload. Without the proxy-resources
+        option it serves only images, for the 2d canvases (B692, _derive). Called with the lock held."""
         if len(self.resources) >= MAX_RESOURCES:
             return {"err": "Too many media resources"}
         entry = {k: req.get(k) for k in ("origin", "referrer", "metaReferrer", "referrerPolicy")}
@@ -1190,8 +1188,9 @@ class Viewer:
 
     def _derive(self, handle):
         """The entry of a context's derived URL ("x/<context>/<payload>", proxy_url), or None when the
-        context is not one of this document's or the payload is not a resource of PROXY_KINDS at an
-        http(s) URL. Kept, so that an answer held for it serves the copy's next load. Lock held."""
+        context is not one of this document's or the payload is not a resource of PROXY_KINDS (without
+        the proxy-resources option, an image) at an http(s) URL. Kept, so that an answer
+        held for it serves the copy's next load. Lock held."""
         entry = self.derived.get(handle)
         if entry is not None:
             self.derived.move_to_end(handle)
@@ -1206,7 +1205,8 @@ class Viewer:
             payload = json.loads(base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)))
         except (ValueError, TypeError):
             return None
-        if not isinstance(payload, dict) or payload.get("k") not in PROXY_KINDS or not isinstance(payload.get("u"), str) \
+        kinds = PROXY_KINDS if self.proxy_resources else ("image",)
+        if not isinstance(payload, dict) or payload.get("k") not in kinds or not isinstance(payload.get("u"), str) \
                 or not re.match(r"(?i)https?://[^\s#]+$", payload["u"]):
             return None
         referrer = payload.get("r") if isinstance(payload.get("r"), str) else ctx.get("referrer")

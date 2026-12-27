@@ -20346,6 +20346,7 @@
   // service, so a URL missed here fails to load rather than going to the site. Other <link>s
   // (preload, preconnect, icon) lose their href, and links their host (`link` in proxyAttrs, B437).
   // Media srcs keep their own handles (mediaResources).
+  // Without the option, only the images that a 2d canvas draws have such a URL (viewerImageService).
   const proxyMode = () => !!(env.httpViewer && env.proxyResources);
   const proxied = { ctx: undefined, prefix: "", ref: "", css: new Map(), urls: new Map() };
   // this document's context URL, made at its first use; null when the service refused it
@@ -20489,10 +20490,14 @@
     }
     return out;
   }
+  // the service's URL for an image that a canvas draws
+  const viewerImageURL = (url, img) => proxyURL(url, document.baseURI, "image", readAttribute(img, "crossorigin"), readAttribute(img, "referrerpolicy") || "");
   // (canvas2d.js, webgl.js) the URL the viewer loads an image a canvas draws from: the service's
   // with the option, else none (it loads `url` itself)
-  const viewerImageVia = (url, img) => (proxyMode() && !/^\s*(data|blob):/i.test(url)
-    ? proxyURL(url, document.baseURI, "image", readAttribute(img, "crossorigin"), readAttribute(img, "referrerpolicy") || "") : undefined);
+  const viewerImageVia = (url, img) => (proxyMode() && !/^\s*(data|blob):/i.test(url) ? viewerImageURL(url, img) : undefined);
+  // (canvas2d.js, B692) the same URL without the option, for an image that the viewer cannot load
+  // itself; undefined when the service gives this document none
+  const viewerImageService = (url, img) => (env.httpViewer && /^\s*https?:/i.test(url) && proxyContext() ? viewerImageURL(url, img) : undefined);
   const mediaResources = {
     held: new WeakMap(), released: [],
     finalizer: typeof FinalizationRegistry === "undefined" ? null : new FinalizationRegistry(h => mediaResources.released.push(h)),

@@ -312,6 +312,7 @@ bench/heap_compress.py
 bench/heaptrack_owners.py
 bench/http-viewer/adopted.js
 bench/http-viewer/canceled-keys.html
+bench/http-viewer/canvas-images.html
 bench/http-viewer/canvas2d-demo.html
 bench/http-viewer/canvas2d.js
 bench/http-viewer/demo.css

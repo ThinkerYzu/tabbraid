@@ -6,17 +6,14 @@ It drives a headless Chromium with the DevTools protocol over a pipe, so nothing
 Firefox and no runtime: each test publishes the page's nodes itself. CHROMIUM_BIN names the browser, a
 Chromium, a Chrome or a chrome-headless-shell; without one the tests are skipped.
 """
-import base64
 import contextlib
 import glob
-import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 
@@ -164,29 +161,20 @@ class Canvas2D(CanvasChecks, Base):
         self.shows([self.BLUE, self.RED], "late")
 
     def test_browser_canvas_images_of_another_site(self):
-        """An image whose site allows CORS is drawn; without that it is left out and the rest is shown"""
-        class Site(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                if self.path == "/open":
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(base64.b64decode(CanvasChecks.IMAGE))
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        """An image whose site allows CORS is drawn from there. One without CORS comes from the service, and
+        is left out, with the rest of the canvas shown, if the service gives none"""
+        site = self.site()
         canvas = self.one()
-        for name, left in (("closed", self.RED), ("open", [255, 255, 0])):
-            self.viewer.publish([["c2di", name, {"url": f"http://127.0.0.1:{server.server_port}/{name}", "cors": None}],
-                                 ["c2d", [[canvas, self.fill("#f00", "#00f") + [["drawImage", {"$i": name}, 0, 0, 40, 40]]]]]])
-            self.shows([left, self.BLUE], "top")
-        self.assertEqual((self.stats()["imageErrors"], self.stats()["pictureErrors"]), (1, 0))
+        YELLOW = [255, 255, 0]
+        for turn, (name, service, left) in enumerate((("closed", False, self.RED), ("refused", True, self.RED), ("closed", True, YELLOW), ("open", True, YELLOW))):
+            with self.subTest(name=name, service=service):
+                self.viewer.publish([["c2di", f"i{turn}", self.image(site, name, service)],
+                                     ["c2d", [[canvas, self.fill("#f00", "#00f") + [["drawImage", {"$i": f"i{turn}"}, 0, 0, 40, 40]]]]]])
+                self.until(lambda: self.stats()["images"] == turn + 1, "not loaded")
+                self.shows([left, self.BLUE], "top")
+        self.assertEqual(self.fetched, [site + "refused", site + "closed"])
+        stats = self.stats()
+        self.assertEqual((stats["serviceImages"], stats["imageErrors"], stats["pictureErrors"]), (2, 2, 0))
 
     def test_browser_canvas_animation(self):
         """A canvas drawn again and again is never blank in between, and ends with its last drawing"""

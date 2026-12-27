@@ -2427,7 +2427,7 @@ class Runtime(unittest.TestCase):
                     try: self.wfile.write(gif)
                     except (BrokenPipeError, ConnectionResetError): pass
                     return
-                if self.path in ("/image-corp.html", "/image-corp-quirks.html"):
+                if self.path in ("/image-corp.html", "/image-corp-quirks.html", "/canvas-images.html"):
                     # (B229) the page's cookie, for corp-image.png?cookie, from its server
                     data = (HERE / "http-viewer" / self.path[1:]).read_bytes()
                     self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2872,6 +2872,8 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
             page = f"highlights.html?far={self.server2.server_port}"
         if self._testMethodName in ("test_image_resources", "test_browser_image_resources"):
             page = "image-corp.html"
+        if "canvas_image_resources" in self._testMethodName:
+            page = "canvas-images.html"
         if self._testMethodName in ("test_style_resources", "test_browser_style_resources"):
             page = "style-refused.html"
         if self._testMethodName == "test_browser_image_resources_quirks":
@@ -7118,6 +7120,61 @@ onmessage = e => {{
         self.assertEqual(len(self.corp_requests), count)
         self.assert_media_route()
         self.call("detach", {"session": a})
+
+    def test_canvas_image_resources(self):
+        """B692: each image that a 2d canvas draws goes to the viewer with a service URL besides its own,
+        which loads it as the page does. The service gives nothing but images that way."""
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and log.read_text().count("IMAGES_DRAWN") == 2)
+        session, batches = self.snapshot()
+        images = [op[2] for batch in batches for op in batch["ops"] if op[0] == "c2di"]
+        page = f"http://localhost:{self.server.server_port}/"
+        urls = [page + "corp-image.png?plain", page + "corp-image.png?top", page + "corp-image.png?cookie",
+                f"http://127.0.0.1:{self.server.server_port}/corp-image.png?plain-other"]
+        self.assertEqual(sorted(i["url"] for i in images), sorted(urls * 2))
+        # one context for the page and one for its frame
+        self.assertEqual(len({i["service"].rpartition("/")[0] for i in images}), 2)
+        png = (HERE / "http-viewer" / "corp-image.png").read_bytes()
+        self.corp_requests.clear()
+        for image in images:
+            status, headers, body = self.media_get(image["service"], None)
+            self.assertEqual((image["url"], status, headers["Content-Type"], body), (image["url"], 200, "image/png", png))
+        self.assertEqual({r["by"] for r in self.corp_requests}, {"runtime"})
+        for query in ("plain", "top", "cookie"):
+            self.assertEqual(sorted(r["Referer"] for r in self.corp_requests if r["query"] == query),
+                             [page + "canvas-images.html", page + "canvas-images.html?frame"])
+        context, _, payload = images[0]["service"].rpartition("/")
+        payload = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        for kind in ("style", "font", "track"):
+            other = base64.urlsafe_b64encode(json.dumps(dict(payload, k=kind)).encode()).decode().rstrip("=")
+            self.assertEqual(self.media_get(f"{context}/{other}", None)[0], 404, kind)
+        self.call("detach", {"session": session})
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 to drive Chromium")
+    def test_browser_canvas_image_resources(self):
+        """B692: in Chromium the canvas of the page and that of its frame show all these images"""
+        from test_viewer_chromium import CHROMIUM, Chromium
+        from test_viewer_webkit import FIND
+        if not CHROMIUM:
+            self.skipTest("missing: a Chromium (CHROMIUM_BIN)")
+        log = self.root / "logs" / "demo.log"
+        self.until(lambda: log.exists() and log.read_text().count("IMAGES_DRAWN") == 2)
+        browser = Chromium()
+        self.addCleanup(browser.close)
+        browser.navigate(self.viewer_url)
+        for path in ([], ["child"]):
+            seen = []
+            def shown():
+                points = browser.script(FIND + """const r = doc?.getElementById("map")?.getBoundingClientRect();
+                    return r ? [0, 1, 2, 3].map(i => [x + r.x + 20 * i + 10, y + r.y + 10]) : [];""", path)
+                seen[:] = browser.pixels(points) if points else []
+                return seen == [[200, 40, 40]] * 4
+            try:
+                self.until(shown)
+            except AssertionError:
+                self.fail(f"{path}: {seen} {browser.script('return mrtCanvas2DStats()')}")
+        stats = browser.script("return mrtCanvas2DStats()")
+        self.assertEqual((stats["serviceImages"], stats["imageErrors"], stats["pictureErrors"]), (8, 0, 0))
 
     def test_style_resources(self):
         """B410: a stylesheet <link> the viewer reports it could not load gets, as its href, a data:

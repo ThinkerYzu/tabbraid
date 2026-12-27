@@ -22,8 +22,10 @@
 //
 // Only Gecko has -moz-element(). In another browser with scripting disabled (Chromium) the same rule
 // shows a picture made of the canvas with toBlob, as a blob: background (picture). A canvas that drew
-// another site's image gives no picture, so such an image is asked for with CORS there, and left out
-// if its site does not allow that (defineImage).
+// another origin's image gives no picture, so every image is asked for with CORS there (defineImage).
+//
+// An image that this browser cannot load from its site, for want of CORS or because of its
+// Cross-Origin-Resource-Policy, comes from the viewer's service, which loads it as the page does.
 //
 // A command: ["=", attribute, value], ["$r", width, height, state or null] (a reset point: the bitmap
 // cleared and the context's state reset, then the state given set again: saved states, then the
@@ -38,7 +40,7 @@ globalThis.createMrtCanvas2D = function(W, nodeOf, paints) {
 const pictures = !paints && typeof W.document.mozSetImageElement !== "function";
 const S = {canvases: new Map(), images: new Map(), queue: Promise.resolve(), disposed: false, sheets: new Map(),
            shown: new Map(), dirty: new Set(), frame: 0,   // shown: by id, {rule, root, doc} (place), and {style, url, busy, again} (picture)
-           stats: {batches: 0, commands: 0, throws: 0, images: 0, imageErrors: 0, pictures: 0, pictureErrors: 0}};
+           stats: {batches: 0, commands: 0, throws: 0, images: 0, serviceImages: 0, imageErrors: 0, pictures: 0, pictureErrors: 0}};
 
 function canvasFor(id, make) {
   let c = S.canvases.get(id);
@@ -48,7 +50,9 @@ function canvasFor(id, make) {
 function defineImage(key, def) {
   if (S.images.has(key)) return;
   const entry = {img: null, ok: false};
-  entry.ready = new Promise(resolve => {
+  // (def.via: the service's URL for it with the proxy-resources option, task 6ba8a; def.service:
+  // the same without the option, for an image that does not load from its own URL)
+  const load = url => new Promise(resolve => {
     const img = new W.Image();
     entry.img = img;
     if (def.cors !== null && def.cors !== undefined) img.setAttribute("crossorigin", def.cors);
@@ -56,14 +60,18 @@ function defineImage(key, def) {
     let settled = false;
     const done = ok => {
       if (settled) return;
-      settled = true; entry.ok = ok; S.stats.images++; if (!ok) S.stats.imageErrors++; resolve();
+      settled = true; resolve(ok);
     };
     img.addEventListener("load", () => done(true), {once: true});
     img.addEventListener("error", () => done(false), {once: true});
-    // (def.via: the service's URL for it with the proxy-resources option, task 6ba8a)
-    img.src = def.b64 !== undefined ? "data:" + (def.type || "").replace(/[,;].*/, "") + ";base64," + def.b64 : def.via || def.url;
+    img.src = url;
     W.setTimeout(() => done(img.complete && img.naturalWidth > 0), 10000);
   });
+  entry.ready = (async () => {
+    let ok = await load(def.b64 !== undefined ? "data:" + (def.type || "").replace(/[,;].*/, "") + ";base64," + def.b64 : def.via || def.url);
+    if (!ok && def.service && !S.disposed) { S.stats.serviceImages++; ok = await load(def.service); }
+    entry.ok = ok; S.stats.images++; if (!ok) S.stats.imageErrors++;
+  })();
   S.images.set(key, entry);
 }
 const num = v => (v && typeof v === "object" && "$n" in v ? Number(v.$n) : v);

@@ -6,6 +6,7 @@ It drives WebKitGTK's MiniBrowser with WebKitWebDriver on an X server of its own
 on the screen. No Firefox and no runtime: each test publishes the page's nodes itself. The tests are
 skipped where one of the programs is missing. WEBKIT_MINIBROWSER names another MiniBrowser.
 """
+import base64
 import collections
 import contextlib
 import glob
@@ -23,6 +24,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import http_viewer
 from http_viewer import NotFound, Service, Viewer
 
 MINIBROWSER = os.environ.get("WEBKIT_MINIBROWSER") or next(iter(sorted(glob.glob("/usr/lib/*/webkit2gtk-4.1/MiniBrowser"))), None)
@@ -410,6 +412,55 @@ class CanvasChecks:
                 self.show(html, more=[["c2di", "image", {"b64": self.IMAGE, "type": "image/png"}],
                                       ["c2d", [[ids["top"], self.fill("#f00", "#0f0") + [["drawImage", {"$i": "image"}, 0, 0, 40, 40]]]]]])
                 self.shows([[255, 255, 0], self.GREEN], "top")
+
+    def site(self):
+        """Another site with IMAGE at any path: with CORS at /open, not for other origins (CORP) at /kept.
+        `fetched`: what the service, which gives all but /refused, loaded instead"""
+        class Site(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                if self.path == "/open":
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                if self.path == "/kept":
+                    self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.end_headers()
+                self.wfile.write(base64.b64decode(CanvasChecks.IMAGE))
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.fetched = []
+
+        def fetch(entry, _):
+            self.fetched.append(entry["url"])
+            if entry["url"].endswith("/refused"):
+                return {"err": "TypeError: NetworkError"}
+            return {"ok": {"status": 200, "headers": [["content-type", "image/png"]], "bodyBase64": self.IMAGE}}
+        self.viewer.media_fetch = fetch
+        return f"http://127.0.0.1:{server.server_port}/"
+
+    def image(self, site, name, service=True):
+        """The definition of a site's image, as the runtime sends it; `service`: with the service's URL for it"""
+        image = {"url": site + name, "cors": None}
+        if service:
+            context = self.viewer.media_resource({"kind": "context", "origin": "https://example.test"}, {})["ok"]["url"]
+            image["service"] = http_viewer.proxy_url(context, site + name, "image")
+        return image
+
+    def test_browser_canvas_image_kept_from_other_origins(self):
+        """An image that its site keeps from the viewer's origin, but not from the page's, is drawn"""
+        site = self.site()
+        ids, html = self.page()
+        self.browser.navigate(self.service.url)
+        self.show(html, more=[["c2di", "image", self.image(site, "kept")],
+                              ["c2d", [[ids["top"], self.fill("#f00", "#0f0") + [["drawImage", {"$i": "image"}, 0, 0, 40, 40]]]]]])
+        self.shows([[255, 255, 0], self.GREEN], "top")
+        self.assertEqual(self.fetched, [site + "kept"])
 
     def test_browser_canvas(self):
         """Canvases of the page and of its frames: drawn with the page, live, after a resize and in a new viewer"""

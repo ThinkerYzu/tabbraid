@@ -254,7 +254,7 @@ Precedence, highest first: standard lazy loading; `loading="eager"`; the script'
 
 ### Fetch display resources through TabBraid (opt-in)
 
-By default the browser that shows the viewer loads the page's images, stylesheets and fonts itself, straight from the page's site and from any other site they come from. Only media, and the images and stylesheets a site refuses to it, come through TabBraid. With `--proxy-resources`, the browser sends no request to the page's site or any other, and does not look up or connect to their hosts:
+By default the browser that shows the viewer loads the page's images, stylesheets and fonts itself, straight from the page's site and from any other site they come from. Only media, and the images and stylesheets a site refuses to it, come through TabBraid. In Chromium that includes every image that a 2D canvas draws and whose server does not allow CORS, also one of the page's own site. With `--proxy-resources`, the browser sends no request to the page's site or any other, and does not look up or connect to their hosts:
 
 ```sh
 python3 tools/view.py --proxy-resources https://en.wikipedia.org/wiki/Main_Page

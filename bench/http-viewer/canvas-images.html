@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>Images in a 2d canvas</title>
+<style>body { margin: 0 } canvas { display: block; }</style>
+<canvas id="map" width="80" height="20"></canvas>
+<script>
+// B692: a canvas draws images that their site gives without CORS: of the page's own site, one with
+// Cross-Origin-Resource-Policy, one that needs the page's cookie, and one of another site. The same
+// again in a frame.
+const map = document.getElementById("map"), ctx = map.getContext("2d");
+const other = `${location.protocol}//127.0.0.1:${location.port}/`;
+const urls = ["corp-image.png?plain", "corp-image.png?top", "corp-image.png?cookie", other + "corp-image.png?plain-other"];
+let left = urls.length;
+urls.forEach((url, i) => {
+  const img = new Image();
+  img.onload = () => {
+    ctx.drawImage(img, i * 20, 0, 20, 20);
+    if (!--left) console.log("IMAGES_DRAWN " + (location.search || "page"));
+  };
+  img.src = url;
+});
+if (!location.search) {
+  const frame = document.createElement("iframe");
+  frame.id = "child"; frame.width = 200; frame.height = 100; frame.src = "canvas-images.html?frame";
+  document.body.append(frame);
+}
+</script>
