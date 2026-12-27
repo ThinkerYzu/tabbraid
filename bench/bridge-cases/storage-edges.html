@@ -13,7 +13,7 @@
   const L = (...a) => log.push(a.join(" "));
   const E = e => e ? e.name : "null";
   const tick = () => new Promise(r => setTimeout(r, 50));
-  // (the bridge's first visit runs this page in Firefox's tab before the runtime does)
+  // (for a profile in which this page has run before)
   localStorage.clear();
   document.cookie = "s=; max-age=0; path=/";
 

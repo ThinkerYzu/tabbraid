@@ -19,7 +19,7 @@
     for (const n of new Set(names())) for (const a of ["", "; Partitioned"]) document.cookie = `${n}=; max-age=0; path=/; Secure${a}`;
   };
   const T = (what, ...writes) => { for (const w of writes) document.cookie = w; L(what, JSON.stringify(document.cookie)); };
-  // (the driver's first visit ran this page in Firefox's tab, with JS, before the runtime runs it)
+  // (for a profile in which this page has run before)
   clear();
   T("empty");
   T("basic", "a=1");

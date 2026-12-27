@@ -10,7 +10,7 @@
   const log = window.__log = [];
   const L = (...a) => log.push(a.join(" "));
   const mine = () => JSON.stringify(document.cookie.split("; ").filter(c => c.startsWith("anc")).sort());
-  // (the bridge's first visit runs this page in Firefox's tab before the runtime does)
+  // (for a profile in which this page has run before)
   for (const n of ["anc", "anc2"]) document.cookie = `${n}=; max-age=0; path=/`;
   localStorage.clear();
   document.cookie = "anc=top; path=/";

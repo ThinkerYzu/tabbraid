@@ -12,7 +12,7 @@
   const T = (what, f) => { try { L(what, "ok", JSON.stringify(f())); } catch (e) { L(what, "throws", E(e)); } };
   for (const name of ["sessionStorage", "localStorage"]) {
     const s = window[name];
-    // the bridge's first visit runs this page in Firefox's tab before the runtime does
+    // (for a profile in which this page has run before)
     s.clear();
     T(name + " empty", () => [s.length, s.key(0), s.getItem("a"), s.a, "a" in s, Object.keys(s)]);
     T(name + " setItem", () => { s.setItem("a", 1); return [s.length, s.getItem("a"), s.a, "a" in s, s.key(0), s.key(1), s.key(-1), s.key(4294967296)]; });

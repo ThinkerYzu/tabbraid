@@ -176,8 +176,7 @@ const checks = {
   },
 };
 // The page gives a frame of another site another document. Run after the others and without their time
-// limit: the runtime's clock can pass it while the frame's own runtime starts. Not on the Firefox bridge,
-// whose tab runs the scripts of such a frame's document itself, with the same database.
+// limit: the runtime's clock can pass it while the frame's own runtime starts.
 async function anotherSite(name) {
   const child = `http://127.0.0.1:${location.port}/idb-navigated-frame-child.html?`, frame = document.createElement("iframe");
   const heard = what => new Promise(resolve => addEventListener("message", function told(ev) {
@@ -199,6 +198,6 @@ addEventListener("load", async () => {
     try { return [label, ...await Promise.race([check("mrt-navigated-" + label), late])]; } catch (e) { return [label, "uncaught", e.name, e.message]; }
   }));
   for (const line of lines) L(...line);
-  if (!location.pathname.includes("-bridge")) L("another site", await anotherSite("mrt-navigated-another-site"));
+  L("another site", await anotherSite("mrt-navigated-another-site"));
   L("done");
 });

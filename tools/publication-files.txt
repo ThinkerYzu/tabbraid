@@ -2608,3 +2608,6 @@ bench/bridge-cases/xsite-siblings.html
 bench/bridge-cases/frame-page-elements-child.html
 bench/bridge-cases/frame-page-elements.case.json
 bench/bridge-cases/frame-page-elements.html.in
+bench/bridge-cases/frame-scripts-once-child.html
+bench/bridge-cases/frame-scripts-once.case.json
+bench/bridge-cases/frame-scripts-once.html

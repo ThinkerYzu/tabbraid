@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>A frame of another site runs its scripts once</title>
+<body><script>
+// The database of a frame of another site is new when the frame's script first asks (task 002bb8d7): nothing
+// has run that script before, neither in this profile nor in the bridge tab beside the runtime.
+window.__log = [];
+addEventListener("message", ev => { __log.push(ev.data); if (ev.data === "done") __log.push("page done"); });
+const frame = document.createElement("iframe");
+frame.src = `http://127.0.0.1:${location.port}/frame-scripts-once-child.html`;
+document.body.append(frame);
+</script>

@@ -15,7 +15,7 @@
   // another origin of this site, and another site
   const E = `http://localhost:${ws}`, X = `http://127.0.0.1:${ws}`;
   const h = (base, o) => `${base}/h?` + new URLSearchParams(o);
-  // (a run's nonce, `n`, left out: it keeps Firefox's preflight cache, warmed by the driver's first visit, out)
+  // (a run's nonce, `n`, left out: it keeps a preflight cache that an earlier run filled out of the results)
   const short = u => u.replace(location.origin, "SELF").replace(E, "E").replace(X, "X").replace(/&n=\d+/, "");
   const n = String(Date.now());
   // the server's view of the requests tagged `id`, in order
@@ -38,7 +38,7 @@
   };
   const S = async (what, id) => L(what, JSON.stringify(await seen(id)));
   await fetch(`${E}/log?clear`);
-  // the cookies this case sets, HttpOnly ones too, cleared from the server (the driver's first visit ran it)
+  // the cookies this case sets, HttpOnly ones too, cleared from the server (for a profile in which this page has run before)
   const names = ["ft1", "ft2", "ft3", "ft4", "ft5", "fx1", "fx2"];
   const clear = names.map(n => `${n}=; max-age=0; path=/`).join("\n");
   await fetch(h(E, { acao: "echo", acac: "true", setcookie: clear }), { credentials: "include" });

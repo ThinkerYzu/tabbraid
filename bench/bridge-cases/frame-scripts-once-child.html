@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>opens a new database</title>
+<script>
+// The frame of frame-scripts-once.html
+const say = text => parent.postMessage(text, "*"), NAME = "mrt-frame-scripts-once";
+(async () => {
+  say("databases: " + JSON.stringify((await indexedDB.databases()).filter(d => d.name === NAME)));
+  say("stored: " + localStorage.getItem(NAME));
+  localStorage.setItem(NAME, "1");
+  const open = indexedDB.open(NAME, 1);
+  for (const type of ["blocked", "upgradeneeded", "success", "error"]) open.addEventListener(type, () => {
+    say(type);
+    if (type === "success" || type === "error") say("done");
+  });
+})();
+</script>

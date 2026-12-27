@@ -22,8 +22,9 @@ usage (from a Firefox source tree, under Xvfb):
                       and take screenshots of it and of the real page: realsites-mini/<site>-*.png
   REPLAY=fill|replay  through mitmproxy, from the site's recording (bench/replay.py; DESIGN "Replay");
                       results go to mini_realsites_replay.json unless MINI_OUT is set
-START_AT_URL=1      the runtime opens the site's URL as given, not the one where the first visit, with JS on, ended:
-                    for a test page that changes its own URL (compare_bridge.py)
+START_AT_URL=1      no first visit with JS on, and the runtime opens the site's URL as given, not the one where that
+                    visit ended: for a test page, whose scripts would leave their stored data in the profile
+                    before the runtime runs them, or change the page's URL (compare_bridge.py)
 RESUME=1            sites already in MINI_OUT without an error are kept, not run again
 REALSITE_WRAP="heaptrack -o FILE" MRT_EXIT_AFTER_REPORT=1   realsite under a heap profiler (GAPS A16)
 BRIDGE_LEAN=1       the bridge tab never loads the page: it opens a small document of the page's origin (a 404
@@ -5303,23 +5304,24 @@ def run(name, url, app=None):
             set_script_timeout(m, SCRIPT_TIMEOUT_S)
         # one visit with JS on first, as a user's: it passes bot checks that need script (Amazon's
         # interstitial reloads the page after a JS challenge) and sets their cookies. Not in replay:
-        # the recording already passed them, and the visit would use up recorded answers
+        # the recording already passed them, and the visit would use up recorded answers. Not for a test
+        # page (START_AT_URL): its scripts would leave databases, storage and cookies in this profile
+        # before the runtime runs them
         # the bridge tab goes to where that visit ended: a bot check's page (Reddit's JS challenge,
         # served at the site's URL with CSP default-src 'none') refuses the bridge's fetches, and with
         # JS off it never moves on to the real page. In replay, where Firefox's recorded run ended
         page_url = url
-        if not NO_FIREFOX and replay.MODE != "replay":
+        if not NO_FIREFOX and replay.MODE != "replay" and not START_AT_URL:
             m.navigate(url)
             time.sleep(10)
-            if not START_AT_URL:
-                page_url = m.get_url()
+            page_url = m.get_url()
         elif replay.MODE == "replay":
             recorded = os.path.join(HERE, "firefox_realsites_replay.json")
             if os.path.exists(recorded):
                 page_url = json.load(open(recorded)).get(name, {}).get("final_url") or url
         reference = None
         if RENDER:
-            if replay.MODE == "replay":
+            if replay.MODE == "replay" or START_AT_URL:
                 m.navigate(url)
                 time.sleep(10)
             # the real page as Firefox renders it, at the top, for the comparison with the mini DOM

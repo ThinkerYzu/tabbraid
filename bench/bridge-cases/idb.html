@@ -215,7 +215,7 @@
     });
     T("transaction on closed", () => db.transaction("s"));
     T("toString", () => [String(indexedDB), Object.prototype.toString.call(IDBKeyRange.only(1)), "objectStoreNames" in IDBTransaction.prototype]);
-    // leave nothing behind: the bridge's first visit runs this page in Firefox before the runtime does
+    // leave nothing behind in the profile
     await new Promise(r => { const q = indexedDB.deleteDatabase("mrt-t"); q.onsuccess = ev => { L("cleanup", ev.oldVersion); r(); }; q.onerror = () => { L("cleanup error"); r(); }; });
     L("done");
   }
