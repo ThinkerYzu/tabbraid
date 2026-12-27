@@ -44,9 +44,9 @@
     const frameAt = async src => { const f = document.createElement("iframe"); if (src !== null) f.src = src; const loaded = new Promise(r => f.onload = r); document.body.append(f); if (src !== null) await loaded; return f; };
     const error = e => `${e.name} ${e.code} ${e.message} ${e.constructor === DOMException} ${e instanceof DOMException}`;
     const values = {
-      host: ["", ":", ":80", "a b", "a%", "x:y", "x:99999", "x:-1", "[::1", "[::1]", "x]", "a:b:c", "0x", "/x", "?", "x/y", "a<b", "u@x", "1.2.3.4.5", "\t", "xn--a", "n.example"],
+      host: ["", ":", ":80", "a b", "a%", "x:y", "x:99999", "x:-1", "[::1", "[::1]", "x]", "a:b:c", "0x", "/x", "?", "x/y", "a<b", "u@x", "1.2.3.4.5", "\t", "xn--a", "n.example", "n.example:25", "x:0"],
       hostname: ["", ":", ":80", "a b", "a%", "x:80", "[::1", "[::1]", "x]", "a:b:c", "0x", "/x", "x/y", "a<b", "u@x", "\t", "n.example"],
-      port: ["", ":", "x", "x82", "82x", "-1", "-2", "99999", "65536", "65535", "0", " 82", ":82", "::82", ":x", "+82", "8\t2", "4294967376", "99999999999999999999", null],
+      port: ["", ":", "x", "x82", "82x", "-1", "-2", "99999", "65536", "65535", "0", "22", "6000x", " 82", ":82", "::82", ":x", "+82", "8\t2", "4294967376", "99999999999999999999", null],
       protocol: ["", ":", "1x", "a b", "foo", "data", "file", "javascript", "ftp", "\t", "ht\ntp", "x:y"],
       pathname: ["", "a b"], search: ["", "x"], hash: ["", "x"],
     };

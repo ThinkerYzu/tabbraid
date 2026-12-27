@@ -1,0 +1,3 @@
+{
+  "about": "navigations to a URL with a port that Firefox blocks, such as 22 (GAPS B633): what Location, form.submit(), window.open(), navigation.navigate() and a link's click throw, and what the frame has afterwards"
+}

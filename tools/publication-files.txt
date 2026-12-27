@@ -1816,6 +1816,8 @@ bench/bridge-cases/form-bad-action.case.json
 bench/bridge-cases/form-bad-action.html
 bench/bridge-cases/form-denied-action.case.json
 bench/bridge-cases/form-denied-action.html
+bench/bridge-cases/location-blocked-port.case.json
+bench/bridge-cases/location-blocked-port.html
 bench/bridge-cases/form-moved.case.json
 bench/bridge-cases/form-moved.html
 bench/bridge-cases/form-target.case.json

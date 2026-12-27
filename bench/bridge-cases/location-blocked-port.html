@@ -1,0 +1,105 @@
+<!doctype html>
+<!-- Navigations to a URL with a blocked port, against release Firefox:
+     bench/compare_bridge.py location-blocked-port (GAPS B633). Nothing listens on the ports used here. -->
+<html><head><meta charset="utf-8"><title>location-blocked-port</title></head><body><p>location blocked port</p>
+<script>
+// (a wrong navigation can load this page in a frame)
+if (parent === window) (async function () {
+  const log = window.__log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const show = s => String(s).replaceAll(location.host, "HOST");
+  const note = text => log.push(show(text));
+  const FRAME = "url-file-frame.html", BAD = "http://localhost:22/";
+  addEventListener("error", e => note("window error " + (e.error ? e.error.name : e.message)));
+  addEventListener("unhandledrejection", e => { note("rejection " + e.reason); e.preventDefault(); });
+  const frameAt = async (src = FRAME) => {
+    const f = document.createElement("iframe");
+    f.name = "target";
+    const loaded = new Promise(r => f.onload = r);
+    if (src !== null) f.src = src;
+    document.body.append(f);
+    if (src !== null) await loaded;
+    return f;
+  };
+  const describe = (e, w) => [e.name, e.code, e.result, JSON.stringify(e.message), Object.prototype.toString.call(e), "Error " + (e instanceof Error),
+    e instanceof DOMException || (w && e instanceof w.DOMException) ? "DOMException" : "no DOMException"].join(" | ");
+  const attempt = (name, f, w) => { try { note(name + ": returned " + f()); } catch (e) { note(name + ": threw " + describe(e, w)); } };
+  const brief = (name, f) => { try { f(); note(name + ": ok"); } catch (e) { note(name + ": threw " + e.name); } };
+  // What a frame has: its URL, or that it cannot be read
+  // (after a load that failed Firefox has an error page there, and the runtime the old document: GAPS B189)
+  const at = f => { try { return f.contentWindow.location.href + " " + !!f.contentDocument; } catch (e) { return "not readable, " + e.name; } };
+  try {
+    // every way to set it, in full
+    const WAYS = {
+      href: (w, u) => { w.location.href = u; }, assign: (w, u) => w.location.assign(u), replace: (w, u) => w.location.replace(u),
+      "window.location": (w, u) => { w.location = u; }, "document.location": (w, u) => { w.document.location = u; },
+    };
+    for (const way in WAYS) { const f = await frameAt(); attempt(way, () => WAYS[way](f.contentWindow, BAD), f.contentWindow); f.remove(); }
+    for (const [part, v] of [["port", 22], ["port", 0], ["host", "localhost:22"], ["host", "localhost:0"]]) {
+      const f = await frameAt(); attempt(part + " = " + v, () => { f.contentWindow.location[part] = v; }, f.contentWindow); f.remove();
+    }
+    // the realm of the exception
+    {
+      const f = await frameAt(), w = f.contentWindow;
+      const realm = g => {
+        try { g(); note("realm: returned"); } catch (e) {
+          const base = Object.getPrototypeOf(Object.getPrototypeOf(e));
+          note("realm: " + (base === w.Object.prototype ? "frame" : base === Object.prototype ? "page" : "neither"));
+        }
+      };
+      realm(() => { w.location.href = BAD; });
+      realm(() => w.eval(`location.href = "${BAD}"`));
+      f.remove();
+    }
+    // which ports, and which schemes
+    const PORTS = [0, 1, 2, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 24, 25, 37, 42, 43, 53, 69, 77, 79, 80, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 443, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995,
+      1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6001, 6566, 6664, 6665, 6666, 6667, 6668, 6669, 6670, 6679, 6697, 10080, 65535];
+    for (const p of PORTS) { const f = await frameAt(null); brief("port " + p, () => { f.contentWindow.location.href = `http://127.0.0.1:${p}/`; }); f.remove(); }
+    for (const u of ["https://localhost:22/", "http://localhost:80/", "https://localhost:80/", "http://localhost:443/", "http://u:p@localhost:22/", "http://[::1]:22/", "ftp://localhost:22/", "ftp://localhost:21/", "nosuch://localhost:22/", "data:text/plain,x:22", "http://localhost:22/#x", "javascript:void 'http://localhost:22/'"]) {
+      const f = await frameAt(null); brief("URL " + u, () => { f.contentWindow.location.href = u; }); f.remove();
+    }
+    // a frame that is gone, and a navigation that its navigate event cancels
+    {
+      const f = await frameAt(), l = f.contentWindow.location;
+      f.remove();
+      brief("a removed frame", () => { l.href = BAD; });
+      const g = await frameAt();
+      g.contentWindow.navigation.onnavigate = e => { note("navigate event " + e.destination.url); e.preventDefault(); };
+      brief("canceled", () => { g.contentWindow.location.href = BAD; });
+      note("canceled, at once: " + at(g));
+      g.remove();
+    }
+    // The rest waits for what loads: each in a frame of its own, all at the same time, with a log of its own
+    const probes = [];
+    const probe = (name, act) => probes.push((async () => {
+      const f = await frameAt(), lines = [], say = text => lines.push(`${name}: ${text}`);
+      f.name = f.contentWindow.name = "target" + probes.length + name.replace(/[^a-z]/gi, "");
+      const step = (what, g) => { try { say(`${what} returned ${g()}`); } catch (e) { say(`${what} threw ${describe(e, f.contentWindow)}`); } };
+      act(f, step, say);
+      await sleep(1000);
+      const now = at(f);
+      say("later " + (now.includes("?good") ? now : "not the good one"));
+      return lines;
+    })());
+    probe("good, bad", (f, step) => { const l = f.contentWindow.location; step("good", () => { l.href = FRAME + "?good"; }); step("bad", () => { l.href = BAD; }); });
+    probe("bad, good", (f, step) => { const l = f.contentWindow.location; step("bad", () => { l.href = BAD; }); step("good", () => { l.href = FRAME + "?good"; }); });
+    probe("src", (f, step) => step("src", () => { f.src = BAD; }));
+    const form = (d, u, target = "", method = "get") => { const x = d.createElement("form"); x.action = u; x.target = target; x.method = method; d.body.append(x); return x; };
+    const link = (d, u, target = "") => { const x = d.createElement("a"); x.href = u; x.target = target; d.body.append(x); return x; };
+    probe("form.submit()", (f, step) => step("it", () => form(f.contentDocument, BAD).submit()));
+    probe("form.submit(), post", (f, step) => step("it", () => form(f.contentDocument, BAD, "", "post").submit()));
+    probe("form.requestSubmit()", (f, step) => step("it", () => form(f.contentDocument, BAD).requestSubmit()));
+    probe("form with a target", (f, step) => step("it", () => form(document, BAD, f.name).submit()));
+    probe("link", (f, step) => step("it", () => link(f.contentDocument, BAD).click()));
+    probe("link with a target", (f, step) => step("it", () => link(document, BAD, f.name).click()));
+    probe("window.open", (f, step) => step("it", () => window.open(BAD, f.name) === f.contentWindow));
+    probe("navigate", (f, step, say) => step("it", () => {
+      const result = f.contentWindow.navigation.navigate(BAD);
+      for (const k of ["committed", "finished"]) result[k].then(() => say(k), e => say(`${k} rejected ${e.name} ${e.message}`));
+    }));
+    for (const lines of await Promise.all(probes)) lines.forEach(note);
+  } catch (e) { note("failed: " + e); }
+  note("the page is " + (document.querySelector("p") ? "here" : "gone"));
+  log.push("done");
+})();
+</script></body></html>

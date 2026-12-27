@@ -810,7 +810,7 @@
   const locationNavigate = (caller, u, opts) => {
     let source = null;
     try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
-    navigateTo(String(u), source ? { ...opts, source } : opts);
+    navigateTo(String(u), { ...opts, throws: true, ...(source ? { source } : {}) });
   };
   const LONG_MAX = 2n ** 63n - 1n;
   const atLongLimit = n => (n > LONG_MAX ? LONG_MAX : n < -LONG_MAX ? -LONG_MAX - 1n : n);
@@ -841,27 +841,39 @@
     NS_ERROR_MALFORMED_URI: [0x804b000a, "The URI is malformed"],
     NS_ERROR_PORT_ACCESS_NOT_ALLOWED: [0x804b0013, "Establishing a connection to an unsafe or otherwise banned port was prohibited"],
   };
+  const locationError = name => global.__mrt.geckoException(name, ...LOCATION_ERRORS[name]);
+  // The ports that Firefox opens no connection to (0, and gBadPortList in nsIOService.cpp)
+  const BLOCKED_PORTS = new Set([0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111,
+    113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601,
+    636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
+  // Throws if a Location member (navigateTo's `throws`) has just started a navigation to a blocked
+  // port (GAPS B633).
+  //
+  // The navigation goes on, and ends the one before, as in Firefox, which finds the port when it opens
+  // the load. A port that is the scheme's default is not in the URL and is allowed.
+  const throwIfPortBlocked = (url, opts) => {
+    if (opts.throws && url.port !== "" && BLOCKED_PORTS.has(+url.port) && !__mrtWindows(5, global)) throw locationError("NS_ERROR_PORT_ACCESS_NOT_ALLOWED");
+  };
   // A part that cannot be set: a host or port throws, a protocol only when it is no scheme, and the
   // others navigate nowhere. A protocol other than http(s) navigates nowhere either.
   const navigateToPart = (part, v) => {
     v = `${v}`;
     // (a removed frame's window has no URL to change, and a worker's location is read-only)
     if (isWorker || __mrtWindows(5, global)) return;
-    const fail = name => global.__mrt.geckoException(name, ...LOCATION_ERRORS[name]);
     const isHostPart = part === "host" || part === "hostname", isHTTP = pageURL.host !== "";
     if (part === "port" && isHTTP) {
       v = locationPort(v);
-      if (v < -1 || v > 65535) throw fail("NS_ERROR_MALFORMED_URI");
-      if (v === 0) throw fail("NS_ERROR_PORT_ACCESS_NOT_ALLOWED");
+      if (v < -1 || v > 65535) throw locationError("NS_ERROR_MALFORMED_URI");
+      if (v === 0) throw locationError("NS_ERROR_PORT_ACCESS_NOT_ALLOWED");
       v = `${v}`;
     }
     const u = withURLPart(pageURL, part, v);
     if (u === null) {
-      if (isHostPart || part === "port") throw fail(isHTTP ? hostError(part, v) : "NS_ERROR_FAILURE");
+      if (isHostPart || part === "port") throw locationError(isHTTP ? hostError(part, v) : "NS_ERROR_FAILURE");
       if (part === "protocol" && !/^[a-zA-Z][a-zA-Z0-9+.-]*(:|$)/.test(v.replace(/[\t\n\r]/g, ""))) throw new DOMException("An invalid or illegal string was specified", "SyntaxError");
       return;
     }
-    if (part !== "protocol" || u.protocol === "http:" || u.protocol === "https:") navigateTo(u.href, { location: true });
+    if (part !== "protocol" || u.protocol === "http:" || u.protocol === "https:") navigateTo(u.href, { location: true, throws: true });
   };
   const Location = { Location: function () { throw new TypeError("Illegal constructor."); } }.Location;
   defineOwn(Location.prototype, Symbol.toStringTag, { value: "Location", configurable: true });
@@ -13835,12 +13847,13 @@
   };
   // navigate(): `opts` {replace, reload, traverse, method, body, bodyBase64 (a body of
   // bytes, in place of `body`), contentType, target, noReferrer,
-  // referrerPolicy, user, link, location, activated, form, started} (link: from a hyperlink, whose bad URL is
-  // ignored, not thrown; location: a Location member's, whose caller had user activation if
-  // `activated`, this window's own when it is not given; form: a form's submission; started: a link's,
-  // in its own task; source: the navigationSource() of the window whose document `u` is resolved for,
-  // when it is not this one; blankBase: the base URL `u` was resolved against, when it is resolved already
-  // (null: not known); page: pageNavigation, of a link or form whose methods are the page's window's)
+  // referrerPolicy, user, link, location, activated, form, started, throws} (link: from a hyperlink, whose
+  // bad URL is ignored, not thrown; location: a Location member's, whose caller had user activation if
+  // `activated`, this window's own when it is not given; form: a form's submission; started: a link's, in
+  // its own task; throws: from this window's Location, whose caller gets the error of a blocked port;
+  // source: the navigationSource() of the window whose document `u` is resolved for, when it is not this
+  // one; blankBase: the base URL `u` was resolved against, when it is resolved already (null: not known);
+  // page: pageNavigation, of a link or form whose methods are the page's window's)
   function navigateTo(u, opts) {
     // (a frame's window makes a navigation within its document, one to another document that its
     // frame element loads (B427), its reload, a traversal (B673), and those of a frame its target names
@@ -13961,7 +13974,7 @@
       if (asks !== null) startEvents.set(navigation.pending, asks);
       queueNavigation();
       if (submission) global.__mrt.queueTask(submission.settle);
-      return;
+      return throwIfPortBlocked(url, opts);
     }
     // another document: only the HTTP viewer's driver loads one; elsewhere (the bridge tab, a
     // measurement) the document stays, with no beforeunload, as before (GAPS B151)
@@ -13971,7 +13984,7 @@
         input.unhandled.push("navigation " + url.href);
       };
       if (asks === null) stay(); else global.__mrt.queueTask(() => { if (navigateAsks(asks)) stay(); });
-      return;
+      return throwIfPortBlocked(url, opts);
     }
     const nav = { url: url.href, replace: !!opts.replace, reload: !!opts.reload, resend: opts.resend, traverse: opts.traverse, delta: opts.delta, link: !!opts.link, form: !!opts.form,
       method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType, noReferrer: !!opts.noReferrer,
@@ -13979,6 +13992,7 @@
       ...(opts.referrer !== undefined ? { referrerOverride: opts.referrer } : {}), ...(api ? { state: api.nav } : {}), ...(opts.browser ? { browser: true } : {}) };
     if (asks !== null) startEvents.set(nav, asks);
     if (nav.link) queueNavigationStep(nav); else startPageNavigation(nav);
+    throwIfPortBlocked(url, opts);
   }
   // ---- a frame's window going to the entry of another document (GAPS B673) ----
   //

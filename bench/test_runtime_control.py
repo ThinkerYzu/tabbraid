@@ -4308,6 +4308,16 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             return out.join(' ');
         })""", "names", names)["value"], [f"submit {name},v v true false" for name in names])
 
+    def test_location_with_a_blocked_port_throws(self):
+        """Location throws when the page's own window goes to a port that Firefox blocks (GAPS B633)."""
+        info = self.open("form.html")
+        self.assertEqual(self.value(info, """() => {
+            const attempt = act => { try { return String(act()); } catch (e) { return `${e.name} ${e.result} ${e instanceof DOMException}`; } };
+            return [attempt(() => { location.href = 'http://127.0.0.1:22/'; }), attempt(() => location.assign('https://127.0.0.1:6000/')),
+                    attempt(() => location.replace('http://127.0.0.1:0/')), attempt(() => { location.port = 25; }),
+                    attempt(() => { location.hash = 'x'; })];
+        }""", "goes")["value"], ["NS_ERROR_PORT_ACCESS_NOT_ALLOWED 2152398867 false"] * 4 + ["undefined"])
+
     def test_control_values_across_windows(self):
         """A same-origin frame's members find the value, default value and selection of the page's controls,
         and the page's those a frame's members set; a reset by either drops them (GAPS B538)."""

@@ -1283,7 +1283,8 @@
     const pos = position();
     run.navigation = { action: params.action, from: before };
     if (params.action === "goto") {
-      call(locationAssign, ownLocation, params.url);
+      // (for a blocked port it throws and the load has started all the same: the driver tells how that ends)
+      try { call(locationAssign, ownLocation, params.url); } catch (e) { if (!position().pending) throw e; }
     } else if (params.action === "reload") {
       call(locationReload, ownLocation);
     } else if (params.action === "back" || params.action === "forward") {
