@@ -1,0 +1,122 @@
+<!doctype html>
+<!-- A form with a control named like a member it inherits, such as "closest" or "isConnected", against
+     release Firefox: bench/compare_bridge.py form-shadowed-members (GAPS B631). The control hides the member
+     from the page's scripts, but changes nothing of what the browser does with the form. Each name's
+     outcomes are compared with those of a name that hides nothing, and only what differs is logged.
+     Loaded from ws_echo.py, as form-moved is (form-shadowed-members.case.json). -->
+<html><head><meta charset="utf-8"><title>form-shadowed-members</title></head><body><p>form shadowed members</p>
+<script>
+// (a wrong navigation can load this page in a frame)
+if (parent === window) (async function () {
+  const log = window.__log = [];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const FP = HTMLFormElement.prototype;
+  // every name on the form's prototype chain
+  const names = new Set();
+  for (let p = FP; p; p = Object.getPrototypeOf(p)) for (const n of Object.getOwnPropertyNames(p)) names.add(n);
+  const NEUTRAL = "nothing-has-this-name";
+  names.delete(NEUTRAL);
+
+  // the page's own calls must not go through the names either
+  const call = (proto, name, el, ...args) => proto[name].call(el, ...args);
+  const on = (el, type, f) => call(EventTarget.prototype, "addEventListener", el, type, f);
+  const find = (el, selector) => call(Element.prototype, "querySelector", el, selector);
+  let seen = null, errors = 0;
+  addEventListener("error", e => { errors++; if (seen) seen.push("window error " + (e.error ? e.error.message : e.message)); });
+
+  const box = document.body.appendChild(document.createElement("div"));
+  // `inside` has %, where the form goes
+  const make = (name, { attributes = "", controls = "", inside = "%" } = {}) => {
+    const d = document.createElement("div");
+    d.innerHTML = inside.replace("%", `<form ${attributes}><input name="${name}" value="v">${controls}</form>`);
+    const form = d.querySelector("form");
+    box.appendChild(d);
+    for (const type of ["submit", "formdata", "reset"]) on(form, type, e => {
+      seen.push(type + (type === "formdata" ? " " + [...e.formData].map(([k, v]) => (k === name ? "NAME" : k) + "=" + v).join("&") : ""));
+    });
+    return form;
+  };
+  // a submission runs its javascript: action in a frame of its own
+  const FRAMES = 16;
+  const frames = [];
+  for (let i = 0; i < FRAMES; i++) { const f = box.parentNode.appendChild(document.createElement("iframe")); f.name = "target" + i; frames.push(f); }
+  const ran = new Map();
+  window.submitted = id => { ran.set(id, (ran.get(id) || 0) + 1); };
+  let ids = 0;
+
+  const BUTTON = '<button name="b" value="B">go</button>', BOX = '<label><i>label</i><input type="checkbox" name="c"></label>';
+  // operations that submit: (name, options for make) => what makes the submission
+  const submissions = {
+    "submit()": [{}, f => call(FP, "submit", f)],
+    "submit(), post": [{ attributes: 'method="post" enctype="multipart/form-data"' }, f => call(FP, "submit", f)],
+    "requestSubmit(button)": [{ controls: BUTTON }, f => call(FP, "requestSubmit", f, find(f, "button"))],
+    "button.click()": [{ controls: BUTTON }, f => find(f, "button").click()],
+    "a submit event": [{}, f => call(EventTarget.prototype, "dispatchEvent", f, new Event("submit", { cancelable: true, bubbles: true }))],
+    "submit() in a click": [{ controls: BUTTON }, f => { const b = find(f, "button"); on(b, "click", e => { e.preventDefault(); call(FP, "submit", f); }); b.click(); }],
+  };
+  // the others: what they return is noted
+  const others = {
+    "reset()": [{}, f => { const i = find(f, "input"); i.value = "changed"; call(FP, "reset", f); return i.value; }],
+    "reset button": [{ controls: '<button type="reset">r</button>' }, f => { const i = find(f, "input"); i.value = "changed"; find(f, "button").click(); return i.value; }],
+    "a reset event": [{}, f => { const i = find(f, "input"); i.value = "changed"; call(EventTarget.prototype, "dispatchEvent", f, new Event("reset", { cancelable: true })); return i.value; }],
+    "an invalid control, click": [{ controls: "<input required>" + BUTTON }, f => { on(find(f, "input:invalid"), "invalid", e => { seen.push("invalid"); e.preventDefault(); }); find(f, "button").click(); }],
+    "FormData": [{ controls: BUTTON }, f => [...new FormData(f, find(f, "button"))].length],
+    "method dialog": [{ attributes: 'method="dialog"' }, f => { try { call(FP, "submit", f); } catch (e) { return e.name; } }],
+    "elements": [{ controls: BUTTON }, f => [Object.getOwnPropertyDescriptor(FP, "length").get.call(f), Object.getOwnPropertyDescriptor(FP, "elements").get.call(f).length, find(f, "button").form === f].join()],
+    "a control's label": [{ controls: BOX }, f => { find(f, "i").click(); const c = find(f, "[type=checkbox]"); return [c.checked, c.labels.length, find(f, "label").form === f].join(); }],
+    "radios": [{ controls: '<input type="radio" name="r" checked><input type="radio" name="r" class="two">' }, f => { find(f, ".two").click(); return [...call(Element.prototype, "querySelectorAll", f, "[type=radio]")].map(r => r.checked).join(); }],
+    "in a disabled fieldset": [{ inside: "<fieldset disabled>%</fieldset>", controls: BUTTON }, f => { find(f, "button").click(); return [...new FormData(f)].length + " " + call(Element.prototype, "matches", find(f, "input"), ":disabled"); }],
+    "a disabled fieldset inside": [{ controls: '<fieldset disabled><input name="d" value="1"></fieldset>' }, f => [...new FormData(f)].length],
+    "a click in a link around": [{ inside: '<a href="#x">%</a>', controls: "<i>text</i>" }, f => { const a = call(Element.prototype, "closest", f, "a"); on(a, "click", e => { seen.push("link click, path " + e.composedPath().length); e.preventDefault(); }); find(f, "i").click(); }],
+    "a click followed to a link around": [{ inside: '<a href="javascript:submitted(-1)">%</a>', controls: "<i>text</i>" }, f => { find(f, "i").click(); }],
+    "a click at the form": [{}, f => { on(f, "click", () => seen.push("click")); call(HTMLElement.prototype, "click", f); }],
+    "in a summary": [{ inside: "<details><summary>%</summary>text</details>", controls: "<i>text</i>" }, f => { find(f, "i").click(); return call(Element.prototype, "closest", f, "details").open; }],
+    "focus of a control": [{}, f => { find(f, "input").focus(); return document.activeElement === find(f, "input"); }],
+    "focus of the form": [{ attributes: 'tabindex="0"' }, f => { call(HTMLElement.prototype, "focus", f); const is = document.activeElement === f; call(HTMLElement.prototype, "blur", f); return is; }],
+    "clone": [{}, f => call(Node.prototype, "cloneNode", f, true).constructor === undefined],
+  };
+  const outcome = (name, [options, f]) => {
+    seen = [];
+    let form = null;
+    try {
+      form = make(name, options);
+      const value = f(form);
+      if (value !== undefined) seen.push("returned " + value);
+    } catch (e) { seen.push("threw " + e.name + ": " + e.message); }
+    const got = seen.join("; ");
+    seen = null;
+    return got;
+  };
+  const report = (what, expected, got) => {
+    const byOutcome = new Map();
+    for (const [name, text] of got) if (text !== expected) byOutcome.set(text, [...(byOutcome.get(text) || []), name]);
+    log.push(what + ": " + expected);
+    for (const [text, list] of byOutcome) log.push(what + ", other for " + list.sort().join(" ") + ": " + text);
+  };
+
+  const all = [NEUTRAL, ...names];
+  for (const [what, op] of Object.entries(others)) {
+    const got = new Map(all.map(name => [name, outcome(name, op)]));
+    box.textContent = "";
+    report(what, got.get(NEUTRAL), got);
+    await sleep(0);
+  }
+  for (const [what, [options, f]] of Object.entries(submissions)) {
+    const got = new Map();
+    for (let at = 0; at < all.length; at += FRAMES) {
+      const made = all.slice(at, at + FRAMES).map((name, i) => {
+        const id = ++ids;
+        const attributes = `${options.attributes || ""} action="javascript:void parent.submitted(${id})" target="target${i}"`;
+        return [name, id, outcome(name, [{ ...options, attributes }, f])];
+      });
+      for (let i = 0; i < 40 && !made.every(([, id]) => ran.has(id)); i++) await sleep(10);
+      for (const [name, id, text] of made) got.set(name, text + "; ran " + (ran.get(id) || 0));
+      box.textContent = "";
+    }
+    report(what, got.get(NEUTRAL), got);
+  }
+  log.push("links followed for every name: " + (ran.get(-1) === all.length));
+  log.push("window errors " + errors);
+  log.push("done");
+})();
+</script></body></html>

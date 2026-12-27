@@ -4278,6 +4278,36 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
             "NS_ERROR_DOM_BAD_URI: Access to restricted URI denied 1012 true",
             "undefined", "undefined", "undefined"])
 
+    def test_control_named_like_a_form_member(self):
+        """A control named like a member its form inherits hides it from the page's scripts, not from the
+        runtime's own: the form is submitted, reset and clicked as any other (GAPS B631)."""
+        info = self.open("form.html")
+        names = ["closest", "parentElement", "parentNode", "isConnected", "ownerDocument", "localName", "nodeType", "dispatchEvent"]
+        self.assertEqual(self.value(info, """names => names.map(name => {
+            const make = () => {
+                const box = document.createElement('div');
+                box.innerHTML = `<form><input name="${name}" value="v"><button>b</button></form>`;
+                document.body.append(box);
+                return box.firstChild;
+            };
+            const form = make(), [input, button] = form.elements, out = [];
+            const on = (type, f) => EventTarget.prototype.addEventListener.call(form, type, f);
+            on('submit', e => { out.push('submit'); e.preventDefault(); });
+            on('formdata', e => out.push([...e.formData].join()));
+            button.click();
+            HTMLFormElement.prototype.submit.call(form);
+            input.value = 'changed';
+            HTMLFormElement.prototype.reset.call(form);
+            out.push(input.value, form[name] === input);
+            // (a form remembers a name that the page read, not one that only the runtime read)
+            const other = make();
+            other.elements[1].type = 'button';
+            other.elements[1].click();
+            other.elements[0].name = 'renamed';
+            out.push(other[name] === other.elements[0]);
+            return out.join(' ');
+        })""", "names", names)["value"], [f"submit {name},v v true false" for name in names])
+
     def test_control_values_across_windows(self):
         """A same-origin frame's members find the value, default value and selection of the page's controls,
         and the page's those a frame's members set; a reset by either drops them (GAPS B538)."""

@@ -1214,6 +1214,13 @@ static bool LegacyIndexOf(JS::HandleId id, uint32_t* index) {
   return js::StringIsArrayIndex(id.toLinearString(), index);
 }
 
+// Whether the running script is the runtime's own, not the page's
+static bool CalledByRuntimeScript(JSContext* cx) {
+  JS::AutoFilename file;
+  return JS::DescribeScriptedCaller(&file, cx) && file.get() &&
+         (strcmp(file.get(), "prelude.js") == 0 || strcmp(file.get(), "bridge.js") == 0);
+}
+
 class LegacyReflectorHandler : public js::ForwardingProxyHandler {
  public:
   static const char family;
@@ -1330,13 +1337,27 @@ class LegacyReflectorHandler : public js::ForwardingProxyHandler {
     if (!hasOwn(cx, proxy, id, bp)) return false;
     return *bp || js::ForwardingProxyHandler::has(cx, proxy, id, bp);
   }
+  // Whether a read of `id` passes over the form's named items: the runtime's own script reads a member
+  // that the form inherits, such as closest or parentNode.
+  //
+  // Gecko's C++ never sees a control of that name, so the runtime's script must not either (GAPS B631).
+  // The page's scripts do. Asked before the hook, which would remember the name as used (past names map).
+  static bool PassesOverNames(JSContext* cx, JS::HandleObject proxy, JS::HandleId id, bool* passes) {
+    *passes = false;
+    if (LegacyKindOf(proxy) != LEGACY_FORM || !id.isString() || !CalledByRuntimeScript(cx)) return true;
+    JS::RootedObject target(cx, js::GetProxyTargetObject(proxy));
+    return JS_HasPropertyById(cx, target, id, passes);
+  }
   bool get(JSContext* cx, JS::HandleObject proxy, JS::HandleValue receiver, JS::HandleId id,
            JS::MutableHandleValue vp) const override {
     uint32_t index;
+    vp.setUndefined();
     if (LegacyIndexOf(id, &index)) {
       if (!Item(cx, proxy, index, vp)) return false;
-    } else if (!Named(cx, proxy, id, vp)) {
-      return false;
+    } else {
+      bool passes;
+      if (!PassesOverNames(cx, proxy, id, &passes)) return false;
+      if (!passes && !Named(cx, proxy, id, vp)) return false;
     }
     if (!vp.isUndefined()) return true;
     return js::ForwardingProxyHandler::get(cx, proxy, receiver, id, vp);
@@ -12984,9 +13005,7 @@ static bool Global_mrtPostMessage(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
   JS::RootedObject target(cx, JS::CurrentGlobalOrNull(cx));
   JSObject* callerGlobal = JS::GetScriptedCallerGlobal(cx);
-  JS::AutoFilename file;
-  bool runtimeCaller = JS::DescribeScriptedCaller(&file, cx) && file.get() &&
-                       (strcmp(file.get(), "prelude.js") == 0 || strcmp(file.get(), "bridge.js") == 0);
+  bool runtimeCaller = CalledByRuntimeScript(cx);
   JS::RootedValue caller(cx, JS::ObjectValue(*js::ToWindowProxyIfWindow(callerGlobal ? callerGlobal : target.get())));
   JS::RootedValue mrt(cx), fn(cx);
   if (!JS_WrapValue(cx, &caller) || !JS_GetProperty(cx, target, "__mrt", &mrt) || !mrt.isObject()) return false;

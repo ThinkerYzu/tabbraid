@@ -1,0 +1,8 @@
+{
+  "about": "a form with a control named like a member that it inherits (GAPS B631): submitting, resetting, checking and clicking it work as with any other name",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 10
+}
