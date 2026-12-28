@@ -1320,7 +1320,7 @@ static bool DebuggerGlobal_checkpointModules(JSContext* cx, unsigned argc, JS::V
     JS::RootedObject out(cx, JS_NewPlainObject(cx));
     if (!out) return false;
     ModuleScript* ms = entry.ms;
-    std::string url = entry.key.empty() ? (ms ? ms->mFetchInfo.mBaseURL : "") : entry.key.substr(entry.key.find(' ') + 1);
+    std::string url = entry.key.empty() ? (ms ? ms->mFetchInfo->mBaseURL : "") : entry.key.substr(entry.key.find(' ') + 1);
     // (a window of another compartment than the page's has its own after a line feed, ModuleMapKey)
     url = url.substr(0, url.find('\n'));
     bool json = !entry.key.empty() && entry.key.compare(0, entry.key.find(' '), std::to_string(uint32_t(JS::ModuleType::JSON))) == 0;
@@ -1334,10 +1334,10 @@ static bool DebuggerGlobal_checkpointModules(JSContext* cx, unsigned argc, JS::V
     const char* state = "failed";
     JS::RootedObject record(cx, ms ? ms->mModuleRecord.get() : nullptr);
     if (ms) {
-      if (!NewString(cx, ms->mFetchInfo.mBaseURL.data(), ms->mFetchInfo.mBaseURL.size(), &v) || !CheckpointPut(cx, out, "base", v)) {
+      if (!NewString(cx, ms->mFetchInfo->mBaseURL.data(), ms->mFetchInfo->mBaseURL.size(), &v) || !CheckpointPut(cx, out, "base", v)) {
         return false;
       }
-      v.setBoolean(ms->mFetchInfo.mWithCredentials);
+      v.setBoolean(ms->mFetchInfo->mWithCredentials);
       if (!CheckpointPut(cx, out, "withCredentials", v)) return false;
       state = "parse";
     }
@@ -2699,6 +2699,45 @@ static bool CheckpointNatives_blobURL(JSContext* cx, unsigned argc, JS::Value* v
   return true;
 }
 
+// fetchInfos(fn, list) (task 5d91cf8c): what the import() calls of the restored functions use. `fn` is
+// any function of the program restore.js made them in; each item is [first line, last line, base URL,
+// withCredentials], the lines of the program that hold functions of one saved script.
+static bool CheckpointNatives_fetchInfos(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject object(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
+  JS::RootedObject list(cx, args.get(1).isObject() ? &args[1].toObject() : nullptr);
+  bool isArray = false;
+  uint32_t length = 0;
+  if (!object || !JS_ObjectIsFunction(object) || !list || !JS::IsArrayObject(cx, list, &isArray) || !isArray ||
+      !JS::GetArrayLength(cx, list, &length)) {
+    return CheckpointFail(cx, "fetch infos");
+  }
+  RefPtr<ScriptFetchInfo> program = new ScriptFetchInfo();
+  JS::RootedValue item(cx), first(cx), last(cx), base(cx), credentials(cx);
+  JS::RootedObject entry(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    if (!JS_GetElement(cx, list, i, &item) || !item.isObject()) return CheckpointFail(cx, "fetch info");
+    entry = &item.toObject();
+    std::string baseURL;
+    if (!JS_GetElement(cx, entry, 0, &first) || !first.isInt32() || !JS_GetElement(cx, entry, 1, &last) || !last.isInt32() ||
+        !JS_GetElement(cx, entry, 2, &base) || !base.isString() || !ArgUTF8(cx, base, baseURL) ||
+        !JS_GetElement(cx, entry, 3, &credentials) || !credentials.isBoolean()) {
+      return CheckpointFail(cx, "fetch info");
+    }
+    program->mRestored.push_back({uint32_t(first.toInt32()), uint32_t(last.toInt32()),
+                                  new ScriptFetchInfo(std::move(baseURL), credentials.toBoolean())});
+  }
+  JSAutoRealm ar(cx, object);
+  JS::RootedFunction fun(cx, JS_GetObjectFunction(object));
+  JSScript* script = JS_GetFunctionScript(cx, fun);
+  const char* name = script ? JS_GetScriptFilename(script) : nullptr;
+  if (!name) return CheckpointFail(cx, "fetch infos");
+  program->mProgramName = name;
+  JS::SetScriptPrivate(script, JS::PrivateValue(program.get()));
+  args.rval().setUndefined();
+  return true;
+}
+
 // loadModules(list) (task 1db3e): the saved module scripts made again, as restore.js wrote them, in
 // the order the writer numbered them. Each item is [inline, url, base, kind, text, value, withCredentials]: kind
 // "javascript" (`text`, the generated module of the saved one, compiled with `url` as its name and
@@ -2751,7 +2790,7 @@ static bool CheckpointNatives_loadModules(JSContext* cx, unsigned argc, JS::Valu
       JS::RootedObject record(cx, JS::CreateDefaultExportSyntheticModule(cx, field));
       if (!record) return false;
       ms = std::make_unique<ModuleScript>();
-      ms->mFetchInfo.mBaseURL = base;
+      ms->mFetchInfo->mBaseURL = base;
       ms->mModuleRecord = record;
     } else if (kind != "failed" || isInline) {
       return CheckpointFail(cx, "module kind");
@@ -2926,6 +2965,7 @@ static const JSFunctionSpec kCheckpointNatives[] = {
     JS_FN("xpathExpression", CheckpointNatives_xpathExpression, 4, 0),
     JS_FN("xpathResult", CheckpointNatives_xpathResult, 6, 0),
     JS_FN("loadModules", CheckpointNatives_loadModules, 1, 0),
+    JS_FN("fetchInfos", CheckpointNatives_fetchInfos, 2, 0),
     JS_FN("xslt", CheckpointNatives_xslt, 4, 0),
     JS_FN("signal", CheckpointNatives_signal, 5, 0),
     JS_FN("abortLinks", CheckpointNatives_abortLinks, 3, 0),

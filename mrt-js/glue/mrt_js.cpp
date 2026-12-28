@@ -34,6 +34,7 @@
 #include <js/Promise.h>
 #include <js/RegExp.h>
 #include <js/RegExpFlags.h>
+#include <js/ScriptPrivate.h>
 #include <js/PropertyAndElement.h>
 #include <js/PropertySpec.h>
 #include <js/Proxy.h>
@@ -296,17 +297,48 @@ struct CustomElements {
 
 // ---- module scripts: the data (js/loader/LoadedScript.h, ModuleLoaderBase.h); the loader is below ----
 
-// ScriptFetchInfo: what a module record's private points at; here the base URL (the URL the module was
-// fetched from, after redirects), against which its imports resolve, and of its fetch options the CORS
-// mode: whether it is CORS_USE_CREDENTIALS, that of the script element, which its imports take over.
+// ScriptFetchInfo: what the private of a module record or of a classic script points at; here the base
+// URL (the URL the script was fetched from, after redirects; the document's for an inline one), against
+// which its imports resolve, and of its fetch options the CORS mode: whether it is
+// CORS_USE_CREDENTIALS, that of the script element, which its imports take over.
+//
+// Counted, as Gecko's: the engine holds one reference for each script source it is the private of
+// (HostAddRefScriptFetchInfo), and gives it to what eval and new Function compile in that script.
 struct ScriptFetchInfo {
+  ScriptFetchInfo() = default;
+  ScriptFetchInfo(std::string aBaseURL, bool aWithCredentials)
+      : mBaseURL(std::move(aBaseURL)), mWithCredentials(aWithCredentials) {}
+  void AddRef() { mRefCount++; }
+  void Release() {
+    if (--mRefCount == 0) delete this;
+  }
+
   std::string mBaseURL;
   bool mWithCredentials = false;
+  // For the program in which a checkpoint's loader makes the functions of many scripts: the infos of
+  // those scripts, by the lines of the program that hold their functions, and the program's file name.
+  // Its own base URL is unused.
+  struct Lines {
+    uint32_t mFirst, mLast;
+    RefPtr<ScriptFetchInfo> mInfo;
+  };
+  std::vector<Lines> mRestored;
+  std::string mProgramName;
+
+ private:
+  uint32_t mRefCount = 0;
 };
+
+static void HostAddRefScriptFetchInfo(const JS::Value& aPrivate) {
+  static_cast<ScriptFetchInfo*>(aPrivate.toPrivate())->AddRef();
+}
+static void HostReleaseScriptFetchInfo(const JS::Value& aPrivate) {
+  static_cast<ScriptFetchInfo*>(aPrivate.toPrivate())->Release();
+}
 
 // ModuleScript (js/loader/LoadedScript.h): a compiled module, or the error compiling it gave.
 struct ModuleScript {
-  ScriptFetchInfo mFetchInfo;
+  RefPtr<ScriptFetchInfo> mFetchInfo = new ScriptFetchInfo();
   JS::Heap<JSObject*> mModuleRecord;
   JS::Heap<JS::Value> mParseError;
   JS::Heap<JS::Value> mErrorToRethrow;
@@ -8255,7 +8287,7 @@ static bool CallMrtHook(JSContext* cx, const char* aName, const JS::HandleValueA
   return JS_CallFunctionName(cx, mrtObj, aName, aArgs, aRval);
 }
 
-// The document's base URL (__mrt.baseURL): the referrer of an import from a classic script.
+// The document's base URL (__mrt.baseURL): that of an import from code without a ScriptFetchInfo.
 static std::string DocumentBaseURL(JSContext* cx) {
   JS::RootedValue rval(cx);
   std::string out;
@@ -8266,13 +8298,24 @@ static std::string DocumentBaseURL(JSContext* cx) {
   return out;
 }
 
-// GetScriptFetchInfoOrNull: a module's fetch info from its private. Classic scripts have none (Gecko
-// gives each its own, whose base URL is an external script's URL; here an import() from a classic
-// script resolves against the document's base URL).
-static ScriptFetchInfo* GetScriptFetchInfoOrNull(JSScript* aScript) {
+// GetScriptFetchInfoOrNull: the fetch info of a module or classic script, or of the one whose eval or
+// new Function compiled `aScript`. Event handler attributes and javascript: URLs have none, as in Gecko.
+static ScriptFetchInfo* GetScriptFetchInfoOrNull(JSContext* aCx, JSScript* aScript) {
   if (!aScript) return nullptr;
   JS::Value priv = JS::GetScriptPrivate(aScript);
-  return priv.isUndefined() ? nullptr : static_cast<ScriptFetchInfo*>(priv.toPrivate());
+  if (priv.isUndefined()) return nullptr;
+  auto* info = static_cast<ScriptFetchInfo*>(priv.toPrivate());
+  if (info->mRestored.empty()) return info;
+  // (what eval or new Function made in the program counts its own lines: the engine names it
+  // "<program> line N > eval", with the line that made it)
+  uint32_t line = JS_GetScriptBaseLineNumber(aCx, aScript);
+  const char* name = JS_GetScriptFilename(aScript);
+  const std::string made = info->mProgramName + " line ";
+  if (name && !strncmp(name, made.c_str(), made.size())) line = uint32_t(strtoul(name + made.size(), nullptr, 10));
+  for (const ScriptFetchInfo::Lines& lines : info->mRestored) {
+    if (line >= lines.mFirst && line <= lines.mLast) return lines.mInfo;
+  }
+  return nullptr;
 }
 
 // ResolveError (js/loader/ResolveResult.h), without the import map ones.
@@ -8405,8 +8448,8 @@ static ModuleScript* CreateModuleScript(JSContext* cx, std::unique_ptr<ModuleScr
                                         JS::ModuleType aType, bool aWithCredentials) {
   aOut = std::make_unique<ModuleScript>();
   ModuleScript* ms = aOut.get();
-  ms->mFetchInfo.mBaseURL = aBaseURL;
-  ms->mFetchInfo.mWithCredentials = aWithCredentials;
+  ms->mFetchInfo->mBaseURL = aBaseURL;
+  ms->mFetchInfo->mWithCredentials = aWithCredentials;
   JS::CompileOptions options(cx);
   options.setFileAndLine(aFilename.c_str(), 1).setNoScriptRval(true).setIntroductionType("srcScript");
   JS::RootedObject module(cx);
@@ -8433,7 +8476,7 @@ static ModuleScript* CreateModuleScript(JSContext* cx, std::unique_ptr<ModuleScr
   ms->mModuleRecord = module;
   if (!tJs->checkpointWindowScript.empty() && aType == JS::ModuleType::JavaScript) ms->mSource = aText;
   // a JSON module is a synthetic module: no script, no private
-  if (JS::IsCyclicModule(module)) JS::SetModulePrivate(module, JS::PrivateValue(&ms->mFetchInfo));
+  if (JS::IsCyclicModule(module)) JS::SetModulePrivate(module, JS::PrivateValue(ms->mFetchInfo.get()));
   return ms;
 }
 
@@ -8603,7 +8646,8 @@ static bool HostLoadImportedModule(JSContext* cx, JS::HandleScript aReferrer, JS
   JS::RootedValue spec(cx, JS::StringValue(specifierString));
   if (!specifierString || !ArgUTF8(cx, spec, specifier)) return false;
 
-  ScriptFetchInfo* fetchInfo = GetScriptFetchInfoOrNull(aReferrer);
+  // (held: what runs below may collect the script)
+  RefPtr<ScriptFetchInfo> fetchInfo = GetScriptFetchInfoOrNull(cx, aReferrer);
   std::string baseURL = fetchInfo ? fetchInfo->mBaseURL : DocumentBaseURL(cx);
   // (the importer's fetch options are the import's)
   bool withCredentials = fetchInfo && fetchInfo->mWithCredentials;
@@ -8881,7 +8925,7 @@ NATIVE(Global_mrtModuleScript) {
   return true;
 }
 
-// __mrtClassicScript(text, url, line, column[, callerURL, callerLine[, report]]): a window's classic script
+// __mrtClassicScript(text, url, line, column[, callerURL, callerLine[, report[, value[, baseURL, withCredentials]]]]): a window's classic script
 // compiled and run in this global, as ScriptLoader's FillCompileOptionsForRequest and EvaluateScript
 // do: named `url` (the script's own for an external one, the document's for an inline one) from
 // `line`, and from `column` (one-based) when it is not 0, which is a parser-made inline script's. An
@@ -8893,6 +8937,8 @@ NATIVE(Global_mrtModuleScript) {
 // (ReportPendingException, with the place it was thrown, as ScriptLoader's AutoEntryScript reports
 // it), and the result is whether it threw. With `value` (an eighth argument, true) the result is
 // the script's completion value instead, undefined when it threw (a javascript: URL's, nsJSThunk).
+// `baseURL` and `withCredentials` (the ninth and tenth) are its ScriptFetchInfo, which its import()
+// calls use; a script given no `baseURL` has none.
 // In a blocked window (BlockScripts) nothing runs, and the result is as for a script that returned.
 NATIVE(Global_mrtClassicScript) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
@@ -8919,8 +8965,16 @@ NATIVE(Global_mrtClassicScript) {
       !source.init(cx, chars.twoByteChars(), JS_GetStringLength(text), JS::SourceOwnership::Borrowed)) {
     return false;
   }
+  RefPtr<ScriptFetchInfo> fetchInfo;
+  if (args.get(8).isString()) {
+    std::string baseURL;
+    if (!ArgUTF8(cx, args.get(8), baseURL)) return false;
+    fetchInfo = new ScriptFetchInfo(std::move(baseURL), JS::ToBoolean(args.get(9)));
+  }
   JS::RootedValue rval(cx);
-  bool ok = JS::Evaluate(cx, options, source, &rval);
+  JS::RootedScript script(cx, JS::Compile(cx, options, source));
+  if (script && fetchInfo) JS::SetScriptPrivate(script, JS::PrivateValue(fetchInfo.get()));
+  bool ok = script && JS_ExecuteScript(cx, script, &rval);
   if (!args.get(6).isString()) {
     if (ok && wantValue) args.rval().set(rval);
     else args.rval().setUndefined();
@@ -10548,6 +10602,7 @@ MrtJs* mrt_js_new(void* host, const MrtGlobalOptions* page) {
   // ModuleLoaderBase::EnsureModuleHooksInitialized, and the preparer the engine reports through
   JS::SetModuleLoadHook(JS_GetRuntime(cx), HostLoadImportedModule);
   JS::SetModuleMetadataHook(JS_GetRuntime(cx), HostPopulateImportMeta);
+  JS::SetScriptPrivateReferenceHooks(JS_GetRuntime(cx), HostAddRefScriptFetchInfo, HostReleaseScriptFetchInfo);
   js::SetScriptEnvironmentPreparer(cx, &sEnvironmentPreparer);
   js::SetWindowProxyClass(cx, &kWindowProxyClass);
   JS::RootedObject global(cx, CreateNativeGlobal(cx, page, nullptr));
@@ -11142,15 +11197,17 @@ NATIVE(Global_mrtWorkerOut) {
   return true;
 }
 
-// __mrtWorkerScope.runScript(source, url, muted): a classic worker script, or one importScripts loaded,
+// __mrtWorkerScope.runScript(source, url, muted, baseURL): a classic worker script, or one importScripts loaded,
 // in the worker's global (WorkerScriptLoader's EvaluateScript). 0 once it ran; the SyntaxError, returned
 // and not thrown, when it does not compile (Gecko fails the load then: a plain error event at the
 // Worker, or the error importScripts throws); what it throws while running, thrown. `muted`: compiled
-// with muted errors, as an imported script of another origin is (mMutedErrorFlag).
+// with muted errors, as an imported script of another origin is (mMutedErrorFlag). `baseURL`: what its
+// import() calls resolve against, about:blank for a muted one (its ScriptFetchInfo; a worker's scripts
+// have no CORS mode).
 NATIVE(WorkerScope_runScript) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  std::string src, url;
-  if (!ArgUTF8(cx, args.get(0), src) || !ArgUTF8(cx, args.get(1), url)) return false;
+  std::string src, url, baseURL;
+  if (!ArgUTF8(cx, args.get(0), src) || !ArgUTF8(cx, args.get(1), url) || !ArgUTF8(cx, args.get(3), baseURL)) return false;
   JS::CompileOptions options(cx);
   options.setFileAndLine(url.c_str(), 1);
   options.setMutedErrors(JS::ToBoolean(args.get(2)));
@@ -11164,6 +11221,7 @@ NATIVE(WorkerScope_runScript) {
     args.rval().set(error);
     return true;
   }
+  JS::SetScriptPrivate(script, JS::PrivateValue(new ScriptFetchInfo(std::move(baseURL), false)));
   JS::RootedValue rval(cx);
   if (!JS_ExecuteScript(cx, script, &rval)) return false;
   args.rval().setInt32(0);
@@ -11419,6 +11477,34 @@ NATIVE(DebuggerGlobal_homeObject) {
   args.rval().set(home);
   return true;
 #endif
+}
+
+// scriptFetchInfo(fn) in the debugger global (task 5d91cf8c): [baseURL, withCredentials], what the
+// import() calls of a scripted function use (its script's ScriptFetchInfo), or null when it has none.
+NATIVE(DebuggerGlobal_scriptFetchInfo) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  args.rval().setNull();
+  JS::RootedObject object(cx, args.get(0).isObject() ? js::CheckedUnwrapStatic(&args[0].toObject()) : nullptr);
+  if (!object || !JS_ObjectIsFunction(object)) {
+    JS_ReportErrorASCII(cx, "scriptFetchInfo: not a function");
+    return false;
+  }
+  RefPtr<ScriptFetchInfo> info;
+  {
+    JSAutoRealm ar(cx, object);
+    JS::RootedFunction fun(cx, JS_GetObjectFunction(object));
+    JSScript* script = JS_GetFunctionScript(cx, fun);
+    if (!script && JS_IsExceptionPending(cx)) return false;
+    info = GetScriptFetchInfoOrNull(cx, script);
+  }
+  if (!info) return true;
+  JS::RootedValueArray<2> parts(cx);
+  if (!NewString(cx, info->mBaseURL.data(), info->mBaseURL.size(), parts[0])) return false;
+  parts[1].setBoolean(info->mWithCredentials);
+  JSObject* made = JS::NewArrayObject(cx, parts);
+  if (!made) return false;
+  args.rval().setObject(*made);
+  return true;
 }
 
 // A hidden binding of a finished scope (task ad7a0), for lexicalThis and fieldKeys: `name` of the
@@ -11719,6 +11805,7 @@ NATIVE(Global_mrtDebuggerEval) {
         !JS_DefineFunction(cx, dbgGlobal, "checkpointHeapImage", DebuggerGlobal_checkpointHeapImage, 1, 0) ||
 #endif
         !JS_DefineFunction(cx, dbgGlobal, "homeObject", DebuggerGlobal_homeObject, 1, 0) ||
+        !JS_DefineFunction(cx, dbgGlobal, "scriptFetchInfo", DebuggerGlobal_scriptFetchInfo, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "lexicalThis", DebuggerGlobal_lexicalThis, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "fieldKeys", DebuggerGlobal_fieldKeys, 1, 0) ||
         !JS_DefineFunction(cx, dbgGlobal, "iteratorState", DebuggerGlobal_iteratorState, 1, 0) ||
@@ -12270,6 +12357,7 @@ MrtJs* mrt_js_new_worker(void* host, const MrtGlobalOptions* worker, int shared)
   // the module loader, for a module worker and import() (WorkerModuleLoader)
   JS::SetModuleLoadHook(JS_GetRuntime(cx), HostLoadImportedModule);
   JS::SetModuleMetadataHook(JS_GetRuntime(cx), HostPopulateImportMeta);
+  JS::SetScriptPrivateReferenceHooks(JS_GetRuntime(cx), HostAddRefScriptFetchInfo, HostReleaseScriptFetchInfo);
   js::SetScriptEnvironmentPreparer(cx, &sEnvironmentPreparer);
   JS::RootedObject global(cx, CreateNativeGlobal(cx, worker, nullptr, shared ? &kSharedWorkerGlobalClass : &kWorkerGlobalClass));
   if (!global) return nullptr;

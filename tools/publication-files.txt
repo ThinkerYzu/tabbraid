@@ -193,6 +193,7 @@ bench/bridge-cases/media.html
 bench/bridge-cases/message-ports-shared.js
 bench/bridge-cases/message-ports-worker.js
 bench/bridge-cases/message-ports.html
+bench/bridge-cases/module-credentials-worker.js
 bench/bridge-cases/module-credentials.case.json
 bench/bridge-cases/module-credentials.html.in
 bench/bridge-cases/module-destination.case.json
@@ -2565,6 +2566,7 @@ mrt-js/tests/checkpoint/modules.js
 mrt-js/tests/checkpoint/modules/a.js
 mrt-js/tests/checkpoint/modules/b.js
 mrt-js/tests/checkpoint/modules/c.js
+mrt-js/tests/checkpoint/modules/classic.js
 mrt-js/tests/checkpoint/modules/d.js
 mrt-js/tests/checkpoint/modules/data.json
 mrt-js/tests/checkpoint/modules_check.js

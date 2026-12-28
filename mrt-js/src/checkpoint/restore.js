@@ -356,6 +356,7 @@
   realmGlobals.forEach((g, realm) => {
     const order = [];  // the function and class record IDs of each expression of the program, in order
     const envOrder = [];  // environment record IDs in program order
+    const texts = [];  // the text of each expression of `order`
     // (a method, task a6bb2: an object literal of just that method, or of all the methods using
     // `super` of its home object, which the loader takes below; a class: its text)
     const list = key => {
@@ -365,11 +366,13 @@
         const entry = records[id];
         if (entry.home === undefined) {
           order.push([id]);
-          items.push(entry.method ? "({\n" + entry.source + "\n})" : "(\n" + entry.source + "\n)");
+          texts.push(entry.method ? "({\n" + entry.source + "\n})" : "(\n" + entry.source + "\n)");
+          items.push(texts[texts.length - 1]);
         } else if (!order.some(item => records[item[0]].home === entry.home)) {
           const group = ids.filter(other => records[other].home === entry.home);
           order.push(group);
-          items.push("({\n" + group.map(other => records[other].source).join("\n,\n") + "\n})");
+          texts.push("({\n" + group.map(other => records[other].source).join("\n,\n") + "\n})");
+          items.push(texts[texts.length - 1]);
         }
       }
       return items.join(",\n");
@@ -448,9 +451,30 @@
       return text + "globalThis.$mrtCheckpointModuleMade[" + i + "] = () => [" + made + ",\n" +
         (metaRecords.has(i) ? "import.meta" : "null") + ",\n" + setter + "];\n";
     }
+    // What the import() calls of the functions in `program` use (task 5d91cf8c), as natives.fetchInfos takes
+    // it: the lines of each expression whose record has it. The texts are in the program in their order.
+    const fetchInfosOf = program => {
+      const infos = [];
+      if (!order.some(group => group.some(id => records[id].fetch))) return infos;
+      let at = 0, line = 1;
+      const moveTo = end => {
+        line += (program.slice(at, end).match(/\r\n?|[\n\u2028\u2029]/g) || []).length;
+        at = end;
+      };
+      order.forEach((group, i) => {
+        const start = program.indexOf(texts[i], at);
+        moveTo(start);
+        const first = line, id = group.find(id => records[id].fetch);
+        moveTo(start + texts[i].length);
+        if (id !== undefined) infos.push([first, line, ...records[id].fetch]);
+      });
+      return infos;
+    };
     // (a module's scope is made in its module: task 1db3e)
+    // (its last item is any function of it, for natives.fetchInfos)
     const program = "[[" + list("sloppy:" + realm) + "],\n(() => {\"use strict\"; return [" + list("strict:" + realm) + "];})(),\n[" +
-      (children.get("root:" + realm) || []).filter(id => records[id].module === undefined).map(id => scope(id)).join(",\n") + "]]";
+      (children.get("root:" + realm) || []).filter(id => records[id].module === undefined).map(id => scope(id)).join(",\n") + "],\n() => {}]";
+    const fetchInfos = fetchInfosOf(program);
     // (task 1db3e) the modules, made after the program, in the page's window
     const moduleList = realm === 0 ? modules.map((m, i) => {
       if (m.state === "failed") return [false, m.url, "", "failed", null, null];
@@ -465,6 +489,7 @@
     const queued = keys.length;
     if (queued) defineProperty(g, "$mrtCheckpointFieldKeys", { value: keys, configurable: true });
     const made = g === globalThis ? indirectEval(program) : g.eval(program);
+    if (fetchInfos.length) natives.fetchInfos(made[3], fetchInfos);
     const functions = made[0].concat(made[1]);
     let scopes = 0;
     function collect(nested) {

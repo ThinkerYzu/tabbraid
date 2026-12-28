@@ -30,6 +30,11 @@
   const own = inlineFn();
   if (own[0] !== counter + 1) fail("inline module " + own);
   m.again = null;
-  m.importAgain().then(list => { m.again = list[0] === m.dyn && list[1] === m.b && list[2].default === 10; },
+  // (the same text in both scripts: against the document's URL it names b.js, against classic.js's nothing)
+  const classic = Promise.all([...classicImports.map(load => load()), inlineTwin(), classicTwin().then(() => "loaded", e => e.name)]);
+  Promise.all([m.importAgain(), classic]).then(([list, made]) => {
+    m.again = list[0] === m.dyn && list[1] === m.b && list[2].default === 10 &&
+      made.slice(0, 5).every(module => module === m.dyn) && made[5] === m.b && made[6] === "TypeError";
+  },
     e => { m.again = String(e); });
 })();

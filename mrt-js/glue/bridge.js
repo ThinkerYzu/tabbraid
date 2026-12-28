@@ -4020,8 +4020,8 @@
     waitingFailures.add(closure.failures);
     global.__mrt.queueTask(closure => { try { withImportedModule(url, moduleType, () => task(closure)); } finally { waitingFailures.delete(closure.failures); } }, closure);
   };
-  // (a module script, and an import() of a classic one, resolve against the document's base URL: its
-  // <base href>, B440; an srcdoc frame's is its parent's, B383)
+  // (a module script, and an import() of an inline classic one, resolve against the document's base URL:
+  // its <base href>, B440; an srcdoc frame's is its parent's, B383)
   global.__mrt.baseURL = () => documentBase();
   // whether a blob: module's URL was live when parsed: a module worker's own script's, from its
   // constructor; an import's is parsed as it is fetched
@@ -4040,6 +4040,14 @@
     return { url: name, method: "GET", headers: [], body: null, script: true, dest: "script", referrerPolicy: read(el, "referrerpolicy") || "",
       ...(crossOrigin === null ? {} : { crossOrigin }), ...integrityOf(el, read) };
   };
+  // Whether an external classic script that has not run yet has crossorigin=use-credentials, as it was
+  // when its load started; its import() calls take the mode over
+  const scriptCredentials = new WeakMap();
+  // The request that starts the load of the external classic script `el`
+  const startedScriptRequest = (el, name) => {
+    scriptCredentials.set(el, global.__mrt.moduleWithCredentials(el));
+    return scriptRequest(el, name);
+  };
   // (SVGScriptElement::FreezeExecutionAttrs gives no encoding)
   // (an invalid URL stays as written: its fetch fails)
   const scriptURLOf = (el, src) => {
@@ -4050,7 +4058,7 @@
     const src = readAttribute(el, "src");
     if (src === null) return null;
     const name = scriptURLOf(el, src);
-    const request = scriptRequest(el, name);
+    const request = startedScriptRequest(el, name);
     let r = parsed ? takeParsedPrefetch(request) : undefined;
     if (r === undefined) {
       r = null;
@@ -4072,7 +4080,7 @@
     const src = readAttribute(el, "src");
     if (src === null) return false;
     const name = scriptURLOf(el, src);
-    const job = startResourceJob(scriptRequest(el, name));
+    const job = startResourceJob(startedScriptRequest(el, name));
     if (!job) return false;
     const done = r => { const f = { name, r }; prefetched.set(el, f); settle(f); };
     receiveResponse({ job }, aborted).then(done, e => { report("console", "error", ["script fetch:", name, e]); done(null); });
@@ -4119,21 +4127,28 @@
     if (hasAttribute(el, "nomodule")) { scripts.nomodule++; return; }
     const src = readAttribute(el, "src");
     let text = null, name = null;
+    // what its import() calls resolve against and are fetched with (its ScriptFetchInfo); an inline
+    // classic script has no CORS mode (ScriptLoader::ProcessInlineScript)
+    let base, withCredentials = false;
     if (src !== null) {
       const f = prefetched.get(el) || fetchScriptSource(el, !dynamic);
       prefetched.delete(el);
       name = f.name;
       const r = f.r;
       if (r && r.status >= 200 && r.status < 300 && r.body != null) text = r.body;
+      withCredentials = scriptCredentials.get(el) === true;
+      scriptCredentials.delete(el);
       if (text === null) {
         scripts.fetch_failed++;
         el.dispatchEvent(trustEvent(new Event("error")));
         return;
       }
+      base = r.url || name;
       if (dynamic) scripts.dynamic++;
       else scripts.external++;
     } else {
       text = childText(el);
+      base = global.__mrt.baseURL();
       scripts.inline++;
     }
     // its place for its errors and stacks (ScriptLoader::FillCompileOptionsForRequest): an external
@@ -4151,13 +4166,13 @@
     const lead = `uncaught exception in a script: ${name || "inline"}`;
     global.__mrt.enterCallback();
     let threw;
-    if (name) threw = __mrtClassicScript(text, name, 1, 0, undefined, undefined, lead);
-    else if (position) threw = __mrtClassicScript(text, pageURL.href, position[0], position[1], undefined, undefined, lead);
+    if (name) threw = __mrtClassicScript(text, name, 1, 0, undefined, undefined, lead, false, base, withCredentials);
+    else if (position) threw = __mrtClassicScript(text, pageURL.href, position[0], position[1], undefined, undefined, lead, false, base, withCredentials);
     else {
       const caller = String(new Error().stack).split("\n").map(f => /@(.*):(\d+):\d+$/.exec(f))
         .find(at => at && at[1] !== "bridge.js" && at[1] !== "prelude.js");
-      if (caller) threw = __mrtClassicScript(text, pageURL.href, 1, 0, caller[1], +caller[2], lead);
-      else threw = __mrtClassicScript(text, pageURL.href, 1, 0, undefined, undefined, lead);
+      if (caller) threw = __mrtClassicScript(text, pageURL.href, 1, 0, caller[1], +caller[2], lead, false, base, withCredentials);
+      else threw = __mrtClassicScript(text, pageURL.href, 1, 0, undefined, undefined, lead, false, base, withCredentials);
     }
     if (threw) scripts.failed++;
     global.__mrt.leaveCallback();
@@ -6731,7 +6746,7 @@
     // (a blob: URL's source is there at once, in `prefetched`)
     if (isBlobURL(name)) { parserStarted.add(el); fetchScriptSource(el); return; }
     if (!env.fetchAsync) return;
-    const request = scriptRequest(el, name), id = parsedPrefetchJob(request) ?? startResourceJob(request);
+    const request = startedScriptRequest(el, name), id = parsedPrefetchJob(request) ?? startResourceJob(request);
     if (!id) return;
     parserStarted.add(el);
     parsedScripts.set(el, { name, id, polling: false });
@@ -26839,7 +26854,7 @@
         const muted = !isBlobURL(url) && parseURL(url).origin !== global.origin;
         let result;
         try {
-          result = scope.runScript(r.body, url, muted);
+          result = scope.runScript(r.body, url, muted, muted ? "about:blank" : r.url || url);
         } catch (e) {
           if (muted) throw new DOMException("A network error occurred.", "NetworkError");
           throw e;
@@ -27026,7 +27041,7 @@
           if (!r) return fail();
           started = true;
           try {
-            const result = scope.runScript(r.body, config.url);
+            const result = scope.runScript(r.body, config.url, false, r.url || config.url);
             if (result !== 0) return fail();
           } catch (e) {
             reportError(e);

@@ -64,9 +64,9 @@ pub mod input;
 /// The image's format name.
 pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
-pub const FORMAT_VERSION: u64 = 43;
+pub const FORMAT_VERSION: u64 = 44;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 56;
+pub const REGISTRY_VERSION: u64 = 57;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -3232,6 +3232,16 @@ fn array_index(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) && (name == "0" || !name.starts_with('0'))
 }
 
+/// Checks what the import() calls of a function or class use, if its record has it (task 5d91cf8c):
+/// `fetch`, [base URL, withCredentials].
+fn fetch_info(record: &Value) -> Result<(), Error> {
+    let Some(fetch) = record.get("fetch") else { return Ok(()) };
+    match fetch.as_array().map(Vec::as_slice) {
+        Some([Value::String(base), Value::Bool(_)]) if !base.is_empty() && base.len() <= MAX_STRING_BYTES => Ok(()),
+        _ => Err(Error::Rejected("invalid graph")),
+    }
+}
+
 /// A runtime table's plain object: [[name, primitive]...], names unique.
 fn properties_primitive(props: &Value, value: &dyn Fn(&Value, bool) -> Result<(), Error>) -> Result<(), Error> {
     let invalid = || Error::Rejected("invalid graph");
@@ -4569,6 +4579,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
             types::CLASS => {
                 // (task a6bb2) a class: its text, members, scope and prototype object
                 with_object(record)?;
+                fetch_info(record)?;
                 let source = record["source"].as_str().filter(|s| s.len() <= MAX_SOURCE_BYTES).ok_or_else(invalid)?;
                 let members = record["members"].as_array().filter(|m| m.len() <= MAX_ENTRIES).ok_or_else(invalid)?;
                 for member in members {
@@ -4645,6 +4656,7 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
             }
             types::FUNCTION => {
                 with_object(record)?;
+                fetch_info(record)?;
                 let source = record["source"].as_str().filter(|s| s.len() <= MAX_SOURCE_BYTES).ok_or_else(invalid)?;
                 // (task a6bb2) a method or accessor written with method syntax: [kind, key]
                 match record.get("method") {

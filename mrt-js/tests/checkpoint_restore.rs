@@ -158,6 +158,7 @@ mod linux {
         ("b.js", "text/javascript", include_str!("checkpoint/modules/b.js")),
         ("c.js", "text/javascript", include_str!("checkpoint/modules/c.js")),
         ("d.js", "text/javascript", include_str!("checkpoint/modules/d.js")),
+        ("classic.js", "text/javascript", include_str!("checkpoint/modules/classic.js")),
         ("data.json", "application/json", include_str!("checkpoint/modules/data.json")),
     ];
     /// The browser environment the test's driver gives a bridge page (mrt-api --default-env's secure
@@ -1363,7 +1364,7 @@ mod linux {
         assert!(page.eval("__mrt.parsingDone(); __mrt.domContentLoaded(); __mrt.documentLoaded(() => {});", "driver"));
         assert!(page.eval(MODULES, "modules.js"));
         for _ in 0..8 {
-            if page.eval_number("typeof modA === 'object' && modA.dyn && typeof inlineFn === 'function' ? 1 : 0", "driver") == 1.0 {
+            if page.eval_number("typeof modA === 'object' && modA.dyn && typeof inlineFn === 'function' && typeof classicTwin === 'function' ? 1 : 0", "driver") == 1.0 {
                 break;
             }
             run_due(&mut page);
@@ -4317,6 +4318,15 @@ mod linux {
                         assert_eq!(module["withCredentials"], module["inline"] == false, "{url}");
                     }
                 }
+            }
+            // (task 5d91cf8c) what the import() calls of the classic scripts' functions use, saved again after a restore
+            for image in [&image, &read_image(&next)] {
+                let count = |base: &str, with_credentials: bool| {
+                    let fetch = json!([base, with_credentials]);
+                    image["graph"]["records"].as_array().unwrap().iter().filter(|r| r["fetch"] == fetch).count()
+                };
+                assert_eq!(count(&format!("{MODULES_URL}classic.js"), true), 6, "the external script's functions");
+                assert_eq!(count(BRIDGE_URL, false), 1, "the inline script's function");
             }
             println!("fresh-process modules checkpoint passed two restore cycles ({saved} records, {bytes} bytes)");
             // Changed modules are refused before the page is made.

@@ -1859,6 +1859,7 @@
       }
       const result = { type: types.function, source: saved, env, strict, proto: value(object.proto),
         extensible: object.isExtensible(), props: properties(object) };
+      fetchInfo(object, source, result);
       if (method) result.method = method;
       // (task a6bb2) a method using `super`: its home object, which the loader makes as the object
       // literal of all its methods (homeObject: undefined when the engine cannot tell it)
@@ -2118,6 +2119,14 @@
       }
     }
 
+    // `record`, that of a function or class with the text `source`, given what the import() calls in it use
+    // (task 5d91cf8c): `fetch`, [base URL, withCredentials] of the script `object` is from. Only a text
+    // that has an import, whose script has such an info, gets it.
+    function fetchInfo(object, source, record) {
+      const info = /\bimport\b/.test(source) ? scriptFetchInfo(object.unsafeDereference()) : null;
+      if (info !== null) record.fetch = [info[0], info[1]];
+    }
+
     // A class (task a6bb2): its text as classes.js rewrites it so that evaluating it runs no page code,
     // its members, its scope (outside its own class body and name scopes) and its prototype object.
     // Its span in its source tells its members, which may be reached first, their index.
@@ -2144,6 +2153,7 @@
       const strict = env === null ? scriptStrict(object.script) : records[env].strict;
       const result = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
         proto: value(object.proto), extensible: object.isExtensible(), props: null };
+      fetchInfo(object, source, result);
       // (task ad7a0) the keys it evaluated for its instance fields with computed keys, which its field
       // initializers use at each construction: kept in its class body scope's `.fieldKeys`
       if (rewritten.fieldKeys) {
@@ -2225,6 +2235,7 @@
         const fnProto = own(own(realm.global, "Function"), "prototype");
         const record = { type: types.class, source: rewritten.source, members: rewritten.members, env, strict, prototype: null,
           proto: value(fnProto), extensible: true, props: [] };
+        fetchInfo(object, source, record);
         if (realm.index) record.realm = realm.index;
         known = { key, outer, id: add(record) };
         if (!phantoms.has(script.source)) phantoms.set(script.source, []);
