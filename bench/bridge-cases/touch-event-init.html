@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- TouchEvent's init members, against release Firefox with touch events on (its pref): bench/compare_bridge.py
+     touch-event-init (GAPS B655). The runtime has no Touch, so the lists are empty here. -->
+<html><head><meta charset="utf-8"><title>touch-event-init</title></head><body><p>touch event init</p>
+<script>
+(function () {
+  const log = window.__log = [];
+  const T = (title, f) => { try { log.push(`${title}: ${f()}`); } catch (e) { log.push(`${title} throws ${e.name}: ${e.message}`); } };
+  const LISTS = ["touches", "targetTouches", "changedTouches"], KEYS = ["altKey", "metaKey", "ctrlKey", "shiftKey"];
+  const show = e => [...LISTS.map(k => `${k} ${e[k].length} ${e[k] === e[k]}`), ...KEYS.map(k => `${k} ${e[k]}`)].join(" ");
+  T("TouchEvent", () => [typeof TouchEvent, "ontouchstart" in document.body]);
+  for (const k of [...LISTS, ...KEYS, "getModifierState"]) T(`own ${k}`, () => { const d = Object.getOwnPropertyDescriptor(TouchEvent.prototype, k); return d ? [d.get.name, d.enumerable, d.configurable, !!d.set] : "none"; });
+  T("defaults", () => show(new TouchEvent("touchstart")));
+  for (const k of LISTS) for (const v of [undefined, [], new Set(), null, 5, {}, [1], [{}], [document.body]]) T(`${k} ${Object.prototype.toString.call(v)}`, () => show(new TouchEvent("touchend", { [k]: v })));
+  for (const k of KEYS) T(k, () => [1, 0, "", "no", null].map(v => new TouchEvent("x", { [k]: v })[k]));
+  T("lock keys", () => show(new TouchEvent("x", { modifierCapsLock: true, modifierAltGraph: true })));
+  T("reads", () => { const seen = []; new TouchEvent("x", new Proxy({}, { get(o, k) { seen.push(String(k)); } })); return seen.join(" "); });
+  T("dispatched", () => { let out; document.body.addEventListener("touchstart", e => { out = show(e); }, { once: true }); document.body.dispatchEvent(new TouchEvent("touchstart", { shiftKey: true, bubbles: true })); return out; });
+  T("another object", () => Object.getOwnPropertyDescriptor(TouchEvent.prototype, "altKey").get.call(new Event("x")));
+  log.push("done");
+})();
+</script></body></html>

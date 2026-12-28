@@ -1340,8 +1340,9 @@
       if (proto) newTarget.prototype = proto;
       // (CSS Animations and Transitions: every one bubbles and none is cancelable)
       const event = proto ? reflectConstruct(Event, [type, { bubbles: true }], newTarget) : new Event(type, { bubbles: true });
-      const fields = iface === "TransitionEvent" ? { propertyName: name, elapsedTime: elapsed, pseudoElement: pseudo }
-        : { animationName: name, elapsedTime: elapsed, pseudoElement: pseudo };
+      // (`animation` is always null here, where Gecko gives the CSSAnimation or CSSTransition)
+      const fields = iface === "TransitionEvent" ? { propertyName: name, elapsedTime: elapsed, pseudoElement: pseudo, animation: null }
+        : { animationName: name, elapsedTime: elapsed, pseudoElement: pseudo, animation: null };
       // (without bridge.js, as in the bindings tests, there are no such interfaces: own fields)
       if (proto) { objectAssign(recordOf(event), fields); eventsNative.addInterface(event, iface); }
       else setEventFields(event, fields);

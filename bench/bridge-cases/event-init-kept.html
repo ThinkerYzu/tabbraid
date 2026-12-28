@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- What the events keep of their init members, against release Firefox: bench/compare_bridge.py
+     event-init-kept (GAPS B655). A pointer event's tilt and angles follow each other, its coalesced and
+     predicted events, all modifiers of getModifierState, the animation of an animation's or a
+     transition's event, and hasUAVisualTransition. -->
+<html><head><meta charset="utf-8"><title>event-init-kept</title></head><body><p>event init kept</p>
+<div id="here"></div>
+<script>
+(function () {
+  const log = window.__log = [];
+  const err = e => e instanceof Error || e instanceof DOMException ? `${e.name}: ${e.message}` : String(e);
+  const T = (title, f) => { try { log.push(`${title}: ${f()}`); } catch (e) { log.push(`${title} throws ${err(e)}`); } };
+  const here = document.getElementById("here");
+
+  // where each member is, and what kind of property it is
+  for (const [C, names] of Object.entries({ PointerEvent: "persistentDeviceId getCoalescedEvents getPredictedEvents", MouseEvent: "getModifierState", KeyboardEvent: "getModifierState",
+    PopStateEvent: "hasUAVisualTransition", AnimationEvent: "animation", TransitionEvent: "animation", PageTransitionEvent: "inFrameSwap", UIEvent: "getModifierState" })) {
+    for (const name of names.split(" ")) T(`${C}.${name}`, () => {
+      const d = Object.getOwnPropertyDescriptor(window[C].prototype, name);
+      if (!d) return "none";
+      const f = d.get || d.value;
+      return [d.get ? "accessor" : "method", f.name, f.length, d.enumerable, d.configurable, !!d.writable, !!d.set].join(" ");
+    });
+  }
+  const wrong = (C, name) => T(`${C}.${name} of another object`, () => { const d = Object.getOwnPropertyDescriptor(window[C].prototype, name); return (d.get || d.value).call(new Event("x"), "Shift"); });
+  wrong("PointerEvent", "getCoalescedEvents"); wrong("PointerEvent", "persistentDeviceId"); wrong("KeyboardEvent", "getModifierState"); wrong("PopStateEvent", "hasUAVisualTransition"); wrong("AnimationEvent", "animation");
+
+  // tilt and angles: what is given is kept, and what is not is computed when only the other pair is there
+  const four = init => { const e = new PointerEvent("pointermove", init); return [e.tiltX, e.tiltY, e.altitudeAngle, e.azimuthAngle].map(v => Object.is(v, -0) ? "-0" : v).join(" "); };
+  T("tilt none", () => four({}));
+  const TILTS = [undefined, 0, 1, 30, -45, 60, 89, 90, -90, 91, 200, -271, 100000];
+  for (const tiltX of TILTS) T(`tiltX ${tiltX}, tiltY`, () => TILTS.map(tiltY => four({ tiltX, tiltY })).join(" | "));
+  T("tilt at the ends of a long", () => [2147483647, -2147483648].map(v => four({ tiltX: v }) + " | " + four({ tiltY: v, tiltX: 5 })).join(" | "));
+  const P = Math.PI, ALTITUDES = [undefined, 0, 0.1, 0.5, P / 4, 1.2, P / 2, 2, -1], AZIMUTHS = [undefined, 0, 0.3, P / 4, P / 2, 2, P, 4, 3 * P / 2, 5, 2 * P, 7, -1, 1e6];
+  for (const altitudeAngle of ALTITUDES) T(`altitude ${altitudeAngle}, azimuth`, () => AZIMUTHS.map(azimuthAngle => four({ altitudeAngle, azimuthAngle })).join(" | "));
+  T("one of each", () => [{ tiltX: 30, altitudeAngle: 0.5 }, { tiltY: 30, azimuthAngle: 0.5 }, { tiltX: 0, altitudeAngle: 0.5 }, { tiltX: 10, tiltY: 20, altitudeAngle: 1, azimuthAngle: 2 }].map(four).join(" | "));
+  T("tilt of a click", () => { const e = new PointerEvent("click", { tiltX: 30 }); return [e.tiltX, e.altitudeAngle]; });
+  T("tilt is null", () => four({ tiltX: null }));
+  T("persistentDeviceId", () => [{}, { persistentDeviceId: 5 }, { persistentDeviceId: "7.9" }, { persistentDeviceId: 2 ** 32 + 3 }, { pointerType: "mouse" }].map(i => new PointerEvent("pointermove", i).persistentDeviceId));
+
+  // coalesced and predicted events
+  const a = new PointerEvent("pointermove", { clientX: 1 }), b = new PointerEvent("pointermove", { clientX: 2 });
+  for (const [key, method] of [["coalescedEvents", "getCoalescedEvents"], ["predictedEvents", "getPredictedEvents"]]) {
+    T(key, () => {
+      const given = [a, b], e = new PointerEvent("pointermove", { [key]: given });
+      given.push(a);
+      const list = e[method](), again = e[method]();
+      const out = [list.length, list[0] === a, list[1] === b, list === again, Object.isFrozen(list), Array.isArray(list)];
+      list.length = 0;
+      return [...out, e[method]().length, new PointerEvent("pointermove")[method]().length, new PointerEvent("pointermove", { [key]: [] })[method]().length];
+    });
+    T(`${key} when dispatched`, () => {
+      const e = new PointerEvent("pointermove", { [key]: [a] }), out = [];
+      here.addEventListener("pointermove", ev => { const l = ev[method](); out.push(l.length, l[0] === a, l[0].target, l[0].isTrusted); }, { once: true });
+      here.dispatchEvent(e);
+      const plain = new PointerEvent("pointermove");
+      here.addEventListener("pointermove", ev => out.push(ev[method]().length), { once: true });
+      here.dispatchEvent(plain);
+      return out;
+    });
+  }
+
+  // modifiers
+  const KEYS = ["Alt", "AltGraph", "CapsLock", "Control", "Fn", "FnLock", "Hyper", "Meta", "NumLock", "OS", "ScrollLock", "Shift", "Super", "Symbol", "SymbolLock", "Accel", "capslock", "Win", ""];
+  const MODIFIERS = ["altKey", "ctrlKey", "metaKey", "shiftKey", "modifierAltGraph", "modifierCapsLock", "modifierFn", "modifierFnLock", "modifierNumLock", "modifierOS", "modifierScrollLock", "modifierSymbol", "modifierSymbolLock", "modifierHyper", "modifierSuper"];
+  const on = e => KEYS.filter(k => e.getModifierState(k)).join("+") || "none";
+  for (const C of ["MouseEvent", "PointerEvent", "WheelEvent", "DragEvent", "KeyboardEvent"]) {
+    T(`${C} modifiers`, () => MODIFIERS.map(m => `${m} ${on(new window[C]("x", { [m]: true }))}`).join(", "));
+    T(`${C} all modifiers`, () => on(new window[C]("x", Object.fromEntries(MODIFIERS.map(m => [m, 1])))));
+    T(`${C} no modifiers`, () => on(new window[C]("x", Object.fromEntries(MODIFIERS.map(m => [m, 0])))));
+    T(`${C} modifiers as members`, () => { const e = new window[C]("x", { modifierCapsLock: true }); return ["modifierCapsLock" in e, Object.keys(e)]; });
+    T(`${C} getModifierState()`, () => new window[C]("x").getModifierState());
+    T(`${C} getModifierState(null)`, () => new window[C]("x").getModifierState(null));
+    T(`${C} own shiftKey`, () => { const e = new window[C]("x"); Object.defineProperty(e, "shiftKey", { value: true }); return on(e); });
+  }
+  T("initMouseEvent clears them", () => { const e = new MouseEvent("x", { modifierCapsLock: true, ctrlKey: true }); e.initMouseEvent("y", true, true, window, 0, 0, 0, 0, 0, false, true); return on(e); });
+  T("initNSMouseEvent clears them", () => { const e = new MouseEvent("x", { modifierNumLock: true }); e.initNSMouseEvent("y", true, true, window, 0, 0, 0, 0, 0, false, false, true, false, 0, null); return on(e); });
+  T("initKeyboardEvent clears them", () => { const e = new KeyboardEvent("x", { modifierCapsLock: true }); e.initKeyboardEvent("y", true, true, window, "a", 0, false, false, false, true); return on(e); });
+  T("initUIEvent keeps them", () => { const e = new KeyboardEvent("x", { modifierCapsLock: true, altKey: true }); e.initUIEvent("y", true, true, window, 0); return on(e); });
+  T("initEvent keeps them", () => { const e = new MouseEvent("x", { modifierCapsLock: true }); e.initEvent("y"); return on(e); });
+  T("created events", () => ["MouseEvent", "KeyboardEvent"].map(n => on(document.createEvent(n))));
+
+  // hasUAVisualTransition
+  T("hasUAVisualTransition", () => [undefined, {}, { hasUAVisualTransition: true }, { hasUAVisualTransition: 0 }, { hasUAVisualTransition: "no" }].map(i => new PopStateEvent("popstate", i).hasUAVisualTransition));
+
+  // the animation of a style sheet's animation and of a transition, and none
+  T("animation", () => {
+    const style = document.createElement("style"), el = document.createElement("b");
+    style.textContent = "@keyframes k { to { opacity: 0.5 } } .moving { animation: k 10s; transition: left 10s; position: relative; left: 0px }";
+    el.className = "moving"; el.textContent = "b"; document.head.append(style); here.append(el);
+    getComputedStyle(el).left; el.style.left = "50px";
+    const all = el.getAnimations(), css = all.find(x => x instanceof CSSAnimation), transition = all.find(x => x instanceof CSSTransition);
+    const out = [new AnimationEvent("x", { animation: css }).animation === css, new TransitionEvent("x", { animation: transition }).animation === transition,
+      ...[AnimationEvent, TransitionEvent].flatMap(C => [undefined, {}, { animation: null }, { animation: undefined }].map(i => new C("x", i).animation))];
+    el.remove(); style.remove(); return out.map(String).join(" ");
+  });
+
+  // the browser's own popstate
+  addEventListener("popstate", e => { log.push(`popstate: ${e.isTrusted} ${e.hasUAVisualTransition}`); log.push("done"); }, { once: true });
+  location.hash = "#a";
+})();
+</script></body></html>

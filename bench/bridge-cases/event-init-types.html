@@ -20,17 +20,17 @@
 
   // what each constructor needs to make an event at all
   const NEEDS = { FormDataEvent: { formData: new FormData() }, PromiseRejectionEvent: { promise } };
-  // the init members of each constructor, its parents' left out (`-name`: a member Firefox gives
-  // the event no attribute for, or the runtime has no attribute for yet: only the errors are logged)
+  // the init members of each constructor, its parents' left out (`-name`: a member the
+  // event has no attribute for: only the errors are logged)
   const MEMBERS = {
     Event: "bubbles cancelable composed", CustomEvent: "detail", UIEvent: "detail view",
     MouseEvent: "ctrlKey shiftKey altKey metaKey -modifierAltGraph -modifierCapsLock button buttons clientX clientY movementX movementY relatedTarget screenX screenY",
-    PointerEvent: "altitudeAngle azimuthAngle height isPrimary pointerId pointerType pressure tangentialPressure tiltX tiltY twist width -coalescedEvents -predictedEvents",
+    PointerEvent: "altitudeAngle azimuthAngle height isPrimary persistentDeviceId pointerId pointerType pressure tangentialPressure tiltX tiltY twist width -coalescedEvents -predictedEvents",
     KeyboardEvent: "ctrlKey altKey shiftKey metaKey charCode code isComposing key keyCode location repeat which", FocusEvent: "relatedTarget", CompositionEvent: "data",
     MessageEvent: "data lastEventId origin ports source", CloseEvent: "code reason wasClean", ErrorEvent: "colno error filename lineno message",
-    PopStateEvent: "state -hasUAVisualTransition", StorageEvent: "key newValue oldValue storageArea url", ProgressEvent: "lengthComputable loaded total",
-    PageTransitionEvent: "persisted", HashChangeEvent: "newURL oldURL", AnimationEvent: "animationName elapsedTime pseudoElement -animation",
-    TransitionEvent: "elapsedTime propertyName pseudoElement -animation", WheelEvent: "deltaMode deltaX deltaY deltaZ", DragEvent: "dataTransfer",
+    PopStateEvent: "state hasUAVisualTransition", StorageEvent: "key newValue oldValue storageArea url", ProgressEvent: "lengthComputable loaded total",
+    PageTransitionEvent: "persisted", HashChangeEvent: "newURL oldURL", AnimationEvent: "animationName elapsedTime pseudoElement animation",
+    TransitionEvent: "elapsedTime propertyName pseudoElement animation", WheelEvent: "deltaMode deltaX deltaY deltaZ", DragEvent: "dataTransfer",
     InputEvent: "data dataTransfer inputType isComposing -targetRanges", SubmitEvent: "submitter", FormDataEvent: "formData", PromiseRejectionEvent: "promise reason",
     TrackEvent: "track", AnimationPlaybackEvent: "currentTime timelineTime", ToggleEvent: "newState oldState source", MediaQueryListEvent: "matches media",
     SecurityPolicyViolationEvent: "blockedURI columnNumber disposition documentURI effectiveDirective lineNumber originalPolicy referrer sample sourceFile statusCode violatedDirective",

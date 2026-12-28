@@ -1,0 +1,1 @@
+[["waitfor","#a"],["pause",500],["move","#a"],["pause",300],["move","#b"],["pause",300],["click","#b"],["pause",300],["type","q"],["pause",500]]

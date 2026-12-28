@@ -217,6 +217,9 @@ bench/bridge-cases/permissions-profile.html
 bench/bridge-cases/permissions-storage-worker.js
 bench/bridge-cases/permissions-storage.html
 bench/bridge-cases/plugins.html
+bench/bridge-cases/pointer-coalesced.actions.json
+bench/bridge-cases/pointer-coalesced.case.json
+bench/bridge-cases/pointer-coalesced.html
 bench/bridge-cases/range-rects.case.json
 bench/bridge-cases/range-rects.html
 bench/bridge-cases/ranges-traversal.html
@@ -252,6 +255,8 @@ bench/bridge-cases/table-color-quirks.firefox.json
 bench/bridge-cases/table-color-quirks.html
 bench/bridge-cases/tables.html
 bench/bridge-cases/target-phase.html
+bench/bridge-cases/touch-event-init.case.json
+bench/bridge-cases/touch-event-init.html
 bench/bridge-cases/touch-events.html
 bench/bridge-cases/transform-boxes.actions.json
 bench/bridge-cases/transform-boxes.html
@@ -2168,6 +2173,8 @@ bench/bridge-cases/element-scroll.html
 bench/bridge-cases/element-type.html
 bench/bridge-cases/event-attributes.html
 bench/bridge-cases/event-dispatch.html
+bench/bridge-cases/event-init-kept.case.json
+bench/bridge-cases/event-init-kept.html
 bench/bridge-cases/event-init-types.case.json
 bench/bridge-cases/event-init-types.html
 bench/bridge-cases/event-is-trusted.html

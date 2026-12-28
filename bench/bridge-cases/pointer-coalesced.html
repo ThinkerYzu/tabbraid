@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- The coalesced events of the browser's own pointer events, against release Firefox:
+     bench/compare_bridge.py pointer-coalesced (GAPS B655). A pointermove that stands for no others has
+     a copy of itself, so a page that draws only what getCoalescedEvents() returns misses no move.
+     pointer-coalesced.actions.json moves the mouse, clicks and types. -->
+<html><head><meta charset="utf-8"><title>pointer-coalesced</title>
+<style>body { margin: 0 } button { position: absolute; width: 100px; height: 40px; left: 40px } #a { top: 50px } #b { top: 150px }</style></head><body>
+<button id="a" type="button">a</button><button id="b" type="button">b</button>
+<script>
+(function () {
+  const log = window.__log = [];
+  const name = v => v === null ? "null" : v === window ? "window" : v.id || v.nodeName || String(v);
+  const point = e => ["clientX", "clientY", "pageX", "pageY", "offsetX", "offsetY", "x", "y"].map(k => `${k} ${e[k]}`).join(" ");
+  const pointer = e => `id ${e.pointerId} ${e.pointerType} primary ${e.isPrimary} size ${e.width}x${e.height} pressure ${e.pressure} tilt ${e.tiltX} ${e.tiltY} ${e.altitudeAngle} ${e.azimuthAngle} twist ${e.twist} device ${e.persistentDeviceId} button ${e.button} buttons ${e.buttons} source ${e.mozInputSource}`;
+  const about = e => `${e.constructor.name} ${e.type} trusted ${e.isTrusted} bubbles ${e.bubbles} cancelable ${e.cancelable} composed ${e.composed} prevented ${e.defaultPrevented} phase ${e.eventPhase} target ${name(e.target)} current ${name(e.currentTarget)} related ${name(e.relatedTarget)} view ${name(e.view)} detail ${e.detail} path ${e.composedPath().length}`;
+  const kept = [];
+  for (const type of ["pointerover", "pointerenter", "pointermove", "pointerdown", "pointerup", "click", "keydown"]) {
+    document.addEventListener(type, e => {
+      if (type === "keydown") { log.push(`${type}: ${["CapsLock", "NumLock", "Shift", "Control"].map(k => e.getModifierState(k))}`); return; }
+      if (!e.target.id) return;
+      const list = e.getCoalescedEvents(), again = e.getCoalescedEvents();
+      log.push(`${type} at ${e.target.id}: ${list.length} coalesced, ${e.getPredictedEvents().length} predicted, device ${e.persistentDeviceId}, tilt ${e.tiltX} ${e.tiltY} ${e.altitudeAngle} ${e.azimuthAngle}`);
+      if (type !== "pointermove") return;
+      const c = list[0];
+      log.push(`  itself ${c === e} same ${c === again[0]} own ${c.getCoalescedEvents().length} ${c.getPredictedEvents().length}`);
+      log.push(`  ${about(c)}`, `  ${pointer(c)}`, `  ${point(c)}`);
+      log.push(`  as the event: time ${c.timeStamp === e.timeStamp} pointer ${pointer(c) === pointer(e)} point ${point(c) === point(e)} screen ${c.screenX === e.screenX && c.screenY === e.screenY} movement ${c.movementX === e.movementX && c.movementY === e.movementY}`);
+      kept.push([e, c]);
+    }, true);
+  }
+  document.getElementById("b").addEventListener("click", () => {
+    const [e, c] = kept[kept.length - 1];
+    log.push(`later: ${e.getCoalescedEvents().length} ${e.getCoalescedEvents()[0] === c} target ${name(c.target)} ${name(e.target)}`);
+    // read for the first time once the script has sent the event again: it is no longer the browser's
+    document.addEventListener("pointermove", x => log.push(`sent again: trusted ${x.isTrusted} ${x.getCoalescedEvents().length} ${x.persistentDeviceId}`), { once: true });
+    document.body.dispatchEvent(e);
+  });
+})();
+</script></body></html>

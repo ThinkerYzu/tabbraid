@@ -192,10 +192,11 @@ struct EventMember {
   const char* name;
   JSNative op, setter;      // EM_FN: the operation; EM_ACCESSOR: getter and setter
   uint8_t length, required;  // EM_FN: the function's length, the arguments it requires
-  double num;                // EM_CONST
+  double num;                // EM_CONST; EM_FN: 1 when it is only in a secure context
 };
 #define EV_FIELD(n) {EM_FIELD, n, nullptr, nullptr, 0, 0, 0}
 #define EV_FN(n, op, len, req) {EM_FN, n, op, nullptr, len, req, 0}
+#define EV_FN_SECURE(n, op, len, req) {EM_FN, n, op, nullptr, len, req, 1}
 #define EV_ACCESSOR(n, g, s) {EM_ACCESSOR, n, g, s, 0, 0, 0}
 #define EV_CONST(n, v) {EM_CONST, n, nullptr, nullptr, 0, 0, v}
 #define EV_END {EM_END, nullptr, nullptr, nullptr, 0, 0, 0}
@@ -424,18 +425,16 @@ static bool MotionFields(JSContext* cx, JS::HandleObject src, const std::string&
 // Whether `obj` (unwrapped) is a StaticRange (native_ranges.h, included after this file).
 static bool IsStaticRange(JSObject* obj);
 
-// InputEvent.getTargetRanges(): a new array of the event's StaticRanges each call (Gecko's
-// InputEvent::GetTargetRanges, mTargetRanges)
-static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* vp) {
-  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-  JS::RootedObject record(cx, ReceiverRecord(args));
-  JS::RootedValue ranges(cx);
+// Returns a new array of what the record's array `key` has (none: an empty one), as a method that
+// returns a Web IDL sequence does each call.
+static bool ReturnSequence(JSContext* cx, const JS::CallArgs& args, JS::HandleObject record, const char* key) {
+  JS::RootedValue kept(cx);
   JS::RootedValueVector items(cx);
   {
     JSAutoRealm ar(cx, record);
-    if (!RecordGet(cx, record, "targetRanges", &ranges)) return false;
-    if (ranges.isObject()) {
-      JS::RootedObject array(cx, &ranges.toObject());
+    if (!RecordGet(cx, record, key, &kept)) return false;
+    if (kept.isObject()) {
+      JS::RootedObject array(cx, &kept.toObject());
       uint32_t n = 0;
       if (!JS::GetArrayLength(cx, array, &n)) return false;
       JS::RootedValue item(cx);
@@ -450,6 +449,84 @@ static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* 
   JS::RootedObject result(cx, JS::NewArrayObject(cx, items));
   if (!result) return false;
   args.rval().setObject(*result);
+  return true;
+}
+
+// InputEvent.getTargetRanges(): the event's StaticRanges (Gecko's InputEvent::GetTargetRanges)
+static bool InputEvent_getTargetRanges(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  return ReturnSequence(cx, args, record, "targetRanges");
+}
+
+// ---- a pointer event's tilt and angles ----
+//
+// A pen's direction, as tiltX and tiltY (degrees) or as altitudeAngle and azimuthAngle (radians):
+// Gecko's WidgetPointerHelper, after Pointer Events' "Converting between tiltX / tiltY and
+// altitudeAngle / azimuthAngle".
+
+// `tilt` brought into -90..90 by half turns (GetValidTiltValue)
+static double ValidTilt(int32_t tilt) {
+  int64_t t = tilt;
+  return double(t > 90 ? (t - 91) % 180 - 89 : t < -90 ? 89 - (-t - 91) % 180 : t);
+}
+static double AltitudeOfTilt(int32_t tiltX, int32_t tiltY) {
+  double x = ValidTilt(tiltX), y = ValidTilt(tiltY), radians = M_PI / 180.0;
+  if (std::fabs(x) == 90 || std::fabs(y) == 90) return 0;
+  if (!x) return M_PI / 2 - std::fabs(radians * y);
+  if (!y) return M_PI / 2 - std::fabs(radians * x);
+  return std::atan(1.0 / std::hypot(std::tan(radians * x), std::tan(radians * y)));
+}
+static double AzimuthOfTilt(int32_t tiltX, int32_t tiltY) {
+  double x = ValidTilt(tiltX), y = ValidTilt(tiltY), radians = M_PI / 180.0;
+  if (!x) return y > 0 ? M_PI / 2 : y < 0 ? 3 * (M_PI / 2) : 0;
+  if (!y) return x < 0 ? M_PI : 0;
+  if (std::fabs(x) == 90 || std::fabs(y) == 90) return 0;
+  double azimuth = std::atan2(std::tan(radians * y), std::tan(radians * x));
+  return azimuth < 0 ? azimuth + 2 * M_PI : azimuth;
+}
+// tiltX, or with `Y` tiltY, of the two angles
+template <bool Y>
+static int32_t TiltOfAngles(double altitude, double azimuth) {
+  altitude = std::clamp(altitude, 0.0, M_PI / 2);
+  azimuth = std::fmod(azimuth, 2 * M_PI);
+  if (azimuth < 0) azimuth += 2 * M_PI;
+  if (altitude == 0) {
+    // (a pen that lies flat: which way it points on the axis)
+    if (Y) return azimuth > 0 && azimuth < M_PI ? 90 : azimuth > M_PI && azimuth < 2 * M_PI ? -90 : 0;
+    return azimuth < M_PI / 2 || azimuth > 3 * (M_PI / 2) ? 90 : azimuth > M_PI / 2 && azimuth < 3 * (M_PI / 2) ? -90 : 0;
+  }
+  return int32_t(std::floor(std::atan((Y ? std::sin(azimuth) : std::cos(azimuth)) / std::tan(altitude)) * (180.0 / M_PI) + 0.5));
+}
+
+// Gives a new pointer event the members of the four its init did not have (undefined in the record):
+// computed from the other pair when the init had only members of that, else the default
+// (PointerEvent::Constructor).
+static bool FinishTilt(JSContext* cx, JS::HandleObject record) {
+  static const char* const kKeys[] = {"tiltX", "tiltY", "altitudeAngle", "azimuthAngle"};
+  double values[] = {0, 0, M_PI / 2, 0};
+  bool given[4];
+  JS::RootedValue v(cx);
+  for (int k = 0; k < 4; k++) {
+    if (!JS_GetProperty(cx, record, kKeys[k], &v)) return false;
+    given[k] = v.isNumber();
+    if (given[k]) values[k] = v.toNumber();
+  }
+  bool tilt = given[0] || given[1], angles = given[2] || given[3];
+  if (tilt && !angles) {
+    int32_t x = int32_t(values[0]), y = int32_t(values[1]);
+    values[2] = AltitudeOfTilt(x, y);
+    values[3] = AzimuthOfTilt(x, y);
+  } else if (angles && !tilt) {
+    double altitude = values[2], azimuth = values[3];
+    values[0] = TiltOfAngles<false>(altitude, azimuth);
+    values[1] = TiltOfAngles<true>(altitude, azimuth);
+  }
+  for (int k = 0; k < 4; k++) {
+    if (given[k]) continue;
+    v.setNumber(values[k]);
+    if (!JS_SetProperty(cx, record, kKeys[k], v)) return false;
+  }
   return true;
 }
 
@@ -474,7 +551,7 @@ static int32_t WholeCoordinate(double v) {
 }
 
 // The rest of a new mouse event's record, once its members are there: whole coordinates where Gecko
-// has them, and what mozPressure and mozInputSource give (a PointerEvent's pressure, and the source its
+// has them, a pointer event's tilt and angles, and what mozPressure and mozInputSource give (a PointerEvent's pressure, and the source its
 // pointerType names).
 static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS::HandleObject record) {
   JS::RootedValue v(cx), pressure(cx, JS::Int32Value(0));
@@ -489,7 +566,7 @@ static bool FinishMouseEvent(JSContext* cx, int leaf, JS::HandleString type, JS:
   }
   int source = 0;
   if (EventIfaceInherits(leaf, IFACE_PointerEvent)) {
-    if (!JS_GetProperty(cx, record, "pressure", &pressure) || !JS_GetProperty(cx, record, "pointerType", &v)) return false;
+    if (!FinishTilt(cx, record) || !JS_GetProperty(cx, record, "pressure", &pressure) || !JS_GetProperty(cx, record, "pointerType", &v)) return false;
     JSLinearString* s = JS_EnsureLinearString(cx, v.toString());
     if (!s) return false;
     source = JS_LinearStringEqualsAscii(s, "mouse") ? 1 : JS_LinearStringEqualsAscii(s, "pen") ? 2 : JS_LinearStringEqualsAscii(s, "touch") ? 5 : 0;
@@ -565,10 +642,11 @@ enum InitType : uint8_t {
 };
 enum : uint8_t {
   INIT_REQUIRED = 1,
-  INIT_UNDEFINED = 2,   // (IT_ANY) no default: undefined
-  INIT_UNUSED = 4,      // converted, as in Gecko, but not kept: the runtime has no attribute for it
+  INIT_UNDEFINED = 2,   // (IT_ANY and the numbers) no default: undefined
+  INIT_UNUSED = 4,      // converted, as in Gecko, but not kept: a page cannot read it there either
   INIT_INTERNAL = 8,    // kept for a method, not an attribute
-  INIT_NULLABLE = 16    // (IT_INTERFACE with INIT_REQUIRED) null is allowed
+  INIT_NULLABLE = 16,   // (IT_INTERFACE with INIT_REQUIRED) null is allowed
+  INIT_SPARSE = 32      // (with INIT_INTERNAL) false and an empty sequence are not kept: few events have more
 };
 struct InitDictMember {
   const char* name;
@@ -580,13 +658,15 @@ struct InitDictMember {
 
 // Each dictionary's own members (Gecko's dom/webidl), in the order Web IDL reads them: by name. The
 // dictionary it inherits from is read first, EventInit's three members before all (ConstructEvent).
+// (the lock and other modifiers have no attribute: getModifierState answers from them. Gecko reads
+// modifierOS and uses it for nothing)
+#define INIT_MODIFIER(n) {n, IT_BOOLEAN, nullptr, 0, INIT_INTERNAL | INIT_SPARSE}
 static const InitDictMember kEventModifierInit[] = {
     {"altKey", IT_BOOLEAN}, {"ctrlKey", IT_BOOLEAN}, {"metaKey", IT_BOOLEAN},
-    {"modifierAltGraph", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierCapsLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
-    {"modifierFn", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierFnLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
-    {"modifierNumLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierOS", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
-    {"modifierScrollLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"modifierSymbol", IT_BOOLEAN, nullptr, 0, INIT_UNUSED},
-    {"modifierSymbolLock", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"shiftKey", IT_BOOLEAN}, {nullptr, IT_END}};
+    INIT_MODIFIER("modifierAltGraph"), INIT_MODIFIER("modifierCapsLock"), INIT_MODIFIER("modifierFn"), INIT_MODIFIER("modifierFnLock"),
+    INIT_MODIFIER("modifierNumLock"), {"modifierOS", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, INIT_MODIFIER("modifierScrollLock"),
+    INIT_MODIFIER("modifierSymbol"), INIT_MODIFIER("modifierSymbolLock"), {"shiftKey", IT_BOOLEAN}, {nullptr, IT_END}};
+#undef INIT_MODIFIER
 static const InitDictMember kEventInit[] = {{nullptr, IT_END}};
 static const InitDictMember kCustomEventInit[] = {{"detail", IT_ANY}, {nullptr, IT_END}};
 static const InitDictMember kUIEventInit[] = {{"detail", IT_LONG}, {"view", IT_INTERFACE, "Window"}, {nullptr, IT_END}};
@@ -594,12 +674,13 @@ static const InitDictMember kMouseEventInit[] = {
     {"button", IT_SHORT}, {"buttons", IT_USHORT}, {"clientX", IT_DOUBLE}, {"clientY", IT_DOUBLE}, {"movementX", IT_LONG},
     {"movementY", IT_LONG}, {"relatedTarget", IT_INTERFACE, "EventTarget"}, {"screenX", IT_DOUBLE}, {"screenY", IT_DOUBLE},
     {nullptr, IT_END}};
+// (tilt and angles: FinishTilt)
 static const InitDictMember kPointerEventInit[] = {
-    {"altitudeAngle", IT_DOUBLE, nullptr, M_PI / 2}, {"azimuthAngle", IT_DOUBLE},
-    {"coalescedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_UNUSED}, {"height", IT_DOUBLE, nullptr, 1}, {"isPrimary", IT_BOOLEAN},
-    {"persistentDeviceId", IT_LONG, nullptr, 0, INIT_UNUSED}, {"pointerId", IT_LONG}, {"pointerType", IT_STRING},
-    {"predictedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_UNUSED}, {"pressure", IT_FLOAT}, {"tangentialPressure", IT_FLOAT},
-    {"tiltX", IT_LONG}, {"tiltY", IT_LONG}, {"twist", IT_LONG}, {"width", IT_DOUBLE, nullptr, 1}, {nullptr, IT_END}};
+    {"altitudeAngle", IT_DOUBLE, nullptr, 0, INIT_UNDEFINED}, {"azimuthAngle", IT_DOUBLE, nullptr, 0, INIT_UNDEFINED},
+    {"coalescedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_INTERNAL | INIT_SPARSE}, {"height", IT_DOUBLE, nullptr, 1}, {"isPrimary", IT_BOOLEAN},
+    {"persistentDeviceId", IT_LONG}, {"pointerId", IT_LONG}, {"pointerType", IT_STRING},
+    {"predictedEvents", IT_SEQUENCE, "PointerEvent", 0, INIT_INTERNAL | INIT_SPARSE}, {"pressure", IT_FLOAT}, {"tangentialPressure", IT_FLOAT},
+    {"tiltX", IT_LONG, nullptr, 0, INIT_UNDEFINED}, {"tiltY", IT_LONG, nullptr, 0, INIT_UNDEFINED}, {"twist", IT_LONG}, {"width", IT_DOUBLE, nullptr, 1}, {nullptr, IT_END}};
 static const InitDictMember kKeyboardEventInit[] = {
     {"charCode", IT_ULONG}, {"code", IT_STRING}, {"isComposing", IT_BOOLEAN}, {"key", IT_STRING}, {"keyCode", IT_ULONG},
     {"location", IT_ULONG}, {"repeat", IT_BOOLEAN}, {"which", IT_ULONG}, {nullptr, IT_END}};
@@ -613,26 +694,27 @@ static const InitDictMember kErrorEventInit[] = {
     {"colno", IT_ULONG}, {"error", IT_ANY, nullptr, 0, INIT_UNDEFINED}, {"filename", IT_USV_STRING}, {"lineno", IT_ULONG},
     {"message", IT_STRING}, {nullptr, IT_END}};
 static const InitDictMember kPopStateEventInit[] = {
-    {"hasUAVisualTransition", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"state", IT_ANY}, {nullptr, IT_END}};
+    {"hasUAVisualTransition", IT_BOOLEAN}, {"state", IT_ANY}, {nullptr, IT_END}};
 static const InitDictMember kStorageEventInit[] = {
     {"key", IT_NULLABLE_STRING}, {"newValue", IT_NULLABLE_STRING}, {"oldValue", IT_NULLABLE_STRING},
     {"storageArea", IT_INTERFACE, "Storage"}, {"url", IT_USV_STRING}, {nullptr, IT_END}};
 static const InitDictMember kProgressEventInit[] = {
     {"lengthComputable", IT_BOOLEAN}, {"loaded", IT_DOUBLE}, {"total", IT_DOUBLE}, {nullptr, IT_END}};
+// (inFrameSwap's attribute is for the browser's own code only)
 static const InitDictMember kPageTransitionEventInit[] = {
     {"inFrameSwap", IT_BOOLEAN, nullptr, 0, INIT_UNUSED}, {"persisted", IT_BOOLEAN}, {nullptr, IT_END}};
 static const InitDictMember kHashChangeEventInit[] = {{"newURL", IT_STRING}, {"oldURL", IT_STRING}, {nullptr, IT_END}};
 static const InitDictMember kAnimationEventInit[] = {
-    {"animation", IT_INTERFACE, "CSSAnimation", 0, INIT_UNUSED}, {"animationName", IT_STRING}, {"elapsedTime", IT_FLOAT},
+    {"animation", IT_INTERFACE, "CSSAnimation"}, {"animationName", IT_STRING}, {"elapsedTime", IT_FLOAT},
     {"pseudoElement", IT_STRING}, {nullptr, IT_END}};
 static const InitDictMember kTransitionEventInit[] = {
-    {"animation", IT_INTERFACE, "CSSTransition", 0, INIT_UNUSED}, {"elapsedTime", IT_FLOAT}, {"propertyName", IT_STRING},
+    {"animation", IT_INTERFACE, "CSSTransition"}, {"elapsedTime", IT_FLOAT}, {"propertyName", IT_STRING},
     {"pseudoElement", IT_STRING}, {nullptr, IT_END}};
 static const InitDictMember kWheelEventInit[] = {
     {"deltaMode", IT_ULONG}, {"deltaX", IT_DOUBLE}, {"deltaY", IT_DOUBLE}, {"deltaZ", IT_DOUBLE}, {nullptr, IT_END}};
 static const InitDictMember kDragEventInit[] = {{"dataTransfer", IT_INTERFACE, "DataTransfer"}, {nullptr, IT_END}};
 static const InitDictMember kTouchEventInit[] = {
-    {"changedTouches", IT_SEQUENCE, "Touch", 0, INIT_UNUSED}, {"targetTouches", IT_SEQUENCE, "Touch", 0, INIT_UNUSED},
+    {"changedTouches", IT_SEQUENCE, "Touch"}, {"targetTouches", IT_SEQUENCE, "Touch"},
     {"touches", IT_SEQUENCE, "Touch"}, {nullptr, IT_END}};
 // (targetRanges: what getTargetRanges copies. The editor gives a beforeinput its ranges this way,
 // bridge.js fireInput and the control service's keys)
@@ -744,12 +826,13 @@ static bool ConvertInitMember(JSContext* cx, const char* caller, const char* dic
   if (v.isUndefined() && (m.flags & INIT_REQUIRED)) {
     return ThrowTypeError(cx, "%s: Missing required '%s' member of %s.", caller, m.name, dict);
   }
+  if (v.isUndefined() && (m.flags & INIT_UNDEFINED)) return true;
   bool missing = v.isUndefined(), none = v.isNullOrUndefined(), yes = false;
   double d = m.num;
   switch (m.type) {
     case IT_END: return true;
     case IT_ANY:
-      if (missing && !(m.flags & INIT_UNDEFINED)) v.setNull();
+      if (missing) v.setNull();
       return true;
     case IT_BOOLEAN: v.setBoolean(JS::ToBoolean(v)); return true;
     case IT_SHORT: case IT_USHORT: case IT_LONG: case IT_ULONG: {
@@ -848,9 +931,19 @@ static bool ReadInitMembers(JSContext* cx, const char* caller, const char* dict,
                             JS::HandleObject record) {
   JS::RootedValue v(cx);
   for (const InitDictMember* m = members; m->type != IT_END; m++) {
-    if (!init && (m->flags & INIT_UNUSED)) continue;
+    if (!init && (m->flags & (INIT_UNUSED | INIT_SPARSE))) continue;
     if (!InitMember(cx, init, m->name, &v) || !ConvertInitMember(cx, caller, dict, *m, &v)) return false;
     if (m->flags & INIT_UNUSED) continue;
+    if (m->flags & INIT_SPARSE) {
+      bool empty = v.isFalse();
+      if (v.isObject()) {
+        JS::RootedObject list(cx, &v.toObject());
+        uint32_t length;
+        if (!JS::GetArrayLength(cx, list, &length)) return false;
+        empty = length == 0;
+      }
+      if (empty) continue;
+    }
     if (!JS_DefineProperty(cx, record, m->name, v, m->flags & INIT_INTERNAL ? 0 : JSPROP_ENUMERATE)) return false;
   }
   return true;
@@ -1263,6 +1356,16 @@ static bool UIEvent_initUIEvent(JSContext* cx, unsigned argc, JS::Value* vp) {
 // bridge.js's click()), whose coordinates are all 0, also once a script has initialized it anew.
 static bool Positionless(JSContext* cx, JS::HandleObject record, bool* yes) { return RecordTruthy(cx, record, "_positionless", yes); }
 
+// Takes the modifiers without an attribute from an event that an init method gives new ones (Gecko's
+// WidgetInputEvent::InitBasicModifiers).
+static bool ClearOtherModifiers(JSContext* cx, JS::HandleObject record) {
+  for (const InitDictMember* m = kEventModifierInit; m->type != IT_END; m++) {
+    bool has = false;
+    if ((m->flags & INIT_SPARSE) && (!JS_HasProperty(cx, record, m->name, &has) || (has && !RecordSetBool(cx, record, m->name, false)))) return false;
+  }
+  return true;
+}
+
 // MouseEvent::InitMouseEvent (button a short)
 static bool InitMouseEventSteps(JSContext* cx, JS::HandleObject record, const JS::CallArgs& args) {
   if (!InitUIEventSteps(cx, record, args, args.get(4))) return false;
@@ -1279,6 +1382,7 @@ static bool InitMouseEventSteps(JSContext* cx, JS::HandleObject record, const JS
   for (int k = 0; k < 4; k++) {
     if (!RecordSetBool(cx, record, keys[k], JS::ToBoolean(args.get(9 + k)))) return false;
   }
+  if (!ClearOtherModifiers(cx, record)) return false;
   if (!Int32Arg(cx, args.get(13), 0, &v)) return false;
   v.setInt32(int16_t(v.toInt32()));
   if (!RecordSet(cx, record, "button", v)) return false;
@@ -1356,7 +1460,7 @@ static bool KeyboardEvent_initKeyboardEvent(JSContext* cx, unsigned argc, JS::Va
   for (int k = 0; k < 4; k++) {
     if (!RecordSetBool(cx, record, keys[k], JS::ToBoolean(args.get(6 + k)))) return false;
   }
-  return true;
+  return ClearOtherModifiers(cx, record);
 }
 
 // CompositionEvent::InitCompositionEvent (its data a DOMString?, null by default)
@@ -1475,7 +1579,7 @@ static bool DeviceMotionEvent_init(JSContext* cx, unsigned argc, JS::Value* vp) 
 // The rest of UIEvent.webidl and MouseEvent.webidl as Gecko has them (B237): which, layerX/layerY
 // (the page point for a trusted event, 0 for a script's), rangeParent/rangeOffset, pageX/pageY (the
 // client point plus the view's scroll position), x/y, offsetX/offsetY (from the target's padding box
-// as it is now), mozPressure, mozInputSource, getModifierState. A trusted input event may carry
+// as it is now), mozPressure, mozInputSource. A trusted input event may carry
 // the tab's values of these (setFields' `fixed`), which the getters return instead (offsetX and offsetY
 // only where layout has no answer).
 
@@ -1654,23 +1758,106 @@ static bool MouseEvent_getOffset(JSContext* cx, unsigned argc, JS::Value* vp) {
   return RoundPoint(cx, record, args.rval());
 }
 
-// getModifierState over the four modifier flags
-static bool MouseEvent_getModifierState(JSContext* cx, unsigned argc, JS::Value* vp) {
+// getModifierState(key) of a mouse and a keyboard event: Gecko's UIEvent::GetModifierStateInternal, from
+// the event's own modifiers whatever the page has put over its attributes. "Accel" is Control, as on Linux.
+static bool GetModifierState(JSContext* cx, unsigned argc, JS::Value* vp) {
   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
   JS::RootedString key(cx, JS::ToString(cx, args[0]));
   if (!key) return false;
-  static const char* const kModifiers[][2] = {{"Alt", "altKey"}, {"Control", "ctrlKey"}, {"Shift", "shiftKey"}, {"Meta", "metaKey"}};
+  static const char* const kModifiers[][2] = {
+      {"Alt", "altKey"}, {"Control", "ctrlKey"}, {"Accel", "ctrlKey"}, {"Shift", "shiftKey"}, {"Meta", "metaKey"},
+      {"AltGraph", "modifierAltGraph"}, {"CapsLock", "modifierCapsLock"}, {"Fn", "modifierFn"}, {"FnLock", "modifierFnLock"},
+      {"NumLock", "modifierNumLock"}, {"ScrollLock", "modifierScrollLock"}, {"Symbol", "modifierSymbol"}, {"SymbolLock", "modifierSymbolLock"}};
   JSLinearString* linear = JS_EnsureLinearString(cx, key);
   if (!linear) return false;
-  args.rval().setBoolean(false);
+  const char* member = nullptr;
   for (auto& m : kModifiers) {
-    if (JS_LinearStringEqualsAscii(linear, m[0])) {
-      JS::RootedValue v(cx);
-      if (!GetMember(cx, args.thisv(), m[1], &v)) return false;
-      args.rval().setBoolean(JS::ToBoolean(v));
+    if (JS_LinearStringEqualsAscii(linear, m[0])) member = m[1];
+  }
+  bool on = false;
+  if (member && !RecordTruthy(cx, record, member, &on)) return false;
+  args.rval().setBoolean(on);
+  return true;
+}
+
+// PointerEvent.persistentDeviceId: the init's, and 1 for the browser's own event of a mouse that is no
+// click, kept from the first read on, also when a script sends the event again
+// (PointerEvent::PersistentDeviceId)
+static bool PointerEvent_getPersistentDeviceId(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  JS::RootedValue source(cx);
+  bool trusted, noClick;
+  if (!RecordGet(cx, record, "persistentDeviceId", args.rval()) || !RecordTruthy(cx, record, "isTrusted", &trusted) ||
+      !RecordTruthy(cx, record, "_fractions", &noClick) || !RecordGet(cx, record, "mozInputSource", &source)) {
+    return false;
+  }
+  if (!trusted || !noClick || !source.isInt32() || source.toInt32() != 1) return true;
+  args.rval().setInt32(1);
+  return RecordSet(cx, record, "persistentDeviceId", args.rval());
+}
+
+// The one coalesced event of a pointermove of the browser's that has no others: a copy of the event
+// with its target, which neither bubbles nor can be canceled
+// (PointerEventHandler::InitCoalescedEventFromPointerEvent). In the realm of `record`.
+static bool NewCoalescedCopy(JSContext* cx, JS::HandleObject record, JS::HandleString type, JS::MutableHandleObject rval) {
+  JS::RootedObject global(cx, JS::CurrentGlobalOrNull(cx)), proto(cx), ctor(cx);
+  if (!EnsureInterface(cx, global, IFACE_PointerEvent, &proto, &ctor) ||
+      !NewEventObject(cx, proto, IFACE_PointerEvent, type, false, false, true, rval)) {
+    return false;
+  }
+  JS::RootedObject copy(cx, EventRecord(rval));
+  JS::RootedValue v(cx);
+  auto take = [&](const char* key) {
+    return JS_GetProperty(cx, record, key, &v) && (v.isUndefined() || JS_DefineProperty(cx, copy, key, v, JSPROP_ENUMERATE));
+  };
+  for (const InitDictMember* members : {kUIEventInit, kEventModifierInit, kMouseEventInit, kPointerEventInit}) {
+    for (const InitDictMember* m = members; m->type != IT_END; m++) {
+      if (m->type != IT_SEQUENCE && !take(m->name)) return false;
     }
   }
-  return true;
+  for (const char* key : {"timeStamp", "isTrusted", "target", "fixed", "mozPressure", "mozInputSource", "_fractions", "_widget"}) {
+    if (!take(key)) return false;
+  }
+  v.setNull();
+  return JS_SetProperty(cx, copy, "view", v) && RecordSetBool(cx, copy, "_isCoalesced", true);
+}
+
+// PointerEvent.getCoalescedEvents(): the init's, or for the browser's own pointermove at least a copy of
+// itself, the same one each call, so a page that draws only what this returns misses no move
+// (PointerEvent::GetCoalescedEvents, EnsureFillingCoalescedEvents)
+static bool PointerEvent_getCoalescedEvents(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  {
+    JSAutoRealm ar(cx, record);
+    JS::RootedValue v(cx);
+    bool trusted, has, isCoalesced;
+    if (!RecordTruthy(cx, record, "isTrusted", &trusted) || !RecordTruthy(cx, record, "coalescedEvents", &has) ||
+        !RecordTruthy(cx, record, "_isCoalesced", &isCoalesced) || !JS_GetProperty(cx, record, "type", &v)) {
+      return false;
+    }
+    JS::RootedString type(cx, v.toString());
+    JSLinearString* name = JS_EnsureLinearString(cx, type);
+    if (!name) return false;
+    if (trusted && !has && !isCoalesced && (JS_LinearStringEqualsAscii(name, "pointermove") || JS_LinearStringEqualsAscii(name, "pointerrawupdate"))) {
+      JS::RootedObject copy(cx);
+      if (!NewCoalescedCopy(cx, record, type, &copy)) return false;
+      JS::RootedValueArray<1> items(cx);
+      items[0].setObject(*copy);
+      JSObject* list = JS::NewArrayObject(cx, items);
+      if (!list) return false;
+      v.setObject(*list);
+      if (!JS_DefineProperty(cx, record, "coalescedEvents", v, 0)) return false;
+    }
+  }
+  return ReturnSequence(cx, args, record, "coalescedEvents");
+}
+static bool PointerEvent_getPredictedEvents(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::RootedObject record(cx, ReceiverRecord(args));
+  return ReturnSequence(cx, args, record, "predictedEvents");
 }
 
 // ---- the subclasses' members ----
@@ -1698,7 +1885,7 @@ static const EventMember kMouseEventMembers[] = {
     EV_ACCESSOR("y", MouseEvent_getXY<false>, nullptr), EV_ACCESSOR("offsetX", MouseEvent_getOffset<true>, nullptr),
     EV_ACCESSOR("offsetY", MouseEvent_getOffset<false>, nullptr), EV_ACCESSOR("mozPressure", MouseEvent_getSource<true>, nullptr),
     EV_ACCESSOR("mozInputSource", MouseEvent_getSource<false>, nullptr),
-    EV_FN("getModifierState", MouseEvent_getModifierState, 1, 1), EV_FN("initNSMouseEvent", MouseEvent_initNSMouseEvent, 15, 1),
+    EV_FN("getModifierState", GetModifierState, 1, 1), EV_FN("initNSMouseEvent", MouseEvent_initNSMouseEvent, 15, 1),
     EV_CONST("MOZ_SOURCE_UNKNOWN", 0), EV_CONST("MOZ_SOURCE_MOUSE", 1), EV_CONST("MOZ_SOURCE_PEN", 2),
     EV_CONST("MOZ_SOURCE_ERASER", 3), EV_CONST("MOZ_SOURCE_CURSOR", 4), EV_CONST("MOZ_SOURCE_TOUCH", 5),
     EV_CONST("MOZ_SOURCE_KEYBOARD", 6), EV_END};
@@ -1706,12 +1893,14 @@ static const EventMember kPointerEventMembers[] = {
     EV_FIELD("pointerId"), EV_FIELD("width"), EV_FIELD("height"), EV_FIELD("pressure"),
     EV_FIELD("tangentialPressure"), EV_FIELD("tiltX"), EV_FIELD("tiltY"), EV_FIELD("twist"),
     EV_FIELD("altitudeAngle"), EV_FIELD("azimuthAngle"), EV_FIELD("pointerType"),
-    EV_FIELD("isPrimary"), EV_END};
+    EV_FIELD("isPrimary"), EV_ACCESSOR("persistentDeviceId", PointerEvent_getPersistentDeviceId, nullptr),
+    EV_FN_SECURE("getCoalescedEvents", PointerEvent_getCoalescedEvents, 0, 0),
+    EV_FN("getPredictedEvents", PointerEvent_getPredictedEvents, 0, 0), EV_END};
 static const EventMember kKeyboardEventMembers[] = {
     EV_FIELD("key"), EV_FIELD("code"), EV_FIELD("location"), EV_FIELD("keyCode"),
     EV_FIELD("charCode"), EV_FIELD("which"), EV_FIELD("ctrlKey"), EV_FIELD("shiftKey"),
     EV_FIELD("altKey"), EV_FIELD("metaKey"), EV_FIELD("repeat"), EV_FIELD("isComposing"),
-    EV_FN("initKeyboardEvent", KeyboardEvent_initKeyboardEvent, 1, 1), EV_END};
+    EV_FN("initKeyboardEvent", KeyboardEvent_initKeyboardEvent, 1, 1), EV_FN("getModifierState", GetModifierState, 1, 1), EV_END};
 static const EventMember kFocusEventMembers[] = {EV_FIELD("relatedTarget"), EV_END};
 static const EventMember kCompositionEventMembers[] = {
     EV_FIELD("data"), EV_FN("initCompositionEvent", CompositionEvent_initCompositionEvent, 1, 1), EV_END};
@@ -1722,7 +1911,7 @@ static const EventMember kCloseEventMembers[] = {EV_FIELD("wasClean"), EV_FIELD(
                                                  EV_END};
 static const EventMember kErrorEventMembers[] = {EV_FIELD("message"), EV_FIELD("filename"), EV_FIELD("lineno"),
                                                  EV_FIELD("colno"), EV_FIELD("error"), EV_END};
-static const EventMember kPopStateEventMembers[] = {EV_FIELD("state"), EV_END};
+static const EventMember kPopStateEventMembers[] = {EV_FIELD("state"), EV_FIELD("hasUAVisualTransition"), EV_END};
 static const EventMember kStorageEventMembers[] = {EV_FIELD("key"), EV_FIELD("oldValue"), EV_FIELD("newValue"),
                                                    EV_FIELD("url"), EV_FIELD("storageArea"), EV_END};
 static const EventMember kProgressEventMembers[] = {EV_FIELD("loaded"), EV_FIELD("total"),
@@ -1730,14 +1919,16 @@ static const EventMember kProgressEventMembers[] = {EV_FIELD("loaded"), EV_FIELD
 static const EventMember kPageTransitionEventMembers[] = {EV_FIELD("persisted"), EV_END};
 static const EventMember kHashChangeEventMembers[] = {EV_FIELD("oldURL"), EV_FIELD("newURL"), EV_END};
 static const EventMember kAnimationEventMembers[] = {EV_FIELD("animationName"), EV_FIELD("elapsedTime"),
-                                                     EV_FIELD("pseudoElement"), EV_END};
+                                                     EV_FIELD("pseudoElement"), EV_FIELD("animation"), EV_END};
 static const EventMember kTransitionEventMembers[] = {EV_FIELD("propertyName"), EV_FIELD("elapsedTime"),
-                                                      EV_FIELD("pseudoElement"), EV_END};
+                                                      EV_FIELD("pseudoElement"), EV_FIELD("animation"), EV_END};
 static const EventMember kWheelEventMembers[] = {EV_FIELD("deltaX"), EV_FIELD("deltaY"), EV_FIELD("deltaZ"),
                                                  EV_FIELD("deltaMode"), EV_END};
 static const EventMember kDragEventMembers[] = {EV_FIELD("dataTransfer"), EV_FN("initDragEvent", DragEvent_initDragEvent, 1, 1),
                                                 EV_END};
-static const EventMember kTouchEventMembers[] = {EV_FIELD("touches"), EV_END};
+static const EventMember kTouchEventMembers[] = {
+    EV_FIELD("touches"), EV_FIELD("targetTouches"), EV_FIELD("changedTouches"),
+    EV_FIELD("altKey"), EV_FIELD("metaKey"), EV_FIELD("ctrlKey"), EV_FIELD("shiftKey"), EV_END};
 static const EventMember kInputEventMembers[] = {EV_FIELD("data"), EV_FIELD("dataTransfer"), EV_FIELD("inputType"),
                                                  EV_FIELD("isComposing"),
                                                  EV_FN("getTargetRanges", InputEvent_getTargetRanges, 0, 0), EV_END};
@@ -1797,6 +1988,7 @@ static bool DefineEventMembers(JSContext* cx, JS::HandleObject proto, int i) {
         }
         break;
       case EM_FN: {
+        if (m->num && !JS::GetIsSecureContext(JS::GetObjectRealmOrNull(proto))) break;
         JS::RootedObject fun(cx, NewTrampoline(cx, m->op, m->length, m->name, slot, m->required));
         if (!fun || !JS_DefineProperty(cx, proto, m->name, fun, JSPROP_ENUMERATE)) return false;
         break;

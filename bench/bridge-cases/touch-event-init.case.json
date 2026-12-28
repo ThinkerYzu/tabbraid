@@ -1,0 +1,4 @@
+{
+  "about": "TouchEvent's init members with touch events on: the three lists, the modifier keys, the errors and the order of the reads (GAPS B655)",
+  "profile": {"perms": [], "prefs": {"dom.w3c_touch_events.enabled": 1, "dom.w3c_touch_events.legacy_apis.enabled": true}}
+}

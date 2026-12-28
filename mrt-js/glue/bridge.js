@@ -23481,6 +23481,8 @@
     };
     const touchList = (p, node) => [{ identifier: p.pointerId, target: node, clientX: p.x, clientY: p.y, screenX: p.x + global.screenX,
       screenY: p.y + global.screenY, pageX: p.x + global.scrollX, pageY: p.y + global.scrollY, radiusX: 1, radiusY: 1, rotationAngle: 0, force: 0.5 }];
+    // (one touch at most: it is the changed one, and at the event's target)
+    const touchesOf = list => ({ touches: list, targetTouches: list, changedTouches: list });
     // nsFocusManager on a mousedown nobody cancelled: the nearest focusable inclusive ancestor takes
     // the focus, or none does (EventStateManager::PostHandleEvent eMouseDown)
     const focusFromPress = node => {
@@ -23504,7 +23506,7 @@
         if (!p.down) return;
         const fields = pointerFields(p, { button: -1 });
         await group([record("pointermove", "PointerEvent", p.down, fields),
-          record("touchmove", "TouchEvent", p.down, { touches: touchList(p, p.down) }, { cancelable: anyActive(p.down, "touchmove") })]);
+          record("touchmove", "TouchEvent", p.down, touchesOf(touchList(p, p.down)), { cancelable: anyActive(p.down, "touchmove") })]);
         return;
       }
       const node = hit(x, y), fields = pointerFields(p);
@@ -23523,7 +23525,7 @@
         const fields = pointerFields(p, { button: 0, pressure: 0.5 });
         p.over = node;
         await group([...boundary("pointer", "PointerEvent", null, node, fields), record("pointerdown", "PointerEvent", node, fields),
-          record("touchstart", "TouchEvent", node, { touches: touchList(p, node) }, { cancelable: anyActive(node, "touchstart"),
+          record("touchstart", "TouchEvent", node, touchesOf(touchList(p, node)), { cancelable: anyActive(node, "touchstart"),
             after: e => { if (e.defaultPrevented) p.canceled = true; } })]);
         return;
       }
@@ -23545,7 +23547,7 @@
         const node = p.down, fields = pointerFields(p, { button: 0, pressure: 0 });
         p.down = null; p.over = null;
         await group([record("pointerup", "PointerEvent", node, fields), ...boundary("pointer", "PointerEvent", node, null, fields),
-          record("touchend", "TouchEvent", node, { touches: [] })]);
+          record("touchend", "TouchEvent", node, { touches: [], targetTouches: [], changedTouches: touchList(p, node) })]);
         // a tap's compatibility mouse events and click (Gecko's TouchManager / APZ's single tap)
         if (!p.canceled && !p.moved) {
           const at = hit(p.x, p.y), mf = pointerFields(p, { button: 0, buttons: 0, detail: 1, pointerType: "touch" });
