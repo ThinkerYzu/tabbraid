@@ -3827,9 +3827,24 @@
   // (`withCredentials`: whether the script that asks for it, itself or through its imports, has
   // crossorigin=use-credentials; `integrity`: that of the script element whose own module this is, as
   // integrityOf gives it)
-  const moduleRequest = (url, moduleType, withCredentials, integrity = {}) => ({ url, method: "GET",
-    headers: [["accept", moduleType === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null,
-    credentials: withCredentials ? "include" : "same-origin", ...integrity });
+  // (no `script: true`, which asks for a classic script's source, loaded without CORS)
+  const moduleRequest = (url, moduleType, withCredentials, integrity = {}) => {
+    const dest = moduleDestination(url, moduleType);
+    return { url, method: "GET", dest, headers: [["accept", dest === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null,
+      credentials: withCredentials ? "include" : "same-origin", ...integrity };
+  };
+  // What a module's request says it is for (Sec-Fetch-Dest). In a worker, its own module and every static
+  // import say "worker", also a JSON module's and those below an import() (WorkerScriptLoader::
+  // GetContentPolicyType); only the module that an import() names is a "script" or "json" there.
+  const moduleDestination = (url, moduleType) =>
+    isWorker && importedModule !== moduleType + " " + url ? "worker" : moduleType === "json" ? "json" : "script";
+  // While the module that an import() names may be fetched: its "<type> <url>"
+  let importedModule = null;
+  const withImportedModule = (url, moduleType, load) => {
+    const outer = importedModule;
+    importedModule = moduleType + " " + url;
+    try { return load(); } finally { importedModule = outer; }
+  };
   // The integrity attribute of a script or link as a member of its request; nothing for one without a
   // hash or anything else in it, which asks for no check (SRIMetadata::IsEmpty). fetch's differs: there
   // a space alone already refuses an opaque response.
@@ -3986,13 +4001,13 @@
   // delays it no more. After the load, `task` runs in the task that saw the last answer.
   global.__mrt.startImport = (url, moduleType, task, closure, withCredentials) => {
     let load = null;
-    if (env.fetchAsync && loadModuleGraph(url, null, closure.failures, () => runLoadedScript(() => {
+    if (env.fetchAsync && withImportedModule(url, moduleType, () => loadModuleGraph(url, null, closure.failures, () => runLoadedScript(() => {
       load();
       if (load.dropped()) return;
       if (!load.blocked) { task(closure); return; }
       // (queued a task later: other imports that end with this answer unblock the load first)
       global.__mrt.queueTask(() => global.__mrt.queueTask(task, closure));
-    }), moduleType, withCredentials)) {
+    }), moduleType, withCredentials))) {
       // (a navigation of the frame rejects it with the error of a module that does not load; B562)
       load = trackOtherLoad(() => task(closure, true), "import " + url);
       load.script = true;
@@ -4000,7 +4015,7 @@
     }
     if (env.fetchAsync) { global.__mrt.queueTask(task, closure); return; }
     waitingFailures.add(closure.failures);
-    global.__mrt.queueTask(closure => { try { task(closure); } finally { waitingFailures.delete(closure.failures); } }, closure);
+    global.__mrt.queueTask(closure => { try { withImportedModule(url, moduleType, () => task(closure)); } finally { waitingFailures.delete(closure.failures); } }, closure);
   };
   // (a module script, and an import() of a classic one, resolve against the document's base URL: its
   // <base href>, B440; an srcdoc frame's is its parent's, B383)

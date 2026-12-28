@@ -503,7 +503,8 @@ struct Request {
     want_bytes: bool,
     /// The request's destination (Sec-Fetch-Dest): "empty" for fetch and XHR, "image" (only the
     /// native image decoder sees an opaque body), "video" or "audio" (a media element's resource,
-    /// for the HTTP viewer: `media`), or a script source's "script", "style", "worker"
+    /// for the HTTP viewer: `media`), or a script source's "script", "style", "worker"; a module's
+    /// "script", "json" or "worker", without `script`
     destination: String,
     /// The most response body bytes read (a media resource's); more is a network error
     body_limit: u64,
@@ -675,7 +676,7 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
         Some("style") => "style",
         Some("worker") => "worker",
         _ if req.get("script").and_then(Value::as_bool) == Some(true) => "script",
-        _ => "empty",
+        _ => module_destination(req),
     };
     // a document load has no runtime waiting to poll it: it ends with an answer or an error
     let navigate = matches!(dest, "document" | "iframe");
@@ -700,6 +701,17 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
     Ok(reply)
 }
 
+/// The destination of a request that is not a script source's (`script`): a module's own (bridge.js
+/// moduleRequest), which is a CORS request with the page's fields otherwise; fetch and XHR have none.
+fn module_destination(req: &Value) -> &'static str {
+    match req["dest"].as_str() {
+        Some("script") => "script",
+        Some("json") => "json",
+        Some("worker") => "worker",
+        _ => "empty",
+    }
+}
+
 /// Live page requests finish with a response or an error, including deadline expiry. Of the
 /// script sources a stylesheet (`dest: "style"`), a classic script (`dest: "script"`) and a
 /// worker's own script (`dest: "worker"`) may be jobs: a sheet or a script that a script inserted
@@ -709,7 +721,7 @@ pub fn handle(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Res
 /// A request that a worker's script waits for (`blocking`, bridge.js fetchBlocking, B556) has no limit
 /// on its answer's size.
 pub fn live(req: &Value, net: &mut Net, stores: &mut impl CookieStores, timeout: Duration) -> Result<Value, String> {
-    let dest = if req["script"] != true { "empty" } else if req["dest"] == "style" { "style" } else if req["dest"] == "script" { "script" } else if req["dest"] == "worker" { "worker" } else {
+    let dest = if req["script"] != true { module_destination(req) } else if req["dest"] == "style" { "style" } else if req["dest"] == "script" { "script" } else if req["dest"] == "worker" { "worker" } else {
         return Err("mrt-api: script loads cannot use live fetch jobs".into());
     };
     let mut request = req.clone();
@@ -776,7 +788,7 @@ pub fn media(req: &Value, net: &mut Net, stores: &mut impl CookieStores) -> Resu
 }
 
 /// Only the native image decoder sees the opaque response's body. No request
-/// field can enable this path for fetch(), which always uses destination empty.
+/// field can enable this path for fetch(), which always uses destination empty, or for a module.
 pub fn image(req: &Value, net: &mut Net, stores: &mut Stores) -> Result<Value, String> {
     handle_with_destination(req, net, stores, "image", PENDING)
 }
@@ -950,9 +962,9 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             return Err(network("blocked by session origin policy"));
         }
         // the document's policies over this URL, before anything goes out (each redirect's too):
-        // CSP's connect-src for fetch and XHR (nsCSPService, its upgrade allowance), then
+        // CSP's connect-src for fetch, XHR and JSON modules (nsCSPService, its upgrade allowance), then
         // upgrade-insecure-requests (nsHttpChannel), then mixed content (nsMixedContentBlocker)
-        if r.destination == "empty" && !r.doc.connect_allowed(&r.url, !url_list.is_empty()) {
+        if matches!(r.destination.as_str(), "empty" | "json") && !r.doc.connect_allowed(&r.url, !url_list.is_empty()) {
             return Err(network("refused by the document's Content Security Policy (connect-src)"));
         }
         let mut upgraded = false;

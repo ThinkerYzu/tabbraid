@@ -1,0 +1,7 @@
+{
+  "about": "what the requests for modules say they are for (Sec-Fetch-Dest): scripts, JSON modules, import() and module workers; and that connect-src refuses only the JSON ones",
+  "doc": true,
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

@@ -782,6 +782,43 @@ mod tests {
         assert!(load(&url, "script", json!({ "crossOrigin": "" })).is_err());
     }
     #[test]
+    fn a_module_says_what_it_is_for_and_stays_a_cors_request() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m", listener.local_addr().unwrap());
+        // (answers with the request's Sec-Fetch headers; only with ?cors may another origin read it)
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let lines: Vec<String> = BufReader::new(socket.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let of = |name: &str| lines.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix(name).map(|v| v.trim().to_string())).unwrap_or_default();
+                let body = format!("{} {}", of("sec-fetch-dest:"), of("sec-fetch-mode:"));
+                let allow = if lines[0].contains("?cors") { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n{allow}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let stores = Arc::new(Mutex::new(Stores::default()));
+        let mut jobs = Jobs::default();
+        for (dest, sent) in [("script", "script"), ("json", "json"), ("worker", "worker"), ("image", "empty")] {
+            let mut start = request("start");
+            start["dest"] = json!(dest);
+            start["url"] = json!(format!("{url}?cors"));
+            let mut inline = start.clone();
+            inline.as_object_mut().unwrap().remove("call");
+            let id = jobs.handle(&start, &stores).unwrap()["job"].clone();
+            assert_eq!(poll_until_done(&mut jobs, &stores, &id).unwrap()["body"], format!("{sent} cors"));
+            assert_eq!(fetch::handle(&inline, &mut fetch::Net::from_env(), &mut Stores::default()).unwrap()["body"], format!("{sent} cors"));
+            // the document's connect-src is for a JSON module, not for scripts
+            start["doc"] = json!({ "csp": [{ "connect": ["'none'"] }] });
+            let id = jobs.handle(&start, &stores).unwrap()["job"].clone();
+            assert_eq!(poll_until_done(&mut jobs, &stores, &id).is_ok(), matches!(dest, "script" | "worker"));
+            start["doc"] = Value::Null;
+            start["url"] = json!(url);
+            let id = jobs.handle(&start, &stores).unwrap()["job"].clone();
+            assert!(poll_until_done(&mut jobs, &stores, &id).is_err());
+        }
+    }
+    #[test]
     fn real_job_delivers_bytes_and_errors() {
         let stores = Arc::new(Mutex::new(Stores::default()));
         let mut jobs = Jobs::default();

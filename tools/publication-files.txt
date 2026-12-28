@@ -195,6 +195,9 @@ bench/bridge-cases/message-ports-worker.js
 bench/bridge-cases/message-ports.html
 bench/bridge-cases/module-credentials.case.json
 bench/bridge-cases/module-credentials.html.in
+bench/bridge-cases/module-destination.case.json
+bench/bridge-cases/module-destination.html.headers.in
+bench/bridge-cases/module-destination.html.in
 bench/bridge-cases/navigation-api.case.json
 bench/bridge-cases/navigation-api.html
 bench/bridge-cases/node-tree.html

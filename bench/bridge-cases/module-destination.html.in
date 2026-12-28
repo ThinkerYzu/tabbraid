@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- What the requests for modules say they are for (Sec-Fetch-Dest), against release Firefox:
+     bench/compare_bridge.py module-destination. Served by ws_echo.py's /doc/ with a connect-src that allows only this
+     origin: it refuses fetch() and a JSON module from another one, but no module script. -->
+<html><head><meta charset="utf-8"><title>module-destination</title></head><body><p>module destination</p>
+<script>
+(async function () {
+  const log = [], SELF = location.origin, OTHER = `http://127.0.0.1:${location.port}`;
+  // (both browsers ask the same server, so each names its requests)
+  const run = `${Math.random()}/`;
+  const h = (id, body, base = SELF, type = "text/javascript") => `${base}/h?${new URLSearchParams({ id: run + id, acao: "*", type, body })}`;
+  const json = (id, base) => h(id, "{}", base, "application/json");
+  const load = (id, imports, base) => h(id, imports, base);
+  // a module with an import of each kind, which calls `then` when its import()s have ended; without the static JSON
+  // ones if the policy refuses them: Firefox then stops the graph's other loads, some of them before they are sent
+  const graph = (name, then, base, refused = false) => {
+    const below = load(`${name}, import() below`, "", base), belowJSON = json(`${name}, import() below, JSON`, base);
+    const named = load(`${name}, import()`, `import "${below}"; ${refused ? "" : `import "${belowJSON}" with { type: "json" };`}`, base);
+    return `import "${load(`${name}, import`, `import "${load(`${name}, import of an import`, "", base)}";`, base)}";
+      ${refused ? "" : `import "${json(`${name}, JSON import`, base)}" with { type: "json" };`}
+      const how = p => p.then(() => "loaded", e => e.name);
+      Promise.all([how(import("${named}")), how(import("${json(`${name}, JSON import()`, base)}", { with: { type: "json" } }))]).then(${then});`;
+  };
+  try {
+    for (const [where, base] of [["same origin", SELF], ["another origin", OTHER]]) {
+      try { log.push(`${where}, fetch: ${(await fetch(h(`${where}, fetch`, "", base))).status}`); }
+      catch (e) { log.push(`${where}, fetch: ${e.name}`); }
+      log.push(`${where}, script: ${await new Promise(resolve => {
+        const name = `${where}, script`;
+        globalThis.ended = resolve;
+        const el = Object.assign(document.createElement("script"), { type: "module", src: h(name, graph(name, "ended", base, base === OTHER), base) });
+        el.onerror = () => resolve("error");
+        document.head.append(el);
+      })}`);
+      // each kind alone
+      const how = p => p.then(() => "loaded", e => e.name);
+      log.push(`${where}, alone: script ${await how(import(h(`${where}, alone`, "", base)))}, JSON ${await how(import(json(`${where}, alone, JSON`, base), { with: { type: "json" } }))}, static JSON ${
+        await how(import(h(`${where}, alone, with JSON`, `import "${json(`${where}, alone, static JSON`, base)}" with { type: "json" };`)))}`);
+      log.push(`${where}, inline: ${await new Promise(resolve => {
+        globalThis.ended = resolve;
+        const el = Object.assign(document.createElement("script"), { type: "module", textContent: graph(`${where}, inline`, "ended", base, base === OTHER) });
+        el.onerror = () => resolve("error");
+        document.head.append(el);
+      })}`);
+      const worker = (name, text, type) => new Promise(resolve => {
+        const w = new Worker(h(name, text), { type });
+        w.onmessage = e => { resolve(e.data); w.terminate(); };
+        w.onerror = () => resolve("error");
+      });
+      log.push(`${where}, module worker: ${await worker(`${where}, module worker`, graph(`${where}, module worker`, "v => postMessage(v)", base), "module")}`);
+    }
+    const seen = (await (await fetch(`${SELF}/log`)).json()).filter(r => r.id.startsWith(run));
+    // (not the mode of a worker's own module: "same-origin" in Firefox, "cors" in the runtime)
+    log.push(...seen.map(r => `sent ${r.id.slice(run.length)}: ${r.h["sec-fetch-dest"]} ${r.id.endsWith("worker") ? "-" : r.h["sec-fetch-mode"]} ${r.h.accept}`).sort());
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+})();
+</script></body></html>

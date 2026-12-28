@@ -2452,10 +2452,10 @@ class Runtime(unittest.TestCase):
                 if self.path.startswith(("/proxy-res/", "/proxy-resources.html")):
                     return self.proxy_resource()
                 if self.path.startswith("/module-credentials/"):
-                    # (task 913bb8e1) a module: who asked for it with the cookie, and a body from its query; those
+                    # (task 913bb8e1) a module: who asked for it with the cookie, for what, and a body from its query; those
                     # under refused/ do not allow credentials
                     url = urlsplit(self.path)
-                    runtime.module_requests.append((url.path.split("/", 2)[2], "module=1" in self.headers.get("Cookie", "")))
+                    runtime.module_requests.append((url.path.split("/", 2)[2], "module=1" in self.headers.get("Cookie", ""), self.headers.get("Sec-Fetch-Dest")))
                     data = unquote(url.query).encode()
                     self.send_response(200); self.send_header("Content-Type", "text/javascript")
                     self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
@@ -5161,17 +5161,20 @@ onmessage = e => {{
     def test_module_credentials(self):
         """Task 913bb8e1: with live fetch jobs, a module script with crossorigin=use-credentials and the modules
         it imports are asked for with the cookies of their origin, and refused when a response does not allow
-        that. An import() does as the module that makes it."""
+        that. An import() does as the module that makes it. Each request says that it is for a script, or for a
+        worker if a module worker imports it statically (task ca91f2a7)."""
         done = lambda e: e.get("state", {}).get("text", "") != ""
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
         batches, elements = self.collect(a, done)
         self.assertEqual(elements["state"]["text"].split("; "), [
             "anonymous load", "anonymous refused load", "import() anonymous ok", "import() with ok", "import() with refused TypeError",
-            "with load", "with refused error", "with refused import error"])
+            "with load", "with refused error", "with refused import error", "worker ok"])
         names = ("top", "below", "refused/top", "import")
         want = [(f"anonymous/{name}", False) for name in names] + [(f"with/{name}", True) for name in names]
         want += [("with/refused/import", True), ("with/refused/below", True), ("with/top-refused", True)]
-        self.assertEqual(sorted(self.module_requests), sorted(want))
+        self.assertEqual(sorted(self.module_requests), sorted(
+            [(name, cookie, "script") for name, cookie in want] +
+            [("worker/import", False, "worker"), ("worker/dynamic", False, "script"), ("worker/below", False, "worker")]))
         self.call("stop", {})
         self.proc.wait(timeout=15)
     def test_module_load_failures(self):
