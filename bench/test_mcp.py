@@ -1372,7 +1372,8 @@ class Headless(Service):
 
     def test_frame_keeps_its_document_until_the_next_one_comes(self):
         """A frame with a document of another site keeps it while its next one, of any site, is fetched; a
-        newer navigation or the frame's removal drops that one, and a server that fails ends the old one"""
+        newer navigation or the frame's removal drops that one, and a server that fails ends the old one.
+        frames[name] is the frame's window after each of these, also when it was read just before (8cc7a)"""
         held, asked = threading.Event(), []
         page = """<!doctype html><title>keeps</title><script>
             const sent = [], loads = [];
@@ -1391,7 +1392,7 @@ class Headless(Service):
                     held.wait()
                 port = self.server.server_port
                 text = page.replace("@OTHER@", f"http://127.0.0.1:{port}") if path == "/page" else \
-                    f"<!doctype html><title>{name}</title><script>onmessage = () => parent.postMessage('{name} ' + window.name, '*')</script>"
+                    f"<!doctype html><title>{name}</title><script>onmessage = e => e.data === 'ping' ? parent.postMessage('{name} ' + window.name, '*') : location = e.data</script>"
                 try:
                     if name == "cut":
                         self.connection.close()
@@ -1429,19 +1430,25 @@ class Headless(Service):
                         if value == want or time.monotonic() > end:
                             self.assertEqual(value, want)
                             return
+                # (nothing changes the DOM between this read of the names and the next document)
+                read = "for (const f of document.querySelectorAll('iframe')) frames[f.name];"
                 await answers([f"old {k}" for k in "abcdef"])
                 await self.value_of(client, rid, doc, f"""() => {{ loads.length = 0;
                     fa.src = '{other}/held?new'; fb.src = '/held?new'; fc.src = '{near}/held?new'; fd.src = '{other}/held?never'; fe.src = '{other}/held?gone';
                     ff.src = '{other}/held?cut'; }}""")
                 wait_for(lambda: len(asked) == 13, what="the documents asked for")
                 await answers([f"old {k}" for k in "abcdef"])
-                await self.value_of(client, rid, doc, f"() => {{ fd.src = '{other}/quick?newer'; fe.remove(); }}")
+                await self.value_of(client, rid, doc, f"() => {{ fd.src = '{other}/quick?newer'; fe.remove(); {read} }}")
                 await answers(["newer d", "old a", "old b", "old c", "old f"])
                 held.set()
                 await answers(["new a", "new b", "new c", "newer d"])
                 self.assertEqual(await self.value_of(client, rid, doc, "() => loads.slice().sort()"), ["a", "b", "c", "d"])
                 frames = await self.frames(client, rid)
                 self.assertEqual(sorted(f["url"].rpartition("?")[2] for f in frames.values() if f["url"].startswith(other)), ["new", "newer"], frames)
+                self.assertEqual(await self.value_of(client, rid, doc, "() => [fa, fb, fc, fd, ff].map(f => frames[f.name] === f.contentWindow)"), [True] * 5)
+                # the frame navigates itself
+                await self.value_of(client, rid, doc, f"() => {{ {read} frames.d.postMessage('/quick?last', '*'); }}")
+                await answers(["last d", "new a", "new b", "new c"])
         self.run_async(flow())
 
     def held_page(self, page, held, answer):

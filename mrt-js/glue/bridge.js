@@ -25516,7 +25516,7 @@
   const asSeenHere = win => (crossOriginWindowsHeld.has(win) ? faceOf(win) : __mrtWindows(12, win));
   // This document's frames by browsing-context name, the first in tree order for each, leaving out a
   // frame of another origin whose name is not its element's name attribute (a name its own script
-  // set). Made again when the DOM or a name changed.
+  // set). Made again when the DOM, a name or a frame's runtime (setRemoteFrame) changed.
   const namedFrames = { generation: -1, version: -1, map: new Map() };
   function framesByName() {
     const generation = __mrtRefresh(1);
@@ -25816,13 +25816,20 @@
     const pending = pendingFrames.get(el);
     if (pending !== undefined) closeRemoteFrame(el, pending);
   }
+  // Frame element `el` shows the driver's frame `id` from now on (undefined: none in another runtime).
+  // Its window changes without a change of the DOM or of a name, so the frames by name are looked up again.
+  function setRemoteFrame(el, id) {
+    if (id === undefined) crossFrameOf.delete(el);
+    else crossFrameOf.set(el, id);
+    namedFrames.generation = -1;
+  }
   // The end of a frame element's frame in another runtime: the one it has, or the pending one `id`.
   // The driver ends that runtime and the frames it opened and drops it from the viewer and runtime
   // control (frameClose); this window forgets its id, and its load no longer waits for it.
   function closeRemoteFrame(el, id = crossFrameOf.get(el)) {
     if (id === undefined) return;
     if (pendingFrames.get(el) === id) pendingFrames.delete(el);
-    else crossFrameOf.delete(el);
+    else setRemoteFrame(el, undefined);
     crossFrames.delete(id);
     framesChanged();
     crossFrameSizes.delete(id);
@@ -25849,7 +25856,7 @@
   function restoreRemoteFrame(id, el, size) {
     crossFrames.set(id, el);
     crossFrameSizes.set(id, size);
-    crossFrameOf.set(el, id);
+    setRemoteFrame(el, id);
     forwardFrameWindow(el, id);
     share("crossFrameOwners", () => new Map()).set(id, { deliver: deliverFrameMessage, mrt: global.__mrt });
     shared.crossFrames = (shared.crossFrames || 0) + 1;
@@ -25969,7 +25976,7 @@
   function showRemoteFrame(el, id) {
     pendingFrames.delete(el);
     closeRemoteFrame(el);
-    crossFrameOf.set(el, id);
+    setRemoteFrame(el, id);
     framesChanged();
     forwardFrameWindow(el, id);
   }
@@ -25984,7 +25991,7 @@
       byId.delete(id);
     }
     if (crossOriginFaces.delete(id)) __mrtWindows(16, el, null);
-    crossFrameOf.set(el, by);
+    setRemoteFrame(el, by);
     framesChanged();
     forwardFrameWindow(el, by);
   }
