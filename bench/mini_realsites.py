@@ -4666,7 +4666,7 @@ class Frames:
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
                 "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "frameURL", "userActivation",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
-                "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
+                "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult", "pressHandled",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowOpener", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
             kind = req["op"]
             self.unsupported_ops[kind] = self.unsupported_ops.get(kind, 0) + 1
@@ -4680,6 +4680,10 @@ class Frames:
                 with self.control_cv:
                     self.control_results[req.get("id")] = {k: v for k, v in req.items() if k in ("value", "error", "message")}
                     self.control_cv.notify_all()
+            return {"ok": None}
+        if req["op"] == "pressHandled":
+            if self.viewer:
+                self.viewer.press_handled(rt.id, req.get("task"), req.get("refused") is True)
             return {"ok": None}
         if req["op"] in ("openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowOpener", "windowDisown"):
             # Any window of the tab may use the windows of other tabs. To open one, to close this one and

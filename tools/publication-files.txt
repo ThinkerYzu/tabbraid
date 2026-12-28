@@ -2415,6 +2415,7 @@ bench/frame_ad_rules.py
 bench/frame_policy_script.py
 bench/http-viewer/box-clicks.html
 bench/http-viewer/canceled-press.html
+bench/http-viewer/canceled-press-frame.html
 bench/http-viewer/details-clicks.html
 bench/bridge-cases/details-clicks.actions.json
 bench/bridge-cases/details-clicks.case.json

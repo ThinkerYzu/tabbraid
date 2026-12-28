@@ -430,6 +430,56 @@ class Protocol(unittest.TestCase):
         v.input(session, v.seq, [{"type": "click"}, event(1, meta("a", 3))])
         self.assertEqual([e["type"] for e in v.events], ["viewer-file-data", "viewer-files"])
 
+    def test_press_in_another_runtime(self):
+        """(task 0b2cd) the focus events of a press that is in another runtime wait until that one has
+        handled it, and say whether its page cancelled it"""
+        v = Viewer("demo", "https://example.test/", [800, 600])
+        session = v.attach([800, 600])["session"]
+        v.wait({"now": 0, "busy": True})
+        v.publish([["c", 0, []]], session)
+        inner = 2 * http_viewer.REMOTE_BASE + 5
+        tasks = iter(range(1, 100))
+        def give(*events):
+            v.input(session, v.seq, [{"type": kind, "target": target, "task": next(tasks), "fields": {"key": key}} for kind, target, key in
+                                     (e if len(e) == 3 else (*e, None) for e in events)])
+        taken = lambda reply: [(e["type"], e["task"], *(f"{k}={e[k]}" for k in ("answers", "refusedPress") if k in e)) for e in reply["ok"]["events"]]
+        page = lambda: taken(v.wait({"now": 0, "busy": True}))
+        frame = lambda: taken(v.wait_frame(2, {"now": 0, "busy": True}))
+        # with no frame runtime nothing waits
+        give(("mousedown", 7), ("blur", 8))
+        self.assertEqual(page(), [("mousedown", 1), ("blur", 2)])
+        v.add_frame(2)
+        give(("pointerdown", inner), ("mousedown", inner), ("change", 7), ("blur", 7), ("focus", inner), ("mouseup", inner), ("pointermove", 7))
+        self.assertEqual(page(), [])
+        self.assertEqual(frame(), [("pointerdown", 3), ("mousedown", 4, "answers=True"), ("focus", 7), ("mouseup", 8)])
+        started = time.monotonic()
+        v.wait({"now": 0, "until": None})
+        self.assertGreater(time.monotonic() - started, 0.05, "a wait with only held events does not return at once")
+        # (another runtime cannot answer for it, nor another task)
+        v.press_handled(1, 4, True)
+        v.press_handled(2, 3, True)
+        self.assertEqual(page(), [])
+        v.press_handled(2, 4, True)
+        self.assertEqual(page(), [("change", 5, "refusedPress=4"), ("blur", 6, "refusedPress=4"), ("pointermove", 9)])
+        # a press in the page, whose answer comes before the event; one the page does not cancel
+        give(("mousedown", 7))
+        self.assertEqual(page(), [("mousedown", 10, "answers=True")])
+        v.press_handled(1, 10, False)
+        give(("blur", inner), ("focusout", inner))
+        self.assertEqual(frame(), [("blur", 11, "refusedPress=0"), ("focusout", 12, "refusedPress=0")])
+        # Tab, but no other key; a focus move after other input is not the press's
+        give(("keydown", 7, "a"), ("blur", inner), ("keydown", 7, "Tab"), ("keyup", 7), ("blur", inner))
+        self.assertEqual((frame(), page()), ([("blur", 14), ("blur", 17)], [("keydown", 13), ("keydown", 15, "answers=True"), ("keyup", 16)]))
+        # a runtime that does not answer holds them for a while only, and one that ends no longer
+        give(("mousedown", inner), ("blur", 7))
+        self.assertEqual(page(), [])
+        time.sleep(http_viewer.PRESS_ANSWER + 0.1)
+        self.assertEqual(page(), [("blur", 19, "refusedPress=0")])
+        give(("mousedown", inner), ("blur", 7))
+        self.assertEqual(page(), [])
+        v.remove_frame(2)
+        self.assertEqual(page(), [("blur", 21, "refusedPress=0")])
+
     def test_input_backpressure_preserves_order_and_resumes(self):
         v = Viewer("demo", "https://example.test/", [800, 600])
         session = v.attach([800, 600])["session"]
@@ -2641,6 +2691,8 @@ class Runtime(unittest.TestCase):
             page = "details-clicks.html"
         if self._testMethodName == "test_browser_canceled_press":
             page = "canceled-press.html"
+        if self._testMethodName == "test_browser_canceled_press_frame":
+            page = "canceled-press-frame.html"
         if self._testMethodName == "test_browser_canceled_focus_keys":
             page = "canceled-focus-keys.html"
         if self._testMethodName == "test_browser_closed_shadow":
@@ -9070,8 +9122,11 @@ onmessage = e => {{
         browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
             "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
         browser.start_session()
-        focused = """const name = d => d.activeElement?.id || d.activeElement?.nodeName;
-            return [name(document), name(document.getElementById("frame").contentDocument)]"""
+        # (and task 0b2cd: what is selected in each document, and in the field whose mousedown is cancelled)
+        focused = """const name = d => d.activeElement?.id || d.activeElement?.nodeName, inner = document.getElementById("frame").contentDocument;
+            const picked = d => { const s = d.getSelection(); return s.isCollapsed ? "" : [s.toString(), s.anchorOffset, s.focusOffset].join(); };
+            const field = document.getElementById("mvalue");
+            return [name(document), name(inner), picked(document), picked(inner), field.value, field.selectionStart, field.selectionEnd]"""
         find = lambda name: browser.find_element(By.ID, name)
 
         def press(name, button=0, to=None):
@@ -9093,9 +9148,21 @@ onmessage = e => {{
             mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
             mouse.pointer_move(0, 0, origin=find(name)).pointer_down(0).pointer_up(0).pointer_down(0).pointer_up(0).perform()
 
-        def framed(*args):
+        def drag(name, start=-30, end=30, hold=0):
+            """A drag in the text of an element, from `start` px from its middle to `end`; `hold`: ms the button
+            is down before it moves, so that the page's answer to the press has come"""
+            mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
+            mouse.pointer_move(start, 0, origin=find(name)).pointer_down(0)
+            if hold:
+                mouse.pause(hold)
+            mouse.pointer_move((start + end) // 2, 0, origin=find(name)).pointer_move(end, 0, origin=find(name))
+            if hold:
+                mouse.pause(hold)
+            mouse.pointer_up(0).perform()
+
+        def framed(*args, act=press):
             browser.switch_to_frame(find("frame"))
-            press(*args)
+            act(*args)
             browser.switch_to_parent_frame()
 
         clicks = lambda *names: [(name, lambda name=name: press(name)) for name in names]
@@ -9116,6 +9183,19 @@ onmessage = e => {{
         steps += clicks("edit") + [("typed 1", lambda: typed("\ue0111"))] + clicks("marea") + [("typed 2", lambda: typed("2"))]
         steps += clicks("mdown") + [("typed 3", lambda: typed("3"))] + clicks("pdown") + [("typed 4", lambda: typed("4"))] + clicks("field")
         steps += frames("ffield", "fmdown", "fpdown", "fplain", "fmdown") + clicks("mdown", "field") + frames("fmdown", "fpdown", "fplain", "fmlabel") + clicks("plain") + frames("fmlabel") + clicks("plain")
+        # (task 0b2cd) a cancelled press selects nothing, and what was selected stays so
+        drags = lambda *names, hold=0: [(f"drag {name} {hold}", lambda name=name: drag(name, hold=hold)) for name in names]
+        steps += drags("mtext", "ptext") + drags("text") + clicks("mtext", "ptext", "mdown") + drags("mtext", "ptext")
+        steps += drags("mtext", "ptext", hold=300) + [("mtext twice", lambda: quick("mtext")), ("mtext right", lambda: press("mtext", 2))]
+        steps += clicks("area") + drags("mtext", hold=300) + clicks("mtext") + drags("text", hold=300)
+        # a press between two selections, too quick for the page's answer
+        steps += [("mtext, then text", lambda: (press("mtext"), drag("text", -20, 40))), ("text twice", lambda: quick("text")), ("mtext", lambda: press("mtext"))]
+        # a field keeps its caret and its selection, whether it has the focus or not
+        steps += clicks("mvalue", "tomvalue") + [("typed end", lambda: typed("\ue010"))] + clicks("mvalue") + [("typed 5", lambda: typed("5"))]
+        steps += drags("mvalue") + drags("mvalue", hold=300) + [("typed 6", lambda: typed("6"))] + clicks("field") + drags("mvalue") + clicks("tomvalue") + [("typed 7", lambda: typed("7"))]
+        steps += clicks("edit") + drags("mtext", hold=300) + [("typed 8", lambda: typed("8"))]
+        steps += [("drag ftext", lambda: framed("ftext", -20, 20, act=drag)), ("fmtext", lambda: framed("fmtext")),
+                  ("drag fmtext", lambda: framed("fmtext", -20, 20, 300, act=drag))] + clicks("mtext")
         marks = lambda: re.findall(r"PRESS (.*)", log.read_text())
         try:
             browser.set_context("content")
@@ -9150,6 +9230,100 @@ onmessage = e => {{
             self.assertEqual(viewer, firefox)
         except Exception:
             print("RUNTIME LOG", log.read_text()[-4000:]); raise
+        finally:
+            firefox_exit.close(browser)
+        self.call("stop", {})
+        self.proc.wait(timeout=20)
+        result = json.loads((self.root / "result.json").read_text())["demo"]
+        self.assertEqual((result["exit"], result["js_errors"]), (0, 0), result)
+
+    @unittest.skipUnless(os.environ.get("VIEWER_BROWSER") == "1", "set VIEWER_BROWSER=1 with the pinned Python environment to drive Firefox")
+    def test_browser_canceled_press_frame(self):
+        # Task 0b2cd: a press the page cancels in a frame of another site, which has a runtime of its own, or in
+        # the page while a field of that frame has the focus. As in this Firefox, the field keeps the focus and
+        # gets no blur, the keys go to it, and a press not cancelled takes the focus from it.
+        from marionette_driver.by import By
+        from marionette_driver.marionette import ActionSequence, Marionette
+        import firefox_exit
+        logs = self.root / "logs"
+        self.maxDiff = None
+        browser = Marionette(bin=os.environ["FIREFOX_BIN"], prefs={"marionette.allowSystemAccess": True,
+            "browser.aboutwelcome.enabled": False, "browser.shell.checkDefaultBrowser": False})
+        browser.start_session()
+        find = lambda name: browser.find_element(By.ID, name)
+
+        def inside(act, *args):
+            browser.switch_to_frame(find("frame"))
+            try:
+                return act(*args)
+            finally:
+                browser.switch_to_parent_frame()
+
+        def press(name, times=1):
+            mouse = ActionSequence(browser, "pointer", "mouse", {"pointerType": "mouse"})
+            mouse.pointer_move(0, 0, origin=find(name))
+            for _ in range(times):
+                mouse.pointer_down(0).pointer_up(0)
+            mouse.perform()
+
+        def typed(text):
+            keys = ActionSequence(browser, "key", "keyboard")
+            for c in text:
+                keys.key_down(c).key_up(c)
+            keys.perform()
+
+        page = lambda *names: [(name, lambda name=name: press(name)) for name in names]
+        frame = lambda *names: [("frame " + name, lambda name=name: inside(press, name)) for name in names]
+        # (Marionette sends keys to the document it is in)
+        keys = lambda text: [("typed " + text, lambda: typed(text))]
+        frame_keys = lambda text: [("frame typed " + text, lambda: inside(typed, text))]
+        steps = [("load", lambda: None)]
+        steps += page("field") + frame("mdown", "pdown") + keys("a") + frame("mdown", "pdown") + keys("b") + frame("plain") + page("plain")
+        steps += frame("field", "mdown") + page("mdown", "pdown") + frame_keys("c") + page("mdown") + frame_keys("d") + page("pdown", "plain")
+        steps += page("field") + [("frame mdown twice", lambda: inside(press, "mdown", 2)), ("frame plain twice", lambda: inside(press, "plain", 2))]
+        steps += page("field") + frame("field") + page("field") + frame("mdown", "field") + page("mdown", "field") + keys("e") + frame("pdown", "text") + page("plain")
+
+        def state():
+            focused = lambda: browser.execute_script("return document.activeElement.id || document.activeElement.nodeName")
+            return focused(), inside(focused)
+
+        try:
+            browser.set_context("content")
+            browser.navigate(f"http://localhost:{self.server.server_port}/canceled-press-frame.html")
+            seen = lambda: browser.execute_script("return window.wrappedJSObject.seen")
+            self.until(lambda: seen() == ["ready"])
+            firefox, last = [], (1, 1)
+            for name, act in steps:
+                act()
+                time.sleep(0.1)
+                now = seen(), inside(seen)
+                firefox.append((name, now[0][last[0]:], now[1][last[1]:], state()))
+                last = len(now[0]), len(now[1])
+
+            browser.navigate(self.viewer_url)
+            self.until(lambda: browser.execute_script('return document.getElementById("status").textContent').startswith("Connected"))
+            browser.switch_to_frame(find("page"))
+            self.until(lambda: browser.execute_script('return window.frameElement.style.pointerEvents === "auto"'))
+
+            def marks():
+                text = "".join(f.read_text() for f in logs.glob("demo*.log"))
+                return re.findall(r"\bPRESS (.*)", text), re.findall(r"FRAMEPRESS (.*)", text)
+            self.until(lambda: marks() == (["ready"], ["ready"]))
+            viewer, last = [], (1, 1)
+            for name, act in steps:
+                expected = firefox[len(viewer)]
+                act()
+                try:
+                    self.until(lambda: all(len(m) - n >= len(e) for m, n, e in zip(marks(), last, expected[1:3])) and state() == expected[3], 1.5)
+                except AssertionError:
+                    pass
+                time.sleep(0.2)
+                now = marks()
+                viewer.append((name, now[0][last[0]:], now[1][last[1]:], state()))
+                last = len(now[0]), len(now[1])
+            self.assertEqual(viewer, firefox)
+        except Exception:
+            print("RUNTIME LOG", (logs / "demo.log").read_text()[-4000:]); raise
         finally:
             firefox_exit.close(browser)
         self.call("stop", {})

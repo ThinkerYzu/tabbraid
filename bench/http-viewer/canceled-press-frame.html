@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><title>Cancelled presses and a frame of another site</title>
+<style>body{margin:8px;font:14px sans-serif} iframe{border:1px solid}</style>
+<p><input id="field"><button id="plain">plain</button><button id="pdown">pointerdown</button><button id="mdown">mousedown</button></p>
+<p id="text">Some text to select here</p>
+<script>
+// Task 0b2cd: the page and a frame of another site, each with fields and with buttons whose press it cancels.
+// Firefox moves no focus for such a press, so the field of the other document gets no blur.
+// test_browser_canceled_press_frame gives both the same input in Firefox and in the viewer and compares the logs.
+const framed = parent !== window, $ = id => document.getElementById(id);
+window.seen = [];
+const say = s => { seen.push(s); console.log((framed ? "FRAMEPRESS " : "PRESS ") + s); };
+const nameOf = n => n ? n.id || n.nodeName : "none";
+for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "focus", "blur", "focusin", "focusout", "input", "change"]) {
+  document.addEventListener(type, e => {
+    if (e.target.nodeType !== 9) say(`${type} ${nameOf(e.target)}` + (type === "change" || type === "input" ? ` value=${e.target.value}` : ""));
+  }, true);
+}
+$("pdown").addEventListener("pointerdown", e => e.preventDefault());
+$("mdown").addEventListener("mousedown", e => e.preventDefault());
+if (framed) { say("ready"); parent.postMessage("ready", "*"); }
+else {
+  addEventListener("message", () => say("ready"));
+  const frame = document.createElement("iframe");
+  frame.id = "frame"; frame.width = 600; frame.height = 120;
+  frame.src = `http://127.0.0.1:${location.port}/canceled-press-frame.html`;
+  document.body.append(frame);
+}
+</script>

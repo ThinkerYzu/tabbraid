@@ -22602,7 +22602,10 @@
     global.__mrt.queueInputTask(() => {
       const group = inputGroups.shift();
       try {
-        for (const e of group.events) fireInput(e);
+        for (const e of group.events) {
+          try { fireInput(e); }
+          finally { if (e.answers) bridge("pressHandled", { task: e.task, refused: mirror.focusRefused === e.task }); }
+        }
       } finally {
         if (group.done) group.done();
         inputQueued = false;
@@ -22710,6 +22713,11 @@
   // cancels its keydown (task ff245, B614). The tab gives the key's keyup, and the next such key, to
   // the element it moved to: until it has undone the move they are the page's focused element's
   // (refusedKeyTarget).
+  //
+  // The press can also be in a document that has a runtime of its own (a frame of another site, or the page
+  // for such a frame), while this runtime's document has the focus (task 0b2cd). The service holds the focus
+  // events until that runtime has answered for the press ("pressHandled"), and says with them
+  // (`refusedPress`) which press was refused, or 0.
   const FOCUS_EVENTS = new Set(["focus", "blur", "focusin", "focusout"]);
   const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
   const tabKeepsPress = ev => mirror.focusRefused > (ev.pressUndone ?? 0);
@@ -22771,6 +22779,12 @@
   // Whether `ev` is an event of a cancelled press that Firefox would not have fired
   function droppedPress(ev, target) {
     const { press } = mirror, moves = FOCUS_EVENTS.has(ev.type);
+    if (numberIsSafeInteger(ev.refusedPress)) {
+      press.refusing = ev.refusedPress > 0;
+      mirror.focusRefused = mathMax(mirror.focusRefused, ev.refusedPress);
+    }
+    // (what the refused press selected in a field, which the tab puts back)
+    if (ev.type === "select" && tabKeepsPress(ev)) { input.dropped++; return true; }
     if (moves && (mirror.windows.get(target) || global).__mrt.focusFixedUp(ev.type, target)) { input.dropped++; return true; }
     if (press.refusing && (moves || ev.type === "change")) {
       input.dropped++;

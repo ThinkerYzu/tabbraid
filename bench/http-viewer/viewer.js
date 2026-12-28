@@ -437,7 +437,7 @@ let elementSeqs = new WeakMap(), elementEchoes = new WeakMap(), elementWanted = 
 // it has it or the owner moves the focus. Its focus and blur events here are not the owner's.
 let focusSeq = 0, focusWanted = null, pageFocusing = false;
 // The owner's presses of the last PRESS_KEPT ms and what had the focus in the copy before each
-// (capture): {task, at, type, moving, focus, caret}. The page may cancel one in the runtime, after this
+// (capture): {task, at, type, moving, focus, caret, kept}, `kept` what was selected (keptSelections). The page may cancel one in the runtime, after this
 // Firefox moved the focus and the caret (task e747c): the runtime says so with a "pc" op naming the task
 // of the pointerdown or mousedown (or of the keydown of a key that moves the focus, movesFocus: task
 // ff245), and they are put back (undoPress), unless the focus moved again
@@ -446,6 +446,48 @@ let focusSeq = 0, focusWanted = null, pageFocusing = false;
 // event: from then on the copy's focus is the page's again.
 const PRESS_KEPT = 5000;
 let presses = [], pressUndone = 0;
+// What a press can select, as it was before (task 0b2cd): by document, its selection's [anchor node, offset,
+// focus node, offset], or null for none; by text field, its [start, end, direction]
+function keptSelections(target, focus) {
+  const kept = new Map();
+  for (const doc of new Set([target, focus].map(n => n?.ownerDocument ?? (n?.nodeType === 9 ? n : null)))) {
+    const sel = doc?.defaultView?.getSelection();
+    if (sel) kept.set(doc, sel.rangeCount ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : null);
+  }
+  if (["input", "textarea"].includes(target.localName) && target.selectionStart !== null) kept.set(target, [target.selectionStart, target.selectionEnd, target.selectionDirection]);
+  return kept;
+}
+// The fields whose selection was put back here, and when: Firefox's select event for it is not the owner's
+let selectionsReset = new WeakMap();
+// (a selection put in an editing host focuses that here, so the focus is put back after it)
+function restoreSelections(kept) {
+  const focus = focusedDeep();
+  pageFocusing = true;
+  try { setSelections(kept); if (focusedDeep() !== focus) focusBack(focus); }
+  finally { pageFocusing = false; }
+}
+function setSelections(kept) {
+  for (const [at, was] of kept) {
+    if (at.nodeType === 1) {
+      if (!at.isConnected || (at.selectionStart === was[0] && at.selectionEnd === was[1])) continue;
+      selectionsReset.set(at, performance.now());
+      try { at.setSelectionRange(...was); } catch (e) {}
+      continue;
+    }
+    const sel = at.defaultView?.getSelection();
+    if (!sel) continue;
+    if (!was) { if (sel.rangeCount) sel.removeAllRanges(); continue; }
+    const [anchor, a, focus, f] = was;
+    // (nodes the page has removed since: what is selected now stays)
+    if (![anchor, focus].every(n => n.isConnected && (n.ownerDocument ?? n) === at)) continue;
+    if (sel.anchorNode === anchor && sel.anchorOffset === a && sel.focusNode === focus && sel.focusOffset === f) continue;
+    try { sel.setBaseAndExtent(anchor, a, focus, f); } catch (e) {}
+  }
+}
+// The selections of an undone press whose button is still down, or null. This Firefox goes on selecting as
+// the pointer moves, which a page cannot stop, so they are put back at each change until the button is up.
+let buttonDown = false, dragUndone = null;
+const undoDrag = () => { if (dragUndone) restoreSelections(dragUndone); };
 // A form control's value and selection when a key went down on it (capture), and its value after
 // that key's edit (`after`). The page may cancel the key in the runtime, after Firefox made the edit
 // here (task 464ad): the runtime says so with a "kc" op naming the keydown's task, and the edit is
@@ -521,27 +563,38 @@ function movesFocus(e, el) {
   if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return false;
   return e.key === "Tab" || (/^Arrow/.test(e.key) && el.localName === "input" && el.type === "radio");
 }
+// Gives the focus in the copy to `focus`, which had it before
+function focusBack(focus) {
+  const top = frame.contentDocument, now = focusedDeep();
+  if (focus && focus !== top.body) { if (focus.isConnected) focus.focus({preventScroll: true}); }
+  // (in a frame: its element there, then the frame itself)
+  else if (now && now !== top.body) { now.blur(); if (now.ownerDocument !== top) focusedIn(top)?.blur(); }
+}
 // Undoes the press, or the key's focus move, of the input task `task`. The caret it put back, in an
 // editing host, or null.
 function undoPress(task) {
   pressUndone = Math.max(pressUndone, task);
   const at = presses.findLastIndex(p => p.task <= task);
   if (at < 0) return null;
-  const {focus, caret} = presses[at], next = presses[at + 1];
+  const {focus, caret, kept} = presses[at], next = presses[at + 1];
   presses = presses.slice(at + 1);
-  if (next) { next.focus = focus; next.caret = caret; return null; }
-  const top = frame.contentDocument, now = focusedDeep();
+  if (next) { next.focus = focus; next.caret = caret; next.kept = new Map([...next.kept, ...kept]); return null; }
+  const top = frame.contentDocument;
   pageFocusing = true;
   try {
     // (Tab at the copy's last element moved to #page-end, Shift+Tab at its first one to the viewer's
     // buttons: `focus` is still what has the focus in the copy)
     const left = !top.hasFocus() && document.hasFocus();
-    if (focus && focus !== top.body) { if ((focus !== now || left) && focus.isConnected) focus.focus({preventScroll: true}); }
-    // (in a frame: its element there, then the frame itself)
-    else if (now && now !== top.body) { now.blur(); if (now.ownerDocument !== top) focusedIn(top)?.blur(); }
+    if (left || focusedDeep() !== focus) focusBack(focus);
     if (left && !top.hasFocus()) frame.contentWindow.focus();
   } finally { pageFocusing = false; }
-  if (caret) restoreEditableSelection(caret.host.ownerDocument, caret);
+  // (the caret of an editing host by its place in the text, as the page may have changed the nodes)
+  if (caret) { restoreEditableSelection(caret.host.ownerDocument, caret); kept.delete(caret.host.ownerDocument); }
+  restoreSelections(kept);
+  if (buttonDown) {
+    dragUndone = new Map(kept);
+    if (caret) { const doc = caret.host.ownerDocument, sel = doc.defaultView.getSelection(); if (sel.rangeCount) dragUndone.set(doc, [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset]); }
+  }
   return caret;
 }
 function pageFocus() {
@@ -1489,6 +1542,13 @@ function capture(e) {
     if (e.type !== "blur") lastPress = performance.now();
   }
   const path = e.composedPath(), target = idOf(path[0]);
+  if (e.isTrusted) {
+    undoDrag();
+    if (e.type === "pointerdown") { buttonDown = true; dragUndone = null; }
+    // (after the mouseup and the click that follow)
+    else if (e.type === "pointerup" || e.type === "pointercancel") { buttonDown = false; setTimeout(() => { undoDrag(); if (!buttonDown) dragUndone = null; }); }
+    else if (e.type === "select" && performance.now() - selectionsReset.get(path[0]) < 200) return;
+  }
   if (!e.isTrusted || target === null) return;
   if (["keydown", "wheel", "pointerdown", "mousedown"].includes(e.type)) keyScroll = null;
   // Keep the viewer on the service URL. Page scripts make navigation decisions in the runtime.
@@ -1564,7 +1624,8 @@ function capture(e) {
     else {
       const focus = focusedDeep();
       presses = presses.filter(p => ev.at - p.at < PRESS_KEPT);
-      presses.push({task: ev.task, at: ev.at, type: e.type, moving: true, focus, caret: focus?.isContentEditable ? editableSelection(focus.ownerDocument) : null});
+      presses.push({task: ev.task, at: ev.at, type: e.type, moving: true, focus, caret: focus?.isContentEditable ? editableSelection(focus.ownerDocument) : null,
+        kept: e.type === "keydown" ? new Map() : keptSelections(path[0], focus)});
     }
   }
   if (caret) {
@@ -1641,6 +1702,7 @@ function listen(win) {
   win[LISTENING] = true;
   for (const type of TYPES) win.addEventListener(type, capture, true);
   win.addEventListener("error", imageError, true);
+  win.addEventListener("selectionchange", undoDrag, true);
 }
 function watch(root) {
   if (watched.has(root)) return;
@@ -1652,7 +1714,7 @@ async function attach() {
   if (session) await api("detach", {session}).catch(() => {});
   ready = false; inputPending = false; events = []; hover = {}; after = 0; syncedViewport = null; restoring = null; scrollEcho = null;
   imageFailures = []; chosenFiles = []; closePicker(); forgetClipboard();
-  focusSeq = 0; focusWanted = null; keyScroll = null; presses = [];
+  focusSeq = 0; focusWanted = null; keyScroll = null; presses = []; dragUndone = null;
   navigating = null; notice = ""; noticeSeq = 0;
   showSlowScript(null); showQuestion(null);
   historyState = null; historyPending = null; historyControls();

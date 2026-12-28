@@ -160,6 +160,14 @@ WS_TIMEOUT = 15
 REMOTE_BASE = 10 ** 9
 
 
+# The events of a press (or of Tab or an arrow key) that can go to another runtime than the press, when it
+# moves the focus from the page to a frame of another site or back (Viewer.presses), and the seconds they
+# wait at most for the other runtime's answer
+FOCUS_MOVE = {"change", "blur", "focusout", "focus", "focusin"}
+FOCUS_KEYS = {"Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"}
+PRESS_ANSWER = 1
+
+
 def runtime_of(ident):
     """The frame id whose runtime an id of the copy belongs to, or None for the page's."""
     return ident // REMOTE_BASE if type(ident) is int and ident >= REMOTE_BASE else None
@@ -237,6 +245,13 @@ class Viewer:
         self.journal_bytes = 0
         self.journal_updates = 0
         self.events = []
+        # The last presses whose focus events may belong to another runtime (task 0b2cd): {"fid", "task",
+        # "until", "refused": None until the runtime of the press has handled it}. The page may cancel the
+        # press, and then the document that had the focus must hear nothing: its focus events wait in its
+        # queue ("press", _due) for that answer (press_handled). `pressing`: the newest of them, while the
+        # events that come are its focus events.
+        self.presses = deque(maxlen=16)
+        self.pressing = None
         self.choices = {}       # by the viewer's number: its number for the runtime, target and bytes so far
         self.choice_count = 0
         self.file_pieces = {}
@@ -419,6 +434,9 @@ class Viewer:
     def remove_frame(self, fid):
         with self.lock:
             ch = self.frames.pop(fid, None)
+            for press in self.presses:
+                if press["fid"] == fid and press["refused"] is None:
+                    press["refused"] = False
             self._forget_pieces(lambda of, data, at: of == fid)
             if self.question and self.question["fid"] == fid:
                 self._ask(None)
@@ -868,7 +886,9 @@ class Viewer:
             # (an event on a node of a frame runtime's document is that runtime's: without the page's
             # scroll and focus, which are the page's; B201)
             for ev in events:
-                ch = self.frames.get(runtime_of(ev.get("target")))
+                fid = runtime_of(ev.get("target"))
+                ch = self.frames.get(fid)
+                ev = self._press_event(ev, fid if ch else None)
                 if ch is None:
                     self.events.append(ev)
                     continue
@@ -999,13 +1019,51 @@ class Viewer:
             out["data"] = held["data"]
         return out
 
+    def _press_event(self, ev, fid):
+        """The viewer's event `ev` for the runtime `fid`, with what `presses` needs (held lock)."""
+        # (these are the service's own words)
+        ev = {k: v for k, v in ev.items() if k not in ("press", "answers", "refusedPress")}
+        kind = ev.get("type")
+        if kind in FOCUS_MOVE:
+            press = self.pressing
+            return dict(ev, press=press) if press and press["fid"] != fid else ev
+        self.pressing = None
+        fields = ev.get("fields")
+        if not self.frames or not (kind == "mousedown" or kind == "keydown" and isinstance(fields, dict) and fields.get("key") in FOCUS_KEYS):
+            return ev
+        self.pressing = {"fid": fid, "task": ev.get("task"), "until": time.monotonic() + PRESS_ANSWER, "refused": None}
+        self.presses.append(self.pressing)
+        return dict(ev, answers=True)
+
+    def press_handled(self, fid, task, refused):
+        """A runtime has handled the press `task`: whether its page cancelled it."""
+        with self.lock:
+            fid = fid if fid in self.frames else None
+            for press in self.presses:
+                if press["fid"] == fid and press["task"] == task and press["refused"] is None:
+                    press["refused"] = refused
+            self._notify_all()
+
     @staticmethod
-    def _due(queue):
+    def _held(ev):
+        """Whether an event waits for the answer of the runtime that has its press."""
+        press = ev.get("press")
+        return press is not None and press["refused"] is None and time.monotonic() < press["until"]
+
+    def _due(self, queue):
         """The events of `queue` a runtime's wait takes now, and the rest: at most two pieces of files
-        (`file_data`) at a time, so that each of its turns stays short."""
-        pieces = [i for i, ev in enumerate(queue) if ev.get("type") == "viewer-file-data"]
-        cut = pieces[2] if len(pieces) > 2 else len(queue)
-        return queue[:cut], queue[cut:]
+        (`file_data`) at a time, so that each of its turns stays short, and none from the first that waits
+        for a press's answer on."""
+        due, pieces = [], 0
+        for ev in queue:
+            pieces += ev.get("type") == "viewer-file-data"
+            if pieces > 2 or self._held(ev):
+                break
+            if "press" in ev:
+                ev = dict(ev, refusedPress=ev["press"]["task"] if ev["press"]["refused"] else 0)
+                del ev["press"]
+            due.append(ev)
+        return due, queue[len(due):]
 
     def media_type(self, req, timeout=5):
         """A media capability query of the runtime ([isTypeSupported, canPlayType, epoch, attached]),
@@ -1469,7 +1527,7 @@ class Viewer:
             self._expire()
             self._script_ended(None)
             due = 0.1 if req.get("until") is None else max(0, (req["until"] - req["now"]) / 1000)
-            if not req.get("busy") and not self.events and not self.snapshot_needed and not self.stop_requested and not (pending and pending()):
+            if not req.get("busy") and not (self.events and not self._held(self.events[0])) and not self.snapshot_needed and not self.stop_requested and not (pending and pending()):
                 self.lock.wait(min(due, 0.1))
                 self._expire()
             events, self.events = self._due(self.events)
@@ -1499,7 +1557,7 @@ class Viewer:
             if ch is None:
                 return {"ok": {"stop": True}}
             due = 0.1 if req.get("until") is None else max(0, (req["until"] - req["now"]) / 1000)
-            if not req.get("busy") and not ch["events"] and not ch["needed"] and not self.stop_requested and not (pending and pending()):
+            if not req.get("busy") and not (ch["events"] and not self._held(ch["events"][0])) and not ch["needed"] and not self.stop_requested and not (pending and pending()):
                 # (its own condition: what is for it, and `_notify_all`, wake it; not every update, B368)
                 ch["cond"].wait(min(due, 0.1))
                 self._expire()
