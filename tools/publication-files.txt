@@ -2381,6 +2381,9 @@ bench/bridge-cases/webidl-conversions.html
 bench/bridge-cases/webkit-line-clamp.html
 bench/bridge-cases/window-unforgeable-child.html
 bench/bridge-cases/window-unforgeable.html
+bench/bridge-cases/xhr-content-type-worker.js
+bench/bridge-cases/xhr-content-type.case.json
+bench/bridge-cases/xhr-content-type.html.in
 bench/bridge-cases/xhr-method-worker.js
 bench/bridge-cases/xhr-method.case.json
 bench/bridge-cases/xhr-method.html.in

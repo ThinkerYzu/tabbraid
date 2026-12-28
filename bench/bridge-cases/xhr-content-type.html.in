@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- The content-type an XMLHttpRequest sends for each kind of body, against release Firefox:
+     bench/compare_bridge.py xhr-content-type (GAPS B653). The cases are in xhr-content-type-worker.js, which runs them in the
+     page and in a worker; ws_echo.py's /h answers with the headers it got. -->
+<html><head><meta charset="utf-8"><title>xhr-content-type</title></head><body><p>xhr content-type</p>
+<script src="xhr-content-type-worker.js"></script>
+<script>
+(async function () {
+  const log = [], fromWorker = [], server = "http://localhost:@WS_PORT@";
+  try {
+    // (the worker sends each line by itself, so that one that stops still shows where)
+    const worker = new Worker("xhr-content-type-worker.js");
+    const workerDone = new Promise((resolve, reject) => {
+      worker.onmessage = e => { if (e.data === null) resolve(); else fromWorker.push("worker " + e.data); };
+      worker.onerror = reject;
+      setTimeout(() => { fromWorker.push("failed: the worker did not finish"); resolve(); }, 9000);
+    });
+    worker.postMessage(server);
+    await xhrContentTypeCases(log, server);
+    await workerDone;
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = [...log, ...fromWorker];
+})();
+</script></body></html>

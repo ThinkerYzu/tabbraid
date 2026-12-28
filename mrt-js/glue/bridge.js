@@ -3194,6 +3194,12 @@
       // (a handler of a sync request's events runs inside its send())
       if (isWorker && this._inSend) throw new DOMException("XMLHttpRequest has an invalid context.", "InvalidStateError");
       this._checkUnsent("send");
+      // XMLHttpRequestWorker::SendInternal: a worker hands its body on as a Blob, whose type is in lower case. (That of
+      // a form is so anyway.)
+      if (isWorker && this._method !== "GET" && this._method !== "HEAD" && headerValue(this._headers, "content-type") === null) {
+        if (typeof body === "string") setHeader(this._headers, "content-type", "text/plain;charset=utf-8");
+        else if (body instanceof URLSearchParams) setHeader(this._headers, "content-type", "application/x-www-form-urlencoded;charset=utf-8");
+      }
       // the request goes out at send(), as in Firefox; an async one completes when its answer arrives
       // (afterNetwork), a sync one at once
       const request = () => {

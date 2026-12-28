@@ -11,8 +11,7 @@ self.xhrReopenCases = async (log, server) => {
     setTimeout(resolve, 1000, "no loadend");
   });
   // the request headers the server got, of those the cases set
-  // (in lower case: a worker of Firefox writes the charset of a text body so)
-  const got = x => { const o = sync(() => JSON.parse(x.responseText)); return `x-custom=${o["x-custom"]} override=${o["x-http-method-override"]} content-type=${`${o["content-type"]}`.toLowerCase()}`; };
+  const got = x => { const o = sync(() => JSON.parse(x.responseText)); return `x-custom=${o["x-custom"]} override=${o["x-http-method-override"]} content-type=${o["content-type"]}`; };
   // everything a page can read of the response; responseText and responseXML only where the responseType allows them
   const held = x => [`state ${x.readyState}`, `status ${x.status} ${show(x.statusText)}`, `URL ${show(x.responseURL && "set")}`,
     ...(["", "text"].includes(x.responseType) ? [`text ${show(x.responseText && "set")}`] : []), `response ${sync(() => show(x.response))}`,

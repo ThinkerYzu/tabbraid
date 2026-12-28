@@ -1,0 +1,6 @@
+{
+  "about": "the content-type an XMLHttpRequest sends for each kind of body (GAPS B653), in the page and in a worker, with and without one set by the page, async and sync, and that of fetch beside it",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}
