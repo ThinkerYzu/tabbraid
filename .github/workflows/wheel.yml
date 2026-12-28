@@ -8,13 +8,23 @@ on:
         description: PEP 440 version for the candidate wheel
         required: true
         default: "0.1.0rc1"
+      platforms:
+        description: Platforms to build, test and publish
+        type: choice
+        options: [both, linux, macos]
+        default: both
       publish:
-        description: Publish both tested wheels from a matching release tag to PyPI
+        description: Publish the tested wheels from a matching release tag to PyPI and its GitHub release
         type: boolean
         default: false
 
 permissions:
   contents: read
+
+env:
+  # What a published GitHub release builds: both, linux or macos. A manual run from the
+  # same tag can add the other platform later. PyPI takes new files for 14 days.
+  RELEASE_PLATFORMS: linux
 
 jobs:
   prepare:
@@ -22,6 +32,9 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      linux: ${{ steps.version.outputs.linux }}
+      macos: ${{ steps.version.outputs.macos }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         if: github.event_name == 'release' || inputs.publish
@@ -33,6 +46,7 @@ jobs:
         env:
           PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
           VERSION: ${{ inputs.version }}
+          PLATFORMS: ${{ github.event_name == 'release' && env.RELEASE_PLATFORMS || inputs.platforms }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             VERSION=${GITHUB_REF_NAME#v}
@@ -50,10 +64,22 @@ jobs:
             echo "Enter a single wheel version." >&2
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          case "$PLATFORMS" in
+            both) linux=true macos=true ;;
+            linux) linux=true macos=false ;;
+            macos) linux=false macos=true ;;
+            *) echo "Unknown platforms: $PLATFORMS" >&2; exit 1 ;;
+          esac
+          {
+            echo "version=$VERSION"
+            echo "linux=$linux"
+            echo "macos=$macos"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
 
   linux:
     needs: prepare
+    if: needs.prepare.outputs.linux == 'true'
     runs-on: ubuntu-24.04
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
@@ -120,12 +146,17 @@ jobs:
 
   macos:
     needs: prepare
+    if: needs.prepare.outputs.macos == 'true'
     uses: ./.github/workflows/macos.yml
     with:
       version: ${{ needs.prepare.outputs.version }}
 
   publish:
-    if: github.event_name == 'release' || inputs.publish
+    # A platform that was not chosen is skipped. A chosen one must have passed.
+    if: >-
+      !cancelled() && needs.prepare.outputs.publish == 'true' &&
+      (needs.linux.result == 'success' || needs.prepare.outputs.linux == 'false') &&
+      (needs.macos.result == 'success' || needs.prepare.outputs.macos == 'false')
     needs: [prepare, linux, macos]
     runs-on: ubuntu-24.04
     environment:
@@ -139,7 +170,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          artifact-ids: ${{ needs.linux.outputs.artifact-id }},${{ needs.macos.outputs.artifact-id }}
+          pattern: tabbraid-*-wheel
           path: dist
           merge-multiple: true
       - name: Verify the tested wheels and check for conflicting PyPI files
@@ -149,17 +180,24 @@ jobs:
         run: |
           shopt -s nullglob
           wheels=(dist/*.whl)
-          linux=(dist/*-manylinux_2_39_x86_64.whl)
-          macos=(dist/*-macosx_15_0_arm64.whl)
-          test "${#wheels[@]}" -eq 2
-          test "${#linux[@]}" -eq 1
-          test "${#macos[@]}" -eq 1
-          printf '%s  %s\n' "$LINUX_SHA256" "${linux[0]}" "$MACOS_SHA256" "${macos[0]}" |
-            sha256sum --check
+          expected=0
+          check() { # digest, wheels of one platform
+            test "$#" -eq 2
+            printf '%s  %s\n' "$1" "$2" | sha256sum --check
+            expected=$((expected + 1))
+          }
+          if [[ -n "$LINUX_SHA256" ]]; then
+            check "$LINUX_SHA256" dist/*-manylinux_2_39_x86_64.whl
+          fi
+          if [[ -n "$MACOS_SHA256" ]]; then
+            check "$MACOS_SHA256" dist/*-macosx_15_0_arm64.whl
+          fi
+          test "$expected" -gt 0
+          test "${#wheels[@]}" -eq "$expected"
           curl --fail --silent --show-error --retry 3 --max-time 10 \
             -H 'Accept: application/vnd.pypi.simple.v1+json' \
             'https://pypi.org/simple/tabbraid/' > "$RUNNER_TEMP/pypi.json"
-          for wheel in "${linux[0]}" "${macos[0]}"; do
+          for wheel in "${wheels[@]}"; do
             digest=$(sha256sum "$wheel")
             if ! jq -e --arg filename "${wheel##*/}" --arg sha "${digest%% *}" \
               'all(.files[]; .filename != $filename or .hashes.sha256 == $sha)' "$RUNNER_TEMP/pypi.json"; then
@@ -173,6 +211,7 @@ jobs:
 
   verify-pypi:
     needs: [prepare, linux, macos, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -182,7 +221,7 @@ jobs:
         with:
           version: "0.12.15"
           enable-cache: false
-      - name: Verify both uploaded wheel digests on PyPI
+      - name: Verify the uploaded wheel digests on PyPI
         env:
           LINUX_SHA256: ${{ needs.linux.outputs.wheel-sha256 }}
           MACOS_SHA256: ${{ needs.macos.outputs.wheel-sha256 }}
@@ -192,20 +231,21 @@ jobs:
               -H 'Accept: application/vnd.pypi.simple.v1+json' \
               'https://pypi.org/simple/tabbraid/' |
               jq -e --arg linux "$LINUX_SHA256" --arg macos "$MACOS_SHA256" \
-                '.files | any(.hashes.sha256 == $linux) and any(.hashes.sha256 == $macos)'; then
+                '[.files[].hashes.sha256] as $served | [$linux, $macos] - [""] | length > 0 and all(IN($served[]))'; then
               exit 0
             fi
             sleep 10
           done
-          echo "The tested wheel digests did not both appear on PyPI." >&2
+          echo "The tested wheel digests did not appear on PyPI." >&2
           exit 1
       - name: Test the installed wheel from PyPI
+        if: needs.prepare.outputs.linux == 'true'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: bash tools/smoke-wheel.sh --pypi "$VERSION"
 
   attach-wheels:
-    if: github.event_name == 'release'
+    if: ${{ !cancelled() && needs.verify-pypi.result == 'success' }}
     needs: [linux, macos, verify-pypi]
     runs-on: ubuntu-24.04
     permissions:
@@ -213,14 +253,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
         with:
-          artifact-ids: ${{ needs.linux.outputs.artifact-id }},${{ needs.macos.outputs.artifact-id }}
+          pattern: tabbraid-*-wheel
           path: dist
           merge-multiple: true
       - name: Attach the verified wheels to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ github.event.release.id }}
         run: |
+          RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq .id)
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" |
             jq -s 'add' > "$RUNNER_TEMP/release-assets.json"
           missing=()

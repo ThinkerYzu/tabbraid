@@ -103,7 +103,7 @@ Use macOS 15 or later on Apple Silicon with Python 3.11 or newer and Fontconfig.
 
 ```sh
 brew install fontconfig
-version=0.1.6
+version=0.1.5
 wheel="tabbraid-${version}-py3-none-macosx_15_0_arm64.whl"
 gh release download "v${version}" --repo ThinkerYzu/tabbraid --pattern "$wheel"
 uvx --from "./$wheel" tabbraid --mcp-stdio
@@ -208,7 +208,7 @@ See [SDK production and release checks](sdk-build-plan.md) and [testing](testing
 
 ## Build a Linux release candidate
 
-Run the [Release wheels workflow](../.github/workflows/wheel.yml) with a PEP 440 version and leave `publish` off. The Linux job builds from the public SpiderMonkey pin in a clean Ubuntu 24.04 x86_64 container, runs the stdio acceptance tests in a separate Ubuntu 24.04 container, and saves the candidate wheel as a GitHub Actions artifact. The same run also builds and tests the Apple Silicon wheel.
+Run the [Release wheels workflow](../.github/workflows/wheel.yml) with a PEP 440 version and leave `publish` off. The Linux job builds from the public SpiderMonkey pin in a clean Ubuntu 24.04 x86_64 container, runs the stdio acceptance tests in a separate Ubuntu 24.04 container, and saves the candidate wheel as a GitHub Actions artifact. By default, the same run also builds and tests the Apple Silicon wheel. Choose `linux` or `macos` for `platforms` to build only one.
 
 The equivalent local build uses a clean Ubuntu 24.04 x86_64 environment with the workflow's compiler, Rust and other packages.
 
@@ -220,7 +220,7 @@ The release script remaps build paths, includes the Cargo and Rust toolchain not
 
 ### Release test suite
 
-A published GitHub release starts the [Release wheels workflow](../.github/workflows/wheel.yml). Both wheel jobs must pass before the workflow uploads either wheel to PyPI. To run both jobs without publishing, dispatch the workflow with `publish` off and download the candidate artifacts.
+A published GitHub release starts the [Release wheels workflow](../.github/workflows/wheel.yml). `RELEASE_PLATFORMS` in the workflow says which platforms it builds: `both`, `linux` or `macos`. Each chosen platform's jobs must pass before the workflow uploads any wheel to PyPI. To run the jobs without publishing, dispatch the workflow with `publish` off and download the candidate artifacts.
 
 | Platform | Required checks before PyPI publication |
 |---|---|
@@ -235,20 +235,20 @@ With Docker and `uv` installed, run the Linux installed-wheel checks locally fro
 bash tools/smoke-wheel.sh --wheel /absolute/path/to/candidate.whl
 ```
 
-After upload, CI checks that PyPI serves both tested wheel digests and reruns the Linux MCP stdio suite against the published version. A GitHub release run then attaches those same wheels to the release. [TabBraid 0.1.3 workflow run](https://github.com/ThinkerYzu/tabbraid/actions/runs/48482504599)
+After upload, CI checks that PyPI serves the tested wheel digests and, for a run with Linux, reruns the MCP stdio suite against the published version. It then attaches those same wheels to the GitHub release. [TabBraid 0.1.3 workflow run](https://github.com/ThinkerYzu/tabbraid/actions/runs/48482504599)
 
 ## Publish release wheels
 
 In [PyPI account publishing](https://pypi.org/manage/account/publishing/), add a pending GitHub Trusted Publisher with project `tabbraid`, owner `ThinkerYzu`, repository `tabbraid`, workflow `wheel.yml`, and environment `pypi`. Use an existing project publisher after the first release. [PyPI setup](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master` that includes the release workflow, then publish its GitHub release. After the [release checks](#release-test-suite) pass on both platforms, the workflow uploads the wheels through PyPI Trusted Publishing.
+Choose a stable version, push a matching `vMAJOR.MINOR.PATCH` tag on a reviewed commit from public `master` that includes the release workflow, then publish its GitHub release. After the [release checks](#release-test-suite) pass on the platforms in `RELEASE_PLATFORMS`, the workflow uploads the wheels through PyPI Trusted Publishing.
 
-To publish both wheels to PyPI directly from a matching tag, set `version` to the release version and dispatch the workflow with `publish` enabled.
+To add the wheel of a platform that a release left out, dispatch the workflow from the release's tag with `publish` enabled. It leaves the published wheel alone. PyPI accepts new files for a version for [14 days](https://blog.pypi.org/posts/2026-07-22-releases-now-reject-new-files-after-14-days/). After that, publish a new version. For example, to add the macOS wheel:
 
 ```sh
-gh workflow run wheel.yml --ref "v${version}" -f "version=${version}" -f publish=true
+gh workflow run wheel.yml --ref "v${version}" -f "version=${version}" -f platforms=macos -f publish=true
 ```
 
-Manual runs default to building and testing candidates. Both wheels are available as GitHub Actions artifacts. Release assets are attached when the run starts from a GitHub release publication.
+Manual runs default to building and testing candidates for both platforms. The wheels are available as GitHub Actions artifacts. A run with `publish` enabled needs the tag's GitHub release, because it attaches the wheels to it.
 
 If publishing or attachment fails after the builds passed, rerun the failed jobs in the same workflow run to reuse the tested wheels. The workflow accepts an existing file with the same digest and fails if the same wheel filename has a different digest.
