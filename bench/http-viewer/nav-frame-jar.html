@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The cookie jar of a frame's document that comes after redirects</title>
+<body>
+<script>
+// A page (localhost) loads frames one after the other. Each has a name (`call`) and a URL that redirects from
+// site to site: "third" is 127.0.0.2, "fourth" is 127.0.0.3, "own" the page's origin. The answer to the last URL
+// sets a SameSite=Strict, a SameSite=Lax and an unset cookie named after the call. The documents tell the page,
+// through the frames above them, which of these cookies they see, so which jar they are in; the page reports
+// that, and what it sees itself.
+// The server records the requests, which have step=doc.
+const query = new URL(location.href).searchParams, step = query.get("step"), port = location.port;
+const hosts = { own: "localhost", third: "127.0.0.2", fourth: "127.0.0.3" };
+const at = (name, path) => `http://${hosts[name]}:${port}${path}`;
+// The URL of a document at the last of `sites`, reached over the others
+const over = (sites, document) => sites.slice(0, -1).reduceRight((to, name) => at(name, "/nav-redirect?to=" + encodeURIComponent(to)),
+  at(sites.at(-1), "/nav-frame-jar?step=" + document));
+const seen = () => {
+  try {
+    return document.cookie.split("; ").filter(c => c.startsWith("set-")).map(c => c.slice(4, -2)).sort();
+  } catch (e) { return String(e); }
+};
+const frame = src => {
+  const el = document.createElement("iframe");
+  el.src = src;
+  document.body.append(el);
+  return el;
+};
+const steps = {
+  async page() {
+    const report = {};
+    // [the call, the sites of its URL, the sites of the frames between the page and the frame; "self": a
+    // frame of the third site navigates itself there]
+    for (const [call, sites, above = []] of [
+      ["direct", ["own"]],
+      ["back", ["third", "own"]],
+      ["back2", ["third", "fourth", "own"]],
+      ["round", ["own", "third", "own"]],
+      ["away", ["fourth", "third"]],
+      ["out", ["own", "third"]],
+      ["self", ["third", "own"], "self"],
+      ["below", ["third", "own"], [["third", "own"]]],
+      ["below-direct", ["own"], [["third", "own"]]],
+      ["nested", ["own"], [["third"]]],
+      ["nested-back", ["fourth", "own"], [["third"]]],
+      ["nested-round", ["own", "fourth", "own"], [["third"]]],
+      ["nested-away", ["own", "fourth"], [["third"]]],
+      ["nested-same", ["third", "own"], [["third"]]],
+      ["nested-deep", ["fourth", "own"], [["third"], ["own"]]],
+      ["nested-last", ["own"], [["third"]]],
+    ]) {
+      const done = new Promise(resolve => {
+        addEventListener("message", function got(e) {
+          if (e.data.call !== call) return;
+          removeEventListener("message", got);
+          resolve([e.data.origin, e.data.seen]);
+        });
+        setTimeout(resolve, 5000, "no document");
+      });
+      let url = over(sites, "doc&call=" + call);
+      for (const up of above === "self" ? [["third"]] : [...above].reverse()) {
+        url = over(up, (above === "self" ? "self" : "up") + "&url=" + encodeURIComponent(url));
+      }
+      frame(url);
+      report[call] = await done;
+    }
+    report.page = [origin, seen()];
+    fetch("/nav-frame-jar?step=report&entry=" + encodeURIComponent(JSON.stringify(report)));
+  },
+  up() {
+    addEventListener("message", e => parent.postMessage(e.data, "*"));
+    frame(query.get("url"));
+  },
+  self() { location = query.get("url"); },
+  doc() { parent.postMessage({ call: query.get("call"), origin, seen: seen() }, "*"); },
+};
+steps[step]();
+</script>

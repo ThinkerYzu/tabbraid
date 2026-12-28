@@ -549,6 +549,8 @@ fn dispatch(
     // (only the launcher knows that the user agreed to send a form again: posted.rs)
     if let Some(fields) = req.as_object_mut() {
         fields.remove("postedForm");
+        // (and what is above the runtime's frame: the grant says it, fetch.rs main_fetch)
+        fields.remove("underOtherSite");
     }
     req["site"] = scope["site"].clone();
     req["top"] = scope["top"].clone();

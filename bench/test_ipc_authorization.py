@@ -1005,10 +1005,11 @@ class Authorization(unittest.TestCase):
         f = self.frames
         change = lambda rt, origin="http://b.test": f.sent_navigation(rt, {"kind": "windowNavigate", "origin": origin})["sent"]
         def sender(rt, token, op="fetch", **more):
-            req = {"op": op, "url": "http://a.test/", "navigate": True, "frame": True, "initiatorSite": "http://a.test"}
+            req = {"op": op, "url": "http://a.test/", "navigate": True, "frame": True, "initiatorSite": "http://a.test", "underOtherSite": False}
             req.update({"sent": token} if op == "navigate" else {"initiator": {"sent": token, "ctx": None, "origin": "http://a.test"}}, **more)
             self.assertIsNone(f.authorize(rt, req))
             self.assertNotIn("sent", req)
+            self.assertNotIn("underOtherSite", req)
             if op == "navigate":
                 return req["origin"], req["initiatorSite"]
             self.assertNotIn("initiatorSite", req)
@@ -1195,12 +1196,23 @@ class Authorization(unittest.TestCase):
         self.assertIsNone(asks(self.page, resend=old))
         self.assertEqual(asks(self.page, op="navigate", resend=new), ident)
 
+    def test_frames_under_another_site(self):
+        # (task 0982b872) whether a frame has another site's frame above it follows from the frames above it
+        # alone: not from its own site, and not for a frame below a frame of the page's site
+        under = self.frames.under_other_site
+        own = runtime(11, "http://a.test", self.page)
+        opaque = runtime(12, "http://a.test", self.page)
+        opaque.origin = "null"
+        below = runtime(13, "http://a.test", self.b)
+        self.assertEqual([under(rt) for rt in (self.page, own, self.b, opaque, below, runtime(14, "http://a.test", own))],
+                         [False, False, True, True, True, False])
+
     def test_kept_frame_documents(self):
         # a page gone back to names a frame it had (B496): the driver opens the URL it kept for it, once,
         # and only what is the page's own
         f, opened = self.frames, []
         f.viewer = object()
-        f.start_standalone = lambda parent, req, fid, site, ancestor, w, h, kept: opened.append((req, kept))
+        f.start_standalone = lambda parent, req, fid, site, w, h, kept: opened.append((req, kept))
         kept = {"url": "http://c.test/secret", "referrer": "http://a.test/p", "controls": {}, "frames": {}}
         self.page.kept_frames = {5: kept}
         ask = lambda rt, states: f.open_standalone(rt, {"op": "frameOpen", "url": "http://b.test/src", "origin": rt.origin, "states": states})

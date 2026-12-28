@@ -2688,15 +2688,11 @@ class Runtime:
         # frame in a B frame in an A page): the partition key's foreign-ancestor bit, which the
         # launcher puts on its forwarded requests and in its direct-channel grants (task d74f0)
         self.ancestor = False
-        # a standalone frame runtime: whether a frame of another site can be above it, whatever its own
-        # site is (`ancestor` for the document it navigates to); and the runtime its own navigation
-        # replaced it with (navigate_frame)
-        self.under_other_site = False
         # a standalone frame runtime: the origin of the window that navigated the frame to its document,
         # which a reload and a Back are requested from
         self.initiator = None
         self.sandboxed = False      # its frame element's sandbox lacks allow-same-origin: its origin is opaque
-        self.successor = None
+        self.successor = None       # the runtime that a frame runtime's own navigation replaced it with (navigate_frame)
         # The tab's history and the frames of other sites (GAPS B616). Of a page's runtime: the documents
         # that each such frame of the page had, by the frame's number (Frames.frame_documents), and the
         # page's last word on [its current index, the history's length]. Of a frame's: its number, its
@@ -2887,7 +2883,7 @@ class Frames:
         self.tab_made = None        # TABLESS: when the first tab was made, and for which request
         self.unsupported_ops = {}   # NO_FIREFOX: requests needing services outside mrt-api
         # NO_FIREFOX with the HTTP viewer (B201, task d0ea9): a frame's document fetched through the
-        # API process, set by run(): (runtime, request, frame site, ancestor) -> the fetch reply
+        # API process, set by run(): (runtime, request, frame site, embedder) -> the fetch reply
         self.standalone_doc = None
         # MRT_DIRECT_ENV: set by run(): (runtime, its environment variables) -> env_grant for it
         self.env_grant = None
@@ -3023,11 +3019,10 @@ class Frames:
         # a frame of the page's site opened from another site's frame becomes a root window of the
         # page's runtime with that frame above it: its document loads in the partition with the
         # foreign-ancestor bit, as its requests will (bridge.js foreignAncestor)
-        top_site = self.page.site or (self.site(self.page_url) if self.page_url else None)
-        ancestor = (bool(req.get("ancestor")) or parent is not self.page) and top_site is not None and self.site(req["url"]) == top_site
+        under = bool(req.get("ancestor")) or self.under_other_site(parent)
         doc = document_bytes(self.doc_fetch({"op": "fetch", "url": req["url"], "cache": "reload", "bytes": True,
                           **frame_submission(req, [["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]]),
-                          **({"ancestor": True} if ancestor else {})}))
+                          "underOtherSite": under}))
         if "err" in doc:
             return {"err": "frame document: " + doc["err"]}
         origin, secure, isolated = self.m.execute_script("return [window.origin, window.isSecureContext, window.crossOriginIsolated];", sandbox="bridge")
@@ -3134,7 +3129,7 @@ class Frames:
             for ident, job in list(self.context_jobs.items()):
                 if job["rt"].done or now - job["started"] > 125:
                     self.context_jobs.pop(ident, None)
-            fetch_req = self.standalone_request(rt, req, rt.ancestor)
+            fetch_req = self.standalone_request(rt, req)
             reply = self.document_job(rt, fetch_req, "start")
             ident = (reply.get("ok") or {}).get("job")
             if ident is None:
@@ -3157,7 +3152,7 @@ class Frames:
         the window (no bridge tab to switch into)."""
         if req.get("call") in ("start", "poll", "cancel"):
             return self.context_job(rt, req)
-        return self.context_opened(rt, req["url"], self.standalone_doc(rt, req, None, rt.ancestor))
+        return self.context_opened(rt, req["url"], self.standalone_doc(rt, req, None))
 
     def context_opened(self, rt, requested, doc):
         """frameContext's answer for the window whose document `doc` was fetched from `requested`."""
@@ -3205,25 +3200,23 @@ class Frames:
             self.frame_names[fid] = str(req.get("name") or "")
         w, h = max(1, int(req.get("width") or 300)), max(1, int(req.get("height") or 150))
         site = self.site(req["url"])
-        top_site = self.page.site or (self.site(self.page_url) if self.page_url else None)
-        ancestor = (bool(req.get("ancestor")) or parent is not self.page) and top_site is not None and site == top_site
         # The frame's document loads on the frame's own thread, as Firefox loads a frame beside its
         # embedder: the embedder goes on at once (task 1e33a: Yahoo's ad-sync frames' servers took
         # up to 30 s, and the page's thread waited for each document; the bridge's waits are not
         # page time, so its clock stopped). Its load (or the end of its runtime) unblocks the
         # embedder's load as before; a document that cannot be shown does with "gone". `fetching`: the
         # embedder is told when the document has come ("commit"), and keeps the old one until then.
-        thread = threading.Thread(target=self.start_standalone, args=(parent, req, fid, site, ancestor, w, h, kept), name=f"frame{fid}", daemon=True)
+        thread = threading.Thread(target=self.start_standalone, args=(parent, req, fid, site, w, h, kept), name=f"frame{fid}", daemon=True)
         self.threads.append(thread)
         thread.start()
         return {"ok": {"id": fid, "fetching": True}}
 
-    def start_standalone(self, parent, req, fid, site, ancestor, w, h, kept):
+    def start_standalone(self, parent, req, fid, site, w, h, kept):
         """The frame thread of open_standalone's frame `fid` (_start_standalone). One that runs out
         of descriptors (EMFILE or ENFILE: its request log, the site lookup, an API process) before
         its runtime is registered ends as "gone", so that its embedder's load is not held (B365)."""
         try:
-            self._start_standalone(parent, req, fid, site, ancestor, w, h, kept)
+            self._start_standalone(parent, req, fid, site, w, h, kept)
         except OSError as e:
             if e.errno not in (errno.EMFILE, errno.ENFILE):
                 raise
@@ -3235,7 +3228,7 @@ class Frames:
             if self.viewer and not registered:
                 self.viewer.wake()
 
-    def _start_standalone(self, parent, req, fid, site, ancestor, w, h, kept):
+    def _start_standalone(self, parent, req, fid, site, w, h, kept):
         """open_standalone's frame `fid` of `parent`, on the frame's thread: its document fetched, its
         realsite started and served (serve_frame). Without a document to show (the fetch failed, or
         a type the runtime does not show in a frame) the embedder gets "gone", which unblocks its
@@ -3249,7 +3242,7 @@ class Frames:
             if self.viewer:
                 self.viewer.wake()
         try:
-            doc = self.standalone_doc(parent, req, site, ancestor)
+            doc = self.standalone_doc(parent, req, site)
         except ValueError:
             # (the embedder's runtime was retired while the document loaded: its request log is
             # closed, and the frame has no embedder left)
@@ -3270,8 +3263,7 @@ class Frames:
             gone()
             return
         url = document_url(doc["ok"]["url"], req["url"])
-        rt = self.frame_runtime(parent, fid, doc["ok"], url, site, ancestor, bool(req.get("sandboxed")))
-        rt.under_other_site = bool(req.get("ancestor")) or parent is not self.page
+        rt = self.frame_runtime(parent, fid, doc["ok"], url, bool(req.get("sandboxed")))
         rt.initiator = (req.get("initiator") or {}).get("origin") or req.get("origin") or parent.origin
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or "", "sandboxed": rt.sandboxed}
@@ -3293,10 +3285,24 @@ class Frames:
         elif started:
             self.serve_frame(rt)
 
-    def frame_runtime(self, parent, fid, ok, url, site, ancestor, sandboxed=False):
+    def top_site(self):
+        """The site of the tab's page, or None before the page has a URL."""
+        return self.page.site or (self.site(self.page_url) if self.page_url else None)
+
+    def under_other_site(self, embedder):
+        """Whether a frame that runtime `embedder` embeds has a frame of another site than the page's, or
+        of an opaque origin, above it. The frame's own site does not count: the document request carries
+        this as `underOtherSite`, and each URL of its redirects gets the cookie partition that follows
+        from it (fetch.rs main_fetch)."""
+        while embedder.parent is not None:
+            if embedder.origin == "null" or embedder.site != self.top_site():
+                return True
+            embedder = embedder.parent
+        return False
+
+    def frame_runtime(self, parent, fid, ok, url, sandboxed=False):
         """A Runtime, not started, for frame `fid` of `parent` with the document of the fetch reply `ok`,
-        whose URL is `url`: what follows from the document. `site`, `ancestor`: the site it was asked
-        of, and the foreign-ancestor bit for that site. `sandboxed`: its origin is opaque, though its
+        whose URL is `url`: what follows from the document. `sandboxed`: its origin is opaque, though its
         requests stay in its site's partition."""
         origin, secure, isolated = document_global(url, ok.get("headers"))
         # (the site first: its lookup can fail for want of descriptors before the log is open, B365)
@@ -3310,8 +3316,8 @@ class Frames:
         # (task 64af4) what a checkpoint's manifest records of it
         rt.secure, rt.isolated = bool(secure), bool(isolated)
         rt.ckpt_partition = f"{frame_site}^{self.page.site or frame_site}"
-        # (the bit for the document's final site: a redirect to another site leaves the top's)
-        rt.ancestor = bool(ancestor) and frame_site == site
+        # (by the document's final site, as the jar that the fetch used: redirects may come from any site)
+        rt.ancestor = frame_site == self.top_site() and self.under_other_site(parent)
         rt.frames.append((fid, url))
         rt.no_store = no_store(ok.get("headers"))
         rt.posted = posted_answer(ok, url)
@@ -3525,7 +3531,6 @@ class Frames:
             return {"err": f"{url.split(':', 1)[0]}: URLs are not loaded"}
         before, reload = rt.navigation or {}, bool(req.get("reload"))
         site = self.site(url)
-        ancestor = rt.under_other_site and site == (self.page.site or (self.site(self.page_url) if self.page_url else None))
         inherit = req.get("document") is not None
         # what a document without a server has from the one that navigated to it; about:blank its origin too
         inherited = {k: getattr(rt, k) for k in ("origin", "site", "ancestor", "csp", "doc", "secure", "isolated", "no_store", "ckpt_partition")}
@@ -3553,7 +3558,7 @@ class Frames:
                      "headers": [["content-type", req["contentType"]]] if req.get("contentType") else [], "initiator": by,
                      "cache": "reload" if reload else "default", "postedForm": req.get("postedForm"), "postedAnswer": (kept or {}).get("posted")}
             try:
-                doc = self.standalone_doc(rt, asked, site, ancestor)
+                doc = self.standalone_doc(rt, asked, site, rt.parent)
             except ValueError:
                 # (the frame was closed meanwhile, and its request log with it)
                 if rt.done or self.closing:
@@ -3589,7 +3594,7 @@ class Frames:
             for old in sorted(documents["docs"])[:-50]:
                 del documents["docs"][old]
         # (the frame element's sandbox attribute, as it was when the embedder last loaded a document in it)
-        new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), site, ancestor, rt.sandboxed)
+        new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), rt.sandboxed)
         if inherits:
             for k, v in inherited.items():
                 setattr(new, k, v)
@@ -3606,7 +3611,6 @@ class Frames:
         else:
             new.tab_document = documents["next"]
             documents["next"] += 1
-        new.under_other_site = rt.under_other_site
         kind = 2 if kept else navigation_type(req)
         new.navigation = {"name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
                           "referrer": ok.get("referrer") or "", "sandboxed": new.sandboxed,
@@ -4598,6 +4602,7 @@ class Frames:
         # parent: one of `rt`'s windows too, whose origin the frame's document request then carries
         self.agreed_form(rt, req)
         req.pop("initiatorSite", None)
+        req.pop("underOtherSite", None)
         token = req.pop("sent", None)
         if op_ == "navigate" and token is not None:
             sender = req["origin"] = self.navigation_sender(rt, token)
@@ -6001,14 +6006,15 @@ def run(name, url, app=None):
                 return fetch_reply(api.call(frames.site(req["url"]) or origin, doc_site, {**req, "origin": origin, "referrer": url, **submission}))
             frames.doc_fetch = frame_doc
 
-        def standalone_request(rt, req, ancestor):
+        def standalone_request(rt, req, embedder=None):
             """The request for a frame's document without Firefox (B201, task d0ea9): a navigation of
-            the frame (destination iframe), from the embedding window `rt`."""
+            the frame (destination iframe), from the window `rt`: the embedder, unless the frame
+            navigates itself and `embedder` is another runtime."""
             fetch_req = {"op": "fetch", "navigate": True, "frame": True, "url": req["url"], **frame_submission(req), "bytes": True,
                          "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or rt.url or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
                          "initiatorSite": api_site(rt), "cache": "reload" if req.get("cache") == "reload" else "default", "user": bool(req.get("user")),
-                         **({"ancestor": True} if ancestor else {}), **(req.get("initiator") or {})}
+                         "underOtherSite": frames.under_other_site(embedder or rt), **(req.get("initiator") or {})}
             if rt.doc:
                 fetch_req["doc"] = rt.doc
             return fetch_req
@@ -6027,19 +6033,19 @@ def run(name, url, app=None):
                 return {"err": f"a {kind} document, which the runtime does not show in a frame"}
             return reply
 
-        def standalone_doc(rt, req, frame_site, ancestor):
+        def standalone_doc(rt, req, frame_site, embedder=None):
             """A frame's document without Firefox, waited for, in the frame site's partition under the
-            page's top-level site; `frame_site` None for a window of `rt`'s own site."""
-            fetch_req = standalone_request(rt, req, ancestor)
+            page's top-level site; `frame_site` None for a window of `rt`'s own site. `embedder`: as for
+            standalone_request."""
+            fetch_req = standalone_request(rt, req, embedder)
             # (a job, B367: a sync frame's redirects can take seconds, and the site's other runtimes,
             # the page among them, must not wait for them)
             return standalone_answer(rt, fetch_req, api_job(api_of(rt), frame_site or api_site(rt), top_of(rt), fetch_req))
 
         def document_job(rt, fetch_req, call, ident=None):
             """One call (start, poll or cancel) of the job for a document of `rt`'s own site (context_job)."""
-            # (the job's owner: its site and top, its origin and ancestor bit)
-            req = dict(fetch_req, call="start") if call == "start" else {
-                "op": "fetch", "call": call, "id": ident, **{k: fetch_req[k] for k in ("origin", "ancestor") if k in fetch_req}}
+            # (the job's owner: its site and top, and its origin)
+            req = dict(fetch_req, call="start") if call == "start" else {"op": "fetch", "call": call, "id": ident, "origin": fetch_req["origin"]}
             return api_of(rt).call(api_site(rt), top_of(rt), req)
         frames.standalone_doc = standalone_doc
         frames.standalone_request, frames.standalone_answer, frames.document_job = standalone_request, standalone_answer, document_job

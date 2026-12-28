@@ -919,7 +919,8 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
         return Err(format!("TypeError: Request constructor: Invalid request method {}.", r.method));
     }
     let ancestor = req.get("ancestor").and_then(Value::as_bool).unwrap_or(false);
-    match main_fetch(r, net, stores, &s("site"), &s("top"), ancestor) {
+    let under_other_site = req.get("underOtherSite").and_then(Value::as_bool);
+    match main_fetch(r, net, stores, &s("site"), &s("top"), ancestor, under_other_site) {
         Ok(v) => Ok(v),
         Err(Failure::Pending) if req["_liveJob"] == true => Err(format!("{NETWORK_ERROR} (live fetch timed out)")),
         Err(Failure::Pending) if matches!(destination, "document" | "iframe") => Err(format!("{NETWORK_ERROR} (no answer in {} s)", NAVIGATION_LIMIT.as_secs())),
@@ -932,7 +933,9 @@ fn handle_with_destination(req: &Value, net: &mut Net, stores: &mut impl CookieS
 /// `ancestor`: the initiator's window has another site's frame above it (main.rs): every request is
 /// foreign, its cookies in the foreign-ancestor partition (CookieJarSettings::
 /// UpdatePartitionKeyForDocumentLoadedByChannel gives the document's loads that partition key).
-fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, site: &str, top: &str, ancestor: bool) -> Result<Value, Failure> {
+/// `under_other_site`: for a frame's document, whether a frame of another site is above the frame, as
+/// the launcher knows it; None when the runtime of site `site` embeds the frame, which then says it.
+fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, site: &str, top: &str, ancestor: bool, under_other_site: Option<bool>) -> Result<Value, Failure> {
     let deadline = Instant::now() + r.timeout;
     let network = |e: &str| Failure::Network(format!("{NETWORK_ERROR} ({e})"));
     let request_origin = r.origin.clone();
@@ -1089,9 +1092,14 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         // (a frame's document is a navigation of a frame: its site's partition under the page's
         // top-level site, its SameSite rules a subresource's, as Gecko's frame channel has them, and
         // those of its initiator besides: CookieCommons::IsSameSiteForeign for a TYPE_SUBDOCUMENT)
+        // (its jar follows from the hop's URL and the frames above it: `site` can be the site of the
+        // first URL, which a redirect has left)
         let frame_nav = r.navigation.is_some() && r.destination == "iframe";
         let (store_site, store_top, foreign, store_ancestor) = if r.navigation.is_some() && !frame_nav {
             (url_site.clone(), url_site.clone(), false, false)
+        } else if frame_nav {
+            let under = under_other_site.unwrap_or_else(|| ancestor || site_of_str(site) != top_site);
+            (url_site.clone(), top.to_string(), under || url_site != top_site, under && url_site == top_site)
         } else {
             (url_site.clone(), top.to_string(), ancestor || url_site != top_site || site_of_str(site) != top_site, ancestor)
         };

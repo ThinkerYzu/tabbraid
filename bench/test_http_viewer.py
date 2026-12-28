@@ -2255,6 +2255,11 @@ class Runtime(unittest.TestCase):
                     if url.path == "/nav-win-initiator" and query.get("step") == ["again"]:
                         extra = [("Cache-Control", "no-store")]    # (so that Back asks the server)
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes(), extra=extra)
+                elif url.path == "/nav-frame-jar":
+                    extra = [("Set-Cookie", f"set-{query['call'][0]}-{kind}=1; Path=/{more}")
+                             for kind, more in (("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("unset", ""))
+                             ] if query.get("step") == ["doc"] else ()
+                    send(200, (HERE / "http-viewer" / "nav-frame-jar.html").read_bytes(), extra=extra)
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
                     send(200, b"<!doctype html><meta charset=utf-8><!--" + b"x" * (4 << 20) +
@@ -2813,6 +2818,8 @@ class Runtime(unittest.TestCase):
                 page = f"nav-win-history?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_named_activation":
                 page = f"nav-win-named?step=page&port2={self.second.server_port}"
+        if self._testMethodName == "test_frame_redirect_jar":
+            page = "nav-frame-jar?step=page"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -3048,6 +3055,13 @@ document.getElementById("go").onclick = q.get("late") ? async () => {
         if self._testMethodName == "test_direct_media_long":
             page = "media-long.html"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(source)))
+        if self._testMethodName == "test_frame_redirect_jar":
+            # (the page's third and fourth site)
+            for host in ("127.0.0.2", "127.0.0.3"):
+                far = http.server.ThreadingHTTPServer((host, self.server.server_port), self.server.RequestHandlerClass)
+                self.addCleanup(far.server_close)
+                self.addCleanup(far.shutdown)
+                threading.Thread(target=far.serve_forever, daemon=True).start()
         if self._testMethodName == "test_frame_document_referrer":
             cross = f"http://127.0.0.1:{self.server.server_port}"
             (source / "refs.html").write_text(f"""<!doctype html><p id=state>waiting</p>
@@ -10996,6 +11010,41 @@ onmessage = e => {{
                 first = (False, *first)
                 following = (True, "same-origin", set() if at == third else both, doc(at, "again") + f"&call={call}")
                 self.assertEqual(got.get(call), [first, first, following, first, first])
+
+    def test_frame_redirect_jar(self):
+        """Task 0982b872: a frame's document has the cookie jar of its final URL, whatever sites redirected to
+        it: the page's own jar for a frame of the page's site, unless a frame of another site is above it. Each
+        document of nav-frame-jar.html sees the cookies that Firefox 162 shows it, and the requests send them"""
+        end = time.monotonic() + 90
+        while not self.requests_for("report"):
+            self.assertLess(time.monotonic(), end, [r["path"] for r in self.nav_requests])
+            time.sleep(0.05)
+        saw = json.loads(parse_qs(urlsplit(self.requests_for("report")[0]["path"]).query)["entry"][0])
+        port = self.server.server_port
+        local, third, fourth = f"http://localhost:{port}", f"http://127.0.0.2:{port}", f"http://127.0.0.3:{port}"
+        kinds, unset = ("lax", "strict", "unset"), ("unset",)
+        expected, sent, jars = {}, {}, {}
+        # each: the origin, the jar, the cookies that the answer may set, whether the request carries SameSite cookies
+        for call, origin, jar, sets, same_site in (
+                ("direct", local, "page", kinds, True), ("back", local, "page", kinds, False), ("back2", local, "page", kinds, False),
+                ("round", local, "page", kinds, False), ("away", third, "third", unset, False), ("out", third, "third", unset, False), ("self", local, "page", unset, False),
+                ("below", local, "page", kinds, False), ("below-direct", local, "page", kinds, True),
+                ("nested", local, "nested", unset, False), ("nested-back", local, "nested", unset, False),
+                ("nested-round", local, "nested", unset, False), ("nested-away", fourth, "fourth", unset, False),
+                ("nested-same", local, "nested", unset, False), ("nested-deep", local, "nested", unset, False),
+                ("nested-last", local, "nested", unset, False)):
+            jar = jars.setdefault(jar, set())
+            sent[call] = {c for c in jar if same_site or c.endswith("-unset")}
+            jar |= {f"{call}-{kind}" for kind in sets}
+            expected[call] = [origin, sorted(jar)]
+        expected["page"] = [local, sorted(jars["page"])]
+        # (these two run in the window of the frame's embedder, which has another site's jar: gap a0200)
+        for call in ("out", "nested-same"):
+            del saw[call], expected[call]
+        self.maxDiff = None
+        self.assertEqual(saw, expected)
+        self.assertEqual({parse_qs(urlsplit(r["path"]).query)["call"][0]: {c[4:-2] for c in (r["Cookie"] or "").split("; ") if c.startswith("set-")}
+                          for r in self.requests_for("doc")}, sent)
 
     def test_windows_navigated_history(self):
         """Task 7e24cb52: a window of another tab that sets the location of the page, or of a window that it
