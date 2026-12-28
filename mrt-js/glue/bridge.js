@@ -3834,8 +3834,12 @@
   const moduleRequest = (url, moduleType, withCredentials, integrity = {}) => {
     const dest = moduleDestination(url, moduleType);
     return { url, method: "GET", dest, headers: [["accept", dest === "json" ? "application/json,*/*;q=0.5" : "*/*"]], body: null,
-      credentials: withCredentials ? "include" : "same-origin", ...integrity };
+      credentials: moduleWorkerCredentials ?? (withCredentials ? "include" : "same-origin"), ...integrity };
   };
+  // A module worker's credentials option, which all its module requests use: its own script's, its imports'
+  // and those of its import()s (WorkerPrivate::WorkerCredentials). Null in a window and in a classic worker,
+  // whose import()s are same-origin whatever its option says.
+  let moduleWorkerCredentials = null;
   // What a module's request says it is for (Sec-Fetch-Dest). In a worker, its own module and every static
   // import say "worker", also a JSON module's and those below an import() (WorkerScriptLoader::
   // GetContentPolicyType); only the module that an import() names is a "script" or "json" there.
@@ -27033,6 +27037,7 @@
         pageURL = scriptURL;
         bridgeContext = config.ctx;
         if (config.type === "module") {
+          moduleWorkerCredentials = config.credentials;
           global.__mrt.queueAt(startModuleWorker, at);
           return;
         }

@@ -5179,21 +5179,23 @@ onmessage = e => {{
         it imports are asked for with the cookies of their origin, and refused when a response does not allow
         that. An import() does as the module or classic script that makes it (task 5d91cf8c), and resolves against
         its URL. Each request says that it is for a script, or for a
-        worker if a module worker imports it statically (task ca91f2a7)."""
+        worker if a module worker imports it statically (task ca91f2a7). A module worker's credentials option
+        counts for all its imports (task da83b10b)."""
         done = lambda e: e.get("state", {}).get("text", "") != ""
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
         batches, elements = self.collect(a, done)
         self.assertEqual(elements["state"]["text"].split("; "), [
             "anonymous load", "anonymous refused load", "classic-anonymous load", "classic-with load", "import() anonymous ok",
             "import() classic-anonymous ok", "import() classic-with ok", "import() with ok", "import() with refused TypeError",
-            "with load", "with refused error", "with refused import error", "worker ok"])
+            "with load", "with refused error", "with refused import error", "worker ok", "worker-include ok", "worker-omit ok"])
         names = ("top", "below", "refused/top", "import")
         want = [(f"anonymous/{name}", False) for name in names] + [(f"with/{name}", True) for name in names]
         want += [("with/refused/import", True), ("with/refused/below", True), ("with/top-refused", True)]
         want += [(f"classic-{mode}/{name}", mode == "with") for mode in ("anonymous", "with") for name in ("top", "import")]
         self.assertEqual(sorted(self.module_requests), sorted(
             [(name, cookie, "script") for name, cookie in want] +
-            [("worker/import", False, "worker"), ("worker/dynamic", False, "script"), ("worker/below", False, "worker")]))
+            [(f"{worker}/{name}", worker == "worker-include", dest) for worker in ("worker", "worker-include", "worker-omit")
+             for name, dest in (("import", "worker"), ("dynamic", "script"), ("below", "worker"))]))
         self.call("stop", {})
         self.proc.wait(timeout=15)
     def test_module_load_failures(self):
