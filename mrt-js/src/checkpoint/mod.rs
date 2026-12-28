@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 44;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 57;
+pub const REGISTRY_VERSION: u64 = 58;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -734,8 +734,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js elementScroll.changed", "rebuild"),
     ("bridge.js shared.elementScroll.changed", "rebuild"),
     // Style sheets (task 0f662): what script did to a sheet is in the arena; the CSSStyleSheet object
-    // of each <style> or <link> is kept for its owner (identity), and which links loaded. The edit
-    // counts are for the viewer's copy, which a restore makes anew.
+    // of each <style> or <link> is kept for its owner (identity), and which links loaded, with whether
+    // the page may read their rules. The edit counts are for the viewer's copy, which a restore makes anew.
     ("bridge.js sheets", "nodes"),
     ("bridge.js shared.sheets", "nodes"),
     ("bridge.js loadedLinks", "nodes"),

@@ -6316,6 +6316,7 @@
         this._generation = generation;
         this._constructed = false;
         this._target = owner;
+        this._unreadable = loadedLinks.get(owner) === false;
       } else {
         options = options || {};
         this._owner = null;
@@ -6350,15 +6351,28 @@
       if (!this._rules) this._rules = jsonParse(__mrtCssom(CSSOM.rules, this._target)).map(d => makeRule(d, this, null));
       return this._rules;
     }
-    get cssRules() { this._live(); return this._list || (this._list = new CSSRuleList(internal, this)); }
-    get rules() { return this.cssRules; }
+    // the rules for the runtime's own code, which may read every sheet
+    _currentRules() { this._live(); return this._ruleObjects(); }
+    // StyleSheet::AreRulesAvailable: the page may not read or change the rules of another origin's sheet
+    _checkReadable(member) {
+      if (this._unreadable) throw new DOMException(`CSSStyleSheet.${member}: Not allowed to access cross-origin stylesheet`, "SecurityError");
+    }
+    _ruleList(member) {
+      this._checkReadable(member);
+      this._live();
+      return this._list || (this._list = new CSSRuleList(internal, this));
+    }
+    get cssRules() { return this._ruleList("cssRules getter"); }
+    get rules() { return this._ruleList("rules getter"); }
     get ownerRule() { return null; }
     insertRule(rule, index = 0) {
       requireArgs(1, arguments.length, "CSSStyleSheet.insertRule");
+      rule = String(rule);
+      index = unsignedLong(index);
+      this._checkReadable("insertRule");
       const target = this._live();
       const rules = this._ruleObjects();
-      index = unsignedLong(index);
-      const data = jsonParse(cssomCall(CSSOM.insert, target, String(rule), index));
+      const data = jsonParse(cssomCall(CSSOM.insert, target, rule, index));
       rules.splice(index, 0, makeRule(data, this, null));
       noteSheetEdit(this._owner, this);
       return index;
@@ -6366,9 +6380,10 @@
     // StyleSheet::DeleteRuleInternal checks the index itself
     deleteRule(index) {
       requireArgs(1, arguments.length, "CSSStyleSheet.deleteRule");
+      index = unsignedLong(index);
+      this._checkReadable("deleteRule");
       const target = this._live();
       const rules = this._ruleObjects();
-      index = unsignedLong(index);
       if (index >= rules.length) {
         throw new DOMException(`CSSStyleSheet.deleteRule: Cannot delete rule at index ${index} because the number of rules is only ${rules.length}`, "IndexSizeError");
       }
@@ -6378,11 +6393,17 @@
     }
     // StyleSheet::AddRule: "selector { style }" at the end by default; returns -1
     addRule(selector = "undefined", style = "undefined", index) {
-      const rules = this._ruleObjects();
-      this.insertRule(`${selector} { ${style} }`, index === undefined ? rules.length : index);
+      const rule = `${selector} { ${style} }`;
+      if (index !== undefined) index = unsignedLong(index);
+      this._checkReadable("addRule");
+      this.insertRule(rule, index === undefined ? this._ruleObjects().length : index);
       return -1;
     }
-    removeRule(index = 0) { this.deleteRule(index); }
+    removeRule(index = 0) {
+      index = unsignedLong(index);
+      this._checkReadable("removeRule");
+      this.deleteRule(index);
+    }
     // StyleSheet::ReplaceSync: only a constructed sheet; @import rules are dropped
     replaceSync(text) {
       if (!this._constructed) throw new DOMException("CSSStyleSheet.replaceSync: Can only be called on constructed style sheets", "NotAllowedError");
@@ -6463,8 +6484,8 @@
   const sheets = share("sheets", () => new WeakMap());
   // the links whose load has ended (applyLinkSheet): only they have a sheet, an empty one when the load
   // failed. For a link that loads or asks for none, a preload say, `sheet` is null
-  // (LinkStyle::GetSheetForBindings).
-  const loadedLinks = share("loadedLinks", () => new WeakSet());
+  // (LinkStyle::GetSheetForBindings). The value: whether the page may read the sheet's rules.
+  const loadedLinks = share("loadedLinks", () => new WeakMap());
   const isSheetOwner = el => el.namespaceURI === XHTML && (el.localName === "style" || (el.localName === "link" && loadedLinks.has(el)));
   // Inert documents also own sheets, e.g. CSS parsed in createHTMLDocument.
   const inDocument = n => { const doc = n.ownerDocument; for (; n; n = n.parentNode) if (n === doc) return true; return false; };
@@ -6519,15 +6540,24 @@
     const type = (piPseudoAttribute(data, "type") || "").split(";")[0].trim().toLowerCase();
     return type === "" || type === "text/css";
   };
-  const sheetLoadFailed = (url, r) => {
+  // Whether every URL that a sheet's load went over has the page's origin. A failed load counts like any
+  // other. The chrome side's answers do not say which origins the redirects between the first URL and the
+  // last one had; the API process's do.
+  const sheetOfOwnOrigin = ({ url, r }) => {
+    const own = spec => /^(?:data|blob):/i.test(spec) || (global.origin !== "null" && parseURL(spec).origin === global.origin);
+    return own(url) && (!r || (own(r.url || url) && !r.crossOriginRedirect));
+  };
+  // Whether the page may read the sheet's rules (SheetLoadData::OnStartRequest's SetOriginClean). `cors` is
+  // the request's, as the link's attribute may have changed since.
+  const linkSheetReadable = load => load.cors || sheetOfOwnOrigin(load);
+  const sheetLoadFailed = load => {
+    const { r } = load;
     if (!r || r.status < 200 || r.status > 299) return true;
     const ct = headerValue(headersOf(r.headers, "none"), "content-type");
     const contentType = ct === null ? "" : ct.split(";")[0].trim().toLowerCase();
     if (contentType === "text/css" || contentType === "application/x-unknown-content-type" || contentType === "") return false;
     // quirks mode accepts any type from the document's own origin, with a warning
-    let sameOrigin = false;
-    try { sameOrigin = parseURL(url).origin === pageURL.origin; } catch (e) {}
-    return !(sameOrigin && document.compatMode === "BackCompat");
+    return !(document.compatMode === "BackCompat" && sheetOfOwnOrigin(load));
   };
   // The request for the link's sheet: {url, request}, request null when the URL does not parse.
   // (`base` and `read`: the preload scan's, whose document is not parsed yet)
@@ -6559,15 +6589,16 @@
       r = parsed ? takeParsedPrefetch(request) : undefined;
       if (r === undefined) try { r = fetchResource(request, "sheet"); } catch (e) { r = null; }
     }
-    return { url, r };
+    return { url, r, cors: !!request && request.mode === "cors" };
   };
   const dropLinkSheet = el => { __mrtLinkSheet(el, null); loadedLinks.delete(el); };
-  const applyLinkSheet = (el, { url, r }) => {
-    const failed = url === null || sheetLoadFailed(url, r);
+  const applyLinkSheet = (el, load) => {
+    const { url, r } = load;
+    const failed = url === null || sheetLoadFailed(load);
     if (url === null) dropLinkSheet(el);
     else {
       __mrtLinkSheet(el, failed ? url : r.url || url, failed ? "" : r.body || "");
-      loadedLinks.add(el);
+      loadedLinks.set(el, linkSheetReadable(load));
     }
     return failed ? "error" : "load";
   };
@@ -6632,7 +6663,7 @@
       if (r.ok && !isBlobURL(url)) imageCache.set(url, { width: r.width | 0, height: r.height | 0 });
       return !r.ok;
     }
-    if (as === "style") return sheetLoadFailed(url, r);
+    if (as === "style") return sheetLoadFailed({ url, r });
     return as === "script" && (r.status < 200 || r.status > 299);
   };
   const startPreload = el => {
@@ -6703,7 +6734,8 @@
       const { url, request } = linkSheetRequest(el);
       const job = request === null ? undefined : startResourceJob(request);
       if (job) {
-        receiveResponse({ job }, aborted).then(r => finish({ url, r }), () => finish({ url, r: null }));
+        const cors = request.mode === "cors";
+        receiveResponse({ job }, aborted).then(r => finish({ url, r, cors }), () => finish({ url, r: null, cors }));
         return;
       }
     }
@@ -7405,7 +7437,7 @@
       if (id === undefined && !start()) return false;
       if (!r) try { r = bridge("fetch", { call: "poll", id }); } catch (e) { r = null; }
       if (!r?.job) {
-        endParsedSheet(el, defer, events, { url, r: r?.failed ? null : r });
+        endParsedSheet(el, defer, events, { url, r: r?.failed ? null : r, cors: request.mode === "cors" });
         startHeldSheets();
         return true;
       }
@@ -7421,7 +7453,7 @@
       parsedSheets.delete(el);
       unblock.element = null;
       fireParsedLinkEvents();
-      const type = applyLinkSheet(el, { url, r: answer });
+      const type = applyLinkSheet(el, { url, r: answer, cors: request.mode === "cors" });
       const last = blockingSheets.delete(unblock) && blockingSheets.size === 0;
       // (the order of nsContentSink::StyleSheetLoaded, as in loadWrittenSheet: the deferred scripts and
       // DOMContentLoaded, the event, then in a task the script the parser is at)
@@ -21571,7 +21603,7 @@
   // lose what Stylo here does not parse but the copy's Firefox does (Discord's app shell lays out
   // its columns with grid-template-columns: subgrid, GAPS C1). Once script changed the rules, the
   // text is no longer the sheet, and the copy gets the rules from the runtime's linked-sheet cache,
-  // kept by node id (ownerSheet), not through `sheet`: that reads loadedLinks, a WeakSet of
+  // kept by node id (ownerSheet), not through `sheet`: that reads loadedLinks, a WeakMap of
   // reflectors, which forgets a link whose reflector GC collected (on Discord, 280 of 304 links
   // read null after the page's first idle GC). Either is taken again when script edits the sheet or
   // the link loads again (the CSSOM generation); while the runtime has neither, the copy keeps the
@@ -21584,7 +21616,7 @@
     const version = (cssomEdits.get(el) || 0) + "/" + __mrtCssom(CSSOM.generation, el);
     if (r.version !== version || r.data === null) {
       let rules = __mrtCssom(CSSOM.sourceText, el);
-      if (rules === "") try { rules = arrayFrom(ownerSheet(el).cssRules, rule => rule.cssText).join("\n"); } catch (e) {}
+      if (rules === "") try { rules = arrayFrom(ownerSheet(el)._currentRules(), rule => rule.cssText).join("\n"); } catch (e) {}
       r.version = version;
       r.data = rules === "" ? null : "data:text/css;charset=utf-8," + encodeURIComponent(proxyMode() ? proxyCSS(rules, r.url, r.url) : absoluteCSSURLs(rules, r.url));
     }
@@ -21626,7 +21658,7 @@
   // sheet as their referrer
   const sheetRules = el => {
     let rules;
-    try { rules = arrayFrom(el.sheet ? el.sheet.cssRules : [], r => r.cssText); } catch (e) { return []; }
+    try { rules = arrayFrom(el.sheet ? el.sheet._currentRules() : [], r => r.cssText); } catch (e) { return []; }
     if (!proxyMode()) return rules;
     let href = null;
     try { href = el.sheet ? el.sheet.href : null; } catch (e) {}

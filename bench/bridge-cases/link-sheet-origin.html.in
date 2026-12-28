@@ -1,0 +1,100 @@
+<!doctype html>
+<!-- cssRules, insertRule and deleteRule of the sheets of other origins, against release Firefox:
+     bench/compare_bridge.py link-sheet-origin. ws_echo.py's /h gives the resources of another origin, and
+     the frame, whose own origin can redirect. It is in quirks mode, where the type of the own origin's sheets does not matter. -->
+<html><head><meta charset="utf-8"><title>link-sheet-origin</title>
+<link class="parsed" id="p-own" rel="stylesheet" href="link-sheets-a.css">
+<link class="parsed" id="p-other" rel="stylesheet" href="http://localhost:@WS_PORT@/h?type=text/css&amp;body=%23b%7Bwidth%3A150px!important%7D">
+<link class="parsed" id="p-other-cors" rel="stylesheet" crossorigin href="http://localhost:@WS_PORT@/h?type=text/css&amp;acao=*&amp;body=%23b%7Bheight%3A40px%7D">
+<link class="parsed" id="p-data" rel="stylesheet" href="data:text/css,%23b%7Bcolor%3Ared%7D">
+<link class="parsed" id="p-404" rel="stylesheet" href="link-sheet-origin-none.css">
+<style class="parsed" id="p-style">#s { width: 60px }</style>
+</head><body><p id="b">link sheet origin</p>
+<script>
+const attempt = f => { try { return f(); } catch (e) { return `${e.name} ${e.code} "${e.message}"${e instanceof DOMException ? "" : " not a DOMException"}`; } };
+// what the page gets of sheet `s`; the rules it adds are gone again after it
+const access = s => {
+  if (!s) return String(s);
+  const out = [`cssRules ${attempt(() => s.cssRules.length)}`, `rules ${attempt(() => s.rules.length)}`,
+    `insertRule ${attempt(() => s.insertRule("#x { width: 1px }", 0))}`, `deleteRule ${attempt(() => s.deleteRule(0))}`,
+    `addRule ${attempt(() => s.addRule("#x", "width: 1px", 0))}`, `removeRule ${attempt(() => s.removeRule(0))}`];
+  const errors = new Set(out.map(line => line.replace(/^\w+ /, "").replace(/CSSStyleSheet\.\w+( getter)?/, "MEMBER$1")));
+  return out.join("; ") + `; ${errors.size} kinds`;
+};
+const load = (href, attributes = {}) => new Promise(resolve => {
+  const el = document.createElement("link");
+  el.rel = "stylesheet";
+  for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+  el.href = href;
+  el.onload = el.onerror = e => resolve({ el, event: e.type });
+  setTimeout(resolve, 4000, { el, event: "no event" });
+  document.head.append(el);
+});
+const loads = async (log, name, list) => {
+  const results = await Promise.all(Object.entries(list).map(async ([key, args]) => [key, await load(...args)]));
+  for (const [key, { el, event }] of results) log.push(`${name}, ${key}: ${event}; ${access(el.sheet)}`);
+  return Object.fromEntries(results);
+};
+// in the frame, whose own origin can redirect
+const redirects = async (own, other) => {
+  const css = "/h?type=text/css&body=%23i%7Bwidth%3A9px%7D", plain = css.replace("text/css", "text/plain"), to = (from, url) => `${from}/h?status=302&acao=*&loc=${encodeURIComponent(url)}`;
+  const log = [];
+  await loads(log, "frame", {
+    "own": [own + css], "own to own": [to(own, own + css)], "own to other": [to(own, other + css)],
+    "own to other to own": [to(own, to(other, own + css))], "other to own": [to(other, own + css)],
+    "own to other, cors": [to(own, other + css + "&acao=*"), { crossorigin: "" }],
+    "wrong type, own": [own + plain], "wrong type, other": [other + plain], "wrong type, other, cors": [other + plain + "&acao=*", { crossorigin: "" }],
+    "wrong type, own to other": [to(own, other + plain)], "wrong type, own to other to own": [to(own, to(other, own + plain))],
+  });
+  parent.postMessage(log, "*");
+};
+addEventListener("load", async () => {
+  const log = [], other = "http://localhost:@WS_PORT@", css = `${other}/h?type=text/css&body=%23i%7Bwidth%3A9px%7D`;
+  const to = url => `${other}/h?status=302&acao=*&loc=${encodeURIComponent(url)}`;
+  try {
+    for (const el of document.querySelectorAll(".parsed")) log.push(`${el.id}: ${access(el.sheet)}`);
+    const own = new URL("link-sheets-b.css", location.href).href;
+    const blob = URL.createObjectURL(new Blob(["#i { height: 9px }"], { type: "text/css" }));
+    const made = await loads(log, "inserted", {
+      "own": [own], "other": [css], "other, cors": [css + "&acao=*", { crossorigin: "" }],
+      "other, credentials": [css + "&acao=echo&acac=true", { crossorigin: "use-credentials" }], "other, allowed but not asked": [css + "&acao=*"],
+      "data": ["data:text/css,%23i%7Bcolor%3Ared%7D"], "blob": [blob], "other to own": [to(own)], "other to other": [to(css)],
+      "own 404": ["link-sheet-origin-none.css?i"], "other 404": [css + "&status=404"], "other 404, cors": [css + "&status=404&acao=*", { crossorigin: "" }],
+      "own, wrong type": ["script-integrity.js?i"], "other, wrong type": [`${other}/h?type=text/plain&body=x`],
+      "own, bad integrity": ["link-sheets-b.css?i2", { integrity: "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" }],
+      "cors refused": [css + "&r", { crossorigin: "" }], "no such host": ["http://link-sheet-origin.invalid/x.css"],
+      "no such host, cors": ["http://link-sheet-origin.invalid/x.css?c", { crossorigin: "" }],
+    });
+
+    // the sheet of another origin still styles the page, and its other members work
+    const b = document.getElementById("b"), parsed = document.getElementById("p-other"), sheet = parsed.sheet, width = () => getComputedStyle(b).width === "150px";
+    log.push(`applies ${width()}, href ${sheet.href === parsed.href}, owner ${sheet.ownerNode === parsed}, media "${sheet.media.mediaText}", listed ${[...document.styleSheets].includes(sheet)}`);
+    sheet.disabled = true;
+    log.push(`disabled: applies ${width()}, ${access(sheet)}`);
+    sheet.disabled = false;
+    log.push(`too few arguments: ${attempt(() => sheet.insertRule())}; ${attempt(() => sheet.deleteRule())}`);
+    log.push(`arguments first: ${attempt(() => sheet.insertRule({ toString() { throw new RangeError("text"); } }))}; ${attempt(() => sheet.deleteRule({ valueOf() { throw new RangeError("index"); } }))}`);
+    log.push(`bad rule: ${attempt(() => sheet.insertRule("}", 9))}; ${attempt(() => sheet.deleteRule(9))}`);
+    log.push(`replaceSync: ${attempt(() => sheet.replaceSync(""))}`);
+
+    // the attribute counts when the load starts, not when the page reads
+    made["other"].el.setAttribute("crossorigin", "");
+    log.push(`crossorigin set later: ${attempt(() => made["other"].el.sheet && made["other"].el.sheet.cssRules.length)}`);
+
+    // a sheet kept after its link left the document, and the same link's next sheet
+    parsed.remove();
+    log.push(`kept: owner ${sheet.ownerNode}, ${access(sheet)}`);
+    const next = new Promise(r => { parsed.onload = parsed.onerror = e => r(e.type); });
+    parsed.href = own + "?next";
+    document.head.append(parsed);
+    log.push(`the link's next load, own origin: ${await next}, ${access(parsed.sheet)}; the first sheet: ${attempt(() => sheet.cssRules.length)}`);
+
+    const frame = document.createElement("iframe"), answer = new Promise(r => { onmessage = e => r(e.data); setTimeout(r, 10000, ["frame: no answer"]); });
+    const source = `<body><script>const attempt = ${attempt}; const access = ${access}; const load = ${load}; const loads = ${loads}; (${redirects})(location.origin, "http://localhost:@WS2_PORT@");<\/script>`;
+    frame.src = `${other}/h?type=text/html&body=${encodeURIComponent(source)}`;
+    document.body.append(frame);
+    log.push(...await answer);
+  } catch (e) { log.push(`threw ${e} ${e.stack}`); }
+  window.__log = log;
+});
+</script></body></html>

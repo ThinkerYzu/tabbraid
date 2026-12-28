@@ -1,0 +1,7 @@
+{
+  "about": "whether a page may read and change the rules of a link's sheet, by the origins its load went over: the page's own, another one with and without crossorigin, data: and blob: URLs, redirects, failed loads, and a sheet kept after its link is gone",
+  "env": {
+    "API_PROCESS": "all"
+  },
+  "probe_every": 4
+}

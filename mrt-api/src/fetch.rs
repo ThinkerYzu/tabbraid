@@ -1412,15 +1412,16 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         let mut reply = json!({ "status": answer.status, "statusText": status_text(answer.status), "url": response_url.as_str(),
                            "redirected": url_list.len() > 1, "type": if r.script { "basic" } else { tainting },
                            "headers": listed, "body": text, "bodyBase64": text64, "took": total_ms });
+        // (such a document gets no view transition from the one before it, and the page may not read the
+        // rules of such a style sheet)
+        if crossed_origin && (r.script || r.navigation.is_some()) {
+            reply["crossOriginRedirect"] = json!(true);
+        }
         if r.navigation.is_some() {
             reply["referrer"] = json!(sent_referrer.unwrap_or_default());
             // (for the document's navigation entry)
             reply["redirects"] = json!(url_list.len() - 1);
             reply["encodedLength"] = json!(encoded_length);
-            // (such a document gets no view transition from the one before it)
-            if crossed_origin {
-                reply["crossOriginRedirect"] = json!(true);
-            }
             // (the document is a POST's answer, after any redirects: `handle` keeps it)
             if !matches!(r.method.as_str(), "GET" | "HEAD") {
                 reply["_posted"] = json!(true);

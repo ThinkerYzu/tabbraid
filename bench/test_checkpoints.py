@@ -570,6 +570,29 @@ class Driver(unittest.TestCase):
                 shutil.rmtree(self.root / "saved", ignore_errors=True)
                 self.pending_module("", html, leaf="html { width: 42px }", refusal=refusal, name="leaf.css")
 
+    def test_rules_of_another_origins_sheet(self):
+        """Task d0ebc401: the page may not read them after a restore either, through a CSSStyleSheet it had before
+        the save or one it asks for only then"""
+        (self.root / "site" / "sheet.css").write_text("p { width: 42px }")
+        other = f"http://127.0.0.1:{self.server.server_port}/sheet.css"
+        (self.root / "site" / "top.html").write_text(f"""<!doctype html><link id=own rel=stylesheet href=sheet.css>
+          <link id=held rel=stylesheet href="{other}?held"><link id=late rel=stylesheet href="{other}?late"><p id=p>text</p><script>
+          let n = 0;
+          const links = {{ own, held, late }}; // (a link that the page does not hold may lose its sheet: GAPS B411)
+          const read = id => {{ try {{ return links[id].sheet.cssRules.length; }} catch (e) {{ return e.name; }} }};
+          setInterval(() => console.log("rules " + ++n + " " + read("own") + " " + read("held") + " " +
+            (n > 60 ? read("late") : "unread") + " " + getComputedStyle(p).width), 100);
+        </script>""")
+        saved = self.root / "saved"
+        out, top, _ = self.drive("source", CHECKPOINT_SAVE=str(saved), CHECKPOINT_SAVE_AFTER="2", CHECKPOINT_EXIT="1")
+        self.assertTrue((saved / "manifest.json").exists(), out[-3000:])
+        self.assertIn("rules 5 1 SecurityError unread 42px", top)
+        self.assertNotIn("rules 61 ", "\n".join(top))
+        out, top, _ = self.drive("restored", CHECKPOINT_RESTORE=str(saved), RUN_SECONDS="10")
+        self.assertGreater(int(top[0].split()[1]), 5, top[:5])
+        self.assertIn(" 1 SecurityError unread 42px", top[0])
+        self.assertIn("rules 61 1 SecurityError SecurityError 42px", top)
+
     def test_pending_worker_import(self):
         """B556: the same for a script that a worker's importScripts waits for"""
         self.pending_module("""const code = `importScripts("${location.origin}/leaf.js"); postMessage(leaf);`;
