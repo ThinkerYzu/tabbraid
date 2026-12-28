@@ -408,7 +408,7 @@ impl Sockets {
             let Some((url, lines)) = sock.shared.lock().unwrap().cookies.take() else { continue };
             let (site, top, foreign, ancestor) = &sock.store;
             if let Ok(st) = stores.get(site, top, *ancestor) {
-                cookie::from_response(st, &url, &lines, *foreign);
+                cookie::from_response(st, &url, &lines, *foreign, *foreign);
             }
         }
     }

@@ -559,7 +559,9 @@ fn validate(c: &Cookie, h: &HostUri, base: &str, require_host_match: bool, forei
 
 /// Document::SetCookie: CookieCommons::CreateCookieFromDocument, then CookieStorage::AddCookie; or
 /// one line of a response's Set-Cookie (`from_http`, CookieService::SetCookieStringFromHttp).
-fn set(store: &Store, h: &HostUri, s: &str, from_http: bool, foreign: bool) {
+/// `foreign`: the jar is a third party's (top_partition); `same_site_foreign`: SameSite cookies are
+/// refused, as they are for a third party, and for a frame that a window of another site navigated.
+fn set(store: &Store, h: &HostUri, s: &str, from_http: bool, foreign: bool, same_site_foreign: bool) {
     if !matches!(h.scheme.as_str(), "http" | "https" | "file") {
         return;
     }
@@ -575,7 +577,7 @@ fn set(store: &Store, h: &HostUri, s: &str, from_http: bool, foreign: bool) {
     cookie.scheme_map = scheme_type(&h.scheme);
     cookie.session = get_expiry(&mut cookie, &expires, &maxage);
     fix_domain(&mut cookie, h, &base, require_host_match);
-    if !validate(&cookie, h, &base, require_host_match, foreign, from_http) {
+    if !validate(&cookie, h, &base, require_host_match, same_site_foreign, from_http) {
         return;
     }
     // FixPath, after the validation (__Host- is about the Path attribute as written)
@@ -772,7 +774,8 @@ pub fn handle(req: &Value, store: &Store) -> Result<Value, String> {
     match req.get("value") {
         Some(v) => {
             if let Some(h) = &h {
-                set(store, h, v.as_str().unwrap_or(""), false, !store.first_party());
+                let foreign = !store.first_party();
+                set(store, h, v.as_str().unwrap_or(""), false, foreign, foreign);
             }
             Ok(Value::Null)
         }
@@ -803,13 +806,25 @@ pub fn for_navigation(store: &Store, url: &str, same_site: bool, safe_method: bo
     }
 }
 
-/// A response's Set-Cookie headers for `url`, each line a cookie, stored as Firefox's parent does.
-pub fn from_response(store: &Store, url: &str, lines: &[String], foreign: bool) {
+/// The Cookie header of the request for a frame's document: for_request, but with SameSite=None and
+/// unset cookies only also when its initiator or a hop so far is of another site (not `same_site`).
+/// The jar is that of the frame's place in the page (`foreign`) all the same.
+pub fn for_frame_navigation(store: &Store, url: &str, foreign: bool, same_site: bool) -> String {
+    let allowed = |s: i64| (same_site && !foreign) || s == SAMESITE_NONE || s == SAMESITE_UNSET;
+    match host_uri(url).filter(|h| matches!(h.scheme.as_str(), "http" | "https")) {
+        Some(h) => get_in(store, &h, true, top_partition(store, foreign), allowed),
+        None => String::new(),
+    }
+}
+
+/// A response's Set-Cookie headers for `url`, each line a cookie, stored as Firefox's parent does
+/// (`foreign` and `same_site_foreign` as for `set`).
+pub fn from_response(store: &Store, url: &str, lines: &[String], foreign: bool, same_site_foreign: bool) {
     let Some(h) = host_uri(url).filter(|h| matches!(h.scheme.as_str(), "http" | "https")) else { return };
     for header in lines {
         for line in header.split('\n') {
             if !line.trim().is_empty() {
-                set(store, &h, line, true, foreign);
+                set(store, &h, line, true, foreign, same_site_foreign);
             }
         }
     }
@@ -836,17 +851,17 @@ mod tests {
         from_response(&source, home, &[
             "local=home; Secure; Path=/".into(),
             "shared=yes; Domain=.example.com; Secure; Path=/; SameSite=Strict".into(),
-        ], false);
+        ], false, false);
         from_response(&source, api, &[
             "sid=first; Secure; HttpOnly; Path=/api; SameSite=Strict".into(),
-        ], false);
+        ], false, false);
         // A viewer navigation opens a second connection before the first one closes.
         let landing = Store::open(&dir, &dest, &dest, false, None).unwrap();
         assert_eq!(for_navigation(&landing, secure, true, true), "shared=yes");
         assert_eq!(for_request(&landing, api, false), "sid=first; shared=yes");
         from_response(&landing, secure, &[
             "sid=next; Secure; HttpOnly; Path=/api; SameSite=Strict".into(),
-        ], false);
+        ], false, false);
         assert_eq!(for_request(&source, api, false), "sid=next; shared=yes");
         drop((source, landing));
         std::fs::remove_dir_all(dir).unwrap();

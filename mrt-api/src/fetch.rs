@@ -941,7 +941,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
     if !is_policy(&r.referrer_policy) {
         r.referrer_policy = if !r.meta_referrer.is_empty() { r.meta_referrer.clone() } else { r.doc.referrer_policy.clone() };
     }
-    // a navigation: whether the initiator and every hop so far are same-site (SameSite=Strict)
+    // a navigation: whether the initiator and every hop so far are same-site (SameSite cookies)
     let mut nav_same_site = true;
     // (and the Referer its last hop sent: the new document's document.referrer)
     let mut sent_referrer: Option<String>;
@@ -1075,15 +1075,23 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         // the cookies of the request's partition: the URL's site under the page's top-level site
         // (a navigation's hop is a top-level document of its own site: that site's first-party store)
         // (a frame's document is a navigation of a frame: its site's partition under the page's
-        // top-level site, its SameSite rules a subresource's, as Gecko's frame channel has them)
+        // top-level site, its SameSite rules a subresource's, as Gecko's frame channel has them, and
+        // those of its initiator besides: CookieCommons::IsSameSiteForeign for a TYPE_SUBDOCUMENT)
         let frame_nav = r.navigation.is_some() && r.destination == "iframe";
         let (store_site, store_top, foreign, store_ancestor) = if r.navigation.is_some() && !frame_nav {
             (url_site.clone(), url_site.clone(), false, false)
         } else {
             (url_site.clone(), top.to_string(), ancestor || url_site != top_site || site_of_str(site) != top_site, ancestor)
         };
+        // whether the response may not set SameSite cookies: a frame's initiator counts here too, a
+        // redirect does not (CookieService::SetCookieStringFromHttp)
+        let mut set_foreign = foreign;
         if let Some(n) = &mut r.navigation {
-            if n.browser && url_list.len() == 1 {
+            if frame_nav {
+                // (the window that navigates the frame, which need not be its embedder)
+                n.initiator_site = site_of_str(&r.origin);
+                set_foreign |= n.initiator_site != url_site;
+            } else if n.browser && url_list.len() == 1 {
                 n.initiator_site = url_site.clone();
             }
             nav_same_site &= n.initiator_site == url_site;
@@ -1092,7 +1100,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             let safe = matches!(r.method.as_str(), "GET" | "HEAD");
             let c = stores.with_store(&store_site, &store_top, store_ancestor, |store| match &r.navigation {
                 Some(_) if !frame_nav => cookie::for_navigation(store, url.as_str(), nav_same_site, safe),
-                Some(_) => cookie::for_request(store, url.as_str(), foreign),
+                Some(_) => cookie::for_frame_navigation(store, url.as_str(), foreign, nav_same_site),
                 None => cookie::for_request(store, url.as_str(), foreign),
             }).unwrap_or_default();
             if !c.is_empty() { h.push(("cookie".into(), c.into_bytes())); }
@@ -1200,7 +1208,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             let lines: Vec<String> = answer.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
             if !lines.is_empty() {
                 stores.with_store(&store_site, &store_top, store_ancestor,
-                    |store| cookie::from_response(store, url.as_str(), &lines, foreign));
+                    |store| cookie::from_response(store, url.as_str(), &lines, foreign, set_foreign));
             }
         }
         if tainting == "cors" && !cors_ok(&answer.headers, &serialized_origin, credentialed) {

@@ -2136,7 +2136,10 @@ class Runtime(unittest.TestCase):
                         runtime.release_held.wait()
                         self.close_connection = True
                         return True
-                    send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes())
+                    extra = [("Set-Cookie", f"set-{query['call'][0]}-{kind}=1; Path=/{more}")
+                             for kind, more in (("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("unset", ""))
+                             ] if url.path == "/nav-win-initiator" and query.get("step") == ["moved"] else ()
+                    send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes(), extra=extra)
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
                     send(200, b"<!doctype html><meta charset=utf-8><!--" + b"x" * (4 << 20) +
@@ -10647,9 +10650,10 @@ onmessage = e => {{
 
     def test_windows_navigated_requests(self):
         """Task 896cb634: the request of a window or frame that a window of another tab navigates has the
-        Sec-Fetch-Site and, for a window, the SameSite cookies that the origin of that one gives. The
-        requests of nav-win-initiator.html's documents are Firefox 162's, but for the SameSite cookies of
-        a frame's, which are sent here"""
+        Sec-Fetch-Site and the SameSite cookies that the origin of that one gives. Task defa3f3d: so has a
+        frame that a window of its own tab navigates; a redirect over another site takes the cookies too,
+        and the answer to a window of another site sets no SameSite cookie in a frame. The requests of
+        nav-win-initiator.html's documents and the cookies they set are Firefox 162's"""
         port, port2 = self.server.server_port, self.second.server_port
         far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
         self.addCleanup(far.server_close)
@@ -10664,22 +10668,32 @@ onmessage = e => {{
                 self.assertLess(time.monotonic(), end, (name, [r["path"] for r in self.nav_requests]))
                 time.sleep(0.05)
         wait("page")
-        for name in ("third", "named", "port"):
+        for name in ("third", "own", "named", "port"):
             a, seq, el = self.document()
             self.send_input(a, seq, el[name])
             wait(name)
         local, third = f"http://localhost:{port}", f"http://127.0.0.2:{port}"
         both, lax = {"strict=1", "lax=1"}, {"lax=1"}
-        expected = {"frame": ("cross-site", None, third + "/"), "frame-self": ("cross-site", None, third + "/"),
-                    "home": ("same-origin", both, f"{local}/nav-win-initiator?step=page&port2={port2}"),
+        page = f"{local}/nav-win-initiator?step=page&port2={port2}"
+        expected = {"frame": ("cross-site", set(), third + "/"), "frame-self": ("cross-site", set(), third + "/"),
+                    "home": ("same-origin", both, page),
+                    "frame-src": ("same-origin", both, page), "frame-link": ("same-origin", both, page),
+                    "frame-parent": ("same-origin", both, page), "frame-redirect": ("cross-site", set(), None),
                     "away": ("cross-site", lax, local + "/"), "named": ("cross-site", lax, local + "/"),
                     "opener": ("same-site", both, f"http://localhost:{port2}/")}
         got = {}
         for r in self.requests_for("moved"):
             call = parse_qs(urlsplit(r["path"]).query)["call"][0]
-            cookies = set((r["Cookie"] or "").split("; ")) & both
-            got[call] = (r["Sec-Fetch-Site"], None if call.startswith("frame") else cookies, r["Referer"])
+            # (Firefox's Referer after the redirects is the page's origin alone, TabBraid's its whole URL)
+            referer = None if call == "frame-redirect" else r["Referer"]
+            got[call] = (r["Sec-Fetch-Site"], set((r["Cookie"] or "").split("; ")) & both, referer)
         self.assertEqual(got, expected)
+        stored = {e["done"]: set(e["stored"]) for r in self.requests_for("report")
+                  for e in [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0])] if "stored" in e}
+        cookies = lambda calls, kinds: {f"set-{call}-{kind}=1" for call in calls for kind in kinds}
+        third_set = cookies(["home"], ["strict", "lax", "unset"]) | cookies(["frame", "frame-self"], ["unset"])
+        self.assertEqual(stored, {"third": third_set, "own": third_set | cookies(
+            ["frame-src", "frame-link", "frame-parent", "frame-redirect"], ["strict", "lax", "unset"])})
 
     def test_windows_navigated_history(self):
         """Task 7e24cb52: a window of another tab that sets the location of the page, or of a window that it

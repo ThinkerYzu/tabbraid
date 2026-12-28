@@ -11,9 +11,15 @@
 //   away         the page moves it back to the third site, also by window.open with its name ("named")
 //   frame        the window moves the page's first frame to the page's origin
 //   frame-self   the page's second frame moves itself there
+// Its button "own" loads frames of the page's origin from the page itself:
+//   frame-src       by the src of a new frame
+//   frame-link      by a link of the page whose target is that frame
+//   frame-parent    by the location of a frame that has a document of the third site
+//   frame-redirect  by the src of a new frame, a URL of the page's origin that redirects to the third site and back
 // The button "port" opens a window of the page's site on another port (`port2`), which moves the page to a
 // document of the page's origin ("opener"). The server records the requests, which have step=moved. Every
-// document sets cookies for its host, so that the requests show which SameSite cookies are sent.
+// document sets cookies for its host, so that the requests show which SameSite cookies are sent. The answers
+// to them set cookies named after the call; the buttons "third" and "own" report the ones that were stored.
 const query = new URL(location.href).searchParams;
 const step = query.get("step"), port1 = query.get("port1") || location.port, port2 = query.get("port2");
 const hosts = { own: `localhost:${port1}`, port: `localhost:${port2}`, third: `127.0.0.2:${port1}` };
@@ -30,6 +36,7 @@ const button = (id, click) => {
   el.addEventListener("click", click);
   document.body.append(el);
 };
+const stored = () => document.cookie.split("; ").filter(c => c.startsWith("set-")).sort();
 const report = entry => fetch("/nav-win-initiator?step=report&entry=" + encodeURIComponent(JSON.stringify(entry)));
 
 const steps = {
@@ -52,7 +59,30 @@ const steps = {
       await move("frame-self", () => frames[1].postMessage({ go: moved("own", "frame-self") }, "*"));
       await move("home", () => { w.location = moved("own", "home"); });
       await move("away", () => { w.location = moved("third", "away"); });
-      report({ done: "third" });
+      report({ done: "third", stored: stored() });
+    });
+    button("own", async () => {
+      const frame = (name, src) => {
+        const el = document.createElement("iframe");
+        el.name = name;
+        el.src = src;
+        document.body.append(el);
+        return el;
+      };
+      await move("frame-src", () => frame("own", moved("own", "frame-src")));
+      await move("frame-link", () => {
+        const a = document.createElement("a");
+        a.href = moved("own", "frame-link");
+        a.target = "own";
+        document.body.append(a);
+        a.click();
+      });
+      const el = frame("parent", at("third", "frame"));
+      await new Promise(done => { el.onload = done; });
+      await move("frame-parent", () => { el.contentWindow.location = moved("own", "frame-parent"); });
+      const redirect = (name, to) => `http://${hosts[name]}/nav-redirect?to=` + encodeURIComponent(to);
+      await move("frame-redirect", () => frame("redirect", redirect("own", redirect("third", moved("own", "frame-redirect")))));
+      report({ done: "own", stored: stored() });
     });
     button("named", async () => {
       await move("named", () => window.open(moved("third", "named"), "w"));
