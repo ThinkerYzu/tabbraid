@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>User activation and the name of an open window</title>
+<body>
+<script>
+// (in a block: a window's next document of the same origin may have the same global scope)
+{
+// The page opens a window for each case, one click each ("first-*"). Once all are there, it uses each name
+// again without user activation, by window.open, a link or a form. Then a click ("again-*") uses it once more,
+// with activation. The kinds of window:
+//   named          an ordinary one
+//   slow           its documents go on loading: each has an image that the server does not answer
+//   disowned       it set opener = null
+//   disowned-port  the same, of the page's site on another port (`port2`)
+//   closed         the page closed it
+//   noopener       an ordinary one, whose name is used with noopener
+// The page reports each use to the server: the user activation before and after it, and what window.open
+// returned. Every document that loads in one of the windows reports which use loaded it.
+const query = new URL(location.href).searchParams;
+const port2 = query.get("port2");
+const report = entry => fetch("/nav-win-named?step=report&entry=" + encodeURIComponent(JSON.stringify(entry)));
+const at = (kind, call) => `http://localhost:${kind === "disowned-port" ? port2 : location.port}/nav-win-named?step=doc&kind=${kind}&call=${call}`;
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+const active = () => navigator.userActivation.isActive;
+
+const ways = {
+  open: (url, name, rel) => window.open(url, name, rel),
+  link(url, name, rel) {
+    const link = document.createElement("a");
+    Object.assign(link, { href: url, target: name, rel });
+    document.body.append(link);
+    link.click();
+  },
+  form(url, name, rel) {
+    const form = document.createElement("form");
+    Object.assign(form, { action: url, target: name, rel });
+    for (const [key, value] of new URL(url).searchParams) {
+      const input = document.createElement("input");
+      Object.assign(input, { type: "hidden", name: key, value });
+      form.append(input);
+    }
+    document.body.append(form);
+    form.submit();
+  },
+};
+
+const page = () => {
+  const cases = [];
+  for (const kind of ["named", "slow", "disowned", "disowned-port", "closed", "noopener"])
+    for (const way in ways) if (kind !== "slow" || way === "open") cases.push({ kind, way, id: `${kind}-${way}` });
+  // Uses the name of the case's window for the document `call`, and reports it
+  const use = async ({ kind, way, id, win }, step) => {
+    const call = `${step}-${id}`, before = active();
+    const got = ways[way](at(kind, call), id, kind === "noopener" ? "noopener" : "");
+    const entry = { at: "page", call, before };
+    if (way === "open") Object.assign(entry, { returned: got === null ? null : got === win ? "same" : "other", after: active() });
+    else {      // (a link or form may start in a task of its own)
+      await sleep(500);
+      entry.after = active();
+    }
+    report(entry);
+  };
+  let left = cases.length;
+  addEventListener("message", async e => {
+    const c = cases.find(c => c.win === e.source);
+    if (!c || c.ready) return;
+    c.ready = true;
+    if (c.kind === "closed") c.win.close();
+    if (--left) return;
+    // (the windows give up their opener after they post the message, or close)
+    while (cases.some(c => c.kind === "closed" && !c.win.closed)) await sleep(50);
+    await sleep(500);
+    for (const c of cases) use(c, "passive");
+  });
+  for (const c of cases) {
+    button("first-" + c.id, () => { c.win = window.open(at(c.kind, "first-" + c.id), c.id); });
+    button("again-" + c.id, () => { use(c, "again"); });
+  }
+  report({ at: "page", ready: true });
+};
+const doc = async () => {
+  const kind = query.get("kind"), call = query.get("call");
+  const reported = report({ at: "doc", call, opener: opener && typeof opener, history: history.length });
+  if (kind === "slow") document.body.append(Object.assign(new Image(), { src: `/nav-win-named?step=hold&at=${call}` }));
+  if (!call.startsWith("first-")) return;
+  await reported;      // (the page may close this window at the message)
+  opener.postMessage("ready", "*");
+  if (kind.startsWith("disowned")) opener = null;
+};
+if (query.get("step") === "page") page(); else doc();
+}
+</script>

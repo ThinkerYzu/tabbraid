@@ -25100,13 +25100,14 @@
   // A new window for a link, form or window.open (`opts`: navigateTo's, with noopener; `script`: it is
   // for window.open): its WindowProxy, or null with noopener and when Firefox's popup blocker would
   // refuse it (no transient user activation; the window consumes it)
+  //
+  // An open window that the driver finds by the name is navigated instead. That needs no activation
+  // and leaves it as it is (OpenInternal's windowExists).
   function openAuxiliary(href, rawTarget, opts) {
-    if (!(navigation.input > 0 || userActive())) {
-      refuseNavigation(href, "pop-up blocked");
-      return null;
-    }
-    consumeActivation();
+    const activated = navigation.input > 0 || userActive();
     const blank = rawTarget.toLowerCase() === "_blank";
+    const block = () => { refuseNavigation(href, "pop-up blocked"); return null; };
+    if (blank && !activated) return block();
     const noopener = !!opts.noopener || !!opts.noReferrer;
     // (HTML copies the opener's session storage into a new auxiliary window; the driver gives it to
     // the new document if it is of this origin)
@@ -25115,12 +25116,13 @@
     try {
       reply = bridge("openWindow", { url: href, method: opts.method || "GET", body: opts.body, bodyBase64: opts.bodyBase64, contentType: opts.contentType,
         origin: global.origin, referrer: opts.noReferrer ? "" : referrerURL(), referrerPolicy: opts.referrerPolicy || "",
-        metaReferrer: docMetaReferrer(), user: true, name: blank ? "" : rawTarget, opener: !noopener, script: !!opts.script,
+        metaReferrer: docMetaReferrer(), user: activated, name: blank ? "" : rawTarget, opener: !noopener, script: !!opts.script,
         sessionStorage: { origin: pageURL.origin, items } });
     } catch (e) {
       report("console", "warn", ["window not opened:", href, String(e.message).replace(/^openWindow: /, "")]);
-      return null;
     }
+    if (reply && reply.blocked) return block();
+    if (!reply || !reply.reused) consumeActivation();
     if (!reply || reply.id === undefined) return null;
     if (reply.reused) closedWindows().delete(reply.id);
     return noopener ? null : auxiliaryWindow(reply.id);

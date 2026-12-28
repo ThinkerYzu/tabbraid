@@ -803,7 +803,9 @@ class Authorization(unittest.TestCase):
         def opens(origin, **fields):
             """What reached the window: its opener is set again or not, or None: another window is made"""
             with patch.object(viewer_windows, "child_env", side_effect=OSError("no other window here")):
-                reply = windows.open(self.page, {"url": "http://z.test/", "name": "w", "origin": origin, "opener": True, **fields}, None)
+                reply = windows.open(self.page, {"url": "http://z.test/", "name": "w", "origin": origin, "opener": True, "user": True, **fields}, None)
+            if reply == {"ok": {"blocked": True}}:
+                return "blocked"
             return json.loads(got.readline())["opener"] if "ok" in reply else None
         self.assertEqual((opens("http://b.test"), windows.disowned(1)), (False, (False, None)))
         child.update(disowned=True, origin="http://a.test")
@@ -813,8 +815,12 @@ class Authorization(unittest.TestCase):
         self.assertEqual((opens("http://a.test", script=True), windows.disowned(1)[0]), (True, False))
         # (task f8536aca) with noopener a link finds it, window.open does not
         self.assertEqual((opens("http://b.test", opener=False), opens("http://b.test", opener=False, script=True)), (False, None))
+        # (task 8f6de4fa) without user activation an open window is found too, but none is opened
+        self.assertEqual([opens("http://a.test", user=False, script=True), opens("http://a.test", user=False), opens("http://a.test", user=False, name="new"),
+                          opens("http://a.test", user=False, opener=False, script=True)], [True, False, "blocked", "blocked"])
         child.update(disowned=True, origin="null")
         self.assertIsNone(opens("null"))
+        self.assertEqual(opens("null", user=False), "blocked")
 
     def test_window_navigations(self):
         # a location change of another top-level window carries the window's origin, claimed or not

@@ -206,7 +206,8 @@ class Windows:
         driver); a window this page opened by the same name is navigated instead. One that gave up its
         opener is found by its name only from its own origin (BrowsingContext::FindWithNameInSubtree), and
         one opened without an opener never. window.open with noopener looks for none (nsGlobalWindowOuter::
-        WindowExists), but a link or form does: its target is chosen before its rel is read."""
+        WindowExists), but a link or form does: its target is chosen before its rel is read. Without user
+        activation (`user`) only a window that is found is used: a new one is a blocked pop-up."""
         name, origin = req.get("name") or "", req.get("origin") or rt.origin
         with self.lock:
             n = self.names.get(name) if name and (req.get("opener") or not req.get("script")) else None
@@ -219,6 +220,8 @@ class Windows:
                     child["disowned"] = False
                 child["link"].send({"kind": "navigate", "origin": origin, "url": req["url"], "referrer": req.get("referrer") or "", "opener": again})
                 return {"ok": {"id": n, "reused": True}}
+            if not req.get("user"):
+                return {"ok": {"blocked": True}}
             n = self.next
             self.next += 1
         ss = req.get("sessionStorage") or {}

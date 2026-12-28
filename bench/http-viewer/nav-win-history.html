@@ -83,7 +83,7 @@ const drive = async (by, target, port, name) => {
     document.getElementById("active").remove();
     report({ by, grew, done: true });
   });
-  // (a click each: TabBraid asks for user activation, and uses it up, also when the window is there already)
+  // (a click each, for user activation; nav-win-named.html has the calls without it)
   if (name) button("open", async () => {
     const slow = !("open" in grew);
     await step(slow ? "open" : "open while it loads", () => { window.open(next(slow ? "&hold=1" : ""), name); });

@@ -2130,7 +2130,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-noopener"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2681,7 +2681,7 @@ class Runtime(unittest.TestCase):
             page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
@@ -2692,6 +2692,8 @@ class Runtime(unittest.TestCase):
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigated_history":
                 page = f"nav-win-history?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_windows_named_activation":
+                page = f"nav-win-named?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_encoded_urls":
             page = "nav-encoded"
         if self._testMethodName == "test_first_document_failures":
@@ -10776,6 +10778,57 @@ onmessage = e => {{
                     click("open")
                     wait(lambda r: r.get(done) and r["by"] == by)
                 self.assertEqual([r["grew"] for r in reports() if r.get("by") == by and "grew" in r][-1], grew | ({} if old else opened))
+
+    def test_windows_named_activation(self):
+        """Task 8f6de4fa: window.open, a link and a form with the name of an open window navigate it without
+        user activation, and leave the activation as it is if there is one; a name that finds no window needs
+        it and uses it up. nav-win-named.html reports each use, and each document that it loads; Firefox 162
+        gives the same reports, with its pop-up blocker on"""
+        self.maxDiff = None
+        self.addCleanup(self.release_held.set)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        threading.Thread(target=self.second.serve_forever, daemon=True).start()
+        self.addCleanup(self.second.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(at, calls):
+            end = time.monotonic() + 40
+            while not calls <= {r.get("call") for r in reports() if r["at"] == at}:
+                self.assertLess(time.monotonic(), end, (calls, reports()))
+                time.sleep(0.05)
+
+        def click(name):
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+        wait("page", {None})
+        cases = [(kind, way) for kind in ("named", "slow", "disowned", "disowned-port", "closed", "noopener")
+                 for way in (("open",) if kind == "slow" else ("open", "link", "form"))]
+        # (a window that gave up its opener is not found from another origin, nor any by window.open with noopener)
+        found = [(kind, way) for kind, way in cases if kind in ("named", "slow", "disowned") or (kind == "noopener" and way != "open")]
+        for kind, way in cases:
+            click(f"first-{kind}-{way}")
+        wait("page", {f"passive-{kind}-{way}" for kind, way in cases})
+        wait("doc", {f"passive-{kind}-{way}" for kind, way in found})
+        for kind, way in cases:
+            click(f"again-{kind}-{way}")
+            wait("page", {f"again-{kind}-{way}"})
+        wait("doc", {f"again-{kind}-{way}" for kind, way in cases})
+        expected = [{"at": "page", "ready": True}]
+        for kind, way in cases:
+            finds = (kind, way) in found
+            expected.append({"at": "doc", "call": f"first-{kind}-{way}", "opener": "object", "history": 1})
+            for step, active in (("passive", False), ("again", True)):
+                call = f"{step}-{kind}-{way}"
+                returned = {} if way != "open" else {"returned": "same" if finds else "other" if active and kind != "noopener" else None}
+                expected.append({"at": "page", "call": call, "before": active, "after": active and finds, **returned})
+                if finds:
+                    # (a link or form does not make the page the window's opener again)
+                    opener = None if kind == "disowned" and way != "open" else "object"
+                    expected.append({"at": "doc", "call": call, "opener": opener, "history": 3 if active else 2})
+                elif active:
+                    expected.append({"at": "doc", "call": call, "opener": None if kind == "noopener" else "object", "history": 1})
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
 
     def test_windows_navigate_disowned(self):
         """Task 4204a9f2: once a window set opener = null, the page that opened it and the frames there
