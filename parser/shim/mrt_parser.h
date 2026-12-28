@@ -87,6 +87,9 @@ void mrt_parser_end(MrtParser* p);
 // How many pieces of input are left: a write passes the count before its insert as the `limit` of
 // mrt_parser_resume, so that it parses its own text only.
 uint32_t mrt_parser_chunks(MrtParser* p);
+// The input that is not parsed yet, down to its last `limit` pieces: its length, copied to `out` unless
+// that is null.
+uint32_t mrt_parser_pending(MrtParser* p, uint32_t limit, char16_t* out);
 // Whether the whole document is parsed.
 int mrt_parser_done(MrtParser* p);
 // Parse on, reporting to the sink with context `ctx`, until a <script> (HTML or SVG) is popped, whose

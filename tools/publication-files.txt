@@ -2715,3 +2715,5 @@ bench/bridge-cases/animate-image.case.json
 bench/bridge-cases/animate-image.html
 bench/bridge-cases/top-layer.case.json
 bench/bridge-cases/top-layer.html
+bench/bridge-cases/written-blob-ahead.case.json
+bench/bridge-cases/written-blob-ahead.html

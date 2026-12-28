@@ -9,6 +9,8 @@ const make = (text, type) => URL.createObjectURL(new Blob([text], { type }));
 const js = () => make("document.currentScript.dataset.ran = ''", "text/javascript"), css = text => make(text, "text/css");
 const events = `onload="note(this, event)" onerror="note(this, event)"`;
 const write = (markup, url) => { document.write(markup.replace("@", `"${url}" ${events}`)); URL.revokeObjectURL(url); };
+// (what is written after this one waits until it has run, when its URL is revoked: the runtime takes it ahead)
+write(`<script id="written-first" src=@><\/script>`, js());
 write(`<link id="written-sheet" rel="stylesheet" href=@>`, css("p { color: red }"));
 write(`<script id="written-async" async src=@><\/script>`, js());
 write(`<script id="written-defer" defer src=@><\/script>`, js());

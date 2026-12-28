@@ -252,6 +252,7 @@ uint32_t mrt_dom_parse_frame_document(void* host, const char* html, size_t len);
 // What document.write wrote to document `doc`, parsed (scripting on) with doc's "allow declarative
 // shadow roots".
 uint32_t mrt_dom_parse_written_document(void* host, uint32_t doc, const char* html, size_t len);
+void mrt_dom_scan_pending(void* host, uint32_t doc, uint32_t limit, const char** out, size_t* len);
 int64_t mrt_dom_write_parser(void* host, int32_t op, uint32_t doc, const char* html, size_t len, uint32_t limit);
 uint32_t mrt_dom_parse_typed_document(void* host, const char* src, size_t len, const char* type, size_t type_len, const char* url,
                                       size_t url_len, bool scripting, bool null_on_error);

@@ -5250,7 +5250,7 @@ onmessage = e => {{
         done = lambda e: e.get("state", {}).get("text", "") != "" and "sheet" in e
         a = self.call("attach", {"runtime": "demo", "viewport": [800, 600]})["session"]
         batches, elements = self.collect(a, done)
-        kinds = ["written-blocking", "written-async", "written-defer", "inserted", "ordered"]
+        kinds = ["written-first", "written-blocking", "written-async", "written-defer", "inserted", "ordered"]
         want = [f"{k} load ran" for k in kinds] + [f"{k} load" for k in ("written-sheet", "sheet", "print", "preload-script", "preload-style", "preload-image")]
         self.assertEqual(elements["state"]["text"].split("; "), sorted([*want, "revoked error", "width 321px"]))
         href = dict(elements["sheet"]["a"])["href"]

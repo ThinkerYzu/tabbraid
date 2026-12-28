@@ -5698,6 +5698,18 @@ extern "C" fn mrt_dom_write_parser(h: *mut c_void, op: i32, doc: u32, html: *con
     }
 }
 
+/// What the preload scan finds in the text that document `doc`'s parser has not parsed yet, but for its last
+/// `limit` pieces (`DocumentParser::insert`): JSON for bridge.js's `writtenAhead`, or nothing when no
+/// `blob:` URL can be in it.
+#[unsafe(no_mangle)]
+extern "C" fn mrt_dom_scan_pending(h: *mut c_void, doc: u32, limit: u32, out: *mut *const c_char, len: *mut usize) {
+    let h = unsafe { host(h) };
+    let html = h.parsers.get(&doc).map_or_else(String::new, |(p, _)| p.pending(limit));
+    let found = if html.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"blob")) { crate::preload_scan::scan(&html) } else { Vec::new() };
+    let json = if found.is_empty() { String::new() } else { serde_json::Value::Array(found).to_string() };
+    h.give(json, out, len);
+}
+
 /// Set a document's compatibility mode (document.write's doctype).
 #[unsafe(no_mangle)]
 extern "C" fn mrt_dom_set_document_mode(h: *mut c_void, doc: u32, mode: i32) {

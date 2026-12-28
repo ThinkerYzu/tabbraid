@@ -10713,6 +10713,11 @@ static std::mutex sBlobURLMutex;
 static std::unordered_map<std::string, BlobURLEntry> sBlobURLs;
 static constexpr double kBlobURLReleasingMs = 5000;
 
+static bool HasBlobURLs() {
+  std::lock_guard<std::mutex> lock(sBlobURLMutex);
+  return !sBlobURLs.empty();
+}
+
 // GetDataInfo: the URL without its fragment
 static std::string BlobURLKey(const std::string& url) { return url.substr(0, url.find('#')); }
 

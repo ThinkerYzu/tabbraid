@@ -196,6 +196,17 @@ extern "C" void mrt_parser_end(MrtParser* p) { p->ended = true; }
 
 extern "C" uint32_t mrt_parser_chunks(MrtParser* p) { return (uint32_t)p->chunks.size(); }
 
+extern "C" uint32_t mrt_parser_pending(MrtParser* p, uint32_t limit, char16_t* out) {
+  uint32_t length = 0;
+  for (size_t i = 0; i + limit < p->chunks.size(); ++i) {
+    MrtBuffer& buffer = *p->chunks[i].buffer;
+    const int32_t start = buffer.getStart(), end = buffer.getEnd();
+    if (out) std::copy(buffer.getBuffer() + start, buffer.getBuffer() + end, out + length);
+    length += end - start;
+  }
+  return length;
+}
+
 extern "C" int mrt_parser_done(MrtParser* p) { return p->done; }
 
 extern "C" uint32_t mrt_parser_resume(MrtParser* p, void* ctx, uint32_t limit) {

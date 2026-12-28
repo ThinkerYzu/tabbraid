@@ -10,6 +10,9 @@
 //! RCDATA elements and of `<template>`. What it gets wrong costs nothing but a fetch: an element it
 //! misses is fetched when the parser reaches it, as before, and a load no element asks for is
 //! cancelled once the document is parsed.
+//!
+//! What `document.write` puts behind a script that blocks the parser is scanned too, for its `blob:` URLs
+//! (host.rs `mrt_dom_scan_pending`).
 
 use serde_json::{Map, Value};
 
@@ -48,7 +51,8 @@ pub fn scan(html: &str) -> Vec<Value> {
         let mut j = name_at;
         while j < s.len() && !matches!(s[j], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>') { j += 1; }
         let name = String::from_utf8_lossy(&s[name_at..j]).to_ascii_lowercase();
-        let (attrs, after) = attributes(s, j);
+        // (a tag that does not end makes no element, or its end is still to be written)
+        let Some((attrs, after)) = attributes(s, j) else { break };
         i = after;
         if end_tag {
             if name == "template" { template = template.saturating_sub(1); }
@@ -95,14 +99,15 @@ fn end_of_text(s: &[u8], from: usize, name: &str) -> usize {
     s.len()
 }
 
-/// The attributes of the start tag whose name ends at `from`, and where the tag ends (after its `>`).
-fn attributes(s: &[u8], from: usize) -> (Map<String, Value>, usize) {
+/// The attributes of the start tag whose name ends at `from`, and where the tag ends (after its `>`); None
+/// when the source ends before the tag does.
+fn attributes(s: &[u8], from: usize) -> Option<(Map<String, Value>, usize)> {
     let mut attrs = Map::new();
     let mut i = from;
     loop {
         while i < s.len() && matches!(s[i], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/') { i += 1; }
-        if i >= s.len() { return (attrs, i); }
-        if s[i] == b'>' { return (attrs, i + 1); }
+        if i >= s.len() { return None; }
+        if s[i] == b'>' { return Some((attrs, i + 1)); }
         // (a name may start with `=`, as the tokenizer's attribute name state allows)
         let name_at = i;
         i += 1;
@@ -194,6 +199,12 @@ mod tests {
     fn finds_bases_where_they_are() {
         assert_eq!(tags(r#"<script src=a.js></script><template><base href=/t/></template><base target=_top><base href="/app/"><link href=b.css>"#),
             ["script a.js", "base /app/", "link b.css"]);
+    }
+
+    #[test]
+    fn leaves_out_a_tag_that_does_not_end() {
+        assert_eq!(tags("<script src=a.js></script><script src=b.js"), ["script a.js"]);
+        assert_eq!(tags(r#"<script src=a.js></script><link href="b.css>"#), ["script a.js"]);
     }
 
     #[test]

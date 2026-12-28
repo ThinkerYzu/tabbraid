@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn mrt_parser_insert(p: *mut MrtParser, text: *const u16, len: u32, after: u32);
     fn mrt_parser_end(p: *mut MrtParser);
     fn mrt_parser_chunks(p: *mut MrtParser) -> u32;
+    fn mrt_parser_pending(p: *mut MrtParser, limit: u32, out: *mut u16) -> u32;
     fn mrt_parser_done(p: *mut MrtParser) -> i32;
     fn mrt_parser_resume(p: *mut MrtParser, ctx: *mut c_void, limit: u32) -> u32;
     fn mrt_parser_free(p: *mut MrtParser);
@@ -152,6 +153,16 @@ impl DocumentParser {
     /// How many pieces of input are not parsed yet (`insert`'s `after`).
     pub fn pieces(&self) -> u32 {
         if self.parser.is_null() { 0 } else { unsafe { mrt_parser_chunks(self.parser) } }
+    }
+
+    /// The input that is not parsed yet, but for its last `limit` pieces (what `insert` returned).
+    pub fn pending(&self, limit: u32) -> String {
+        if self.parser.is_null() { return String::new(); }
+        unsafe {
+            let mut units = vec![0u16; mrt_parser_pending(self.parser, limit, std::ptr::null_mut()) as usize];
+            mrt_parser_pending(self.parser, limit, units.as_mut_ptr());
+            String::from_utf16_lossy(&units)
+        }
     }
 
     /// The input is complete (document.close's explicit EOF).

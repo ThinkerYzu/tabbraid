@@ -1,0 +1,6 @@
+{
+  "about": "blob: URLs in markup that document.write puts behind a script that blocks the parser, revoked at once: scripts, module scripts, style sheets and images of each kind, tags over two writes, comments, templates, a URL used twice, what a script behind it writes or inserts, a document opened again",
+  "env": {
+    "API_PROCESS": "all"
+  }
+}

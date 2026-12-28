@@ -1,0 +1,103 @@
+<!doctype html>
+<!-- blob: URLs in markup that document.write puts behind a script that blocks the parser, revoked at once, against
+     release Firefox, whose speculative parser loads them ahead: bench/compare_bridge.py written-blob-ahead. -->
+<html><head><meta charset="utf-8"><title>written-blob-ahead</title>
+<script>
+const seen = [];
+const mark = name => seen.push(name);
+const make = (text, type = "text/javascript") => URL.createObjectURL(new Blob([text], { type }));
+const on = name => `onload="mark('${name} load')" onerror="mark('${name} error')"`;
+// in the page's own load: a blocking script first, then what waits behind it
+for (const [name, markup, text, type] of [
+  ["blocking", `<script src="@" ${on("blocking")}><\/script>`, `mark("blocking ran")`],
+  ["async", `<script async src="@" ${on("async")}><\/script>`, `mark("async ran")`],
+  ["defer", `<script defer src="@" ${on("defer")}><\/script>`, `mark("defer ran " + document.readyState)`],
+  ["sheet", `<link rel=stylesheet href="@" ${on("sheet")}>`, `body { --written: yes }`, "text/css"],
+  ["second", `<script src="@" ${on("second")}><\/script>`, `mark("second ran")`],
+]) {
+  const url = make(text, type);
+  document.write(markup.replace("@", url));
+  URL.revokeObjectURL(url);
+}
+</script>
+</head><body><p>written blob ahead</p>
+<script>
+addEventListener("load", async () => {
+  const log = [];
+  try {
+    await new Promise(r => setTimeout(r, 300));
+    log.push(`page: ${seen.filter(s => !s.startsWith("async")).join(", ")}`, `page, async: ${seen.filter(s => s.startsWith("async")).join(", ")}`,
+      `page, sheet: ${getComputedStyle(document.body).getPropertyValue("--written")}`);
+
+    const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), c => c.charCodeAt(0));
+    // Writes a frame's document: a script that blocks its parser, then what `fill` writes. Gives what
+    // happened in it, sorted, as loads that run beside each other end in any order. All the frames load at
+    // once, and are read together.
+    const reads = [];
+    const scenario = (name, fill, blocker = true) => {
+      const frame = document.createElement("iframe");
+      document.body.append(frame);
+      const doc = frame.contentDocument, events = [], urls = [];
+      frame.contentWindow.mark = what => events.push(what);
+      const url = (text, type) => { const u = make(text, type); urls.push(u); return u; };
+      const revoke = () => { for (const u of urls.splice(0)) URL.revokeObjectURL(u); };
+      doc.open();
+      doc.write("<!doctype html><body>");
+      if (blocker) doc.write(`<script src="${url("mark('blocker')")}"><\/script>`);
+      revoke();
+      fill(doc, url, revoke);
+      revoke();
+      doc.close();
+      reads.push(() => {
+        const style = frame.contentWindow.getComputedStyle(doc.body).getPropertyValue("--sheet");
+        log.push(`${name}: ${events.sort().join(", ")}${style ? ", sheet " + style : ""}`);
+      });
+    };
+    const js = "mark('ran')", css = "body { --sheet: yes }";
+    const script = (u, more = "") => `<script ${more} src="${u}" ${on("script")}><\/script>`;
+    const sheet = (u, more = "") => `<link rel=stylesheet ${more} href="${u}" ${on("sheet")}>`;
+
+    for (const more of ["", "async", "defer", "crossorigin", "nomodule", "type=text/plain", "type=module", "type=module async", "integrity=sha256-AAAA", "charset=utf-8", "referrerpolicy=origin"])
+      scenario(`script ${more}`, (doc, url) => doc.write(script(url(js), more)));
+    for (const more of ["", "media=print", "media=screen", "crossorigin", "title=a", "disabled", "type=text/css", "type=text/x"])
+      scenario(`sheet ${more}`, (doc, url) => doc.write(sheet(url(css, "text/css"), more)));
+    scenario("alternate sheet", (doc, url) => doc.write(`<link rel="alternate stylesheet" title=b href="${url(css, "text/css")}" ${on("sheet")}>`));
+    scenario("image", (doc, url) => doc.write(`<img src="${url(png, "image/png")}" ${on("image")}>`));
+    scenario("preload, then script", (doc, url) => { const u = url(js); doc.write(`<link rel=preload as=script href="${u}">${script(u)}`); });
+
+    scenario("one write", (doc, url) => doc.write(script(url("mark('1')")) + sheet(url(css, "text/css")) + script(url("mark('2')"), "defer") + script(url("mark('3')"))));
+    scenario("tag over two writes", (doc, url) => { const [a, b] = script(url(js)).split(" src="); doc.write(a); doc.write(" src=" + b); });
+    scenario("revoked within the tag", (doc, url, revoke) => { const [a, b] = script(url(js)).split("onload"); doc.write(a); revoke(); doc.write("onload" + b); });
+    scenario("revoked before the write", (doc, url, revoke) => { const u = url(js); revoke(); doc.write(script(u)); });
+    scenario("twice", (doc, url) => { const u = url(js); doc.write(script(u) + script(u)); });
+    scenario("sheet twice", (doc, url) => { const u = url(css, "text/css"); doc.write(sheet(u) + sheet(u)); });
+    scenario("in a comment, over two writes", (doc, url) => { const u = url(js); doc.write("<!-- "); doc.write(`${script(u)} --><p>`); doc.write(script(u)); });
+    scenario("in a template", (doc, url) => { const u = url(js); doc.write(`<template>${script(u)}</template>`); doc.write(`<p>`); });
+    scenario("character references", (doc, url) => doc.write(script(url(js).replace(":", "&#58;"))));
+    scenario("fragment", (doc, url) => doc.write(script(url(js) + "#x")));
+    scenario("after an inline script", (doc, url) => { doc.write("<script>mark('inline')<\/script>"); doc.write(script(url(js))); });
+    scenario("written by the inline script behind", (doc, url) => {
+      doc.defaultView.late = () => { const u = make(js); doc.write(script(u) + script(u, "defer")); URL.revokeObjectURL(u); };
+      doc.write("<script>late()<\/script>");
+    });
+    scenario("a second blocking script writes", (doc, url) => {
+      doc.defaultView.late = () => { const a = make("mark('a')"), b = make("mark('b')"); doc.write(script(a) + script(b)); URL.revokeObjectURL(a); URL.revokeObjectURL(b); };
+      doc.write(script(url("late()")));
+    });
+    scenario("no blocking script", (doc, url) => doc.write(script(url(js), "defer")), false);
+    // what a script inserts takes the load made ahead
+    scenario("taken by an inserted script", (doc, url) => {
+      const u = url(js);
+      doc.write(script(u, "defer"));
+      doc.defaultView.insert = () => { const el = doc.createElement("script"); el.src = u; el.onload = el.onerror = e => doc.defaultView.mark("inserted " + e.type); doc.body.append(el); };
+      doc.write("<script>insert()<\/script>");
+    });
+    scenario("changed before the parser is there", (doc, url) => doc.write(`<script>mark("inline")<\/script>` + script(url(js), "crossorigin=use-credentials")));
+    // a document opened again has none of the loads made for the one before
+    scenario("opened again", (doc, url) => { const u = url(js); doc.write(script(u)); doc.open(); doc.write(`<body><script src="${url("mark('new blocker')")}"><\/script>`); URL.revokeObjectURL(u); doc.write(script(u, "defer")); });
+    await new Promise(r => setTimeout(r, 2500));
+    for (const read of reads) read();
+  } catch (e) { log.push("failed: " + e); }
+  window.__log = log;
+});
+</script></body></html>

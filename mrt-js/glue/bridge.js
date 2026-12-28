@@ -1046,6 +1046,7 @@
     if (loadFired || !loadArmed || onloadBlockCount !== 0) return;
     scrollInitialFragment();
     loadFired = true;
+    aheadBlobs.clear();
     loadDispatching = true;
     try {
       global.__mrt.setReadyState("complete");
@@ -2506,9 +2507,10 @@
   // flag when its Request or XHR was made). A response {status, headers, bytes, blob, ...} or null: `blob`
   // is the URL's Blob or File, with its own type, while the Content-Type is the channel's, parsed from it
   // and then from `overrideMimeType`, an XHR's.
-  const blobResponse = (url, method, parsedLive, overrideMimeType) => {
+  // `ahead`: the entry that takeAheadBlob gave for it, if any.
+  const blobResponse = (url, method, parsedLive, overrideMimeType, ahead = null) => {
     if (method !== "GET") return null;
-    const entry = __mrtBlobURL(2, url, global.origin, !!parsedLive, clockNow());
+    const entry = ahead ?? __mrtBlobURL(2, url, global.origin, !!parsedLive, clockNow());
     if (!entry) return null;
     const [bytes, blobType, name, lastModified] = entry, length = String(bytes.length);
     // (a Blob without a type leaves the channel without one: BlobURLChannel::SetContentType)
@@ -2520,14 +2522,30 @@
       headers: [["content-type", type], ["content-length", length]], rawHeaders: [["Content-Type", type], ["Content-Length", length]] };
   };
   const isBlobURL = url => /^blob:/i.test(url);
+  // The blob: URLs that document.write put behind a script that blocks the parser, taken when they were
+  // written: the page may revoke them before the parser gets there. URL -> { kind, entry }, `kind` what
+  // loads it ("script", "module" or "sheet"), `entry` its bytes and type, null once used or when it had none.
+  //
+  // As with Gecko's speculative loads, each URL is taken once for a parser, one script uses it, any
+  // number of sheets do, and a script that is not the parser's may be the one. They go at the load event
+  // or with the document.
+  const aheadBlobs = new Map();
+  const takeAheadBlob = (kind, url) => {
+    const ahead = aheadBlobs.get(url);
+    if (ahead === undefined || ahead.kind !== kind) return null;
+    const { entry } = ahead;
+    if (kind !== "sheet") ahead.entry = null;
+    return entry;
+  };
   // The answer to `request`, that of a classic script, a style sheet or a preload. Throws for a network error.
+  // (`kind`: as in aheadBlobs, for the load of an element that may use one of those)
   //
   // A blob: URL's answer comes from this runtime, at once: the API process does not know these URLs. It is
   // of the page's own origin, so any integrity can match. As such a request gets no live job, its caller
   // takes the answer when the element is inserted: the page may revoke the URL right after that.
-  const fetchResource = request => {
+  const fetchResource = (request, kind) => {
     if (!isBlobURL(request.url)) return bridge("fetch", request);
-    const r = blobResponse(request.url, "GET", false);
+    const r = blobResponse(request.url, "GET", false, undefined, takeAheadBlob(kind, request.url));
     if (!r || (request.integrity !== undefined && !integrityMatches(request.integrity, r.bytes))) throw networkError();
     return { status: r.status, url: r.url, headers: r.headers, body: new TextDecoder().decode(r.bytes) };
   };
@@ -3932,7 +3950,7 @@
     // (one with an integrity is fetched, for its bytes)
     if (url.startsWith("data:") && integrity === undefined) return fetchDataModule(url, moduleType);
     if (isBlobURL(url)) {
-      const entry = __mrtBlobURL(2, url, global.origin, blobModuleParsedLive(url), clockNow());
+      const entry = takeAheadBlob("module", url) ?? __mrtBlobURL(2, url, global.origin, blobModuleParsedLive(url), clockNow());
       if (!entry || !global.__mrt.mimeTypeMatches(entry[1], moduleType)) return null;
       if (integrity !== undefined && !integrityMatches(integrity, entry[0])) return null;
       return { url, text: new TextDecoder().decode(entry[0]) };
@@ -4066,7 +4084,7 @@
     let r = parsed ? takeParsedPrefetch(request) : undefined;
     if (r === undefined) {
       r = null;
-      try { r = fetchResource(request); }
+      try { r = fetchResource(request, "script"); }
       catch (e) { report("console", "error", ["script fetch:", name, e]); }
     }
     const f = { name, r };
@@ -6539,7 +6557,7 @@
     let r = null;
     if (request !== null) {
       r = parsed ? takeParsedPrefetch(request) : undefined;
-      if (r === undefined) try { r = fetchResource(request); } catch (e) { r = null; }
+      if (r === undefined) try { r = fetchResource(request, "sheet"); } catch (e) { r = null; }
     }
     return { url, r };
   };
@@ -6889,6 +6907,8 @@
   // when it goes on. `waiting`: its run, once it has loaded and only stylesheets hold it back. `ran`:
   // it has run or is running.
   let parserBlock = null;
+  // the script itself: its source is in `prefetched`, which does not keep the element alive
+  let blockedElement = null;
   const blocksParser = el => !isModule(el) && hasAttribute(el, "src") && !hasAttribute(el, "async") && !hasAttribute(el, "defer")
     && !hasAttribute(el, "nomodule") && !ran.has(el) && CLASSIC.has((readAttribute(el, "type") || "").trim().toLowerCase())
     && !__mrtScriptsBlocked();
@@ -6897,6 +6917,7 @@
     && CLASSIC.has((readAttribute(el, "type") || "").trim().toLowerCase()) && childText(el) !== "" && !__mrtScriptsBlocked();
   function blockParser(el) {
     global.__mrt.setBlockedScript(document, el);
+    blockedElement = el;
     // (the load's parser runs it itself, once it has loaded: Page::parse_step)
     if (!global.__mrt.scriptCreatedParser(document)) { startParsedScript(el); return; }
     // (one script after another: the load events wait on)
@@ -6920,6 +6941,7 @@
   function runBlockedScript() {
     const el = global.__mrt.blockedScript(document);
     global.__mrt.setBlockedScript(document, null);
+    blockedElement = null;
     if (el === null || el.ownerDocument !== document) return;
     if (!global.__mrt.scriptCreatedParser(document) && parserWaitsFor(el)) return;
     runParserScript(el);
@@ -6936,6 +6958,7 @@
   // The parser goes on, or was stopped: another document.open, a navigation, or its frame was removed
   // (the script then does not run, and its load is cancelled).
   function dropParserBlock() {
+    blockedElement = null;
     if (parserBlock === null) return;
     const { unblock } = parserBlock;
     parserBlock = null;
@@ -7540,6 +7563,30 @@
         request = linkSheetRequest(attrs, base ?? first, readScanned).request;
       }
       if (request !== null) startParsedPrefetch(request, tag !== "script");
+    }
+  };
+  // document.write returned while a script blocks the parser: takes the blob: URLs of the scripts and
+  // style sheets in the text behind it (`found`: the scan's JSON) into aheadBlobs.
+  //
+  // Firefox takes none that the script it waits for loads too (Preloads().PreloadExists), no alternate
+  // sheet, and none whose media does not match.
+  global.__mrt.writtenAhead = found => {
+    const blocked = global.__mrt.blockedScript(document);
+    const blockedURL = blocked === null ? null : scriptURLOf(blocked, readAttribute(blocked, "src"));
+    for (const { tag, attrs } of JSON.parse(found)) {
+      let url = readScanned(attrs, tag === "script" ? "src" : "href"), kind;
+      try { url = resolveInDocument(url); } catch (e) { continue; }
+      if (tag === "base" || !isBlobURL(url) || url === blockedURL || aheadBlobs.has(url)) continue;
+      if (tag === "script") {
+        const type = (readScanned(attrs, "type") || "").trim().toLowerCase();
+        if (!CLASSIC.has(type) || (type !== "module" && readScanned(attrs, "nomodule") !== null)) continue;
+        kind = type === "module" ? "module" : "script";
+      } else {
+        const alternate = /(?:^|\s)alternate(?:\s|$)/i.test(readScanned(attrs, "rel") || "");
+        if (!linkLoadsSheet(attrs, readScanned) || alternate || sheetDefers(attrs, readScanned)) continue;
+        kind = "sheet";
+      }
+      aheadBlobs.set(url, { kind, entry: __mrtBlobURL(2, url, global.origin, false, clockNow()) });
     }
   };
   const startParsedPrefetch = (request, sheet) => {
@@ -23851,6 +23898,7 @@
       dropWrittenLoads();
       dropInsertedLoads();
       dropOtherLoads();
+      aheadBlobs.clear();
       heldScripts.length = 0;
       holdTimer = null;
       writtenParsing = writtenEnded = loadCancelled = false;
@@ -23999,6 +24047,7 @@
       if (!isFrameWindow) endPageNavigation(true);
       else if (!starts || (waiting.reload && ownLoad)) endFrameNavigation();
       stopParserBlock();
+      aheadBlobs.clear();
       // A document opened during its own load ends that load, without its load event (Document::Open's
       // Stop): what scripts inserted is dropped. (The embedder is told in a task: what is written and
       // closed in this one blocks the embedder's load by then.)
@@ -25981,6 +26030,7 @@
       dropWrittenLoads();
       dropInsertedLoads();
       dropOtherLoads();
+      aheadBlobs.clear();
       parseEnd = null;
       heldScripts.length = 0;
       holdTimer = null;

@@ -2076,6 +2076,22 @@ NATIVE(Document_open) {
   args.rval().set(args.thisv());
   return true;
 }
+static bool HasBlobURLs();
+// document `doc`'s parser is blocked at a script: tells bridge.js what the written text behind it loads,
+// as the page may revoke a blob: URL in it before the parser gets there (nsHtml5Parser::Parse gives that
+// text to its speculative tokenizer). `after`: how many pieces of the input come after the written text
+static void ScanWrittenAhead(JSContext* cx, uint32_t doc, uint32_t after) {
+  if (!WriteStateOf(doc).blocked || !HasBlobURLs()) return;
+  JS::RootedObject window(cx, WindowOfDocument(doc));
+  if (!window) return;
+  const char* found;
+  size_t len;
+  mrt_dom_scan_pending(tJs->host, doc, after, &found, &len);
+  if (!len) return;
+  JS::RootedValueArray<1> hookArgs(cx);
+  if (NewString(cx, found, len, hookArgs[0])) CallWindowHook(cx, window, "writtenAhead", hookArgs);
+  else JS_ClearPendingException(cx);
+}
 // Document::WriteCommon: the arguments' strings joined, then `suffix`
 static bool DocumentWrite(JSContext* cx, JS::CallArgs& args, uint32_t doc, const char* suffix) {
   JS::RootedString joined(cx, JS_GetEmptyString(cx));
@@ -2104,8 +2120,13 @@ static bool DocumentWrite(JSContext* cx, JS::CallArgs& args, uint32_t doc, const
   // (a blocked parser's text not parsed yet comes first, up to the insertion point of the script that
   // runs; from outside the parser's scripts, all of it)
   const MrtJs::WriteState st = WriteStateOf(doc);
-  int64_t limit = WriteParser(WP_INSERT, doc, text, !st.blocked ? UINT32_MAX : st.points.empty() ? 0 : st.points.back());
-  return limit < 0 || ParseWritten(cx, doc, uint32_t(limit));
+  const uint32_t after = !st.blocked ? UINT32_MAX : st.points.empty() ? 0 : st.points.back();
+  int64_t limit = WriteParser(WP_INSERT, doc, text, after);
+  if (limit < 0) return true;
+  if (!ParseWritten(cx, doc, uint32_t(limit))) return false;
+  // (a parser that was blocked already has the older written text before this one)
+  ScanWrittenAhead(cx, doc, st.blocked ? after : uint32_t(limit));
+  return true;
 }
 NATIVE(Document_write) {
   THIS_NODE;
