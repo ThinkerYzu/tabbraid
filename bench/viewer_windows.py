@@ -7,11 +7,13 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
 
   opener -> child   {"kind": "message", "origin", "data", "targetOrigin"}   postMessage; also "source", the
                     place of the frame that sent it (null: one that no script reaches), and "frame",
-                    the place of the frame it is for, unless that is the page's window
+                    the place of the frame it is for, unless that is the page's window;
+                    "afterClose": the sender's page has closed itself (hears_closed_window)
                     {"kind": "navigate", "origin", "url", "referrer", "replace", "activated"}
                     location set: by replace(), and whether its caller had user activation. Neither for
                     window.open with its name; that has "opener": true if it makes the page its opener again
-                    {"kind": "origins", "origins": [page, its opener]}       where the opener's page is now
+                    {"kind": "origins", "origins": [page, its opener, ...]}  where the opener's page is now, and each
+                    window above it, up to one that has no opener (None)
                     {"kind": "close"}                                        close()
   child -> opener   {"kind": "ready", "viewer", "url", "pid"}               its listener is up
                     {"kind": "failed", "why"}                                its document did not load
@@ -25,6 +27,12 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
                     says whether it is refused. "navigation": {"origin", "url", "referrer", "replace", "activated"}
 
 A frame's place is "window:R:N", as within a tab (mini_realsites.py window_name).
+
+A window more than one opener away is named by the steps to it (window_steps), each "opener" or the number
+that the driver there gave a window: ["opener", "opener"] is the opener's opener, [1, 2] window 2 of window 1.
+A message or an ask for it carries `hops`, the steps that are left, and `via`, those from the driver that gets
+it back to the sender. Each driver on the way takes one and passes it on (passed_on); a window without an
+opener ends the way. {"kind": "gone", "via"} tells the openers above that a window ended.
 
 `Windows` is the opener's side (the windows its page opened); `ChildLink` is the child's side.
 `origin` is the sending window's, as its driver knows it: a javascript: URL runs only in a document of
@@ -47,22 +55,52 @@ import time
 ANSWER_TIMEOUT = 2      # seconds; the page's script waits meanwhile
 
 
+def window_steps(name):
+    """The steps to the window that a runtime calls `name`: a number, "opener", or several joined by "/", all
+    of one kind. None for anything else, as a runtime is untrusted."""
+    if type(name) is int:
+        return [name]
+    steps = name.split("/") if isinstance(name, str) else []
+    if steps and all(step == "opener" for step in steps):
+        return steps
+    if len(steps) > 1 and all(step.isascii() and step.isdigit() for step in steps):
+        return [int(step) for step in steps]
+    return None
+
+
+def window_called(steps):
+    """What a runtime calls the window that `steps` lead to (window_steps)"""
+    return steps[0] if len(steps) == 1 else "/".join(map(str, steps))
+
+
+def passed_on(step, msg):
+    """`msg`, which came from the window at `step` for a farther one: the next step, and the message for the
+    driver there. (None, None) if it turns back: only the windows above and below one another are named."""
+    hop, *hops = msg["hops"]
+    if (hop == "opener") == (step == "opener"):
+        return None, None
+    return hop, {**msg, "hops": hops, "via": [step, *(msg.get("via") or [])]}
+
+
 class Link:
     """One end of a socketpair: JSON lines out (thread-safe), JSON lines in. `answer(place, navigation)`:
-    what an `ask` of the other end gets; it runs in the thread that reads the messages."""
+    what an `ask` of the other end gets; it runs in the thread that reads the messages. `ask_farther(ask)`: the
+    answer to one for a farther window (`hops`); it waits for another driver, so it runs in a thread of its own."""
 
-    def __init__(self, sock, answer):
+    def __init__(self, sock, answer, ask_farther=lambda ask: None):
         self.sock = sock
         self.file = sock.makefile("r", encoding="utf-8")
         self.lock = threading.Lock()
         self.answer = answer
+        self.ask_farther = ask_farther
         self.asked = {}         # the number of an ask without an answer -> its queue
         self.last_ask = 0
         self.ended = False
 
-    def ask(self, place, navigation=None):
+    def ask(self, place, navigation=None, hops=()):
         """The other end's answer about `place`, or None if it ended or took too long: the frames there, or
-        whether it refuses to make the location change `navigation`. The caller must hold no lock that this
+        whether it refuses to make the location change `navigation`. `hops`: the steps from there to the window
+        that is asked. The caller must hold no lock that this
         end's `answer` needs: both ends may ask at once."""
         with self.lock:
             if self.ended:
@@ -71,7 +109,7 @@ class Link:
             number, got = self.last_ask, queue.SimpleQueue()
             self.asked[number] = got
         try:
-            return got.get(timeout=ANSWER_TIMEOUT) if self.send({"kind": "ask", "id": number, "place": place, "navigation": navigation}) else None
+            return got.get(timeout=ANSWER_TIMEOUT) if self.send({"kind": "ask", "id": number, "place": place, "navigation": navigation, **({"hops": list(hops)} if hops else {})}) else None
         except queue.Empty:
             return None
         finally:
@@ -98,7 +136,11 @@ class Link:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                if msg.get("kind") == "ask":
+                if msg.get("kind") == "ask" and msg.get("hops"):
+                    # (that driver may be asking through this one at the same time)
+                    threading.Thread(target=lambda ask=msg: self.send({"kind": "answer", "id": ask.get("id"), "answer": self.ask_farther(ask)}),
+                                     name="farther-ask", daemon=True).start()
+                elif msg.get("kind") == "ask":
                     self.send({"kind": "answer", "id": msg.get("id"), "answer": self.answer(msg.get("place"), msg.get("navigation"))})
                 elif msg.get("kind") == "answer":
                     with self.lock:
@@ -145,12 +187,13 @@ class Windows:
     each window's viewer lists (the opener's), `store` the profile store they share; `deliver(msg)` queues a message for the driver's
     current document, one still loading included (windowMessage, windowClosed, windowNavigate); `viewer()` is the current viewer,
     told of each window's state for the browser tab it shows it in; `origins()` the origins of the
-    driver's current document and of its opener's page (None: no opener); `frames(place, navigation)` what a
-    window may know of this page's frames, or its location change of one (Link's `answer`)."""
+    driver's current document and of the windows above it (None: no opener); `frames(place, navigation)` what a
+    window may know of this page's frames, or its location change of one (Link's `answer`); `opener` the
+    link to this page's own opener (ChildLink), if it has one."""
 
-    def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins, frames):
+    def __init__(self, out_dir, script, runtime, store, deliver, viewer, origins, frames, opener=None):
         self.out_dir, self.script, self.runtime, self.store = out_dir, script, runtime, store
-        self.deliver, self.viewer, self.origins, self.frames = deliver, viewer, origins, frames
+        self.deliver, self.viewer, self.origins, self.frames, self.opener = deliver, viewer, origins, frames, opener
         self.lock = threading.Lock()
         self.telling = threading.Lock()     # (origins are read and sent in one order)
         self.children = {}      # number -> {"link", "proc", "name", "state", "url", "viewer", "disowned", "origin"}
@@ -210,10 +253,10 @@ class Windows:
         theirs.close()
         request_file.close()
         log.close()
-        link = Link(mine, self.frames if req.get("opener") else lambda place, navigation: None)
+        link = Link(mine, self.frames, lambda ask: self.ask_above(n, ask)) if req.get("opener") else Link(mine, lambda place, navigation: None)
         with self.lock:
             self.children[n] = {"link": link, "proc": proc, "name": name, "state": "opening", "url": req["url"], "viewer": None, "ended": False,
-                                "disowned": False, "origin": None}
+                                "opener": bool(req.get("opener")), "disowned": False, "origin": None}
             if name and req.get("opener"):
                 self.names[name] = n
             self.log.append({"window": n, "url": req["url"], "name": name, "opener": bool(req.get("opener")), "pid": proc.pid})
@@ -237,6 +280,13 @@ class Windows:
                     self.children[n].update(disowned=True, origin=msg.get("origin"))
             elif kind == "closed":
                 break
+            elif kind in ("message", "gone") and msg.get("hops"):
+                self.pass_up(n, msg)
+            elif kind == "gone":
+                self.deliver({"kind": "windowClosed", "from": window_called([n, *msg["via"]])})
+                self.pass_up(n, {**msg, "hops": ["opener"]})
+            elif kind == "message" and msg.get("via"):
+                self.deliver(dict(msg, kind="windowMessage", **{"from": window_called([n, *msg["via"]])}))
             elif kind in ("message", "navigate"):
                 self.deliver(dict(msg, kind="windowMessage" if kind == "message" else "windowNavigate", **{"from": n}))
         link.close()
@@ -256,6 +306,7 @@ class Windows:
         if not failed:
             self._state(n, "closed")
         self.deliver({"kind": "windowClosed", "from": n})
+        self.pass_up(n, {"kind": "gone", "hops": ["opener"]})
         with self.lock:
             child["ended"] = True
 
@@ -274,6 +325,37 @@ class Windows:
         if viewer:
             viewer.window_event(n, state, **fields)
 
+    def has_opener(self, n):
+        """Whether window n was opened with this page as its opener: only then the windows above and below it
+        know of each other"""
+        with self.lock:
+            child = self.children.get(n)
+        return child is not None and child["opener"]
+
+    def pass_up(self, n, msg):
+        """Pass on what window n sent to a window above this page's (`hops`)"""
+        hop, passed = passed_on(n, msg)
+        if hop is not None and self.opener is not None and self.has_opener(n):
+            self.opener.send(passed)
+
+    def ask_above(self, n, ask):
+        """The answer to what window n asks a window above this page's (`hops`), or None"""
+        hop, passed = passed_on(n, ask)
+        if hop is None or self.opener is None or not self.has_opener(n):
+            return None
+        return self.opener.ask(ask.get("place"), ask.get("navigation"), passed["hops"])
+
+    def pass_down(self, msg):
+        """Pass on what a window above sent to one below this page's (`hops`)"""
+        hop, passed = passed_on("opener", msg)
+        if hop is not None and self.has_opener(hop):
+            self.send(hop, passed)
+
+    def ask_below(self, ask):
+        """The answer to what a window above asks one below this page's (`hops`), or None"""
+        hop, passed = passed_on("opener", ask)
+        return self.ask(hop, ask.get("place"), ask.get("navigation"), passed["hops"]) if hop is not None and self.has_opener(hop) else None
+
     def send(self, n, msg):
         """A message for window n (a number this page's script got); dropped once it has ended."""
         with self.lock:
@@ -287,12 +369,13 @@ class Windows:
             child = self.children.get(n)
         return (child["disowned"], child["origin"]) if child is not None else (False, None)
 
-    def ask(self, n, place, navigation=None):
+    def ask(self, n, place, navigation=None, hops=()):
         """The frames of window n, or of its frame at `place`, or whether it refuses `navigation` of that
-        frame (Link.ask); None until its document is there, and once it ended."""
+        frame, or the same of a window below it, at `hops` (Link.ask); None until its document
+        is there, and once it ended."""
         with self.lock:
             child = self.children.get(n)
-        return child["link"].ask(place, navigation) if child is not None and child["state"] == "ready" else None
+        return child["link"].ask(place, navigation, hops) if child is not None and child["state"] == "ready" else None
 
     def tell_origins(self):
         """Tell every open window the origins its navigations of its opener are checked against."""
@@ -344,13 +427,15 @@ def opening_request(fd):
 class ChildLink:
     """The child's side: its link to the opener's driver (MRT_WINDOW_FD) and the request that opened
     it (from MRT_WINDOW's file). `on_message(msg)` gets the opener's messages, `on_ask(place, navigation)`
-    answers its asks; `on_end()` runs when the link closes (the opener's driver ended): this window ends too."""
+    answers its asks, `on_farther_ask(ask)` those for a window below this one; `on_end()` runs when the link
+    closes (the opener's driver ended): this window ends too."""
 
     def __init__(self, request, fd):
         self.request = request
-        self.link = Link(socket.socket(fileno=fd), lambda place, navigation: self.on_ask(place, navigation))
+        self.link = Link(socket.socket(fileno=fd), lambda place, navigation: self.on_ask(place, navigation), lambda ask: self.on_farther_ask(ask))
         self.on_message = None
         self.on_ask = None
+        self.on_farther_ask = None
         self.on_end = None
         self.ready_sent = False
         self.ended = False
@@ -371,5 +456,5 @@ class ChildLink:
             self.ready_sent = True
         return self.link.send(msg)
 
-    def ask(self, place, navigation=None):
-        return self.link.ask(place, navigation)
+    def ask(self, place, navigation=None, hops=()):
+        return self.link.ask(place, navigation, hops)

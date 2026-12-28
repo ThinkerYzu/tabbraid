@@ -1,0 +1,130 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Windows more than one opener away</title>
+<body>
+<script>
+// Window A (localhost, step=A) has a button for each chain below; it opens window B, whose button "next" opens
+// window C, and so on. A has a frame of a third site (127.0.0.2, step=frame), and so has the last window of the
+// chain "far" (localhost). The last window takes every window of its opener chain and posts to it; that one
+// looks at the source of the message, answers it, and then each sets the other's location: to its own URL with
+// a fragment, and to a javascript: URL. Then, in the chain
+//   far    B gives up its opener, which the last window has kept; at the end the last window closes itself
+//   own    the last window closes itself
+//   port   A closes the last window
+//   same   the last window gives up its opener
+// Each document reports to the server what it saw, as a request with step=report.
+const query = new URL(location.href).searchParams;
+const step = query.get("step"), port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const other = `127.0.0.1:${port1}`, third = `127.0.0.2:${port1}`, own = `localhost:${port1}`;
+const chains = { far: [other, third], own: [other, own], port: [other, `localhost:${port2}`], same: [own, third], deep: [other, third, own] };
+let by = query.get("by");
+const at = (host, next) => `http://${host}/nav-win-chain?step=${next}&by=${by}&port1=${port1}&port2=${port2}`;
+const report = entry => fetch("/nav-win-chain?step=report&entry=" + encodeURIComponent(JSON.stringify({ at: step, by, ...entry })));
+const attempt = f => { try { f(); return "no error"; } catch (e) { return e instanceof DOMException ? e.name : String(e); } };
+const message = test => new Promise(done => addEventListener("message", function got(e) {
+  if (test(e.data)) { removeEventListener("message", got); done(e); }
+}));
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const addFrame = src => new Promise(done => {
+  const el = document.createElement("iframe");
+  el.onload = done;
+  el.src = src;
+  document.body.append(el);
+});
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+let opened = null;      // the window that this one opened
+// (a script of a javascript: URL that `from` set)
+const ran = from => { report({ ran: from }); };
+addEventListener("hashchange", () => report({ moved: location.hash }));
+// Sets the location of `win`, whose document has the URL `url`, from here
+const navigate = (win, url, name) => {
+  const result = attempt(() => { win.location = url.split("#")[0] + `#${by}-${step}-to-${name}`; });
+  return [result, attempt(() => { win.location = `javascript:ran("${step}")`; })];
+};
+// What a window gives for `win`
+const called = win => (win === null ? null : win === window ? "this" : win === opened ? "opened" : win === top ? "top" : win === opener ? "opener" : typeof win);
+
+addEventListener("message", async e => {
+  const { ask, from, href } = e.data;
+  if (ask) {
+    const source = e.source;
+    report({ ask, from, source: called(source), opener: called(source.opener), topOpener: called(source.top.opener), closed: source.closed, length: source.length, top: source.top === source,
+             navigates: ask === "frame" || step === "frame" ? undefined : navigate(source, href, from) });
+    source.postMessage({ answer: ask, from: step, href: location.href, length }, "*");
+  }
+  if (e.data.disown) { opener = null; e.source.postMessage("disowned", "*"); }
+  if (e.data.late) report({ late: true });
+  if (e.data.close) {
+    const source = e.source;
+    source.close();
+    while (!source.closed) await sleep(50);
+    await sleep(500);
+    report({ closed: true, opener: called(source.opener), length: source.length });
+  }
+});
+
+// The last window of the chain
+async function last() {
+  if (by === "far") await addFrame(at(own, "last-frame"));
+  const above = [];
+  for (let win = opener; win; win = win.opener) above.push(win);
+  report({ above: above.length, same: opener.opener === above[1], closed: above.map(win => win.closed), lengths: above.map(win => win.length),
+           denied: attempt(() => above[1].document) });
+  const ask = async (win, name) => {
+    const answered = message(data => data.answer === name);
+    win.postMessage({ ask: name, from: step, href: location.href }, "*");
+    const e = await answered;
+    report({ answer: name, from: e.data.from, source: e.source === win, length: e.data.length, origin: e.origin.replace(/\d+$/, n => (n === port2 ? "PORT2" : "PORT")) });
+    return e.data;
+  };
+  for (const win of above) {
+    const answer = await ask(win, "open");
+    report({ navigates: navigate(win, answer.href, answer.from), to: answer.from });
+  }
+  const page = above[above.length - 1];
+  await ask(page[0], "to the frame");
+  if (by === "far") {
+    const disowned = message(data => data === "disowned");
+    opener.postMessage({ disown: true }, "*");
+    await disowned;
+    report({ disowned: opener.opener });
+    const answer = await ask(page, "kept");
+    report({ navigates: navigate(page, answer.href, "kept"), to: "kept" });
+  }
+  if (by === "same") {
+    opener = null;
+    await ask(page, "given up");
+  }
+  await sleep(500);
+  if (by === "port") page.postMessage({ close: true }, "*");
+  // (once the window is gone, nothing here can say so)
+  await report({ done: true });
+  if (by === "far" || by === "own") {
+    close();
+    page.postMessage({ late: true }, "*");
+  }
+}
+
+if (step === "A") {
+  for (const chain of Object.keys(chains)) button(chain, () => { by = chain; opened = window.open(at(chains[by][0], "B"), "_blank"); });
+  addFrame(at(third, "frame")).then(() => report({ ready: true }));
+} else if (step === "last-frame") {
+  (async () => {
+    const page = top.opener.opener, answered = message(data => data.answer === "frame");
+    page.postMessage({ ask: "frame", from: step }, "*");
+    const e = await answered;
+    report({ answer: "frame", source: e.source === page, length: e.data.length });
+  })();
+} else if (step !== "frame") {
+  const next = "ABCD".indexOf(step);
+  if (next < chains[by].length) {
+    button("next", () => { opened = window.open(at(chains[by][next], "ABCD"[next + 1]), "_blank"); });
+    report({ ready: true });
+  } else addEventListener("load", () => setTimeout(last));
+}
+</script>

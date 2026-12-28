@@ -2130,7 +2130,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-history", "/nav-win-noopener"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-noopener"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2671,6 +2671,11 @@ class Runtime(unittest.TestCase):
             page = "nav-win-far?step=page"
         if self._testMethodName == "test_windows_opener":
             page = "nav-win-opener?step=page"
+        if self._testMethodName == "test_windows_opener_chain":
+            # (the other port of the page's host; the test serves it)
+            self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
+            self.addCleanup(self.second.server_close)
+            page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
         if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history"):
@@ -10336,6 +10341,21 @@ onmessage = e => {{
         self.origin, self.token = f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query)["token"][0]
         return old
 
+    def click_through(self, *buttons):
+        """Click each of `buttons` in the window that the one before opened, the first in this page. Each is
+        (its id, what the URL of the window it opens has in it, wait(): until that window can be used)"""
+        old = (self.origin, self.token)
+        try:
+            for i, (name, url, wait) in enumerate(buttons):
+                a, seq, el = self.document()
+                self.send_input(a, seq, el[name])
+                wait()
+                if i < len(buttons) - 1:
+                    opened = lambda ws: [w for w in ws.values() if w["state"] == "ready" and url in (w.get("url") or "")]
+                    self.in_window(opened(self.window_states(a, seq, lambda ws: bool(opened(ws))))[0]["viewer"])
+        finally:
+            self.origin, self.token = old
+
     def window_info(self, viewer_url, ready=lambda info: True):
         """A window's document's info (nav-win-child.html), once `ready(info)` holds"""
         old = self.in_window(viewer_url)
@@ -10465,8 +10485,9 @@ onmessage = e => {{
 
     def test_windows_opener(self):
         """Task b641e7c4: the opener of a window that the page opened is the page, also for the page's frames,
-        until the window sets it to null or closes. Each document of nav-win-opener.html reports what it saw;
-        Firefox 162 gives the same reports"""
+        until the window sets it to null or closes. In a window that such a window opened, opener.opener is the
+        page (d3bad0b3). Each document of nav-win-opener.html reports what it saw; Firefox 162 gives the same
+        reports"""
         port = self.server.server_port
         far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
         self.addCleanup(far.server_close)
@@ -10498,6 +10519,85 @@ onmessage = e => {{
                                                      ("again", "again", "page", "page")):
                 expected += [{"at": at, "by": by, "when": when, "from": sender, "opener": opener, "topOpener": top_opener, "has": True}
                              for at in ("page", "own-frame", "far-frame")]
+        self.click_through(("nest", "step=nest", lambda: wait(lambda r: r["at"] == "nest")), ("inner", "step=inner", lambda: wait(lambda r: r["at"] == "inner")))
+        expected += [{"at": "nest", "ready": True}, {"at": "inner", "openerOpener": "object", "disowned": None, "done": True}]
+        order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
+        self.assertEqual(order(reports()), order(expected))
+
+    def test_windows_opener_chain(self):
+        """Task d3bad0b3: windows that are more than one opener away from each other: opener.opener, messages
+        both ways and their source, frames, who may set whose location, and what is left once a window gave up
+        its opener, closed itself or was closed. Each document of nav-win-chain.html reports what it saw;
+        Firefox 162 gives the same reports, but that it lets the last window of "own" read the page's document
+        (synchronous access, B271)"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(test):
+            end = time.monotonic() + 30
+            while not any(test(r) for r in reports()):
+                self.assertLess(time.monotonic(), end, reports())
+                time.sleep(0.05)
+        yes, no = "no error", "SecurityError"
+        host = {"localhost": "http://localhost:PORT", "port2": "http://localhost:PORT2", "other": "http://127.0.0.1:PORT", "third": "http://127.0.0.2:PORT"}
+        expected = [{"at": "A", "by": None, "ready": True}]
+        # what the last window may navigate, the nearest first, and which windows may navigate it; and those of
+        # them whose javascript: URL runs, as [from, to]
+        chains = {
+            "far": (["localhost", "other", "third"], [no, no], [yes, no], []),
+            "own": (["localhost", "other", "localhost"], [yes, yes], [yes, yes], ["AC", "CA"]),
+            "port": (["localhost", "other", "port2"], [no, yes], [yes, yes], []),
+            "same": (["localhost", "localhost", "third"], [no, no], [yes, yes], []),
+            "deep": (["localhost", "other", "third", "localhost"], [no, yes, yes], [yes, no, yes], ["AD", "DA"])}
+        wait(lambda r: r.get("ready"))
+        for by, (hosts, up, down, scripts) in chains.items():
+            names = "ABCD"[:len(hosts)]
+            last, above = names[-1], names[-2::-1]
+            ready = lambda at: lambda: wait(lambda r: r["by"] == by and r["at"] == at and r.get("ready"))
+            self.click_through((by, f"by={by}&", ready("B")), *(("next", f"by={by}&", ready(at)) for at in names[2:-1]),
+                               ("next", f"by={by}&", lambda: wait(lambda r: r["by"] == by and r.get("done"))))
+            frames = int(by == "far")
+            lengths = [int(name == "A") for name in above]
+            answer = lambda ask, sender, length, origin: {"at": last, "by": by, "answer": ask, "from": sender, "source": True, "length": length, "origin": origin}
+            asked = lambda at, ask, source, opener, navigates: {
+                "at": at, "by": by, "ask": ask, "from": last, "source": source, "opener": opener, "topOpener": opener, "closed": False,
+                "length": frames, "top": True, "navigates": navigates}
+            expected += [{"at": name, "by": by, "ready": True} for name in names[1:-1]]
+            expected += [{"at": last, "by": by, "done": True},
+                         {"at": last, "by": by, "above": len(above), "same": True, "closed": [False] * len(above), "lengths": lengths,
+                          "denied": no}]
+            for i, name in enumerate(above):
+                opener = "this" if i == 0 else "opened" if i == 1 else "object"
+                expected += [answer("open", name, lengths[i], host[hosts[names.index(name)]]),
+                             asked(name, "open", "opened" if i == 0 else "object", opener, [down[i], yes]),
+                             {"at": last, "by": by, "to": name, "navigates": [up[i], yes]}]
+                expected += [{"at": name, "by": by, "moved": f"#{by}-{last}-to-{name}"}] if up[i] == yes else []
+                expected += [{"at": last, "by": by, "moved": f"#{by}-{name}-to-{last}"}] if down[i] == yes else []
+            expected += [{"at": to, "by": by, "ran": source} for source, to in scripts]
+            expected += [answer("to the frame", "frame", 0, host["third"]),
+                         {"at": "frame", "by": "null", "ask": "to the frame", "from": last, "source": "object", "opener": "object", "topOpener": "object",
+                          "closed": False, "length": frames, "top": True}]
+            if by == "far":
+                expected += [{"at": "last-frame", "by": by, "answer": "frame", "source": True, "length": 1},
+                             {"at": "A", "by": by, "ask": "frame", "from": "last-frame", "source": "object", "opener": None, "topOpener": "opened",
+                              "closed": False, "length": 0, "top": False},
+                             {"at": last, "by": by, "disowned": None}, answer("kept", "A", 1, host["localhost"]),
+                             asked("A", "kept", "object", "opened", [no, yes]), {"at": last, "by": by, "to": "kept", "navigates": [no, yes]}]
+            if by == "same":
+                expected += [answer("given up", "A", 1, host["localhost"]), asked("A", "given up", "object", None, [no, yes])]
+            if by == "own":
+                expected.append({"at": "A", "by": by, "late": True})
+                wait(lambda r: r.get("late"))
+            if by == "port":
+                expected.append({"at": "A", "by": by, "closed": True, "opener": None, "length": 0})
+                wait(lambda r: r["at"] == "A" and r.get("closed") is True)
+        time.sleep(0.5)     # (for what must not arrive)
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
 

@@ -24889,13 +24889,30 @@
   //
   // A frame of such a window has a proxy too (opener[0], a message's source). The driver there names it by
   // its place ("window:R:N", as within a tab: FAR), and is asked for the frames each time.
-  const auxWindows = new Map();   // its number, or "opener", with a frame's place after a space -> its proxy
-  // which of them ended, by number or "opener", for all windows of this runtime
+  //
+  // A window more than one opener away is called by the steps to it: "opener/opener" is the opener's opener,
+  // "1/2" window 2 of this page's window 1. The drivers between pass on what is for it. This window gets such
+  // a proxy as an `opener` or as a message's source.
+  const auxWindows = new Map();   // its id (a number, "opener" or such steps), with a frame's place after a space -> its proxy
+  // which of them ended, by id, for all windows of this runtime
   const closedWindows = () => share("closedWindows", () => new Set());
+  // The id of the window that opened window `id`, a window below this page's own ones ("1/2": 1), or null
+  function openedBy(id) {
+    const end = typeof id === "string" && !id.startsWith("opener") ? id.lastIndexOf("/") : -1;
+    if (end < 0) return null;
+    const up = id.slice(0, end);
+    return up.includes("/") ? up : +up;
+  }
+  // Whether window `id` ended, as it does with the one that opened it
+  function isAuxiliaryClosed(id) {
+    if (closedWindows().has(id)) return true;
+    const up = openedBy(id);
+    return up !== null && isAuxiliaryClosed(up);
+  }
   // The frames of the window at `place` (undefined: the top) of window `id`, as [name, place] in the order
   // of their indexes, and the place of its parent, null for the top
   function auxiliaryFrames(id, place) {
-    try { return (!closedWindows().has(id) && bridge("windowFrames", { to: id, place })) || { frames: [], parent: null }; }
+    try { return (!isAuxiliaryClosed(id) && bridge("windowFrames", { to: id, place })) || { frames: [], parent: null }; }
     catch (e) { return { frames: [], parent: null }; }
   }
   // The WindowProxy of window `id`, or of its frame at `place`. A same-origin frame can use it too
@@ -24910,7 +24927,7 @@
       shared.hasAuxiliaryWindow = true;
       for (const win of openWindows()) mrtOf(win)?.framesChanged?.();
     }
-    const isClosed = () => closedWindows().has(id);
+    const isClosed = () => isAuxiliaryClosed(id), isAbove = typeof id === "string" && id.startsWith("opener");
     // (a javascript: URL goes to the other driver too, which knows whether both windows are of one origin)
     const navigate = (u, caller, replace) => {
       const { mrt, source, url } = urlFrom(caller, u);
@@ -24924,8 +24941,8 @@
         const mrt = hereFor(caller), request = mrt.auxiliaryMessage(message, options);
         if (!isClosed()) mrt.askAuxiliary("windowMessage", { to: id, place, ...request });
       }, "postMessage", 1),
-      // (only a window this one opened: an opener is not closed by the window it opened)
-      close() { if (!isClosed() && id !== "opener" && place === undefined) { try { bridge("windowClose", { to: id }); } catch (e) {} } },
+      // (only a window below this one: an opener is not closed by the window it opened)
+      close() { if (!isClosed() && !isAbove && place === undefined) { try { bridge("windowClose", { to: id }); } catch (e) {} } },
       focus() {}, blur() {},
     };
     const location = crossOriginLocation(navigate);
@@ -24937,12 +24954,13 @@
       return frame && auxiliaryWindow(id, frame[1]);
     };
     const parentWindow = () => (place === undefined ? proxy : auxiliaryWindow(id, auxiliaryFrames(id, place).parent ?? undefined));
-    // its opener, as window `caller` sees it: only this tab's page opens windows, and the window may give it
-    // up at any time. A frame has none. (An opener's own opener, in a third tab, is null here too)
+    // its opener, as window `caller` sees it: only a tab's page opens windows, and the window may give it
+    // up at any time. A frame has none.
     const openerFor = caller => {
-      if (place !== undefined || id === "opener" || isClosed()) return null;
+      if (place !== undefined || isClosed()) return null;
       const mrt = hereFor(caller);
-      try { return mrt.askAuxiliary("windowOpener", { to: id }) ? mrt.topWindow() : null; } catch (e) { return null; }
+      try { if (!mrt.askAuxiliary("windowOpener", { to: id })) return null; } catch (e) { return null; }
+      return typeof id === "number" ? mrt.topWindow() : auxiliaryWindow(isAbove ? id + "/opener" : openedBy(id));
     };
     const proxy = new Proxy(objectCreate(null), {
       get: __mrtWithIncumbent((caller, _, name) => {

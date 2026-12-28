@@ -364,6 +364,7 @@ bench/http-viewer/media.js
 bench/http-viewer/module-credentials.html
 bench/http-viewer/nav-echo.html
 bench/http-viewer/nav-start.html
+bench/http-viewer/nav-win-chain.html
 bench/http-viewer/nav-win-child.html
 bench/http-viewer/nav-win-disown.html
 bench/http-viewer/nav-win-far.html

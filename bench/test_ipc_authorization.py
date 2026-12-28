@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -719,6 +720,73 @@ class Authorization(unittest.TestCase):
             self.assertFalse(reader.is_alive())
         self.assertEqual(got, [{"kind": "message", "data": 1}])
         self.assertEqual((a.asked, b.asked), ({}, {}))
+
+    def test_steps_to_a_window(self):
+        """Task d3bad0b3: what a runtime may call a window, and how a driver passes on what is for a farther one"""
+        for name, steps in ((3, [3]), ("opener", ["opener"]), ("opener/opener", ["opener", "opener"]), ("1/2", [1, 2]), ("1/2/3", [1, 2, 3])):
+            self.assertEqual(viewer_windows.window_steps(name), steps)
+            self.assertEqual(viewer_windows.window_called(steps), name)
+        for bad in (None, True, 1.5, "", "self", "1", "1/opener", "opener/1", "opener/", "/", "1//2", "-1/2", "1/\u0662", ["opener"], {}):
+            self.assertIsNone(viewer_windows.window_steps(bad), bad)
+        passed = lambda step, hops, **fields: viewer_windows.passed_on(step, {"kind": "message", "hops": hops, **fields})
+        self.assertEqual(passed(2, ["opener"]), ("opener", {"kind": "message", "hops": [], "via": [2]}))
+        self.assertEqual(passed(1, ["opener", "opener"], via=[2]), ("opener", {"kind": "message", "hops": ["opener"], "via": [1, 2]}))
+        self.assertEqual(passed("opener", [1, 2], via=["opener"]), (1, {"kind": "message", "hops": [2], "via": ["opener", "opener"]}))
+        # (not to a sibling, nor back)
+        self.assertEqual((passed(1, [2]), passed("opener", ["opener"])), ((None, None), (None, None)))
+
+    def test_windows_pass_on(self):
+        """Task d3bad0b3: a driver in the middle passes messages, asks and the end of a window on, both ways at
+        once, but not for a window that was opened without an opener"""
+        links = []
+
+        def link(answer, ask_farther=lambda ask: None):
+            """A window's link to the middle driver, and that one's end of it"""
+            ends = socket.socketpair()
+            made = viewer_windows.Link(ends[0], answer), viewer_windows.Link(ends[1], None, ask_farther)
+            links.extend(made)
+            return made
+        delivered, got = [], {"above": [], 1: [], 2: []}
+        windows = viewer_windows.Windows(None, None, "demo", None, delivered.append, lambda: None, lambda: [None, None], None)
+        above, windows.opener = link(lambda place, navigation: ["above", place, navigation], windows.ask_below)
+        below = {}
+        process = SimpleNamespace(wait=lambda timeout=None: 0, returncode=0)
+        for n, opener in ((1, True), (2, False)):
+            below[n], mine = link(lambda place, navigation, n=n: [n, place, navigation], lambda ask, n=n: windows.ask_above(n, ask))
+            windows.children[n] = {"link": mine, "proc": process, "state": "ready", "name": "", "opener": opener, "disowned": False, "origin": None, "ended": False}
+        readers = [threading.Thread(target=lambda name=name, link=link: got[name].extend(link.messages()), daemon=True) for name, link in (("above", above), *below.items())]
+        readers.append(threading.Thread(target=lambda: [windows.pass_down(msg) for msg in windows.opener.messages()], daemon=True))
+        serving = {n: threading.Thread(target=windows.serve, args=(n, windows.children[n]["link"], process), daemon=True) for n in below}
+        for thread in (*readers, *serving.values()):
+            thread.start()
+        start = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            asks = [(expected, i, pool.submit(asker.ask, i, None, hops)) for i in range(40)
+                    for expected, asker, hops in (("above", below[1], ["opener"]), (1, above, [1]))]
+            for expected, i, answer in asks:
+                self.assertEqual(answer.result(), [expected, i, None])
+        # (two drivers that wait for each other's answers would take that long)
+        self.assertLess(time.monotonic() - start, viewer_windows.ANSWER_TIMEOUT)
+        for asker, hops in ((below[2], ["opener"]), (above, [2]), (above, [9]), (below[1], [2]), (above, ["opener"])):
+            self.assertIsNone(asker.ask(None, None, hops), hops)
+        for sender, hops in ((above, [1]), (above, [2]), (below[1], ["opener"]), (below[2], ["opener"]), (below[1], [2])):
+            sender.send({"kind": "message", "data": 1, "hops": hops})
+        below[1].send({"kind": "message", "data": 2, "via": [7]})
+        below[1].send({"kind": "gone", "via": [7]})
+        for n in below:
+            below[n].send({"kind": "closed"})
+            serving[n].join(5)
+            self.assertFalse(serving[n].is_alive())
+        for made in links:
+            made.close()
+        for thread in readers:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(got, {"above": [{"kind": "message", "data": 1, "hops": [], "via": [1]}, {"kind": "gone", "hops": [], "via": [1, 7]},
+                                         {"kind": "gone", "hops": [], "via": [1]}],
+                               1: [{"kind": "message", "data": 1, "hops": [], "via": ["opener"]}], 2: []})
+        self.assertEqual(delivered, [{"kind": "windowMessage", "data": 2, "via": [7], "from": "1/7"}, {"kind": "windowClosed", "from": "1/7"},
+                                     {"kind": "windowClosed", "from": 1}, {"kind": "windowClosed", "from": 2}])
 
     def test_window_found_by_its_name(self):
         """Task 4204a9f2: a window that gave up its opener is found by its name only from its own origin, and
