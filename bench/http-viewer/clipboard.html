@@ -1,9 +1,9 @@
 <!doctype html><title>clipboard</title>
-<!-- Task 3395f7bd (B598): a person's copy, cut and paste, and navigator.clipboard. Each event of the log is what the page got. -->
-<p><textarea id="text">alpha beta</textarea> <textarea id="own">owned</textarea> <input id="guard" value="guarded"></p>
+<!-- Tasks 3395f7bd (B598) and 9f1f66cc (B654): a person's copy, cut and paste, and navigator.clipboard. Each event of the log is what the page got. -->
+<p><textarea id="text">alpha beta</textarea> <textarea id="own">owned</textarea> <input id="guard" value="guarded"> <input id="deny" value="denied"></p>
 <div id="host" contenteditable>one <b>two</b></div>
 <p id="words">plain <i>slanted</i> words</p>
-<p><button id="write">writeText</button> <button id="read">readText</button> <button id="readall">read</button> <button id="command">execCommand</button></p>
+<p><button id="write">writeText</button> <button id="read">readText</button> <button id="readall">read</button> <button id="command">execCommand</button> <button id="cut">cut</button></p>
 <iframe id="frame" srcdoc="<textarea id=inner></textarea>"></iframe>
 <script>
 const $ = id => document.getElementById(id);
@@ -32,6 +32,16 @@ $("own").addEventListener("paste", async e => {
   say("after", [last.types.length, last.items.length]);
 });
 $("guard").addEventListener("paste", e => e.preventDefault());
+// (task 9f1f66cc) a control whose copy, cut and their keys the page can cancel, or answer late
+let deny = "", busy = 0;
+for (const type of ["keydown", "copy", "cut"]) $("deny").addEventListener(type, e => {
+  if (type === "keydown" && !(e.ctrlKey && e.key !== "Control")) return;
+  if (busy && type !== "keydown") for (const end = performance.now() + busy; performance.now() < end;);
+  if (deny === type) e.preventDefault();
+});
+$("deny").addEventListener("dblclick", () => { deny = { "": "keydown", keydown: "copy", copy: "cut", cut: "" }[deny]; say("deny", deny); });
+$("guard").addEventListener("dblclick", () => { busy = busy ? 0 : 2500; say("busy", busy); });
+$("cut").onclick = () => { $("deny").select(); say("command", document.execCommand("cut"), $("deny").value); };
 $("write").onclick = () => navigator.clipboard.writeText("written \u00e9").then(() => say("written"), e => say("refused", e.name));
 $("read").onclick = () => navigator.clipboard.readText().then(t => say("read", t), e => say("refused", e.name, e.message));
 $("readall").onclick = async () => {

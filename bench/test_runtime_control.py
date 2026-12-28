@@ -3553,6 +3553,18 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         self.assertEqual(self.posted[1][2], b"f=a.bin&f=b+c.txt&none=")
         self.assertEqual(self.posted[2][2], b"f=a.bin\r\nf=b c.txt\r\nnone=\r\n")
 
+    # an editing host's content with the selection in brackets, and what a cut left of it in Firefox 162
+    CUT_IN_HOST = [
+        ("a [b] c", "a&nbsp; c"), ("[a] b", "&nbsp;b"), ("a [b]", "a&nbsp;"), ("a[ ]b", "ab"), ("[a ]b", "b"), ("a [b]c", "a c"),
+        ("a <b>[b]</b> c", "a  c"), ("<b>a[b</b>c]d", "<b>a</b>d"), ("<p>a</p><p>[b]</p>", "<p>a</p><p><br></p>"),
+        ("<p>[a</p><p>b]</p>", "<br>"), ("<p>[a</p><p>b]c</p>", "<p>c</p>"), ("<p>x<b>[a</b></p><p>b]c</p>", "<p>xc</p>"),
+        ("<p>a[b</p><ul><li>c]d</li><li>e</li></ul>", "<p>ad</p><ul><li>e</li></ul>"), ("<div>a[b<br>c]d</div>", "<div>ad</div>"),
+        ("a[b<p>c]d</p>", "ad"), ("<p>a[b</p>c]d", "<p>ad</p>"), ("<span>[a]</span>", "<br>"),
+        ("<p>a [b</p><p>c] d</p>", "<p>a&nbsp;&nbsp;d</p>"), ("<pre>a [b] c</pre>", "<pre>a  c</pre>"),
+        ("<p><i>[a]</i></p>", "<p><br></p>"), ("<p>[a</p><p>b</p><p>c]</p>", "<br>"),
+        ("<blockquote><p>a[b</p></blockquote><p>c]d</p>", "<blockquote><p>ad</p></blockquote>"), ("x[<img>y]z", "xz"),
+        ("<table><tbody><tr><td>a[b</td><td>c]d</td></tr></tbody></table>", "<table><tbody><tr><td>a</td><td>d</td></tr></tbody></table>")]
+
     def test_person_uses_clipboard(self):
         """A person's paste and copy in the viewer, and navigator.clipboard, in a page and in a frame of another
         origin (task 3395f7bd). A driver's click gives no user activation, so it reads and writes nothing."""
@@ -3668,6 +3680,66 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         send("copy", "ClipboardEvent", area)
         self.assertEqual([op[2:] for op in clips()], [["copy", [["text/plain", "mine"], ["a/own", "too"]]]])
         self.assertEqual(seen("copy", 2), [["copy", "area", True, [0]]] * 2)
+
+        # a copy or cut the viewer holds is answered: whether the page, or its keydown, let it through (task 9f1f66cc)
+        def held(kind):
+            send(kind, "ClipboardEvent", area, held=True, range=[0, 1, "forward"])
+            return [op[2:] for op in clips()], task
+
+        self.value(info, "() => { window.cancel = ''; }", "held-none")
+        self.assertEqual(held("copy"), ([["held", task, True]], task))
+        self.assertEqual(held("cut"), ([["held", task, True]], task))
+        self.value(info, "() => { window.cancel = 'cut'; }", "held-cut")
+        self.assertEqual(held("cut"), ([["held", task, False]], task))
+        self.value(info, "() => { window.cancel = 'keydown'; }", "held-key")
+        send("keydown", "KeyboardEvent", area, {"key": "c", "ctrlKey": True})
+        self.assertEqual(held("copy"), ([["held", task, False]], task))
+        self.value(info, "() => { window.cancel = ''; seen.length = 0; }", "held-over")
+
+        # execCommand("cut") and ("copy") of the page's own, against what Firefox 162 did (task 9f1f66cc,
+        # test-data/results/9f1f6 of the documents): only with user activation
+        send("click", "MouseEvent", area, {"button": 0})
+        got = self.value(info, """() => {
+            seen.length = 0;
+            const area = document.getElementById('area'), edit = document.getElementById('edit'), out = {};
+            const run = (name, type = 'cut') => { out[name] = [document.execCommand(type), ...seen.splice(0).map(s => s[0] + ' ' + s[1])]; };
+            const control = (name, value, from, to, type) => { area.value = value; area.focus(); area.setSelectionRange(from, to); run(name, type); out[name].push(area.value, area.selectionStart, area.selectionEnd); };
+            control('text', 'alpha beta', 0, 6); control('caret', 'ab', 1, 1); control('copied', 'ab', 0, 1, 'CoPy');
+            window.cancel = 'cut'; control('canceled', 'ab', 0, 1);
+            window.cancel = 'beforeinput'; control('no beforeinput', 'ab', 0, 1); window.cancel = '';
+            area.readOnly = true; control('read-only', 'ab', 0, 1); area.readOnly = false;
+            area.addEventListener('cut', () => { out.nested = document.execCommand('cut'); document.getElementById('read').focus(); }, { once: true });
+            control('focus moved', 'ab', 0, 1);
+            out.ui = document.execCommand('cut', true);
+            edit.insertAdjacentHTML('afterend', '<input type="password" id="secret" value="secret"><p id="words">words</p>');
+            document.getElementById('secret').select(); run('password'); run('password copy', 'copy');
+            document.activeElement.blur(); getSelection().selectAllChildren(document.getElementById('words')); run('not editable');
+            window.cancel = 'cut'; run('not editable, canceled'); window.cancel = '';
+            out.hosts = HOSTS.map(html => {
+                edit.innerHTML = html.replace('[', '\\u0001').replace(']', '\\u0002');
+                const range = document.createRange(), it = document.createNodeIterator(edit, 4), ends = {};
+                for (let n; n = it.nextNode();) for (const [mark, set] of [['\\u0001', 'setStart'], ['\\u0002', 'setEnd']]) {
+                    const at = n.data.indexOf(mark);
+                    if (at >= 0) { n.data = n.data.replace(mark, ''); ends[set] = [n, at]; }
+                }
+                range.setStart(...ends.setStart); range.setEnd(...ends.setEnd);
+                edit.focus(); getSelection().removeAllRanges(); getSelection().addRange(range);
+                const done = document.execCommand('cut'), s = getSelection();
+                return [html, done && s.isCollapsed && edit.contains(s.anchorNode) && seen.splice(0).map(e => e[0]).join() === 'cut,input', edit.innerHTML];
+            });
+            return out;
+        }""".replace("HOSTS", json.dumps([html for html, _ in self.CUT_IN_HOST])), "commands")["value"]
+        self.assertEqual(got.pop("hosts"), [[html, True, left] for html, left in self.CUT_IN_HOST])
+        self.assertEqual(got, {
+            "text": [True, "cut area", "input area", "beta", 0, 0], "caret": [True, "cut area", "ab", 1, 1],
+            "copied": [True, "copy area", "ab", 0, 1], "canceled": [True, "cut area", "ab", 0, 1],
+            "no beforeinput": [True, "cut area", "input area", "b", 0, 0], "read-only": [True, "cut area", "ab", 0, 1],
+            "nested": False, "focus moved": [True, "cut area", "ab", 0, 1], "ui": False, "password": [False, "cut secret"],
+            "password copy": [False, "copy secret"], "not editable": [False, "cut words"], "not editable, canceled": [True, "cut words"]})
+        copied = [op[3] for op in clips(4 + len(self.CUT_IN_HOST))]
+        self.assertEqual(copied[:5], [[["text/plain", text]] for text in ("alpha ", "a", "a", "a", "a")])
+        self.assertEqual(copied[5], [["text/html", "b"], ["text/plain", "b"]])
+        self.value(info, "() => { seen.length = 0; }", "commands-over")
 
         # navigator.clipboard, answered by the viewer, in the page and in the frame
         for framed, where in ((False, {}), (True, in_child)):

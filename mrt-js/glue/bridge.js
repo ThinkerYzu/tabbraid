@@ -8438,8 +8438,8 @@
   // The command table of EnsureInitializeInternalCommandDataHashtable, looked up without case;
   // contentReadOnly and insertBrOnReturn are off by their prefs, and justifynone, saveas and print are
   // Command::Undefined (not supported). Nothing is editable here (no editor, no selection):
-  // queryCommandEnabled answers as Firefox does with nothing selected (selectAll, and copy within a user
-  // activation), execCommand does only copy (copyCommand) and answers false to all else (GAPS B55).
+  // queryCommandEnabled answers as Firefox does with nothing selected (selectAll, and copy and cut within a user
+  // activation), execCommand does only those two (clipboardCommand) and answers false to all else (GAPS B55).
   const EDIT_COMMANDS = new Set(["bold", "italic", "underline", "strikethrough", "subscript", "superscript", "cut", "copy", "paste",
     "delete", "forwarddelete", "selectall", "undo", "redo", "indent", "outdent", "backcolor", "hilitecolor", "forecolor", "fontname",
     "fontsize", "inserthorizontalrule", "createlink", "insertimage", "inserthtml", "inserttext", "justifyleft", "justifyright",
@@ -8451,7 +8451,7 @@
   if (!isWorker) define(Document.prototype, "queryCommandEnabled", function (name) {
     stub("Document.queryCommandEnabled");
     const command = String(name).toLowerCase();
-    return command === "selectall" || (command === "copy" && userActive());
+    return command === "selectall" || ((command === "copy" || command === "cut") && userActive());
   });
   if (!isWorker) define(Document.prototype, "queryCommandState", function () { stub("Document.queryCommandState"); return false; });
   if (!isWorker) define(Document.prototype, "queryCommandIndeterm", function () { return false; });
@@ -8917,8 +8917,9 @@
     });
   }
   if (!isWorker) define(Document.prototype, "hasStorageAccess", () => promiseResolve(true));
-  if (!isWorker) define(Document.prototype, "execCommand", function (command) {
-    return this === document && `${command}`.toLowerCase() === "copy" && copyCommand();
+  if (!isWorker) define(Document.prototype, "execCommand", function (command, showUI) {
+    const type = `${command}`.toLowerCase();
+    return this === document && !showUI && (type === "copy" || type === "cut") && clipboardCommand(type);
   });
   // The document's Selection (Gecko's Selection.webidl): the bridge tab's, as the owner's input
   // left it (realsite --interactive: each event brings the tab's type, text, anchor and focus); with
@@ -18314,7 +18315,7 @@
   // The clipboard is the viewer's browser's. A page gets what is on it by a person's paste in the copy (the
   // "paste" event of fireInput), or by read() and readText(), which the viewer asks the person about. It
   // puts data on it by the data it sets in a copy or cut event it cancels, by write() and writeText(), and by
-  // execCommand("copy"). All but the paste need user activation, which no driver's click gives. The ops
+  // execCommand("copy") and ("cut"). All but the paste need user activation, which no driver's click gives. The ops
   // for the viewer are in flushClipboard.
   //
   // The items of a clipboard as [type, data], `data` a string or a File, from what the viewer sent
@@ -18363,29 +18364,128 @@
     makeTransfers();
     return transferHooks.forPerson(items, readOnly);
   };
-  // Document.execCommand("copy") of a page's Copy button: a copy event at the selection, then the data the page
-  // set, or else what is selected (never a password), goes to the clipboard.
-  const copyCommand = () => {
-    if (!userActive()) return false;
+  // Tells the viewer whether the page let the copy or cut of input record `ev` through. The viewer holds its
+  // browser's own copy or cut until then (`held`; holdCopy in viewer.js).
+  const answerHeld = (ev, allowed) => {
+    if (env.httpViewer && ev.held === true) mirror.copies.push(["clip", mirror.next++, "held", ev.task, allowed]);
+  };
+  // Document.execCommand("copy") and ("cut") of a page's own button (Document::ExecCommand,
+  // nsCopySupport::FireClipboardEvent, EditorBase::CutAsAction). Returns what execCommand returns.
+  //
+  // The event is fired at the focused text control or at the start of the selection. Then the data the page set,
+  // or else what is selected (never a password), goes to the clipboard, and a cut deletes it, with an input event
+  // but, as in Firefox for a command of the page's, no beforeinput. A command made in one of its events does nothing.
+  let commandRunning = false;
+  const clipboardCommand = type => {
+    if (commandRunning || !userActive()) return false;
+    commandRunning = true;
+    try { return runClipboardCommand(type); } finally { commandRunning = false; }
+  };
+  const runClipboardCommand = type => {
     const focused = document.activeElement, control = focused && isControl(focused) && keepsTextSelection(focused) ? focused : null;
     const range = !control && selection.rangeCount ? selection.getRangeAt(0) : null;
     const start = range && range.startContainer;
     const target = control || (start && (start.nodeType === 1 ? start : start.parentElement)) || document.body;
     if (!target) return false;
     const transfer = personTransfer([], false);
-    const event = events.setFields(new eventInterfaces.ClipboardEvent("copy", { bubbles: true, cancelable: true, composed: true }),
+    const event = events.setFields(new eventInterfaces.ClipboardEvent(type, { bubbles: true, cancelable: true, composed: true }),
       { clipboardData: transfer, isTrusted: true });
-    if (runClipboardEvent(browserEvent(event), "copy", transfer, () => { reflectApply(ownDispatch, target, [event]); })) return true;
+    if (runClipboardEvent(browserEvent(event), type, transfer, () => { reflectApply(ownDispatch, target, [event]); })) return true;
+    const cut = type === "cut", focusMoved = document.activeElement !== focused;
     if (control) {
+      if (typeOf(control) === "password" && control.localName === "input") return false;
       const { start: from, end: to } = textSelection(control);
-      if (from !== to && typeOf(control) !== "password") putOnClipboard([["text/plain", controlText(control).slice(from, to)]]);
-    } else if (selection.rangeCount && !selection.isCollapsed) {
-      const holder = reflectApply(domCreateElement, document, ["div"]), selected = selection.getRangeAt(0);
-      holder.append(selected.cloneContents());
-      // (the Selection has the text only of what the person or selectAllChildren selected)
-      putOnClipboard([["text/html", holder.innerHTML], ["text/plain", selection.toString() || selected.toString()]]);
+      if (from === to) return true;
+      const text = controlText(control);
+      putOnClipboard([["text/plain", text.slice(from, to)]]);
+      if (!cut || focusMoved || hasAttribute(control, "readonly")) return true;
+      beforeTyping(control);
+      domCall(control.localName === "input" ? DOM_OWN.setInputValue : DOM_OWN.setTextareaValue, control, text.slice(0, from) + text.slice(to));
+      global.__mrt.valueTyped(control);
+      textSelections.set(control, { start: from, end: from, backward: false });
+      queueSelectionChange(control);
+      fireCutInput(control);
+      return true;
     }
+    if (cut && !target.isContentEditable) return false;
+    if (!selection.rangeCount || selection.isCollapsed) return true;
+    const holder = reflectApply(domCreateElement, document, ["div"]), selected = selection.getRangeAt(0);
+    holder.append(selected.cloneContents());
+    // (the Selection has the text only of what the person or selectAllChildren selected)
+    putOnClipboard([["text/html", holder.innerHTML], ["text/plain", selection.toString() || selected.toString()]]);
+    if (!cut || focusMoved) return true;
+    let host = target;
+    while (host.parentElement && host.parentElement.isContentEditable) host = host.parentElement;
+    if (!host.contains(selected.startContainer) || !host.contains(selected.endContainer)) return true;
+    deleteInHost(host, selected);
+    fireCutInput(host);
     return true;
+  };
+  const fireCutInput = target => {
+    const event = events.setFields(new eventInterfaces.InputEvent("input", { bubbles: true, composed: true, view: global, inputType: "deleteByCut" }), { isTrusted: true });
+    reflectApply(ownDispatch, target, [browserEvent(event)]);
+  };
+  // Deletes `range` in the editing host `host` for a cut, and puts the caret there (HTMLEditor's
+  // DeleteSelectionAsSubAction, for the common cases).
+  //
+  // The end's block is joined to the start's, but for table cells. Inline elements left empty go, a block left
+  // empty gets a <br>, and so does the host when all its blocks were selected. A space that would no longer
+  // show, at the end of a line or beside another one, becomes a no-break space.
+  const deleteInHost = (host, range) => {
+    const { startContainer: from, startOffset: at, endContainer: to } = range;
+    const isBlock = n => n === host || (n.nodeType === 1 && !/^(inline|contents|none|ruby)/.test(reflectApply(ownComputedStyle, global, [n]).display));
+    const blockOf = n => { while (!isBlock(n)) n = n.parentNode; return n; };
+    const shows = n => (n.nodeType === 3 ? /[^ \t\n\r\f]/.test(n.data) : n.nodeType === 1 &&
+      (/^(img|br|hr|input|button|select|textarea|video|audio|canvas|svg|iframe|object|embed|table)$/.test(n.localName) || arrayFrom(childNodes(n)).some(shows)));
+    // (the text of a text node counts here with its spaces, but not with none)
+    const empty = n => (n.nodeType === 3 ? !n.data : n.nodeType === 1 && !shows(n) && !/[^\n]/.test(n.textContent));
+    // the child of `parent` that `n` is in
+    const childIn = (parent, n) => { while (n.parentNode !== parent) n = n.parentNode; return n; };
+    const start = blockOf(from), end = blockOf(to), joins = start !== end;
+    const indexIn = n => arrayFrom(childNodes(n.parentNode)).indexOf(n);
+    const inCell = n => /^table-(cell|caption)/.test(reflectApply(ownComputedStyle, global, [n]).display);
+    const apart = joins && (inCell(start) || inCell(end));
+    // (before the nodes change: a start in an element is found again by the node before it)
+    const previous = from.nodeType === 1 ? childNodes(from)[at - 1] ?? null : null;
+    range.deleteContents();
+    if (joins && !apart && !shows(host)) {
+      host.replaceChildren();
+    } else if (joins && !apart) {
+      const outer = start.contains(end), first = end.contains(start) ? childIn(end, start).nextSibling : end.firstChild;
+      const before = outer ? childIn(start, end) : null;
+      for (let n = first, next; n; n = next) {
+        next = n.nextSibling;
+        // (after a start block inside the end's, only the rest of the line)
+        if (end.contains(start) && (isBlock(n) || n.localName === "br")) { if (n.localName === "br") n.remove(); break; }
+        reflectApply(domInsertBefore, start, [n, before]);
+      }
+      for (let n = end; n !== host && !n.contains(start) && !shows(n);) { const parent = n.parentNode; n.remove(); n = parent; }
+    }
+    for (let n = to; to !== from && host.contains(n) && !n.contains(from) && !isBlock(n) && empty(n);) { const parent = n.parentNode; n.remove(); n = parent; }
+    // the caret: in the start's text, or as a child index
+    let node = from, offset = at;
+    if (node.nodeType === 1) offset = previous && previous.parentNode === node ? indexIn(previous) + 1 : 0;
+    if (!host.contains(node)) { node = host; offset = 0; }
+    while (node !== start && node !== host && empty(node)) {
+      const parent = node.parentNode;
+      offset = indexIn(node);
+      node.remove();
+      node = parent;
+    }
+    const block = host.contains(start) ? start : host;
+    if (!shows(block) && empty(block)) {
+      block.replaceChildren(reflectApply(domCreateElement, document, ["br"]));
+      node = block; offset = 0;
+    } else if (node.nodeType === 3 && !/^(pre|break)/.test(reflectApply(ownComputedStyle, global, [node.parentElement]).whiteSpace)) {
+      // (the text after the caret, in this node or the next)
+      const next = offset < node.data.length ? node : node.nextSibling, there = next === node ? offset : 0;
+      const after = next && next.nodeType === 3 ? next.data[there] : next && !isBlock(next) && next.localName !== "br" ? "x" : undefined;
+      const space = c => c === " " || c === "\n" || c === "\t";
+      const left = offset > 0 ? node.data[offset - 1] : undefined;
+      if (space(after) && (joins || (left === undefined && !node.previousSibling))) next.replaceData(there, 1, "\u00a0");
+      if (space(left) && (after === undefined || space(after))) node.replaceData(offset - 1, 1, "\u00a0");
+    }
+    selection.collapse(node, offset);
   };
   // the window's Clipboard, once made; and what the piece gives the viewer's answers (clipboardAnswer)
   const clipboardBox = { manager: null, answer: null };
@@ -21917,8 +22017,9 @@
   }
 
   // What the page puts on the viewer's clipboard or wants to read from it, as ["clip", id, what, ...]:
-  // "copy" and [[type, string]...] (putOnClipboard), "write" and [[type, string or null, a Blob's
-  // base64]...], "read", whether only its text, and the page's origin. The last two are answered
+  // "copy" and [[type, string]...] (putOnClipboard), "held", a copy's or cut's task and whether the page let it
+  // through (answerHeld), "write" and [[type, string or null, a Blob's
+  // base64]...], "read", whether only its text, and the page's origin. These two are answered
   // (a "viewer-clipboard" event) and asked again with a snapshot, whose viewer may be a new one.
   function flushClipboard(ops) {
     ops.push(...mirror.copies.splice(0));
@@ -22981,7 +23082,7 @@
     if (activatesUser(ev)) notifyActivation(ev);
     navigation.input++;
     try {
-      if (isClipboard) runClipboardEvent(e, ev.type, extra.clipboardData, () => fireInputDefault(target, e, ev));
+      if (isClipboard) answerHeld(ev, !runClipboardEvent(e, ev.type, extra.clipboardData, () => fireInputDefault(target, e, ev)));
       else if (labelEcho) {
         setClickFlag(e, "_handled");
         dispatchUnmeasured(e, () => fireInputDefault(target, e, ev));
@@ -23141,7 +23242,7 @@
   function droppedEdit(ev, target) {
     // (after a canceled paste of what the control takes none of, no input event came)
     if (["keydown", "keyup", "pointerdown"].includes(ev.type)) canceledEdit = keyCanceled = false;
-    if (keyCanceled && ["copy", "cut", "paste"].includes(ev.type)) { input.dropped++; return true; }
+    if (keyCanceled && ["copy", "cut", "paste"].includes(ev.type)) { input.dropped++; answerHeld(ev, false); return true; }
     if (!canceledEdit || !["keypress", "beforeinput", "input"].includes(ev.type)) return false;
     input.dropped++;
     if (ev.type !== "input") return true;

@@ -171,8 +171,9 @@ function sendChosenFiles() {
   urgent = true; sendSoon();
 }
 // The clipboard of this browser for the page (GAPS B598). A person's copy, cut or paste in the copy goes to
-// the page as an event (capture), and this browser does its own part of it here at once. What the page asks
-// comes as a "clip" op: "copy", the data it set for a copy or cut; "write" and "read", navigator.clipboard's,
+// the page as an event (capture). This browser does its own part of a paste here at once, and of a copy or cut
+// once the page let it through (holdCopy). What the page asks comes as a "clip" op: "copy", the data it set for a
+// copy or cut; "held", whether it let one through; "write" and "read", navigator.clipboard's,
 // which are answered. This browser allows the writes only shortly after the person's last input. A read is
 // also asked about in a bar of this page: every page shown here has this service's origin, so the browser
 // itself would not tell a page's own data from another page's, or would remember one permission for all.
@@ -225,6 +226,7 @@ function clipboardOp(id, what, arg, origin) {
   clipboardSeen.add(id);
   const current = session, answer = (...rest) => { if (session === current) answerClipboard(id, ...rest); };
   if (what === "copy") putCopy(arg);
+  else if (what === "held") heldAnswer(arg, origin);
   else if (what === "write") {
     (async () => {
       if (!navigator.clipboard) throw refused("Clipboard write is not allowed.");
@@ -258,6 +260,76 @@ function takeCopy(e) {
   return true;
 }
 window.addEventListener("copy", takeCopy, true);
+// A person's copy or cut that waits for the page, which may cancel it (task 9f1f66cc, GAPS B654). `held` is
+// { type, task, doc, target, focus, control, start, end, value, range, text, timer }, or null.
+//
+// The page's scripts run in the runtime, so its answer comes later (heldAnswer). Until then nothing is copied or
+// deleted; then this browser's own command does it (settleHeld), with its formats and its undo. A page whose
+// scripts are busy must not keep the person's copy from them: it is made without the answer at the person's next
+// key or press, which may be the paste, when the focus leaves, and after HOLD_MS. The page can then only drop
+// a cut's edit, as before.
+//
+// The command needs this browser's user activation, 5 s from the last key or press. A copy from a menu that was
+// open for longer has none, and is not held.
+const HOLD_MS = 1000, ACTIVATION_LEFT = 3000;
+let held = null, settling = false, lastPress = -Infinity;
+// Holds the copy or cut `e` of the input record `ev` if it can be made later, and marks the record.
+function holdCopy(e, ev, doc) {
+  const target = e.composedPath()[0], control = ["input", "textarea"].includes(target.localName) ? target : null;
+  if (!navigator.userActivation?.isActive || performance.now() - lastPress > ACTIVATION_LEFT) return;
+  if (control ? control.type === "password" || ev.range?.[0] === ev.range?.[1] && ev.range : e.type === "cut" && !target.isContentEditable) return;
+  const selection = doc.getSelection();
+  if (!control && (!selection.rangeCount || selection.isCollapsed)) return;
+  e.preventDefault();
+  ev.held = true;
+  held = {type: e.type, task: ev.task, doc, target, focus: focusedDeep(), control, start: ev.range?.[0], end: ev.range?.[1], value: control?.value,
+    range: control ? null : selection.getRangeAt(0).cloneRange(), text: control ? "" : selection.toString(), timer: setTimeout(() => settleHeld(), HOLD_MS)};
+  if (control && ev.range) held.text = control.value.slice(held.start, held.end);
+}
+// The page's answer for the copy or cut of input task `task`. (A cut edits the copy: not while a batch is applied)
+function heldAnswer(task, allowed) {
+  if (held?.task !== task) return;
+  clearTimeout(held.timer);
+  if (!allowed) { held = null; return; }
+  const answered = held;
+  held.timer = setTimeout(() => { if (held === answered) settleHeld(); }, 0);
+}
+// Makes the held copy or cut. `copyOnly`: a cut deletes nothing, since its edit could not be sent.
+function settleHeld(copyOnly = !ready || !session) {
+  const {type, doc, target, focus, control, start, end, value, range, text, timer} = held;
+  clearTimeout(timer);
+  held = null;
+  // (the page may have moved the focus or changed the text meanwhile: then the text of that moment is copied)
+  const now = !control && doc.getSelection(), current = now?.rangeCount ? now.getRangeAt(0) : null;
+  let same = target.isConnected && doc.defaultView && focusedDeep() === focus;
+  if (control) {
+    let at = [];
+    try { at = [control.selectionStart ?? undefined, control.selectionEnd ?? undefined]; } catch (e) {}
+    same &&= at[0] === start && at[1] === end && control.value === value;
+  } else same &&= !!current && ["startContainer", "startOffset", "endContainer", "endOffset"].every(k => current[k] === range[k]);
+  let done = false;
+  if (same) {
+    const cut = type === "cut" && !copyOnly;
+    if (cut && !control?.readOnly) cutBeforeInput(control ?? editableSelection(doc)?.host ?? target, range);
+    settling = true;
+    try { done = doc.execCommand(cut ? "cut" : "copy"); } catch (e) {} finally { settling = false; }
+  }
+  if (done || !text) return;
+  const strings = [["text/plain", text]];
+  if (!control) {
+    const holder = doc.createElement("div");
+    holder.append(range.cloneContents());
+    strings.unshift(["text/html", holder.innerHTML]);
+  }
+  putCopy(strings);
+}
+// Gives the page the beforeinput of a held cut: this browser fires none for a command, but one for a person's cut.
+function cutBeforeInput(target, range) {
+  const path = [];
+  for (let n = target; n; n = n.parentNode ?? n.host) path.push(n);
+  capture({type: "beforeinput", isTrusted: true, bubbles: true, cancelable: true, composed: true, detail: 0, which: 0, data: null, inputType: "deleteByCut", isComposing: false,
+    dataTransfer: null, composedPath: () => path, getTargetRanges: () => range ? [range] : [], preventDefault() {}, [Symbol.toStringTag]: "InputEvent"});
+}
 // (Allow works only after a second: the page decides when the bar comes, and must not get it under a click
 // that was meant for the page)
 let allowTimer = 0;
@@ -284,7 +356,7 @@ document.getElementById("clipboard-allow").onclick = () => { const read = clipbo
 document.getElementById("clipboard-refuse").onclick = () => { clipboardReads.shift()?.answer(refused("Clipboard read operation is not allowed.")); showClipboardRead(); };
 // (the page keeps the focus)
 clipboardBar.onmousedown = e => e.preventDefault();
-function forgetClipboard() { clipboardReads = []; clipboardSeen = new Set(); showClipboardRead(); }
+function forgetClipboard() { if (held) settleHeld(true); clipboardReads = []; clipboardSeen = new Set(); showClipboardRead(); }
 // The names of the files a file input has in the page, shown by the copy's: empty files of those names
 function showFileNames(input, names) {
   if (input.files.length === names.length && names.every((name, i) => input.files[i].name === name)) return;
@@ -1411,6 +1483,11 @@ function togglesDetails(path) {
 }
 function capture(e) {
   if (e.type === "copy" && takeCopy(e)) return;
+  if (settling && ["copy", "cut"].includes(e.type)) return;
+  if (e.isTrusted && (["keydown", "pointerdown"].includes(e.type) || (e.type === "blur" && !pageFocusing))) {
+    if (held) settleHeld();
+    if (e.type !== "blur") lastPress = performance.now();
+  }
   const path = e.composedPath(), target = idOf(path[0]);
   if (!e.isTrusted || target === null) return;
   if (["keydown", "wheel", "pointerdown", "mousedown"].includes(e.type)) keyScroll = null;
@@ -1527,6 +1604,7 @@ function capture(e) {
       try { if (path[0].selectionStart !== null) ev.range = [path[0].selectionStart, path[0].selectionEnd, path[0].selectionDirection]; } catch (err) {}
     }
     if (e.type === "paste") giveClipboard(ev, pasteEntries(e.clipboardData));
+    else holdCopy(e, ev, doc);
   }
   // (a drop or a spelling correction in an editing host; a paste's is the paste event's)
   if (iface === "InputEvent" && e.dataTransfer && e.inputType !== "insertFromPaste") {

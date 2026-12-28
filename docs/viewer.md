@@ -81,7 +81,7 @@ Copy, cut and paste in the page as in any other page, with the keyboard or the b
 - **A page can write your clipboard** only within 5 seconds of your last click or key in it, as in Firefox. If the browser refuses, the status line says so: click the page and copy again.
 - **An agent's click does not count as yours,** so it lets a page neither write your clipboard nor ask to read it. Only you can press **Allow**.
 - **Limits.** One paste can hold 64 MB. The page gets no data from a larger one, and the status line says so.
-- **A page cannot stop a copy.** If it cancels one without giving other data, the text you selected is still copied.
+- **A page can stop a copy or cut,** as in Firefox. The viewer waits for the page's answer first, at most a second. If you press a key or click before that, or the page is busy for longer, your copy is made without it.
 
 ## Reloading the answer to a form
 
