@@ -6486,7 +6486,9 @@
   // failed. For a link that loads or asks for none, a preload say, `sheet` is null
   // (LinkStyle::GetSheetForBindings). The value: whether the page may read the sheet's rules.
   const loadedLinks = share("loadedLinks", () => new WeakMap());
-  const isSheetOwner = el => el.namespaceURI === XHTML && (el.localName === "style" || (el.localName === "link" && loadedLinks.has(el)));
+  // (a <style> of another type has none: LinkStyle::IsCSSMimeTypeAttributeForStyleElement)
+  const isCSSStyle = el => el.localName === "style" && /^(?:text\/css)?$/i.test(readAttribute(el, "type") || "");
+  const isSheetOwner = el => el.namespaceURI === XHTML && (isCSSStyle(el) || (el.localName === "link" && loadedLinks.has(el)));
   // Inert documents also own sheets, e.g. CSS parsed in createHTMLDocument.
   const inDocument = n => { const doc = n.ownerDocument; for (; n; n = n.parentNode) if (n === doc) return true; return false; };
   // (a new object each time the element got a new sheet: CSSOM.generation)
@@ -6509,7 +6511,8 @@
   // SheetLoadData::PrepareLoadEventIfNeeded). The sheet is fetched through the bridge and its text
   // goes to the runtime's linked-sheet cache, outside the arena (__mrtLinkSheet; SPEC decision 13);
   // the style system takes it at the link's tree position. Which links load is
-  // HTMLLinkElement::GetStyleSheetInfo; a failure is SheetLoadData::VerifySheetReadyToParse.
+  // HTMLLinkElement::GetStyleSheetInfo; one whose URL does not parse starts no load and gets no event
+  // (LinkStyle::DoUpdateStyleSheet); a failure is SheetLoadData::VerifySheetReadyToParse.
   // YouTube's ytd-player waits for its player-css link's load before it adopts the player.
   const linkLoadsSheet = (el, read = readAttribute) => {
     if (nodeTypeOf(el) === 7) return piLoadsSheet(el);
@@ -6702,7 +6705,11 @@
     // (a link of the page's own HTML that a script moved loads again, and no longer holds scripts back)
     if (parsedSheets.has(el)) dropParsedSheet(el);
     if (nodeTypeOf(el) !== 7) startPreload(el);
-    if (!linkLoadsSheet(el)) return;
+    // (a link put back in the document that asks for no sheet now keeps none)
+    if (!linkLoadsSheet(el) || linkSheetRequest(el).url === null) {
+      if (loadedLinks.has(el)) dropLinkSheet(el);
+      return;
+    }
     // (a failed link loads again, and has no sheet meanwhile; Gecko has the sheet of one that loaded in
     // its cache, and gives it at once)
     if (loadedLinks.has(el) && __mrtCssom(CSSOM.sourceText, el) === "") dropLinkSheet(el);
@@ -7660,7 +7667,7 @@
     if (load && !load.polling) cancelJob(load.id);
   };
   const loadParsedLink = el => {
-    if (!linkLoadsSheet(el)) return;
+    if (!linkLoadsSheet(el) || linkSheetRequest(el).url === null) return;
     const defer = sheetDefers(el);
     if (writtenParsing) { loadWrittenSheet(el, !defer); return; }
     const events = defer ? deferredLinkEvents : parsedLinkEvents;

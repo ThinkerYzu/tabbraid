@@ -12,11 +12,14 @@
 <link class="parsed" id="p-icon" rel="icon" href="data:,">
 <link class="parsed" id="p-no-href" rel="stylesheet">
 <link class="parsed" id="p-empty-href" rel="stylesheet" href="">
+<link class="parsed" id="p-no-url" rel="stylesheet" href="http://[" onload="this.fired = 'load'" onerror="this.fired = 'error'">
 <link class="parsed" id="p-bad-type" rel="stylesheet" type="text/plain" href="link-sheets-a.css">
 <link class="parsed" id="p-disabled" rel="stylesheet" disabled href="link-sheets-a.css">
 <link class="parsed" id="p-untitled-alternate" rel="alternate stylesheet" href="link-sheets-a.css">
 <style id="p-style">#s { width: 60px }</style>
+<style id="p-style-plain" type="text/plain">#plain { width: 61px }</style>
 </head><body><p id="b">link sheet states</p>
+<p id="plain">parsed style of type text/plain</p><p id="typed">inserted styles</p>
 <script>
 addEventListener("load", async () => {
   const log = [], own = location.href, other = "http://localhost:@WS_PORT@";
@@ -36,6 +39,8 @@ addEventListener("load", async () => {
   try {
     for (const el of document.querySelectorAll(".parsed, style")) { log.push(`${el.id}: ${state(el)}`); contents(el); }
     log.push(`listed in all ${document.styleSheets.length}`);
+    log.push(`parsed, no URL: ${document.getElementById("p-no-url").fired || "no event"}`);
+    log.push(`parsed style of type text/plain applies ${getComputedStyle(document.getElementById("plain")).width === "61px"}`);
 
     // an inserted link before its insertion, while it loads, after its event, and out of the document
     const css = `${other}/h?type=text/css&body=%23i%7Bwidth%3A9px%7D`;
@@ -47,6 +52,7 @@ addEventListener("load", async () => {
       "bad integrity": { href: "link-sheets-b.css?i2", integrity: "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=" },
       "cors refused": { href: css + "&c", crossorigin: "" },
       "media, 404": { href: "link-sheet-states-none.css?m", media: "print" },
+      "no URL": { href: "http://[" }, "no URL, media": { href: "http://[", media: "print" },
       "title, 404": { href: "link-sheet-states-none.css?t", title: "T" },
     };
     const results = await Promise.all(Object.entries(inserted).map(([name, attributes]) => new Promise(resolve => {
@@ -79,6 +85,53 @@ addEventListener("load", async () => {
     const good = results.find(r => r.name === "loaded").el;
     good.remove();
     log.push(`loaded, removed: ${state(good)}`);
+    // a link that had a sheet and is put back asking for none
+    for (const [name, value] of [["href", "http://["], ["disabled", ""]]) {
+      const el = document.createElement("link");
+      el.rel = "stylesheet";
+      el.href = `link-sheets-b.css?${name}`;
+      await new Promise(r => { el.onload = el.onerror = r; document.head.append(el); });
+      const had = kind(el.sheet);
+      let fired = "no event";
+      el.onload = el.onerror = e => { fired = e.type; };
+      el.remove();
+      el.setAttribute(name, value);
+      document.head.append(el);
+      await new Promise(r => setTimeout(r, 500));
+      log.push(`put back with ${name}="${value}": had ${had}, ${fired}, ${state(el)}`);
+      el.remove();
+    }
+    // a <style>'s type decides whether it has a sheet
+    const typed = document.getElementById("typed"), typedWidth = () => getComputedStyle(typed).width === "62px";
+    const typedStyle = type => {
+      const el = document.createElement("style");
+      if (type !== null) el.setAttribute("type", type);
+      el.textContent = "#typed { width: 62px }";
+      return el;
+    };
+    for (const type of [null, "", "text/css", "TEXT/CSS", " text/css", "text/css; charset=utf-8", "text/plain", "text/less", "css"]) {
+      const el = typedStyle(type);
+      document.head.append(el);
+      log.push(`style type ${JSON.stringify(type)}: ${state(el)}, applies ${typedWidth()}`);
+      el.remove();
+    }
+    const changed = typedStyle("text/css");
+    document.head.append(changed);
+    const first = changed.sheet;
+    log.push(`style type changes: ${state(changed)}, applies ${typedWidth()}`);
+    changed.type = "text/plain";
+    log.push(`  to text/plain: ${state(changed)}, applies ${typedWidth()}, old owner ${first.ownerNode}, old rules ${attempt(() => first.cssRules.length)}`);
+    changed.textContent = "#typed { width: 62px } #none {}";
+    log.push(`  new text: ${state(changed)}, applies ${typedWidth()}`);
+    changed.removeAttribute("type");
+    log.push(`  to none: ${state(changed)}, applies ${typedWidth()}, new sheet ${changed.sheet !== first}, rules ${attempt(() => changed.sheet.cssRules.length)}`);
+    changed.remove();
+    const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
+    root.innerHTML = '<style type="text/plain">p { width: 63px }</style><p>shadow</p>';
+    const inShadow = root.firstChild, shadowWidth = () => getComputedStyle(root.lastChild).width === "63px";
+    log.push(`shadow style of type text/plain: ${kind(inShadow.sheet)}, applies ${shadowWidth()}`);
+    inShadow.type = "text/css";
+    log.push(`  to text/css: applies ${shadowWidth()}`);
     const clone = failed.cloneNode();
     log.push(`clone: ${state(clone)}`);
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "link"), div = document.createElement("div");

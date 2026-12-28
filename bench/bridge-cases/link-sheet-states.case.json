@@ -1,5 +1,5 @@
 {
-  "about": "link.sheet and document.styleSheets for links that load no sheet, that still load one, that loaded one and whose load failed (404, wrong type, network error, integrity, CORS), from the parser and inserted, and what the sheet of a failed link gives",
+  "about": "link.sheet and document.styleSheets for links that load no sheet, that still load one, that loaded one and whose load failed (404, wrong type, network error, integrity, CORS), from the parser and inserted, what the sheet of a failed link gives, and which types of a <style> give it a sheet",
   "env": {
     "API_PROCESS": "all"
   },

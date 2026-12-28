@@ -2,7 +2,7 @@
 //! resolves their relative URLs against.
 
 use crate::background::{document_base, resolve_backgrounds};
-use mrt_dom::{Dom, Kind, NodeId, NONE, NS_HTML};
+use mrt_dom::{Dom, Kind, NodeId, NONE};
 use std::sync::Arc;
 use style::servo_arc::Arc as ServoArc;
 use style::stylesheets::UrlExtraData;
@@ -63,7 +63,7 @@ fn keep_sheet_bases(dom: &mut Dom, doc: NodeId, base: &Arc<str>) {
             continue;
         }
         // (one outside the document has no sheet, and gets one when it is inserted)
-        if dom.node(id).ns == NS_HTML && dom.tag(id) == "style" && !dom.bases.styles.contains_key(&id) && dom.is_connected_to(id, doc) {
+        if dom.is_css_style_element(id) && !dom.bases.styles.contains_key(&id) && dom.is_connected_to(id, doc) {
             dom.bases.styles.insert(id, base.clone());
         }
     }

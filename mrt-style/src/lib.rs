@@ -1131,7 +1131,7 @@ impl StyleDom {
         sheet
     }
 
-    /// The `<style>` elements of a tree in tree order, not entering shadow trees below it (a shadow
+    /// The `<style>` elements of a tree that have a sheet, in tree order, not entering shadow trees below it (a shadow
     /// tree's styles are its own).
     fn style_elements(dom: &Dom, root: NodeId) -> Vec<NodeId> {
         Self::sheet_owners(dom, root, &HashMap::new(), &mut Vec::new())
@@ -1142,7 +1142,7 @@ impl StyleDom {
     pub fn may_have_sheets(dom: &Dom, doc: NodeId) -> bool {
         let mut stack = vec![doc];
         while let Some(id) = stack.pop() {
-            if dom.is_html_element(id, "style") || dom.is_linked_sheet_owner(id) {
+            if dom.is_css_style_element(id) || dom.is_linked_sheet_owner(id) {
                 return true;
             }
             stack.extend(dom.children(id));
@@ -1150,7 +1150,7 @@ impl StyleDom {
         !dom.adopted_sheets(doc).is_empty()
     }
 
-    /// The `<style>` elements of a tree, and its `<link>` elements and `<?xml-stylesheet?>` PIs
+    /// The `<style>` elements of a tree that have a sheet, and its `<link>` elements and `<?xml-stylesheet?>` PIs
     /// whose sheet loaded (`links`), in tree order, not entering shadow trees below it: the order of
     /// their sheets in the cascade, as Gecko inserts each sheet at its owner's tree position
     /// (DocumentOrShadowRoot), whenever it loaded. The `<meta>` elements met on the way go to `metas`.
@@ -1158,8 +1158,7 @@ impl StyleDom {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let n = dom.node(id);
-            if n.kind == Kind::Element && n.ns == mrt_dom::NS_HTML && dom.tag(id) == "style" {
+            if dom.is_css_style_element(id) {
                 out.push(id);
                 continue;
             }

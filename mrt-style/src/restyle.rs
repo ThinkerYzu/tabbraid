@@ -76,11 +76,11 @@ pub struct RestyleRecorder {
     restyled_as_whole_container: HashSet<NodeId>,
 }
 
-/// Whether `root` or a node in it is a `<style>` or can have a linked sheet.
+/// Whether `root` or a node in it is a `<style>` with a sheet or can have a linked sheet.
 fn has_sheet_owner(dom: &Dom, root: NodeId) -> bool {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if dom.is_html_element(n, "style") || dom.is_linked_sheet_owner(n) {
+        if dom.is_css_style_element(n) || dom.is_linked_sheet_owner(n) {
             return true;
         }
         stack.extend(dom.children(n));

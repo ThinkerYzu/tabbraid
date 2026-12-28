@@ -2546,6 +2546,12 @@ impl Dom {
         (n.kind == Kind::Element && n.ns == NS_HTML && self.tag(id) == "link") || self.is_xml_stylesheet_pi(id)
     }
 
+    /// Whether `id` is a `<style>` whose `type` lets it have a sheet: none, "" or "text/css" in any case,
+    /// without parameters (LinkStyle::IsCSSMimeTypeAttributeForStyleElement).
+    pub fn is_css_style_element(&self, id: NodeId) -> bool {
+        self.is_html_element(id, "style") && self.attr_in(id, 0, "type").is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/css"))
+    }
+
     /// A sheet owner's media text: a `<style>`'s or `<link>`'s `media` attribute, an
     /// `<?xml-stylesheet?>` PI's `media` pseudo-attribute (LinkStyle::GetStyleSheetInfo).
     pub fn sheet_media(&self, id: NodeId) -> Option<String> {
