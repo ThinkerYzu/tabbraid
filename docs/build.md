@@ -103,7 +103,7 @@ Use macOS 15 or later on Apple Silicon with Python 3.11 or newer and Fontconfig.
 
 ```sh
 brew install fontconfig
-version=0.1.5
+version=0.1.6
 wheel="tabbraid-${version}-py3-none-macosx_15_0_arm64.whl"
 gh release download "v${version}" --repo ThinkerYzu/tabbraid --pattern "$wheel"
 uvx --from "./$wheel" tabbraid --mcp-stdio
