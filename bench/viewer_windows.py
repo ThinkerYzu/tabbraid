@@ -11,7 +11,8 @@ The opener's driver and the child are linked by a socketpair carrying JSON lines
                     "afterClose": the sender's page has closed itself (hears_closed_window)
                     {"kind": "navigate", "origin", "url", "referrer", "replace", "activated"}
                     location set: by replace(), and whether its caller had user activation. Neither for
-                    window.open with its name; that has "opener": true if it makes the page its opener again
+                    a link, form or window.open with its name; those have "opener": true if they make the page its
+                    opener again. "request": what the window's request has of the sender (sender_request)
                     {"kind": "origins", "origins": [page, its opener, ...]}  where the opener's page is now, and each
                     window above it, up to one that has no opener (None)
                     {"kind": "close"}                                        close()
@@ -53,6 +54,14 @@ import time
 
 
 ANSWER_TIMEOUT = 2      # seconds; the page's script waits meanwhile
+
+
+def sender_request(rt, req):
+    """What the request of a document has of the window that navigates another one to it (`req`, from runtime
+    `rt`): a form's method and body, the user activation, and the referrer with the policies that apply to it."""
+    return {"method": req.get("method") or "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "contentType": req.get("contentType"),
+            "referrer": req.get("referrer") or "", "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
+            "user": bool(req.get("user")), "doc": rt.doc}
 
 
 def window_steps(name):
@@ -208,28 +217,29 @@ class Windows:
         one opened without an opener never. window.open with noopener looks for none (nsGlobalWindowOuter::
         WindowExists), but a link or form does: its target is chosen before its rel is read. Without user
         activation (`user`) only a window that is found is used: a new one is a blocked pop-up."""
-        name, origin = req.get("name") or "", req.get("origin") or rt.origin
+        name, origin, sent = req.get("name") or "", req.get("origin") or rt.origin, sender_request(rt, req)
         with self.lock:
             n = self.names.get(name) if name and (req.get("opener") or not req.get("script")) else None
             child = self.children.get(n) if n is not None else None
             found = child is not None and (not child["disowned"] or origin == child["origin"] != "null")
-            if found and child["state"] in ("opening", "ready"):
+            reused = found and child["state"] in ("opening", "ready")
+            if reused:
                 # (window.open sets the opener again, a link does not: nsWindowWatcher::OpenWindowInternal)
                 again = bool(req.get("script") and req.get("opener"))
                 if again:
                     child["disowned"] = False
-                child["link"].send({"kind": "navigate", "origin": origin, "url": req["url"], "referrer": req.get("referrer") or "", "opener": again})
-                return {"ok": {"id": n, "reused": True}}
-            if not req.get("user"):
+            elif not req.get("user"):
                 return {"ok": {"blocked": True}}
-            n = self.next
-            self.next += 1
+            else:
+                n = self.next
+                self.next += 1
+        if reused:
+            # (without the lock: a posted file can be more than the socket holds)
+            child["link"].send({"kind": "navigate", "origin": origin, "url": req["url"], "opener": again, "request": {**sent, "url": req["url"]}})
+            return {"ok": {"id": n, "reused": True}}
         ss = req.get("sessionStorage") or {}
-        request = {"url": req["url"], "method": req.get("method") or "GET", "body": req.get("body"), "bodyBase64": req.get("bodyBase64"),
-                   "contentType": req.get("contentType"), "origin": origin,
-                   "referrer": req.get("referrer") or "", "referrerPolicy": req.get("referrerPolicy") or "",
-                   "metaReferrer": req.get("metaReferrer") or "", "initiatorSite": initiator_site, "user": bool(req.get("user")),
-                   "name": name, "opener": bool(req.get("opener")), "openerOrigins": self.origins(), "doc": rt.doc,
+        request = {**sent, "url": req["url"], "origin": origin, "initiatorSite": initiator_site,
+                   "name": name, "opener": bool(req.get("opener")), "openerOrigins": self.origins(),
                    "sessionStorage": ss if req.get("opener") else {}, "number": n}
         opened = []
         try:

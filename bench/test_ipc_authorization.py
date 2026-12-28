@@ -1040,6 +1040,50 @@ class Authorization(unittest.TestCase):
             change(self.page)
         self.assertEqual((len(f.sent_navigations), sender(self.page, first)), (1000, "null"))
 
+    def test_form_of_another_tab(self):
+        # (task eb861f85) what a form that another tab's window submits here sends stays in the driver: the
+        # runtime is told only the method, and the request with its token gets the rest, once
+        f = self.frames
+        doc = {"csp": [], "referrerPolicy": "origin", "coep": ""}
+        sent = {"url": "http://b.test/form", "method": "POST", "body": "secret", "bodyBase64": None, "contentType": "text/plain",
+                "referrer": "http://b.test/secret", "referrerPolicy": "", "metaReferrer": "", "user": True, "doc": doc}
+        def change(rt, request):
+            told = f.sent_navigation(rt, {"kind": "windowNavigate", "origin": "http://b.test", "url": "http://b.test/form", "request": request})
+            self.assertNotIn("secret", json.dumps(told))
+            self.assertNotIn("request", told)
+            return told
+        def asked(rt, token, **more):
+            req = {"op": "navigate", "url": "http://a.test/", "method": "POST", "body": "forged", "bodyBase64": "Zm9yZ2Vk", "contentType": "x/forged",
+                   "referrer": "http://a.test/own", "metaReferrer": "unsafe-url", "doc": {"forged": True}, "sent": token, **more}
+            self.assertIsNone(f.authorize(rt, req))
+            return req
+        told = change(self.page, sent)
+        self.assertEqual(told["method"], "POST")
+        nothing = {"method": "GET", "body": None, "bodyBase64": None, "contentType": None}
+        def gets_nothing(req):
+            self.assertEqual({k: req[k] for k in nothing}, nothing)
+            self.assertEqual((req["origin"], req.get("doc")), ("null", None))
+        gets_nothing(asked(self.b, told["sent"]))       # (another runtime's token)
+        req = asked(self.page, told["sent"])
+        self.assertEqual({k: req[k] for k in sent}, sent)
+        self.assertEqual(req["origin"], "http://b.test")
+        gets_nothing(asked(self.page, told["sent"]))
+        for forged in ("x", 1, [], {}):
+            gets_nothing(asked(self.page, forged))
+        # a location change has no body, and one whose sender's policies are not known none of these
+        policies = {"referrer": "http://b.test/secret", "referrerPolicy": "", "metaReferrer": "origin", "doc": doc}
+        told = change(self.page, policies)
+        self.assertNotIn("method", told)
+        req = asked(self.page, told["sent"])
+        self.assertEqual({k: req[k] for k in (*policies, *nothing)}, {**policies, **nothing})
+        req = asked(self.page, change(self.page, None)["sent"])
+        self.assertEqual({k: req[k] for k in nothing}, nothing)
+        self.assertEqual((req["origin"], req.get("doc")), ("http://b.test", None))
+        # without a token it is the runtime's own form, but never with policies that it names
+        own = {"op": "navigate", "url": "http://b.test/", "origin": "http://a.test", "method": "POST", "body": "x", "doc": {"forged": True}}
+        self.assertIsNone(f.authorize(self.page, own))
+        self.assertEqual((own["method"], own["body"], own.get("doc")), ("POST", "x", None))
+
     def test_kept_frame_controls(self):
         # the states of the frames of other sites a page names as it is left (B495): only of a frame
         # the naming runtime embeds, and only for a URL of the frame's own origin

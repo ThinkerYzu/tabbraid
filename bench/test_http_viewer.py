@@ -2243,7 +2243,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener", "/nav-win-name", "/nav-redirect-referer"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener", "/nav-win-name", "/nav-win-post", "/nav-redirect-referer"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2252,6 +2252,8 @@ class Runtime(unittest.TestCase):
                     extra = [("Set-Cookie", f"set-{query['call'][0]}-{kind}=1; Path=/{more}")
                              for kind, more in (("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("unset", ""))
                              ] if url.path == "/nav-win-initiator" and query.get("step") == ["moved"] else ()
+                    if url.path == "/nav-win-post" and query.get("kind") == ["port"]:
+                        extra = [("Referrer-Policy", "no-referrer")]
                     if url.path == "/nav-win-initiator" and query.get("step") == ["again"]:
                         extra = [("Cache-Control", "no-store")]    # (so that Back asks the server)
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes(), extra=extra)
@@ -2806,7 +2808,7 @@ class Runtime(unittest.TestCase):
             page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener", "test_redirect_referer", "test_frame_home"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_named_post", "test_windows_name", "test_windows_name_opener", "test_redirect_referer", "test_frame_home"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
@@ -2819,12 +2821,14 @@ class Runtime(unittest.TestCase):
                 page = f"nav-redirect-referer?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
-            if self._testMethodName.startswith("test_windows_name") and self._testMethodName != "test_windows_named_activation":
+            if self._testMethodName.startswith("test_windows_name") and not self._testMethodName.startswith("test_windows_named_"):
                 page = f"nav-win-name?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigated_history":
                 page = f"nav-win-history?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_named_activation":
                 page = f"nav-win-named?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_windows_named_post":
+                page = f"nav-win-post?step=page&port2={self.second.server_port}"
         if self._testMethodName == "test_frame_redirect_jar":
             page = "nav-frame-jar?step=page"
         if self._testMethodName == "test_encoded_urls":
@@ -11231,6 +11235,61 @@ onmessage = e => {{
                     expected.append({"at": "doc", "call": call, "opener": None if kind == "noopener" else "object", "history": 1})
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
+
+    def test_windows_named_post(self):
+        """Task eb861f85: a form, a link or window.open with the name of an open window, and its location, send
+        the request there as the page would: the form's method, body and content type, the page's referrer and
+        referrer policy, and its user activation. Nothing of the document that the window had counts. The
+        requests of nav-win-post.html's documents, and what these report, are Firefox 162's"""
+        self.maxDiff = None
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        threading.Thread(target=self.second.serve_forever, daemon=True).start()
+        self.addCleanup(self.second.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+
+        def wait(name):
+            end = time.monotonic() + 45
+            while not any(r.get("done") == name for r in reports()):
+                self.assertLess(time.monotonic(), end, (name, reports()))
+                time.sleep(0.05)
+        wait("page")
+        for name in [f"{call}-{kind}" for kind in ("own", "port") for call in ("first", "click-form", "click-link")] + ["run"]:
+            a, seq, el = self.document()
+            self.send_input(a, seq, el[name])
+            wait(name)
+        origin = f"http://localhost:{self.server.server_port}"
+        page = f"{origin}/nav-win-post?step=page&port2={self.second.server_port}"
+        urlencoded = ("application/x-www-form-urlencoded", "a=1+%26+%C3%A9&b=x%0D%0Ay")
+        part = lambda name, value, more="": f'--BOUNDARY\r\nContent-Disposition: form-data; name="{name}"{more}\r\n\r\n{value}\r\n'
+        bodies = {"multipart": ("multipart/form-data; boundary=BOUNDARY", part("a", "1 & \u00e9") + part("b", "x\r\ny") +
+                                part("f", "\x01 bytes", '; filename="f.txt"\r\nContent-Type: text/x-test') + "--BOUNDARY--\r\n"),
+                  "plain": ("text/plain", "a=1 & \u00e9\r\nb=x\r\ny\r\n"),
+                  **{call: urlencoded for call in ("click-form", "urlencoded", "same", "fragment", "form-noreferrer", "meta-form")}}
+        clicks = ["first", "click-form", "click-link"]
+        cases = ["urlencoded", "multipart", "plain", "same", "fragment", "get", "form-noreferrer", "link", "link-noreferrer", "link-origin",
+                 "link-unsafe", "open", "location"]
+        meta = ["meta-form", "meta-link", "meta-link-origin", "meta-open", "meta-location"]
+        expected = {"own": [], "port": []}
+        for kind, steps in expected.items():
+            for history, call in enumerate(clicks + cases + meta, 1):
+                referrer = ("" if "noreferrer" in call else f"{origin}/" if call.endswith("-origin") else
+                            page if kind == "own" or call == "link-unsafe" or call in meta else f"{origin}/")
+                content_type, body = bodies.get(call, (None, ""))
+                called = "plain" if call in ("same", "fragment") else call
+                steps.append((called, "POST" if body else "GET", content_type, body, referrer or None, origin if body else None,
+                              "same-origin" if kind == "own" else "same-site", "?1" if call in clicks else None))
+                steps.append((called, "#there" if call == "fragment" else "", referrer, history))
+        got = {"own": [], "port": []}
+        for r in self.nav_requests:
+            query = {k: v[0] for k, v in parse_qs(urlsplit(r["path"]).query).items()}
+            if query.get("step") == "doc":
+                content_type, body = r["Content-Type"], r["body"]
+                if boundary := re.search("boundary=(.*)", content_type or ""):
+                    content_type, body = (text.replace(boundary[1], "BOUNDARY") for text in (content_type, body))
+                got[query["kind"]].append((query["call"], r["method"], content_type, body, r["Referer"], r["Origin"], r["Sec-Fetch-Site"], r["Sec-Fetch-User"]))
+            elif query.get("step") == "report" and "call" in (entry := json.loads(query["entry"])):
+                got[entry["kind"]].append((entry["call"], entry["hash"], entry["referrer"], entry["history"]))
+        self.assertEqual(got, expected)
 
     def test_windows_navigate_disowned(self):
         """Task 4204a9f2: once a window set opener = null, the page that opened it and the frames there

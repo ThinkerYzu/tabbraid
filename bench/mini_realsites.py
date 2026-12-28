@@ -2850,7 +2850,8 @@ class Frames:
         # may send a form again, the id of the answer to it)
         self.form_grant, self.form_grants = 0, {}
         # (sent_navigation) the location changes that other tabs' windows made here: a token -> [the runtime
-        # that got it, the origin of the window that made it, whether its document was asked for]
+        # that got it, the origin of the window that made it, whether its document was asked for, what the
+        # document's request has of that window (viewer_windows.sender_request; None: not known)]
         self.sent_navigations = {}
         self.context_jobs = {}      # frameContext jobs in flight (context_job), by their API job's id
         self.ipc_denied = {}        # requests refused by Frames.authorize, by op (result `ipc_denied`)
@@ -4656,8 +4657,12 @@ class Frames:
         req.pop("initiatorSite", None)
         req.pop("underOtherSite", None)
         token = req.pop("sent", None)
+        if op_ == "navigate":
+            req.pop("doc", None)
         if op_ == "navigate" and token is not None:
+            request = self.navigation_request(rt, token)
             sender = req["origin"] = self.navigation_sender(rt, token)
+            req.update(request)
             req["initiatorSite"] = (self.site(sender + "/") if sender != "null" else None) or sender
         initiator = req.pop("initiator", None)
         if initiator is not None:
@@ -4702,16 +4707,33 @@ class Frames:
     def sent_navigation(self, rt, change):
         """`change`, a windowNavigate for runtime `rt`, with a token (`sent`) by which the request for the
         document names the window that made the change (navigation_sender). Firefox sends Sec-Fetch-Site and
-        the SameSite cookies by that window's origin, which is not one of `rt`'s."""
+        the SameSite cookies by that window's origin, which is not one of `rt`'s.
+
+        The change's `request` (viewer_windows.sender_request) stays here, for navigation_request: `rt` may be
+        of another site, which must not see a form's data. It is told only the method, as a POST to the URL that
+        its document has is no navigation to a fragment."""
+        request = change.pop("request", None)
+        if request is not None and request.get("method"):
+            change["method"] = request["method"]
         sent = self.sent_navigations
-        for old in [t for t, (owner, _, _) in sent.items() if owner.done]:
+        for old in [t for t, (owner, *_) in sent.items() if owner.done]:
             del sent[old]
         # (changes that never asked for a document; a token dropped here gives no origin, as a forged one)
         while len(sent) >= 1000:
             del sent[next(iter(sent))]
         token = os.urandom(16).hex()
-        sent[token] = [rt, change.get("origin") or "null", False]
+        sent[token] = [rt, change.get("origin") or "null", False, request]
         return {**change, "sent": token}
+
+    def navigation_request(self, rt, token):
+        """What the request for the location change `token` has of the window that made it, before
+        navigation_sender takes the token, instead of what runtime `rt` says. A form's data goes only to the URL
+        that it was submitted to. A GET without a body for a change that has none here, or is not `rt`'s."""
+        entry = self.sent_navigations.get(token) if isinstance(token, str) else None
+        request = None
+        if entry is not None and entry[0] is rt:
+            request, entry[3] = entry[3], None
+        return {"method": "GET", "body": None, "bodyBase64": None, "contentType": None, **(request or {})}
 
     def navigation_sender(self, rt, token, call=None):
         """The origin of the window that made the location change `token`, for the one request of its
@@ -6583,8 +6605,9 @@ def run(name, url, app=None):
                          "body": req.get("body"), "bodyBase64": req.get("bodyBase64"), "origin": req.get("origin") or rt.origin, "referrer": req.get("referrer") or "",
                          "referrerPolicy": req.get("referrerPolicy") or "", "metaReferrer": req.get("metaReferrer") or "",
                          "initiatorSite": req.get("initiatorSite") or api_site(rt), "user": bool(req.get("user")), "cache": "reload" if req.get("reload") else "default", "bytes": True}
-            if rt.doc:
-                fetch_req["doc"] = rt.doc
+            # (the policies of the document that navigates: another window's, authorize)
+            if req.get("doc") or rt.doc:
+                fetch_req["doc"] = req.get("doc") or rt.doc
             if req.get("postedForm"):
                 fetch_req["postedForm"] = req["postedForm"]
             answer = None
@@ -6937,10 +6960,11 @@ def run(name, url, app=None):
             return {"kind": "message", "origin": req.get("origin") or rt.origin, "data": req.get("data"), "targetOrigin": req.get("targetOrigin"),
                     **source, **({} if req.get("place") is None else {"frame": req["place"]})}
 
-        def location_change(req):
-            """The message of windowNavigate `req`, of a page's window, for the other driver."""
-            return {"kind": "navigate", "origin": req["origin"], "url": req.get("url"), "referrer": req.get("referrer") or "",
-                    "replace": bool(req.get("replace")), "activated": bool(req.get("activated"))}
+        def location_change(rt, req):
+            """The message of windowNavigate `req`, of a page's window in runtime `rt`, for the other driver."""
+            return {"kind": "navigate", "origin": req["origin"], "url": req.get("url"),
+                    "replace": bool(req.get("replace")), "activated": bool(req.get("activated")),
+                    "request": {"referrer": req.get("referrer") or "", "referrerPolicy": "", "metaReferrer": str(req.get("metaReferrer") or ""), "doc": rt.doc}}
 
         def window_op(rt, req):
             """openWindow and the ops on a window: `to` a number this page got, or (in a window another
@@ -7004,7 +7028,7 @@ def run(name, url, app=None):
                         # (a javascript: URL is dropped by the other driver, without an exception)
                         if not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], *opener_origins[:2], frames.site):
                             return {"ok": {"refused": True}}
-                        OPENER_LINK.send(location_change(req))
+                        OPENER_LINK.send(location_change(rt, req))
                 return {"ok": None}
             if windows is not None:
                 if kind == "windowMessage":
@@ -7013,7 +7037,7 @@ def run(name, url, app=None):
                     gone, origin = windows.disowned(to)
                     if gone and not is_javascript_url(req.get("url")) and not may_navigate_opener(req["origin"], origin, None, frames.site):
                         return {"ok": {"refused": True}}
-                    windows.send(to, location_change(req))
+                    windows.send(to, location_change(rt, req))
                 elif kind == "windowClose":
                     windows.send(to, {"kind": "close", **farther})
             return {"ok": None}
@@ -7057,7 +7081,7 @@ def run(name, url, app=None):
                         if windows is not None:
                             windows.tell_origins()
                     deliver_window({"kind": "windowNavigate", "from": "opener", "origin": msg.get("origin"), "url": msg.get("url"),
-                                    "referrer": msg.get("referrer") or "", "replace": bool(msg.get("replace")),
+                                    "request": msg.get("request"), "replace": bool(msg.get("replace")),
                                     # (window.open by the window's name says nothing of it: always a new entry)
                                     "activated": bool(msg.get("activated", True))})
                 elif kind == "origins":

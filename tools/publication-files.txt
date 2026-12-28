@@ -390,6 +390,7 @@ bench/http-viewer/nav-win-named.html
 bench/http-viewer/nav-win-navigate.html
 bench/http-viewer/nav-win-noopener.html
 bench/http-viewer/nav-win-opener.html
+bench/http-viewer/nav-win-post.html
 bench/http-viewer/nav-win-start.html
 bench/http-viewer/navigation-api.firefox.txt
 bench/http-viewer/navigation-api.html

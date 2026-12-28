@@ -25230,7 +25230,7 @@
     // (a javascript: URL goes to the other driver too, which knows whether both windows are of one origin)
     const navigate = (u, caller, replace) => {
       const { mrt, source, url } = urlFrom(caller, u);
-      const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, place, url, referrer: source.referrer,
+      const reply = isClosed() ? null : mrt.askAuxiliary("windowNavigate", { to: id, place, url, referrer: source.referrer, metaReferrer: mrt.metaReferrer(),
         replace: !!replace, activated: !!source.activated });
       if (reply && reply.refused) throw mrt.makeException("Property access denied.", "SecurityError");
     };
@@ -25386,10 +25386,13 @@
   // A message or location change can be for a frame: `toFrame`, the window of that number here, whose origin
   // the driver does not know, or `to`, the driver's id of a frame that runs in this runtime. This runs in the
   // runtime's first window.
+  //
+  // A form that another window submitted into this one has its `method` here; the driver keeps its body, and
+  // the referrer and policies of that window, for the request with the token `m.sent`.
   function deliverWindowEvent(m) {
     if (m.kind === "windowClosed") { closedWindows().add(m.from); return; }
     if (m.kind === "windowNavigate" && m.toFrame === undefined && m.to === undefined) {
-      navigateTo(m.url, { referrer: m.referrer || "", sent: m.sent, location: true, replace: m.replace, activated: m.activated });
+      navigateTo(m.url, { method: m.method, referrer: m.referrer || "", sent: m.sent, location: true, replace: m.replace, activated: m.activated });
       return;
     }
     const win = m.toFrame !== undefined ? windowNumbered(m.toFrame)

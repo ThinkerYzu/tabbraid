@@ -1,0 +1,116 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>What is sent to an open window by its name</title>
+<body>
+<script>
+// (in a block: a window's next document of the same origin may have the same global scope)
+{
+// The page opens two windows ("first-own", "first-port"): one of its origin, one on another port (`port2`).
+// "click-*" submits a form and follows a link into one of them with user activation. "run" waits until that is
+// over, then loads a document for each case below in both windows, one after the other, by the window's name or
+// its location. The server records the requests ("step=doc"). Each document reports what it sees, and tells the
+// page to go on.
+//
+// The windows' own documents have the referrer policy no-referrer (the server's header on the other port, a
+// meta element here), so a request that uses it instead of the page's has no Referer.
+const query = new URL(location.href).searchParams;
+const port2 = query.get("port2");
+const report = entry => fetch("/nav-win-post?step=report&entry=" + encodeURIComponent(JSON.stringify(entry)));
+const at = (kind, call) => `http://localhost:${kind === "port" ? port2 : location.port}/nav-win-post?step=doc&kind=${kind}&call=${call}`;
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+
+const link = (url, target, more = {}) => {
+  const el = document.createElement("a");
+  Object.assign(el, { href: url, target }, more);
+  document.body.append(el);
+  el.click();
+};
+const form = (url, target, { file, ...more } = {}) => {
+  const el = document.createElement("form");
+  Object.assign(el, { action: url, target, method: "post" }, more);
+  for (const [name, value] of [["a", "1 & é"], ["b", "x\ny"]]) el.append(Object.assign(document.createElement("input"), { type: "hidden", name, value }));
+  if (file) {
+    const input = Object.assign(document.createElement("input"), { type: "file", name: "f" }), data = new DataTransfer();
+    data.items.add(new File(["\u0001 bytes"], "f.txt", { type: "text/x-test" }));
+    input.files = data.files;
+    el.append(input);
+  }
+  document.body.append(el);
+  el.submit();
+};
+// (each: its name, and what loads `url` in the window `win` called `name`)
+const cases = [
+  ["urlencoded", (url, name) => form(url, name)],
+  ["multipart", (url, name) => form(url, name, { enctype: "multipart/form-data", file: true })],
+  ["plain", (url, name) => form(url, name, { enctype: "text/plain" })],
+  // the URL that the window has: a new history entry, and no fragment navigation
+  ["same", (url, name) => form(url.replace("call=same", "call=plain"), name)],
+  ["fragment", (url, name) => form(url.replace("call=fragment", "call=plain") + "#there", name)],
+  ["get", (url, name) => {
+    const el = document.createElement("form");
+    Object.assign(el, { action: url, target: name });
+    for (const [key, value] of new URL(url).searchParams) el.append(Object.assign(document.createElement("input"), { type: "hidden", name: key, value }));
+    document.body.append(el);
+    el.submit();
+  }],
+  ["form-noreferrer", (url, name) => form(url, name, { rel: "noreferrer" })],
+  ["link", (url, name) => link(url, name)],
+  ["link-noreferrer", (url, name) => link(url, name, { rel: "noreferrer" })],
+  ["link-origin", (url, name) => link(url, name, { referrerPolicy: "origin" })],
+  ["link-unsafe", (url, name) => link(url, name, { referrerPolicy: "unsafe-url" })],
+  ["open", (url, name) => window.open(url, name)],
+  ["location", (url, name, win) => { win.location = url; }],
+];
+// (the same with a referrer policy of the page; last, as it stays when its element is removed)
+const metaCases = [
+  ["meta-form", (url, name) => form(url, name)],
+  ["meta-link", (url, name) => link(url, name)],
+  ["meta-link-origin", (url, name) => link(url, name, { referrerPolicy: "origin" })],
+  ["meta-open", (url, name) => window.open(url, name)],
+  ["meta-location", (url, name, win) => { win.location = url; }],
+];
+
+const page = () => {
+  let told = () => {};
+  addEventListener("message", () => told());
+  // (a load that does not come: the next case goes on, and the report is missing)
+  const next = () => new Promise(done => { told = done; setTimeout(done, 5000); });
+  const windows = {};
+  const load = async (kind, call, go) => {
+    const ready = next();
+    go(at(kind, call), "window-" + kind, windows[kind]);
+    await ready;
+  };
+  for (const kind of ["own", "port"]) {
+    const open = (url, name) => { windows[kind] = window.open(url, name); };
+    for (const [call, go] of [["first", open], ["click-form", (url, name) => form(url, name)], ["click-link", (url, name) => link(url, name)]]) button(`${call}-${kind}`, async () => {
+      await load(kind, call, go);
+      report({ done: `${call}-${kind}` });
+    });
+  }
+  button("run", async () => {
+    while (navigator.userActivation.isActive) await new Promise(done => setTimeout(done, 100));
+    for (const kind in windows) for (const [call, go] of cases) await load(kind, call, go);
+    document.head.append(Object.assign(document.createElement("meta"), { name: "referrer", content: "unsafe-url" }));
+    for (const kind in windows) for (const [call, go] of metaCases) await load(kind, call, go);
+    report({ done: "run" });
+  });
+  report({ done: "page" });
+};
+const doc = () => {
+  if (query.get("kind") === "own") document.head.append(Object.assign(document.createElement("meta"), { name: "referrer", content: "no-referrer" }));
+  // (once it has loaded: the next navigation then makes a new history entry. No timer: Firefox slows those of a
+  // tab in the background)
+  addEventListener("load", async () => {
+    await report({ kind: query.get("kind"), call: query.get("call"), hash: location.hash, referrer: document.referrer, history: history.length });
+    opener.postMessage("ready", "*");
+  });
+};
+if (query.get("step") === "page") page(); else doc();
+}
+</script>
