@@ -17,7 +17,9 @@
      which elements are focusable (tabindex, a plain div, an input, a disabled button, a link and an
      anchor with no href, an input with no frame or hidden, an editing host); blur() of an element
      that does not have the focus; focus() scrolling into view unless preventScroll; the focused
-     element taken out of the document. -->
+     element taken out of the document. The events' lines have the active element and the scroll offset
+     too: none is focused during blur and focusout. Then listeners that move the focus themselves, or
+     remove, hide or disable the element that is to get it (task ec2e4). -->
 <div id="d" tabindex="-1">d</div>
 <div id="p">p</div>
 <input id="i">
@@ -27,6 +29,11 @@
 <input id="h">
 <input id="v">
 <div id="e" contenteditable="true">e</div>
+<input id="one">
+<input id="two">
+<input id="three">
+<input id="gone">
+<input id="hides">
 <input id="far">
 <input id="far2">
 <div id="spacer"></div>
@@ -38,8 +45,16 @@ const desc = n => !n ? String(n) : n === window ? "window" : n === document ? "d
 // (an element's: Firefox also gives the window its focus, at the document, at the first focus() after
 // load, which the runtime does not, GAPS B153)
 for (const type of ["focus", "blur", "focusin", "focusout"]) {
-  document.addEventListener(type, e => e.target.nodeType === 1 && log(`  ${type} target=${desc(e.target)} related=${desc(e.relatedTarget)} phase=${e.eventPhase} bubbles=${e.bubbles} composed=${e.composed} isTrusted=${e.isTrusted} ${e.constructor.name}`), true);
+  document.addEventListener(type, e => e.target.nodeType === 1 && log(`  ${type} target=${desc(e.target)} related=${desc(e.relatedTarget)} phase=${e.eventPhase} bubbles=${e.bubbles} composed=${e.composed} isTrusted=${e.isTrusted} ${e.constructor.name} active=${desc(document.activeElement)} scrollY=${Math.round(scrollY)}`), true);
 }
+// focuses `from`, then runs `move` with `listener` called once for the next `type` event at `at`
+const during = (from, at, type, listener, move) => () => {
+  $(from).focus();
+  log("  --");
+  $(at).addEventListener(type, listener, { once: true });
+  move();
+  $(at).removeEventListener(type, listener);
+};
 const steps = [
   ["d.focus({preventScroll: true})", () => $("d").focus({ preventScroll: true })],
   ["d.focus() again", () => $("d").focus()],
@@ -56,6 +71,22 @@ const steps = [
   ["far.focus({preventScroll: true})", () => $("far").focus({ preventScroll: true })],
   ["far2.focus()", () => $("far2").focus()],
   ["d.focus() then remove it", () => { $("d").focus({ preventScroll: true }); $("d").remove(); }],
+  ["blur listener focuses another", during("one", "one", "blur", () => $("three").focus(), () => $("two").focus())],
+  ["blur listener focuses the target", during("one", "one", "blur", () => $("two").focus(), () => $("two").focus())],
+  ["blur listener takes the focus back", during("one", "one", "blur", () => $("one").focus(), () => $("two").focus())],
+  ["blur listener focuses another and blurs it", during("one", "one", "blur", () => { $("three").focus(); $("three").blur(); }, () => $("two").focus())],
+  ["blur listener calls blur()", during("one", "one", "blur", () => $("one").blur(), () => $("two").focus())],
+  ["focusout listener focuses another", during("one", "one", "focusout", () => $("three").focus(), () => $("two").focus())],
+  ["focus listener focuses another", during("one", "two", "focus", () => $("three").focus(), () => $("two").focus())],
+  ["focus listener blurs the target", during("one", "two", "focus", () => $("two").blur(), () => $("two").focus())],
+  ["focusin listener focuses another", during("one", "two", "focusin", () => $("three").focus(), () => $("two").focus())],
+  ["blur() with a blur listener that focuses another", during("one", "one", "blur", () => $("three").focus(), () => $("one").blur())],
+  ["blur listener of a far target focuses another", during("one", "one", "blur", () => $("three").focus({ preventScroll: true }), () => $("far2").focus())],
+  ["focus listener of a far target focuses another", during("one", "far2", "focus", () => $("three").focus(), () => $("far2").focus())],
+  ["blur listener removes the focused element", during("gone", "gone", "blur", () => $("gone").remove(), () => $("two").focus())],
+  ["blur listener removes the target", during("one", "one", "blur", () => $("two").remove(), () => $("two").focus())],
+  ["blur listener disables the target", during("one", "one", "blur", () => { $("three").disabled = true; }, () => $("three").focus())],
+  ["blur listener hides the target", during("one", "one", "blur", () => { $("hides").style.display = "none"; }, () => $("hides").focus())],
 ];
 addEventListener("load", () => {
   for (const [name, fn] of steps) {
@@ -63,6 +94,10 @@ addEventListener("load", () => {
     fn();
     log(`  active=${desc(document.activeElement)} scrollY=${Math.round(scrollY)}`);
   }
-  log("done");
+  // (a target the listener hid loses the focus in the next frame: HTML's focus fixup)
+  requestAnimationFrame(() => setTimeout(() => {
+    log(`  a frame later active=${desc(document.activeElement)}`);
+    log("done");
+  }, 50));
 });
 </script>

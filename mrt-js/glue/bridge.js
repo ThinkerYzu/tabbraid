@@ -8587,25 +8587,43 @@
     return now && retargetTo(root, now) ? now : focusDelegate(root);
   };
   const rootQueryAll = isWorker ? null : DocumentFragment.prototype.querySelectorAll;
-  // nsFocusManager::Blur then Focus: blur and focusout at the element losing the focus, then focus
-  // and focusin at the one gaining it, each naming the other (relatedTarget), at once and trusted
+  // a focus event `type` at `el`, at once and trusted, naming the other element (relatedTarget)
   const fireFocus = (el, type, related) => {
     const bubbles = type === "focusin" || type === "focusout";
     el.dispatchEvent(trustEvent(new FocusEvent(type, { bubbles, composed: true, view: global, relatedTarget: related })));
   };
   const ownScrollIntoView = isWorker ? null : objectGetOwnPropertyDescriptor(Element.prototype, "scrollIntoView").value;
-  const moveFocus = to => {
+  // Moves the focus to `to`, or takes it away for null: blur and focusout at the element losing it,
+  // then focus and focusin at the one gaining it. `scroll` scrolls to `to` before its focus event.
+  //
+  // Nothing has the focus during blur and focusout. If a listener of theirs focuses an element, also
+  // one it blurs again, or takes `to` out of the document, `to` does not get the focus. A focus
+  // listener that moves the focus on drops the focusin. The callers looked at `to` just now.
+  //
+  // Gecko: nsFocusManager's BlurImpl, Focus and FocusInOutEvent.
+  const moveFocus = (to, scroll = null) => {
     const from = focusedElement();
     const old = from !== global.document.body ? from : null;
-    // (the callers looked at `to` just now)
-    lookedAtFocus(to, true, true);
-    if (old) commitTyped(old);
+    // (what a listener changes after this is looked at again by the fixup)
+    const generation = __mrtRefresh(1);
+    focus.element = null;
+    const seq = ++focus.seq;
+    lookedAtFocus(null, false, false);
+    if (old) {
+      // (the tab's own blur of it can still come, when the page also hid it: a closed dialog's)
+      focus.lost = old;
+      commitTyped(old);
+      fireFocus(old, "blur", to);
+      fireFocus(old, "focusout", to);
+    }
+    if (!to || focus.seq !== seq || !to.isConnected || to.ownerDocument !== global.document) return;
     focus.element = to;
     focus.seq++;
-    // (the tab's own blur of it can still come, when the page also hid it: a closed dialog's)
-    if (old) focus.lost = old;
-    if (old) { fireFocus(old, "blur", to); fireFocus(old, "focusout", to); }
-    if (to) { fireFocus(to, "focus", old); fireFocus(to, "focusin", old); }
+    lookedAtFocus(to, true, true);
+    focus.generation = generation;
+    if (scroll) scroll();
+    fireFocus(to, "focus", old);
+    if (focusedElement() === to) fireFocus(to, "focusin", old);
   };
   const lookedAtFocus = (el, shown, able) => {
     focus.shown = shown ? el : null;
@@ -27150,11 +27168,12 @@
       const area = this.ownerDocument === global.document ? focusableArea(this) : null;
       // (one that has the focus already is not scrolled to: Element::Focus, nsFocusManager::SetFocusInner)
       if (!area || focusedElement() === area) return;
-      moveFocus(area);
-      if (options !== null && typeof options === "object" && options.preventScroll) return;
-      const r = area.getBoundingClientRect();
-      const block = r.bottom <= 0 || r.top >= global.innerHeight, inline = r.right <= 0 || r.left >= global.innerWidth;
-      if (block || inline) ownScrollIntoView.call(area, { block: block ? "center" : "nearest", inline: inline ? "center" : "nearest" });
+      const scroll = () => {
+        const r = area.getBoundingClientRect();
+        const block = r.bottom <= 0 || r.top >= global.innerHeight, inline = r.right <= 0 || r.left >= global.innerWidth;
+        if (block || inline) ownScrollIntoView.call(area, { block: block ? "center" : "nearest", inline: inline ? "center" : "nearest" });
+      };
+      moveFocus(area, options !== null && typeof options === "object" && options.preventScroll ? null : scroll);
     };
     const blur_ = function blur() {
       // (Element::ShouldBlur: also the host of a shadow root that delegates focus, around the focused element)
