@@ -51,9 +51,10 @@ for (const type of ["focus", "blur", "focusin", "focusout"]) {
 const during = (from, at, type, listener, move) => () => {
   $(from).focus();
   log("  --");
-  $(at).addEventListener(type, listener, { once: true });
+  const el = $(at);
+  el.addEventListener(type, listener, { once: true });
   move();
-  $(at).removeEventListener(type, listener);
+  el.removeEventListener(type, listener);
 };
 const steps = [
   ["d.focus({preventScroll: true})", () => $("d").focus({ preventScroll: true })],
