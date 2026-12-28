@@ -959,12 +959,24 @@ class Authorization(unittest.TestCase):
         self.assertEqual([(m["kind"], m["to"], m["origin"], m["url"], m["replace"]) for m in self.b.queue],
                          [("windowNavigate", 1, origin, "http://b.test/p#y", True) for origin in ("http://a.test", "http://x.a.test")])
         self.b.queue.clear()
+        # (task 962ec3ae) the URL that the frame's document has after pushState counts; only the frame's own
+        # runtime tells it, and only one of its origin
+        tell = lambda rt, url, **more: f.handle(rt, {"op": "frameURL", "url": url, **more})
+        for rt, url, more in ((self.c, "http://b.test/q", {"frame": 1}), (self.page, "http://b.test/q", {"frame": 1}),
+                              (self.b, "http://c.test/q", {}), (self.b, None, {})):
+            tell(rt, url, **more)
+            self.assertEqual(f.frame_url_now, {})
+        tell(self.b, "http://b.test/q")
+        self.assertEqual([ask(self.page, 1, url) for url in ("http://b.test/p#y", "http://b.test/q#y")], [{"ok": 1}, {"ok": None}])
+        self.assertEqual([m["url"] for m in self.b.queue], ["http://b.test/q#y"])
+        self.b.queue.clear()
         # not a frame of another runtime, nor with another origin
         for rt, to, more in ((self.c, 1, {}), (self.b, 2, {}), (self.page, 9, {}), (self.page, 1, {"origin": "http://b.test"})):
             self.assertEqual(ask(rt, to, "http://b.test/p#y", **more), {"ok": None})
         self.assertEqual((self.b.queue, self.c.queue), ([], []))
         # a frame that navigated itself is known by its earlier id too
         self.navigated()
+        self.assertEqual(f.frame_url_now, {})
         f.frame_url[5] = "http://b.test/next"
         self.assertEqual(ask(self.page, 1, "http://b.test/q"), {"ok": 5})
 
@@ -1173,6 +1185,7 @@ class Authorization(unittest.TestCase):
         self.frames.contexts.append("http://w.b.test/")
         self.page.referrer = "http://a.test/before"
         self.store(self.b, ("a", "1"))
+        self.frames.frame_url_now[1] = "http://b.test/pushed"
         manifest = self.frames.checkpoint_manifest(live, lambda rt: None)
         self.assertEqual(manifest["page"]["referrer"], "http://a.test/before")
         self.assertEqual(manifest["contextOwners"], [[0, None, "http://x.a.test"], [1, 1, "http://w.b.test"]])
@@ -1181,6 +1194,7 @@ class Authorization(unittest.TestCase):
         restored.site_of = site
         restored.dropped = True
         restored.restore_frames(dict(manifest, frames=[], frameTable=[], framePorts=[]) | {"contextOwners": manifest["contextOwners"]})
+        self.assertEqual(restored.frame_url_now, {1: "http://b.test/pushed"})
         self.assertEqual(restored.window_origin(page, "mrt-ctx-0"), "http://x.a.test")
         self.assertIsNone(restored.window_origin(page, "mrt-ctx-1"))
         self.assertEqual(restored.sessions.of(runtime(7, "http://b.test", page)), [{"origin": "http://b.test", "items": [["a", "1"]]}])

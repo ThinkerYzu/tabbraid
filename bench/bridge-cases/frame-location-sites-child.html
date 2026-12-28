@@ -4,6 +4,12 @@
 <body><script>
 const tell = what => top.postMessage({ what, name: window.name, query: location.search + location.hash, referrer: document.referrer }, "*");
 addEventListener("hashchange", () => tell("hashchange"));
-addEventListener("message", () => { location.href = "?own"; });
+addEventListener("message", ({ data }) => {
+  if (data === "go") { location.href = "?own"; return; }
+  if (data === "push") history.pushState(null, "", "?pushed");
+  if (data === "replace") history.replaceState(null, "", "?replaced");
+  if (data === "push back") { addEventListener("popstate", () => tell("popstate"), { once: true }); history.pushState(null, "", "?pushed again"); history.back(); return; }
+  tell(data);
+});
 tell("document");
 </script></body>

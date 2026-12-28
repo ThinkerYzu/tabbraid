@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- bench/compare_bridge.py frame-location-sites (task 1225d030): what a page's change of the location of its
+<!-- bench/compare_bridge.py frame-location-sites (tasks 1225d030, 962ec3ae): what a page's change of the location of its
      frame of another origin does, for an origin of its site and for another site. For each step: what the
      frame's documents told, and the load events of its element.
 
@@ -27,6 +27,7 @@
     el.name = name;
     el.src = child + "?first";
     document.body.append(el);
+    const initial = el.contentWindow.location;
     // (read anew each time: a frame of the site gets another window object with its next document, B379)
     const set = url => { el.contentWindow.location.href = url; };
     // `some`: the step makes a document or an event, so wait for it
@@ -53,9 +54,33 @@
     await step("href after that", () => set(child + "?e"));
     await step("this origin", () => set("frame-location-sites-child.html?own"));
     await step("back to the other", () => set(child + "?f"));
+    // a Location object taken before the page loads another document there, by src and by location
+    let kept = el.contentWindow.location;
+    await step("src", () => { el.src = child + "?i"; });
+    await step("a kept location", () => { kept.href = child + "?j"; });
+    await step("the kept location again", () => { kept.replace(child + "?k"); });
+    await step("its fragment", () => { kept.href = child + "?k#five"; });
+    await step("the location of the initial about:blank", () => { initial.href = child + "?p"; });
+    // the frame's document changes its URL itself
+    const tell = what => el.contentWindow.postMessage(what, "*");
+    await step("pushState", () => tell("push"));
+    await step("a fragment of the pushed URL", () => set(child + "?pushed#six"));
+    await step("replaceState", () => tell("replace"));
+    await step("a fragment of the URL before", () => set(child + "?pushed#seven"));
+    await step("back", () => tell("push back"));
+    await step("a fragment of the URL gone back to", () => set(child + "?pushed#eight"));
     await step("about:blank", () => set("about:blank"));
+    const blank = el.contentWindow.location;
     await step("the other again", () => set(child + "?g"));
+    await step("a location kept from about:blank", () => { blank.href = child + "?q"; });
+    kept = el.contentWindow.location;
+    await step("about:blank again", () => set("about:blank"));
+    await step("a location kept from before about:blank", () => { kept.href = child + "?l"; });
+    kept = el.contentWindow.location;
     await step("removed", () => { set(child + "?h"); el.remove(); }, false);
+    await step("a location kept from the removed frame", () => { kept.href = child + "?m"; }, false);
+    await step("inserted again", () => { el.src = child + "?n"; document.body.append(el); });
+    await step("a location kept from before the removal", () => { kept.href = child + "?o"; }, false);
     log.push(...lines);
   }));
   log.sort((a, b) => (a.split(":")[0] < b.split(":")[0] ? -1 : a.split(":")[0] > b.split(":")[0] ? 1 : 0));

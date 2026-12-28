@@ -809,10 +809,13 @@
   // native functions that know their caller (__mrtWithIncumbent).
   // `member`: the member that was called, for the message about a bad URL
   const locationNavigate = (caller, u, opts, member = "href setter") => {
+    // (a frame's window whose frame has another document now)
+    if (frameRemoved() && global.__mrt.navigateFrameNow(global.__mrt.windowNumber(), u, caller || global, opts, member)) return;
     let source = null;
     try { if (caller && caller !== global && caller.__mrt) source = caller.__mrt.navigationSource(); } catch (e) {}
     navigateTo(String(u), { ...opts, member, throws: true, ...(source ? { source } : {}) });
   };
+  if (!isWorker) global.__mrt.navigateLocation = locationNavigate;
   // The URL that location's members read. A window whose frame was removed has none (Location::GetURI
   // finds no docshell), so all its parts are empty (GAPS B634).
   const NO_URL = { href: "", origin: "", protocol: "", host: "", hostname: "", port: "", pathname: "", search: "", hash: "" };
@@ -13319,7 +13322,9 @@
     entry.id = undefined;
     entry.nav = null;
     historyState.made = null;
+    const was = pageURL;
     setPageURL(url);
+    documentURLChanged(was);
     entry.url = url.href;
   };
   // This window's History: what the interface's methods do when called on this window's `history`
@@ -13374,7 +13379,9 @@
         if (entries[to] === from) return;
         historyState.made = null;
         documentBase(); // resolve a <base href> not read yet, before the URL moves
+        const was = pageURL;
         setPageURL(parseURL(entries[to].url));
+        documentURLChanged(was);
         const ownScroll = usesNavigation() && navigationBox.ownScroll();
         if (usesNavigation()) navigationBox.updated("traverse");
         firePopState(currentState());
@@ -24936,6 +24943,11 @@
         report("console", "warn", ["navigation of a window in another runtime not made"]);
         return;
       }
+      // (a Location kept from an earlier document of the frame)
+      if (typeof remoteTarget === "number" && !crossFrames.has(remoteTarget)) {
+        if (!navigateFrameNow(remoteFrameNumbers.get(remoteTarget), u, caller || global, { replace })) navigationFrom(caller, u, false);
+        return;
+      }
       navigateRemoteWindow(remoteTarget, u, caller, replace);
     };
     const location = crossOriginLocation(navigate);
@@ -25365,6 +25377,37 @@
     if (shared.crossFrameOwners) shared.crossFrameOwners.forEach(({ mrt }, id) => { if (mrt.isRemoteFrame(id, viewedWindow)) found = { mrt, id }; });
     return found;
   }
+  // The script of window `caller` navigates window `win` of this runtime, of another origin, to `u`: as a
+  // same-origin script's setting of its location would, with the caller's URL and referrer (a frame's
+  // top.location, GAPS B443).
+  function navigateViewedWindow(win, u, caller, replace) {
+    const mrt = win.__mrt, top = mrt.isTopWindow();
+    const nav = navigationFrom(caller, u, top ? mrt.navigationSource().origin : false);
+    if (!nav) return;
+    // (a removed frame's window navigates nothing and refuses nobody: LocationBase::Navigate)
+    if (!top && !__mrtWindows(5, win)) mrt.checkMayNavigate(caller);
+    mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated, hereFor(caller).locationInitiator());
+  }
+  // The script of window `caller` uses a Location that it kept from an earlier document of the frame with
+  // `number` (windowNumber): the frame navigates as it is now. Returns false if it is gone.
+  //
+  // In Gecko a Location belongs to the browsing context, which stays while documents and their processes
+  // change. That is what the number is here: a frame that is removed and inserted again gets another one.
+  // It leads to the frame without holding its element. `opts` and `member` are locationNavigate's.
+  function navigateFrameNow(number, u, caller, opts, member) {
+    if (number === undefined) return false;
+    let remote;
+    if (shared.crossFrameOwners) shared.crossFrameOwners.forEach(({ mrt }, id) => { if (mrt.showsRemoteFrame(id, number)) remote = { mrt, id }; });
+    if (remote) { remote.mrt.navigateRemoteFrame(remote.id, u, caller, !!opts.replace); return true; }
+    const win = windowNumbered(number);
+    if (!win) return false;
+    // (one of the caller's origin runs a javascript: URL too)
+    const { origin } = win.__mrt.navigationSource();
+    if (origin !== "null" && origin === hereFor(caller).navigationSource().origin) win.__mrt.navigateLocation(caller, u, { location: true, ...opts }, member);
+    else navigateViewedWindow(win, u, caller, !!opts.replace);
+    return true;
+  }
+  global.__mrt.navigateFrameNow = navigateFrameNow;
   function crossOriginView(viewedWindow) {
     const inProcessViews = viewsHere();
     let crossView = inProcessViews.get(viewedWindow);
@@ -25381,16 +25424,12 @@
       }, "postMessage", 1),
       close() {}, focus() {}, blur() {},
     };
-    // (the viewed window navigates, as a same-origin script's setting of its location would make
-    // it, with the caller's URL and referrer: a frame's top.location, GAPS B443)
     const navigate = (u, caller, replace) => {
       const remote = remoteFrameOwner(viewedWindow);
       if (remote) { remote.mrt.navigateRemoteFrame(remote.id, u, caller || global, replace); return; }
-      const top = viewedWindow.__mrt.isTopWindow();
-      const nav = navigationFrom(caller, u, top ? viewedWindow.__mrt.navigationSource().origin : false);
-      // (a removed frame's window navigates nothing and refuses nobody: LocationBase::Navigate)
-      if (nav && !top && !__mrtWindows(5, viewedWindow)) viewedWindow.__mrt.checkMayNavigate(caller || global);
-      if (nav) viewedWindow.__mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated, hereFor(caller || global).locationInitiator());
+      // (a Location kept from an earlier document of the frame)
+      if (__mrtWindows(5, viewedWindow) && navigateFrameNow(viewedWindow.__mrt.windowNumber(), u, caller || global, { replace })) return;
+      navigateViewedWindow(viewedWindow, u, caller || global, replace);
     };
     const location = crossOriginLocation(navigate);
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
@@ -25650,6 +25689,9 @@
   }
   // the frame elements of the cross-origin frames this runtime opened, by the driver's id
   const crossFrames = new Map();
+  // The number (windowNumber) of each frame that ran in another runtime, by the driver's id, also of an id
+  // whose document is gone: a Location that the page kept finds the frame by it (navigateFrameNow)
+  const remoteFrameNumbers = new Map();
   // (HTTP viewer, B201) each one's size as its runtime last had it, and whether its document prefers a
   // dark color scheme: a frame element laid out anew
   // (Google's video panel sizes its YouTube embed after inserting it) resizes its frame runtime's
@@ -25700,6 +25742,14 @@
     const askers = [];
     crossFrames.forEach((el, id) => { appendOwn(askers, [id, numbers.get(el) ?? null]); });
     try { bridge("frameList", { window: elements[0], frames, origins, askers, own: isFrameRuntime, frame: rootFrameId }); } catch (e) {}
+  }
+  // The driver is told the URL of this window's document when script changed it from `was` otherwise than in
+  // the fragment, if the embedder is in another runtime: by it the driver decides whether a location that
+  // the embedder sets is another document (navigateRemoteWindow).
+  const pageOf = href => href.replace(/#.*$/s, "");
+  function documentURLChanged(was) {
+    if (!isFrameRuntime || pageOf(was.href) === pageOf(pageURL.href)) return;
+    try { bridge("frameURL", { frame: rootFrameId, url: pageURL.href }); } catch (e) {}
   }
   // This window's script gave it another name, by which the windows of another runtime may look for it:
   // the driver is told of a frame whose embedder is there, else the embedder has it in its list.
@@ -25786,7 +25836,7 @@
     crossFrames.set(id, el);
     crossFrameSizes.set(id, size);
     crossFrameOf.set(el, id);
-    if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
+    forwardFrameWindow(el, id);
     share("crossFrameOwners", () => new Map()).set(id, { deliver: deliverFrameMessage, mrt: global.__mrt });
     shared.crossFrames = (shared.crossFrames || 0) + 1;
   }
@@ -25894,14 +25944,20 @@
     framesChanged();
     sendFrameList();
   }
+  // The window object of frame element `el` stands for frame `id` of another runtime from now on (B260)
+  function forwardFrameWindow(el, id) {
+    // (read first: the window here, the frame's initial about:blank, is not reached after)
+    const view = __mrtWindows(0, el), mrt = view && mrtOf(viewTargets.get(view) || view);
+    if (mrt) remoteFrameNumbers.set(id, mrt.windowNumber());
+    if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
+  }
   // Frame `id` of another runtime becomes frame element `el`'s, in place of the one it had
   function showRemoteFrame(el, id) {
     pendingFrames.delete(el);
     closeRemoteFrame(el);
     crossFrameOf.set(el, id);
     framesChanged();
-    // its WindowProxy forwards to the frame's runtime (B260)
-    if (__mrtWindows(16, el, crossOriginWindow(id))) crossOriginFaces.set(id, __mrtWindows(0, el));
+    forwardFrameWindow(el, id);
   }
   // The frame that the driver called `id` navigated itself: its document now runs in the runtime of
   // frame `by` (GAPS B608). The element, its window object and this window's wait for its load stay.
@@ -25916,7 +25972,7 @@
     if (crossOriginFaces.delete(id)) __mrtWindows(16, el, null);
     crossFrameOf.set(el, by);
     framesChanged();
-    if (__mrtWindows(16, el, crossOriginWindow(by))) crossOriginFaces.set(by, __mrtWindows(0, el));
+    forwardFrameWindow(el, by);
   }
   if (!isWorker) {
   // (prelude.js's accessors are the same on HTMLIFrameElement and HTMLFrameElement)
@@ -26091,6 +26147,8 @@
       dispatchRemoteMessage(m, target === null ? null : remoteWindowCalled(target));
     },
     isRemoteFrame: (id, win) => windowOfFace(id) === win,
+    // whether frame `id` is the one now of this window's frame with `number`
+    showsRemoteFrame: (id, number) => remoteFrameNumbers.get(id) === number && crossFrameOf.get(crossFrames.get(id)) === id,
     postToRemoteFrame: postToRemoteWindow,
     // What this window's script gets of frame `id`, which another window of this runtime embeds and which
     // runs in another one: its number of frames, and the frame that `name` gives (frameOfRemote), or undefined

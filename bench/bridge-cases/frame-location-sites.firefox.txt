@@ -11,9 +11,26 @@ other: the frame goes itself: document ?own from http://127.0.0.1:P1/doc/frame-l
 other: href after that: document ?e from http://localhost:P1/; loads 1; at SecurityError
 other: this origin: document ?own from http://localhost:P1/doc/frame-location-sites.html; loads 1; at http://localhost:P1/doc/frame-location-sites-child.html?own
 other: back to the other: document ?f from http://localhost:P1/; loads 1; at SecurityError
+other: src: document ?i from http://localhost:P1/; loads 1; at SecurityError
+other: a kept location: document ?j from http://localhost:P1/; loads 1; at SecurityError
+other: the kept location again: document ?k from http://localhost:P1/; loads 1; at SecurityError
+other: its fragment: hashchange ?k#five from http://localhost:P1/; loads 0; at SecurityError
+other: the location of the initial about:blank: document ?p from http://localhost:P1/; loads 1; at SecurityError
+other: pushState: push ?pushed from http://localhost:P1/; loads 0; at SecurityError
+other: a fragment of the pushed URL: hashchange ?pushed#six from http://localhost:P1/; loads 0; at SecurityError
+other: replaceState: replace ?replaced from http://localhost:P1/; loads 0; at SecurityError
+other: a fragment of the URL before: document ?pushed#seven from http://localhost:P1/; loads 1; at SecurityError
+other: back: popstate ?pushed#seven from http://localhost:P1/; loads 0; at SecurityError
+other: a fragment of the URL gone back to: hashchange ?pushed#eight from http://localhost:P1/; loads 0; at SecurityError
 other: about:blank: -; loads 1; at about:blank
 other: the other again: document ?g from http://localhost:P1/; loads 1; at SecurityError
+other: a location kept from about:blank: document ?q from http://localhost:P1/; loads 1; at SecurityError
+other: about:blank again: -; loads 1; at about:blank
+other: a location kept from before about:blank: document ?l from http://localhost:P1/; loads 1; at SecurityError
 other: removed: -; loads 0; at none
+other: a location kept from the removed frame: -; loads 0; at none
+other: inserted again: document ?n from http://localhost:P1/; loads 1; at SecurityError
+other: a location kept from before the removal: -; loads 0; at SecurityError
 site: first: document ?first from http://localhost:P1/; loads 1; at SecurityError
 site: href: document ?a from http://localhost:P1/; loads 1; at SecurityError
 site: fragment: hashchange ?a#one from http://localhost:P1/; loads 0; at SecurityError
@@ -26,7 +43,24 @@ site: src, fragment: hashchange ?c#four from http://localhost:P1/ | document ?d 
 site: href after that: document ?e from http://localhost:P1/; loads 1; at SecurityError
 site: this origin: document ?own from http://localhost:P1/doc/frame-location-sites.html; loads 1; at http://localhost:P1/doc/frame-location-sites-child.html?own
 site: back to the other: document ?f from http://localhost:P1/; loads 1; at SecurityError
+site: src: document ?i from http://localhost:P1/; loads 1; at SecurityError
+site: a kept location: document ?j from http://localhost:P1/; loads 1; at SecurityError
+site: the kept location again: document ?k from http://localhost:P1/; loads 1; at SecurityError
+site: its fragment: hashchange ?k#five from http://localhost:P1/; loads 0; at SecurityError
+site: the location of the initial about:blank: document ?p from http://localhost:P1/; loads 1; at SecurityError
+site: pushState: push ?pushed from http://localhost:P1/; loads 0; at SecurityError
+site: a fragment of the pushed URL: hashchange ?pushed#six from http://localhost:P1/; loads 0; at SecurityError
+site: replaceState: replace ?replaced from http://localhost:P1/; loads 0; at SecurityError
+site: a fragment of the URL before: document ?pushed#seven from http://localhost:P1/; loads 1; at SecurityError
+site: back: popstate ?pushed#seven from http://localhost:P1/; loads 0; at SecurityError
+site: a fragment of the URL gone back to: hashchange ?pushed#eight from http://localhost:P1/; loads 0; at SecurityError
 site: about:blank: -; loads 1; at about:blank
 site: the other again: document ?g from http://localhost:P1/; loads 1; at SecurityError
+site: a location kept from about:blank: document ?q from http://localhost:P1/; loads 1; at SecurityError
+site: about:blank again: -; loads 1; at about:blank
+site: a location kept from before about:blank: document ?l from http://localhost:P1/; loads 1; at SecurityError
 site: removed: -; loads 0; at none
+site: a location kept from the removed frame: -; loads 0; at none
+site: inserted again: document ?n from http://localhost:P1/; loads 1; at SecurityError
+site: a location kept from before the removal: -; loads 0; at SecurityError
 done

@@ -2531,7 +2531,7 @@ def frame_submission(req, headers=()):
 
 
 FRAME_OPS = ("frameMessage", "framePort", "frameLoaded", "frameResize", "frameClose", "frameNavigate", "frameControls", "tabHistory", "frameSession",
-             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation")
+             "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "frameURL", "userActivation")
 
 
 def is_javascript_url(url):
@@ -2834,6 +2834,7 @@ class Frames:
         self.firefox_quit = False
         self.setup_tab = None
         self.frame_url = {}         # frame id -> URL of its <iframe>, for a new tab
+        self.frame_url_now = {}     # the same -> its document's URL, once pushState or the like changed it
         self.sessions = FrameSessions()     # the sessionStorage of the tab's frames of other sites
         self.frame_sizes = {}       # frame id -> the size, and whether it prefers dark, that a frameResize gave it while its document loaded (start_standalone)
         self.closing = False        # close() began: a frame whose document is still loading starts no runtime
@@ -3381,7 +3382,7 @@ class Frames:
         # (the frame keeps its name, and the new document has no frames yet)
         self.frame_names[new.id] = self.frame_names.pop(was, "")
         self.frame_windows.pop(was, None)
-        for table in (self.frame_host, self.frame_parent, self.frame_url):
+        for table in (self.frame_host, self.frame_parent, self.frame_url, self.frame_url_now):
             table.pop(was, None)
         self.frame_log.append({"t": time.time(), "op": "close", "frame": was})
         old.successor, old.done = new, True
@@ -3665,6 +3666,7 @@ class Frames:
                 for table in (self.frame_places, self.frame_windows, self.frame_names):
                     table.pop(f, None)
                 self.frame_url.pop(f, None)
+                self.frame_url_now.pop(f, None)
                 self.frame_log.append({"t": time.time(), "op": "close", "frame": f})
                 if host is None or host.done:
                     continue
@@ -3993,6 +3995,7 @@ class Frames:
                 # (tasks 7f4cfbed, 3514e5bf) where each frame is in its embedder, the number of its window, and its name
                 "framePlaces": [[fid, *place] for fid, place in sorted(self.frame_places.items()) if fid in self.frame_host],
                 "frameWindows": [[fid, number] for fid, number in sorted(self.frame_windows.items()) if fid in self.frame_host],
+                "frameURLs": [[fid, url] for fid, url in sorted(self.frame_url_now.items()) if fid in self.frame_host],
                 "frameNames": [[fid, name] for fid, name in sorted(self.frame_names.items()) if fid in self.frame_host],
                 "closedContexts": sorted(self.closed_contexts), "refused": self.refused,
                 "frameSessions": self.sessions.state()}
@@ -4028,6 +4031,7 @@ class Frames:
         self.frame_places = {fid: (number, window) for fid, number, window in manifest.get("framePlaces") or []}
         self.frame_windows = dict(manifest.get("frameWindows") or [])
         self.frame_names = dict(manifest.get("frameNames") or [])
+        self.frame_url_now = dict(manifest.get("frameURLs") or [])
         if not NO_FIREFOX:
             for f in table:
                 if f["url"] is not None and f"mrt-frame-{f['id']}" not in self.closed_contexts:
@@ -4409,7 +4413,7 @@ class Frames:
             retired = [fid for fid, parent in self.frame_parent.items() if not belongs_to_new(parent)]
             for fid in retired:
                 for table in (self.frame_host, self.frame_parent, self.frame_origin,
-                              self.frame_opener_origin, self.frame_url, self.frame_places,
+                              self.frame_opener_origin, self.frame_url, self.frame_url_now, self.frame_places,
                               self.frame_windows, self.frame_names):
                     table.pop(fid, None)
                 self.frame_loaded.discard(fid)
@@ -4525,6 +4529,7 @@ class Frames:
             embeds or, by its number, another window of the tab; frameOpener tells only whether a window
             is the page's and has an opener;
           - frameName names a frame that runs in `rt` or that `rt` embeds;
+          - frameURL gives the URL of a frame that runs in `rt`, of the origin it had (frame_url_changed);
           - frameSession changes the sessionStorage of the requesting window's origin only, and an
             opaque origin has none;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
@@ -4562,7 +4567,7 @@ class Frames:
                 return "the request's initiator is not a window of this runtime"
             req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
-        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation"):
+        if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "frameURL", "userActivation"):
             sender = req.get("frame")
             if sender is not None and self.frame_host.get(sender) is not rt:
                 return f"frame {sender!r} does not run in this runtime"
@@ -4659,7 +4664,7 @@ class Frames:
             return {"ok": None}
         if NO_FIREFOX and req["op"] not in API_ROUTED and req["op"] not in (
                 "site", "report", "bridgeDrop", "directFetchConnect", "directFetchReports",
-                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "userActivation",
+                "frameMessage", "framePort", "frameLoaded", "frameNavigate", "frameControls", "frameSession", "frameList", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "frameURL", "userActivation",
                 "tabHistory", "keptFiles", "navigate", "navigateDone",
                 "frameOpen", "frameContext", "frameResize", "frameClose", "controlResult",
                 "openWindow", "windowMessage", "windowClose", "windowNavigate", "windowFrames", "windowOpener", "windowDisown") and not (self.viewer and req["op"] in ("mirror", "mirrorCheck", "webgl", "mediaResource", "filePiece")):
@@ -4696,7 +4701,7 @@ class Frames:
                 return {"err": "no document is loaded again without the HTTP viewer"}
             return self.kept_files.handle(self.window_origin(rt, req.get("ctx")), req)
         answer = {"frameList": self.frame_list, "frameSiblings": self.frame_siblings, "frameChildren": self.frames_of_frame,
-                  "frameParent": self.parent_of_frame, "frameOpener": self.opener_of_frame, "frameEmbedder": self.frame_embedder, "frameAncestors": self.frame_ancestors, "frameName": self.frame_name}.get(req["op"])
+                  "frameParent": self.parent_of_frame, "frameOpener": self.opener_of_frame, "frameEmbedder": self.frame_embedder, "frameAncestors": self.frame_ancestors, "frameName": self.frame_name, "frameURL": self.frame_url_changed}.get(req["op"])
         if answer:
             with self.serving:
                 return {"ok": answer(rt, req)}
@@ -4929,6 +4934,14 @@ class Frames:
         if fid in self.frame_host or fid in self.frame_parent:
             self.frame_names[fid] = str(req.get("name") or "")
 
+    def frame_url_changed(self, rt, req):
+        """frameURL: pushState, replaceState or a traversal gave the document of `rt`'s frame `frame` (None:
+        the one `rt` was started for) another URL. One of another origin is not taken: a document cannot
+        have it."""
+        fid, url = req["frame"] if req.get("frame") is not None else rt.id, req.get("url")
+        if fid in self.frame_url and isinstance(url, str) and same_origin(url, self.frame_url[fid]):
+            self.frame_url_now[fid] = url
+
     @staticmethod
     def asking_frame(rt, req):
         """The frame of `rt` whose window asks: None for a window that runs in its embedder's runtime, or
@@ -5160,7 +5173,8 @@ class Frames:
                                          "replace": bool(req.get("replace")), "activated": bool(req.get("activated")),
                                          "time": rt.time})
                 return {"ok": None}
-            url, target, now = req.get("url"), self.frame_host.get(req["to"]), self.frame_url.get(req["to"])
+            url, target = req.get("url"), self.frame_host.get(req["to"])
+            now = self.frame_url_now.get(req["to"]) or self.frame_url.get(req["to"])
             if not isinstance(url, str) or is_javascript_url(url) or target is None or target.done:
                 return {"ok": None}
             if "#" not in url or not now or url.split("#")[0] != now.split("#")[0]:

@@ -300,6 +300,8 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js crossFrames", "remote"),
     ("bridge.js crossFrameSizes", "remote"),
     ("bridge.js crossFrameOf", "remote"),
+    // (restoreRemoteFrame gives it the frames there are; an id whose document was gone at the save is not in it)
+    ("bridge.js remoteFrameNumbers", "remote"),
     ("bridge.js crossOriginFaces", "remote"),
     ("bridge.js crossOriginWindows", "remote"),
     ("bridge.js crossOriginTargets", "remote"),
