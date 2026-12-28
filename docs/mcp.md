@@ -297,7 +297,7 @@ It takes `runtime_id`, the main frame's current `document_id` and optionally `ti
 | Part | What goes |
 |---|---|
 | `windows` | Every window opened from the page is closed, whichever document opened it, and the windows those opened. A window that has not ended after half of `timeout_ms` counts as not cleared |
-| `history` | Back and forward entries other than the current one, with their `pushState` state. `document.referrer`, the previous page's address, becomes empty |
+| `history` | Back and forward entries other than the current one, with their `pushState` state. `document.referrer`, the previous page's address, becomes empty, and so does `window.name` if it is still the one that the previous page left |
 | `session_storage` | sessionStorage of every origin, in the page, its frames and the service. What the current document stored goes too |
 | `diagnostics` | All `page.diagnostics` records, also those not collected from the documents yet. `seq` goes on from where it was, and `missed` counts the cleared records for an older cursor |
 | `operations` | The kept outcomes of all operations, `runtime.open` and `runtime.close` included: `operation.status` answers `unknown`, and a repeated `operation_id` is a new operation. Also the `previous` runtime in `runtime.list` |

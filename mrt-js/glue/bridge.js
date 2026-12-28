@@ -1612,6 +1612,7 @@
     } else if (env.navigation && typeof env.navigation.name === "string") {
       // A frame of another site runs as this runtime's main window: its name is the one its
       // embedder's runtime gave with frameOpen (B390). Google's SafeFrame reads its ad from it.
+      // The page's own is what the driver kept of the document before it (task 05e6a32c).
       setContextName(global, env.navigation.name);
     }
     getter(global, "name", () => contextNames.byWindow.get(global) ?? "", v => {
@@ -15161,7 +15162,7 @@
       if (coming !== current && coming.key !== undefined) entryId(coming);
       if (type === "push" || type === "replace") coming.nav = nav.state ?? null;
     }
-    const controls = controlStates(), state = encodedState(), url = pageURL.href;
+    const controls = controlStates(), state = encodedState(), url = pageURL.href, name = contextNames.byWindow.get(global) ?? "";
     const own = f => entries.map(e => (e.other ? null : f(e) ?? null));
     try {
       // (`loaded`: Firefox tells the next document no unload times of one that had not loaded)
@@ -15170,8 +15171,8 @@
           states: own(encodeState), scrolls: own(e => e.scroll), nav: own(e => [e.key ?? null, e.id ?? null, e.nav ?? null]) },
         ...(type === "push" || type === "replace" ? { coming: [coming.key ?? null, coming.id ?? null, nav.state ?? null] } : {}),
         sessionStorage: { origin: pageURL.origin, items }, controls,
-        // (a frame's window keeps its name)
-        ...(isFrameRuntime ? { name: contextNames.byWindow.get(global) ?? "" } : {}) });
+        // (the driver says whether the next document gets it: always in a frame)
+        name });
     } catch (e) {
       report("console", "warn", ["navigation failed:", nav.url, String(e.message).replace(/^navigate: /, "")]);
       return;
@@ -15185,10 +15186,11 @@
     global.dispatchEvent(trustEvent(new PageTransitionEvent("pagehide", { persisted: false })));
     global.dispatchEvent(trustEvent(new Event("unload")));
     // What those listeners changed: the controls' states, which Gecko takes after them
-    // (Document::RemovedFromDocShell), and sessionStorage (GAPS B497, B529)
+    // (Document::RemovedFromDocShell), window.name and sessionStorage (GAPS B497, B529)
     const changed = {}, states = controlStates(), stored = sessionItems();
     if (captured !== null) changed.viewTransition = captured;
     if (jsonStringify(states) !== jsonStringify(controls)) changed.controls = states;
+    if ((contextNames.byWindow.get(global) ?? "") !== name) changed.name = contextNames.byWindow.get(global);
     if (jsonStringify(stored) !== jsonStringify(items)) changed.sessionStorage = { origin: pageURL.origin, items: stored };
     // The entry's history.state too, but not over a reload, as in Firefox (GAPS B579)
     const leftState = encodedState();
@@ -24216,7 +24218,8 @@
     },
     // (HTTP viewer control) page.clear_history: forget what this runtime holds of the tab's earlier
     // documents. The session history of each window keeps only its current entry, sessionStorage is emptied for
-    // every origin of the runtime, and document.referrer, the previous page's URL, becomes "".
+    // every origin of the runtime, and document.referrer, the previous page's URL, becomes "". So does
+    // window.name, if it is still the one that the previous page left.
     // False, with nothing changed, while a navigation of this document is about to start.
     forgetEarlierDocuments() {
       if (navigationWaits()) return false;
@@ -24225,6 +24228,7 @@
       if (!isFrameWindow) {
         tellTabHistory();
         documentReferrer = "";
+        if (!isFrameRuntime && env.navigation && env.navigation.name === contextNames.byWindow.get(global)) setContextName(global, "");
       }
       __mrtSessionStorage("", "clearAll");
       // (the driver forgets its copy after this)

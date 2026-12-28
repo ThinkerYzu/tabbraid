@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>window.name across navigations</title>
+<body>
+<script>
+// Every document reports to the server what it sees once it is shown, as a request with step=report. The
+// test then clicks one of its buttons, which leads to the next document (or first changes the name or the
+// opener of the window). "same" is the origin the test started with, "port" its host on another port and
+// "other" another site; the ports are in the URL.
+{
+const query = new URL(location.href).searchParams;
+const port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const origins = { same: `http://localhost:${port1}`, port: `http://localhost:${port2}`, other: `http://127.0.0.1:${port1}` };
+const at = Object.keys(origins).find(key => origins[key] === location.origin);
+const to = key => `${origins[key]}/nav-win-name?step=doc&port1=${port1}&port2=${port2}`;
+const button = (id, click) => {
+  const el = document.createElement("button");
+  el.id = el.textContent = id;
+  el.addEventListener("click", click);
+  document.body.append(el);
+};
+for (const key in origins) {
+  button("go-" + key, () => { location.href = to(key); });
+  button("replace-" + key, () => { location.replace(to(key)); });
+  // (the name changes as the document is left)
+  for (const event of ["pagehide", "unload"]) button(`${event}-${key}`, () => {
+    addEventListener(event, () => { window.name = event; });
+    location.href = to(key);
+  });
+}
+for (const name of ["one", "two", "three"]) button("name-" + name, () => { window.name = name; });
+button("reload", () => location.reload());
+button("back", () => history.back());
+button("forward", () => history.forward());
+button("disown", () => { window.opener = null; });
+// (a window that is only there, and does not report)
+const aside = `${origins.same}/nav-win-name?step=aside&port1=${port1}&port2=${port2}`;
+button("aside", () => { window.open(aside); });
+button("aside-noopener", () => { window.open(aside, "_blank", "noopener"); });
+button("open", () => { window.open(to("same"), "w"); });
+// A link whose target is the window's own name
+button("link", () => {
+  const link = document.createElement("a");
+  Object.assign(link, { href: to("same"), target: window.name });
+  document.body.append(link);
+  link.click();
+});
+const report = () => fetch("/nav-win-name?step=report&entry=" + encodeURIComponent(JSON.stringify({ at, name: window.name, opener: !!opener, history: history.length })));
+if (query.get("step") !== "aside") {
+  addEventListener("load", report);
+  // (Firefox shows a document of its back/forward cache again without a load event)
+  addEventListener("pageshow", e => { if (e.persisted) report(); });
+}
+}
+</script>

@@ -45,6 +45,69 @@ if os.environ.get("VIEWER_FRONTEND") == "asgi":
 HERE = Path(__file__).resolve().parent
 TRANSPORT = os.environ.get("VIEWER_TRANSPORT")
 
+# The buttons of nav-win-name.html that Runtime.test_windows_name_* click from a new tab's first document on;
+# the last one of each step leads to the next document, which reports. "open" opens the window that the rest
+# is about. Then what that document reports in Firefox 162: its origin, window.name, history.length and
+# whether it has an opener.
+NAME_STEPS = {
+    "tab": [
+        ("name-one go-same", "same", "one", 2, False),
+        ("reload", "same", "one", 2, False),
+        ("replace-same", "same", "one", 2, False),
+        ("link", "same", "one", 2, False),
+        ("go-other", "other", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("forward", "same", "", 3, False),
+        ("name-two forward", "other", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("name-three go-port", "port", "", 2, False),
+        ("name-one go-same", "same", "", 3, False),
+        ("back", "port", "one", 3, False),
+        ("back", "same", "three", 3, False),
+        ("pagehide-same", "same", "pagehide", 2, False),
+        ("unload-same", "same", "unload", 2, False),
+        ("pagehide-port", "port", "", 3, False),
+        ("back", "same", "pagehide", 3, False),
+        ("unload-other", "other", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("name-two replace-other", "other", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("forward", "other", "", 3, False),
+    ],
+    "opener": [
+        ("name-one go-port", "port", "", 2, False),
+        ("replace-same", "same", "", 2, False),
+        ("back", "same", "one", 2, False),
+        ("name-two go-port", "port", "", 2, False),
+        ("replace-same", "same", "", 2, False),
+        ("go-other", "other", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("back", "same", "", 3, False),
+        ("aside name-one go-other", "other", "", 2, False),
+        ("back", "same", "", 2, False),
+        ("name-two go-port", "port", "", 2, False),
+        ("back", "same", "two", 2, False),
+        ("aside-noopener name-one go-other", "other", "", 2, False),
+        ("back", "same", "", 2, False),
+        ("open", "same", "w", 1, True),
+        ("go-same", "same", "w", 1, True),
+        ("go-other", "other", "w", 2, True),
+        ("name-one go-port", "port", "one", 3, True),
+        ("back", "other", "one", 3, True),
+        ("name-two back", "same", "w", 3, True),
+        ("forward", "other", "two", 3, True),
+        ("forward", "port", "one", 3, True),
+        ("disown go-same", "same", "", 4, False),
+        ("back", "port", "one", 4, False),
+        ("back", "other", "two", 4, False),
+        ("back", "same", "w", 4, False),
+        ("name-three go-other", "other", "", 2, False),
+        ("back", "same", "", 2, False),
+    ],
+}
+
 
 def page_url(url):
     """The viewer's URL with VIEWER_TRANSPORT's ?transport=, when set"""
@@ -2180,7 +2243,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener", "/nav-win-name"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2733,7 +2796,7 @@ class Runtime(unittest.TestCase):
             page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
@@ -2742,6 +2805,8 @@ class Runtime(unittest.TestCase):
                 page = f"nav-win-initiator?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
+            if self._testMethodName.startswith("test_windows_name") and self._testMethodName != "test_windows_named_activation":
+                page = f"nav-win-name?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigated_history":
                 page = f"nav-win-history?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_named_activation":
@@ -11067,6 +11132,49 @@ onmessage = e => {{
         order = lambda entries: sorted(json.dumps(e, sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
 
+    def test_windows_name(self):
+        """Task 05e6a32c: the page's next document has its window.name if it is of the same origin. Another
+        origin's does not, and Back gives the name again unless it was another site's (NAME_STEPS)"""
+        self.window_name_steps("tab")
+
+    def test_windows_name_opener(self):
+        """Task 05e6a32c: names kept with history entries next to each other, a page that opened a window, and
+        a window that keeps its name in documents of other origins until it gives up its opener (NAME_STEPS)"""
+        self.window_name_steps("opener")
+
+    def window_name_steps(self, case):
+        """Click through NAME_STEPS[case]: each document must report what Firefox 162's does"""
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        threading.Thread(target=self.second.serve_forever, daemon=True).start()
+        self.addCleanup(self.second.shutdown)
+        reports = lambda: [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0]) for r in self.requests_for("report")]
+        got, old = [], (self.origin, self.token)
+
+        def reported(number):
+            end = time.monotonic() + 30
+            while len(reports()) < number:
+                self.assertLess(time.monotonic(), end, got)
+                time.sleep(0.05)
+            r = reports()[-1]
+            return r["at"], r["name"], r["history"], r["opener"]
+
+        self.assertEqual(reported(1), ("same", "", 1, False))
+        try:
+            session, seq, el = self.document()
+            for i, (clicks, *_) in enumerate(NAME_STEPS[case]):
+                for task, name in enumerate(clicks.split(), 1):
+                    self.send_input(session, seq, el[name], task=task)
+                got.append((clicks, *reported(i + 2)))
+                if clicks == "open":
+                    here = lambda ws: [w for w in ws.values() if w["state"] == "ready" and "step=doc" in (w.get("url") or "")]
+                    self.in_window(here(self.window_states(session, seq, lambda ws: bool(here(ws))))[0]["viewer"])
+                    session, seq, el = self.document()
+                else:
+                    session, seq, el = self.navigated(session)
+        finally:
+            self.origin, self.token = old
+        self.assertEqual("\n".join(map(str, got)), "\n".join(map(str, NAME_STEPS[case])))
+
     def test_windows_noopener_names(self):
         """Task f8536aca: window.open with noopener or noreferrer finds no window by its name, the page's own
         and a frame included, but a link or a form does; a window opened without an opener is not found by its
@@ -11127,12 +11235,10 @@ onmessage = e => {{
         expected += [{"at": "page", "call": "own-link-noopener"}, document("again-own-link-noopener", "own", None, frame_history + 1)]
 
         def compared(entry):
-            """`entry` without what differs from Firefox for another reason: a tab's next document has no
-            window.name, and the page's history does not count its frame's entries (B679)"""
-            missing = {"name"} if entry.get("top") and entry["history"] > 1 else set()
-            if entry.get("call") == "again-own-link-noopener" and entry["at"] == "doc":
-                missing.add("history")
-            return {key: value for key, value in entry.items() if key not in missing}
+            """`entry` without what differs from Firefox for another reason: the page's history does not count
+            its frame's entries (B679)"""
+            own = entry.get("call") == "again-own-link-noopener" and entry["at"] == "doc"
+            return {key: value for key, value in entry.items() if not (own and key == "history")}
         order = lambda entries: sorted(json.dumps(compared(e), sort_keys=True) for e in entries)
         self.assertEqual(order(reports()), order(expected))
 

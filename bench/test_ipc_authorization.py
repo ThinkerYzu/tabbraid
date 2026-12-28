@@ -49,7 +49,7 @@ def load(names, **settings):
 
 
 NS = load(("Frames", "FrameSessions", "Runtime", "FRAME_OPS", "is_javascript_url", "may_navigate", "may_navigate_opener", "may_navigate_frame", "hears_closed_window", "answer_at",
-           "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "returned_referrer", "entry_nav", "navigation_entries",
+           "same_origin", "left_entries", "moved_entries", "data_document", "returned_entries", "next_name", "returned_referrer", "entry_nav", "navigation_entries",
            "kept_controls", "FRAME_CONTROLS_S"), document_global=lambda url, headers: ("/".join(url.split("/")[:3]), False, False))
 
 
@@ -1091,6 +1091,31 @@ class Authorization(unittest.TestCase):
         referrer = NS["returned_referrer"]
         self.assertEqual([referrer(second, entries, i) for i in range(3)], ["from 0", "from 0", "from 1"])
         self.assertEqual((referrer(second, [a, b, b], 1), referrer({}, entries, 1)), ("", ""))
+
+    def test_name_of_the_next_document(self):
+        # (05e6a) window.name of the page's next document, and what is kept of it with the tab's entries
+        a, a2, b = "http://a.test/", "http://a.test/2", "http://b.test/"
+        def after(kept, entries, index, to, name="n", returns_to=None, opener=False, same_site=True):
+            kept, was = dict(kept), entries[index]
+            same = NS["same_origin"](was, to)
+            return NS["next_name"](kept, {"entries": entries, "index": index}, entries, returns_to, name, was, to, same, same_site, opener), kept
+        self.assertEqual(after({}, [a], 0, a2), ("n", {}))
+        # another origin: the name stays with the page's entry and its neighbours of that origin
+        there = {1: (a, "n"), 2: (a2, "n")}
+        self.assertEqual(after({}, [b, a, a2, b, a], 1, b), ("", there))
+        self.assertEqual(after({}, [b, a, a2, b, a], 1, b, opener=True), ("n", there))
+        # another site takes it away from these, but not from a window with an opener
+        self.assertEqual(after({1: (a, "x")}, [b, a], 1, b, same_site=False), ("", {1: (a, "")}))
+        self.assertEqual(after({}, [b, a], 1, b, same_site=False, opener=True), ("n", {1: (a, "n")}))
+        # a return gives it once, also in place of the name that an opener keeps
+        self.assertEqual(after(there, [b, a, a2, b], 3, a2, "m", 2, opener=True), ("n", {3: (b, "m")}))
+        # but not to an entry with another URL by now, nor to a document that a redirect led elsewhere
+        self.assertEqual(after({0: (a2, "n")}, [a, b], 1, a, "m", 0)[0], "")
+        self.assertEqual(after({0: (a, "n")}, [a, b], 1, b, "m", 0)[0], "m")
+        # a page whose list has another origin's URL at its place keeps nothing there
+        kept = {}
+        self.assertEqual(NS["next_name"](kept, {"entries": [b], "index": 0}, [b, b], None, "n", a, b, False, True, False), "")
+        self.assertEqual(kept, {})
 
     def test_navigation_api_entries(self):
         # (ca4e1) what a new document's Navigation API gets of the tab's entries: those of its own origin next

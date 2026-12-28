@@ -1498,6 +1498,42 @@ def returned_referrer(kept, entries, index):
     return entry["referrer"] if entry and entry["url"] == entries[index] else ""
 
 
+def next_name(kept, hist, entries, returns_to, name, was, dest, same, same_site, opener):
+    """window.name of the page's next document at `dest`, as Firefox 162 gives it (task 05e6a32c).
+
+    The name stays in a document of the same origin (`same`), and in any while the window has an `opener`.
+    Another origin's document gets "" otherwise. The old name is then kept in `kept` (an entry's index ->
+    (its URL, the name)) for the page's entry and those of its origin next to it, and a return to one of
+    them gives it back, once. Without an opener a document of another site (not `same_site`) takes the
+    name away from these too.
+
+    `hist` has the entries and index of the page that is left, whose URL and name are `was` and `name`;
+    `entries` is the new list, and `returns_to` the index in it that a traversal loads, else None."""
+    def neighbours(urls, at):
+        found = [at]
+        for step in (-1, 1):
+            i = at + step
+            while 0 <= i < len(urls) and same_origin(urls[i], urls[at]):
+                found.append(i)
+                i += step
+        return found
+    if not same:
+        urls, at = hist.get("entries") or [], int(hist.get("index") or 0)
+        lost = not opener and not same_site
+        if 0 <= at < len(urls) and same_origin(urls[at], was):
+            for i in neighbours(urls, at):
+                kept[i] = (urls[i], "" if lost else name)
+        if not opener:
+            name = ""
+    if returns_to is not None and same_origin(entries[returns_to], dest):
+        url, before = kept.get(returns_to, (None, ""))
+        if before and url == entries[returns_to]:
+            name = before
+            for i in neighbours(entries, returns_to):
+                kept.pop(i, None)
+    return name
+
+
 def moved_entries(was, tables):
     """The history tables of a page (each: an entry's index -> what is kept of it) as its entries are now.
     `was`: for each entry the index it had when the page's document started, or None for a new one; the
@@ -2631,6 +2667,7 @@ class Runtime:
         self.api = None
         self.top = None
         self.navigation = None
+        self.left_name = ""      # the page's window.name as it is left, for the next document (next_name)
         self.facts = None           # what its document's navigation entry says of the load (document_facts)
         self.no_store = False       # its document came with Cache-Control: no-store
         # its document is the answer to a form's POST: (the kept answer's id, the document's URL without
@@ -6426,6 +6463,8 @@ def run(name, url, app=None):
         page.no_store = no_store(doc["ok"].get("headers"))
         # a history entry's index -> the id of the form's answer its document is (answer_at)
         entry_posted = {}
+        # a history entry's index -> (its URL, the window.name that a return to it gives back) (next_name)
+        entry_names = {}
         saved_posted = CHECKPOINT_MANIFEST["page"].get("posted") if CHECKPOINT_MANIFEST is not None else None
         page.posted = tuple(saved_posted) if saved_posted else posted_answer(doc["ok"], page.url)
         page.referrer = (page.navigation or {}).get("referrer") or ""
@@ -6538,6 +6577,8 @@ def run(name, url, app=None):
             if kind == 0 or kept_url != entries[index]:
                 controls = None
             document, returned = returned_entries(entry_states, entries, index, dest) if kind else (None, {})
+            window_name = next_name(entry_names, req.get("history") or {}, entries, index if kind == 2 else None, rt.left_name, rt.url, dest,
+                                    origin == rt.origin != "null", site_of(rt.url) == site_of(dest), frames.has_opener())
             entries[index] = dest
             width, height = frames.viewer.viewport
             args = [REALSITE, html, dest, "--origin", origin, "--secure-context", str(int(bool(secure))),
@@ -6561,6 +6602,7 @@ def run(name, url, app=None):
             nav, activation = navigation_entries(entry_states, entries, index, dest, how, req.get("coming"), int((req.get("history") or {}).get("index") or 0),
                                                  bool(got.get("crossOriginRedirect")))
             new.navigation = {"referrer": new.referrer, "history": {"entries": entries, "index": index, "nav": nav, **returned}, "type": navigation_type(req),
+                              "name": window_name,
                               "activation": activation,
                               "sessionStorage": {"origin": origin, "items": tab_session.get(origin, [])}}
             new.facts = document_facts(got, navigation_type(req), not inherit and req.get("loaded") and origin == rt.origin != "null", inherit)
@@ -6573,7 +6615,7 @@ def run(name, url, app=None):
                 # (a reload loads the frames anew: bridge.js names none of these then)
                 new.kept_frames = dict(kept_frames)
             if WINDOW is not None:
-                # (a window keeps its opener across its navigations; its name is not carried)
+                # (a window keeps its opener across its navigations)
                 new.navigation.update(auxiliary=True, opener=frames.has_opener())
             # (the replacing document's own env: its viewport, CSP and navigation state)
             env_grant(env, new_api, api_site(new), top_of(new), new, frames.gen)
@@ -6632,7 +6674,8 @@ def run(name, url, app=None):
                 if kept.get("origin"):
                     tab_session[kept["origin"]] = kept.get("items") or []
             keep_session(req)
-            tables = (entry_controls, entry_states, entry_posted)
+            tables = (entry_controls, entry_states, entry_posted, entry_names)
+            rt.left_name = req["name"] if isinstance(req.get("name"), str) else ""
             as_before = [dict(table) for table in tables]
             def keep_entries(kept):
                 for table, now in zip(tables, kept):
@@ -6657,6 +6700,8 @@ def run(name, url, app=None):
             def left(done):
                 # what the old document's pagehide and unload listeners changed (its navigateDone)
                 keep_session(done)
+                if isinstance(done.get("name"), str):
+                    rt.left_name = done["name"]
                 if "state" in done and leaving in entry_states:
                     entry_states[leaving] = dict(entry_states[leaving], state=done["state"])
                 if isinstance(done.get("controls"), dict) and leaving in entry_controls:
@@ -6687,7 +6732,7 @@ def run(name, url, app=None):
             frames.pending_page = new
             # (the entries a new document replaced or cut off are gone)
             if record["how"] in ("push", "replace"):
-                for entry_table in (entry_controls, entry_posted):
+                for entry_table in (entry_controls, entry_posted, entry_names):
                     for i in [i for i in entry_table if i > leaving or (i == leaving and record["how"] == "replace")]:
                         del entry_table[i]
             if asked and leaving in entry_controls:
@@ -6901,6 +6946,7 @@ def run(name, url, app=None):
             entry_controls.clear()
             entry_states.clear()
             entry_posted.clear()
+            entry_names.clear()
             frames.kept_files.clear()
             # (what the page now shown and its frames are made from was used since it was asked for)
             api.forget_posted(before=page.asked_at)

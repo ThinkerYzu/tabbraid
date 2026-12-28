@@ -4773,6 +4773,7 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         info = self.navigate(info, "nav-1", "goto", url=other + "second.html")
         self.value(info, "() => { sessionStorage.setItem('left', 'two'); }", "leave-2")
         info = self.navigate(info, "nav-2", "goto", url=self.base + "second.html?account=8")
+        self.value(info, "() => { window.name = 'earlier'; }", "name")
         self.navigate(info, "nav-3", "goto", url=self.base + "framed.html")
         info, frame = self.wait_frame(info["runtime_id"])
         frame = frame["frame_id"]
@@ -4787,8 +4788,8 @@ onmessage = e => { if (e.data === "busy") { const end = Date.now() + 3000; while
         inner = "() => [inner.contentWindow.navigation.entries().length, inner.contentWindow.history.length]"
         self.assertEqual(self.value(info, "() => inner.contentWindow.history.length", "inner-before")["value"], 2)
         left = "() => [history.length, sessionStorage.length, document.referrer, history.state, window.name]"
-        # (what is there before: history.state and window.name do not come along)
-        self.assertEqual(self.value(info, left, "before")["value"], [5, 1, self.base + "second.html?account=8", None, ""])
+        # (what is there before: history.state does not come along)
+        self.assertEqual(self.value(info, left, "before")["value"], [5, 1, self.base + "second.html?account=8", None, "earlier"])
         self.assertEqual(self.ok("operation.status", {"operation_id": "nav-1"})["state"], "done")
 
         out = self.clear(info)
