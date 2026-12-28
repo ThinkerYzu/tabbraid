@@ -24518,12 +24518,12 @@
     // (an empty document's origin is its parent's, which it cannot read once that set document.domain)
     let sameOrigin = false;
     try { sameOrigin = origin !== "null" && win.origin === origin; } catch (e) {}
-    const load = frameLoads.get(el) || {}, { type = 0, facts } = load, left = sameOrigin && !(facts && facts.crossed);
+    const load = frameLoads.get(el) || {}, { type = 0, facts } = load, left = sameOrigin && !(facts && facts.crossed) && !load.came;
     if (left) load.left = win.__mrt.frameLeft(url);
     const how = type === 1 ? "reload" : type === 2 ? "traverse" : type === 255 || load.replaces ? "replace" : "push";
     const captured = win.__mrt.pageSwap(!again && sameOrigin, left ? win.__mrt.frameActivation(how, url, load.to) : null);
     // (after the event, whose listeners may change the entry)
-    load.past = win.__mrt.leftFrameHistory();
+    load.past = load.came || win.__mrt.leftFrameHistory();
     return captured;
   };
   // What a response `r` of the API process says for the navigation entry of its document, `length` bytes long
@@ -24532,6 +24532,7 @@
   // For the navigation entries of each frame's documents: the `type` of the load that goes on, its
   // response's `facts`, and the `origin` of the document that a server sent before, if the frame has it.
   // `by`: the origin of the window that the load comes from (documentInitiator).
+  // `came`: the frame's entries when the document it leaves ran in another runtime (showFrameHome).
   // Also what frameEntered takes: `replaces`, `to`, and `left` and `past` from leaveFrameDocument. Before a
   // load of the element's attributes, `replaces` is what frameNavigationStarts found.
   const frameLoads = new WeakMap();
@@ -24580,6 +24581,7 @@
     };
     const load = { type, replaces, origin: (frameLoads.get(el) || {}).origin };
     frameLoads.set(el, load);
+    entriesBeforeRemote.delete(el);
     let submission, unblock = loaded;
     if (request) ({ submission, to: load.to, ...request } = request);
     if (request && request.reload && request.by !== null) request.initiator = keptInitiator(request.by, request.referrer);
@@ -24741,6 +24743,15 @@
   // frame's earlier documents (GAPS B673)
   global.__mrt.loadFrameEntry = (el, { url, id, doc }, unblock) => {
     const { base, ...kept } = jsonParse(doc.slice(doc.indexOf(" ") + 1));
+    if (kept.remote !== undefined) {
+      // (a document of another site, which the driver has: showFrameHome. Without it the frame stays as it is)
+      const { entries } = frameWindowOf(el).__mrt.leftFrameHistory();
+      frameSubmission(el);
+      stopFrameLoad(el);
+      entriesBeforeRemote.set(el, entries.slice(0, entries.findIndex(entry => entry.id === id)));
+      queueCrossOriginOpen(el, "about:blank", unblock, { states: kept.remote }, () => {}, { held: () => {}, missing: unblock });
+      return;
+    }
     loadKeptDocument(el, { ...kept, url }, unblock, id, base, 2, false);
   };
   // The attributes of frame element `el` start a navigation (prelude.js's startFrameNavigation). Its document
@@ -25944,6 +25955,9 @@
     else crossFrameOf.set(el, id);
     namedFrames.generation = -1;
   }
+  // For a frame element whose frame went back to a document of another site, by its own list of entries: those
+  // before that document. The window here has the list still, with entries that the frame does not have then.
+  const entriesBeforeRemote = new WeakMap();
   // The end of a frame element's frame in another runtime: the one it has, or the pending one `id`.
   // The driver ends that runtime and the frames it opened and drops it from the viewer and runtime
   // control (frameClose); this window forgets its id, and its load no longer waits for it.
@@ -26117,6 +26131,31 @@
     framesChanged();
     forwardFrameWindow(el, by);
   }
+  // The frame that the driver called `m.from` navigated itself to a document of this window's origin, `m.answer`
+  // (as frameContext answers): it is shown in a window here, as one that this window loads in the frame
+  // itself, so that script of its origin reaches it (task 6ed4eeeb). The other runtime has ended.
+  //
+  // The element's load event and this window's wait for it stay due. A navigation of the frame that this
+  // window started meanwhile goes on, and takes this document's place when it comes. `m.kept`: the driver's
+  // number for the document before, whose URL this window does not get; its history entry holds that only.
+  function showFrameHome(m) {
+    const el = crossFrames.get(m.from), r = m.answer;
+    if (!el || crossFrameOf.get(el) !== m.from) return;
+    const unblock = crossFrameUnblocks.get(m.from) ?? blockOnload("frame " + r.url);
+    crossFrameUnblocks.delete(m.from);
+    closeRemoteFrame(el);
+    // (the entries that follow the current one go, as at any new document)
+    const win = frameWindowOf(el), left = win?.__mrt?.leftFrameHistory();
+    const before = entriesBeforeRemote.get(el) ?? (left ? left.entries.slice(0, left.index + 1) : []);
+    entriesBeforeRemote.delete(el);
+    if (win) setContextName(win, m.name);
+    const id = `remote ${m.from}`, entry = { url: "about:blank", state: null, other: true, id, doc: `null ${jsonStringify({ id, remote: m.kept ?? -1 })}` };
+    const load = { type: r.facts.type, replaces: m.replaces, by: m.by, facts: r.facts, came: { entries: [...before, entry], index: before.length } };
+    frameLoads.set(el, load);
+    const bytes = r.bodyBase64 != null ? fromBase64(r.bodyBase64) : r.body;
+    if (holdsOtherOrigin(el)) openFrameWindow(el, bytes, global.origin, r.type || "", r.url, r.referrer, unblock, !!r.noStore, answerOf(r), r.language || "", null, true);
+    else loadFrameDocument(el, bytes, r.url, unblock, r.type || "", true, r.referrer, !!r.noStore, answerOf(r), r.language || "", null, true);
+  }
   if (!isWorker) {
   // (prelude.js's accessors are the same on HTMLIFrameElement and HTMLFrameElement)
   frameContent.window = objectGetOwnPropertyDescriptor(global.HTMLIFrameElement.prototype, "contentWindow");
@@ -26140,6 +26179,7 @@
     crossFrameAnswers.delete(m.from);
     if (answered) answered();
     if (m.kind === "moved") { moveRemoteFrame(m.from, m.by); return; }
+    if (m.kind === "home") { showFrameHome(m); return; }
     // The frame's document came (`commit`), or never will (`gone`): with no content (204, 205) the
     // element keeps what it had, without a load event; after a failure it does not.
     const loading = crossFrames.get(m.from);
@@ -26196,7 +26236,7 @@
       mrt: root ? root.__mrt : owner ? owner.mrt : global.__mrt,
     };
   }
-  const FRAME_NOTICES = new Set(["load", "gone", "commit", "moved", "tabHistory", "traverse"]);
+  const FRAME_NOTICES = new Set(["load", "gone", "commit", "moved", "home", "tabHistory", "traverse"]);
   const frameMessageArrival = frameMessage => () => {
     const { deliver, mrt } = frameMessageRoute(frameMessage);
     if (FRAME_NOTICES.has(frameMessage.kind)) deliver(frameMessage);

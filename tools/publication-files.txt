@@ -372,6 +372,7 @@ bench/http-viewer/media-replay-quota.html
 bench/http-viewer/media.js
 bench/http-viewer/module-credentials.html
 bench/http-viewer/nav-echo.html
+bench/http-viewer/nav-frame-home.html
 bench/http-viewer/nav-frame-jar.html
 bench/http-viewer/nav-redirect-referer.html
 bench/http-viewer/nav-start.html

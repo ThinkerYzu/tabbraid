@@ -2382,6 +2382,15 @@ def document_fields(ok):
     return fields
 
 
+def document_answer(ok, url):
+    """The document of the fetch reply `ok`, whose URL is `url`, for a runtime that shows it in a frame in a
+    window of its own."""
+    return {"url": url, "referrer": ok.get("referrer") or "", "body": ok["body"] or "", **document_fields(ok),
+            "noStore": no_store(ok.get("headers")), "facts": document_facts(ok),
+            **({"postedAnswer": ok["postedAnswer"], "redirected": bool(ok.get("redirected"))} if ok.get("postedAnswer") else {}),
+            **({"crossOriginRedirect": True} if ok.get("crossOriginRedirect") else {})}
+
+
 def header_args(ok):
     """realsite's arguments for the response headers its document needs. (A value that looks like an
     option is left out: the server chose it, and it is neither a type nor a language.)"""
@@ -3164,11 +3173,7 @@ class Frames:
         origin, secure, isolated = document_global(url, doc["ok"].get("headers"))
         self.context_loaded.add(cid)
         self.context_owner[cid] = (rt, origin)
-        return {"ok": {"ctx": f"mrt-ctx-{cid}", "url": url, "referrer": doc["ok"].get("referrer") or "", "body": doc["ok"]["body"] or "", **document_fields(doc["ok"]),
-                       "noStore": no_store(doc["ok"].get("headers")), "facts": document_facts(doc["ok"]),
-                       **({"postedAnswer": doc["ok"]["postedAnswer"], "redirected": bool(doc["ok"].get("redirected"))} if doc["ok"].get("postedAnswer") else {}),
-                       **({"crossOriginRedirect": True} if doc["ok"].get("crossOriginRedirect") else {}),
-                       "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
+        return {"ok": {"ctx": f"mrt-ctx-{cid}", **document_answer(doc["ok"], url), "origin": origin, "secure": bool(secure), "isolated": bool(isolated)}}
 
     def open_standalone(self, parent, req):
         """frameOpen without Firefox, with the HTTP viewer (B201, task d0ea9): the frame's document
@@ -3499,6 +3504,51 @@ class Frames:
             self.viewer.wake()
         return {"ok": None}
 
+    def runs_in_embedder(self, rt, ok, url):
+        """Whether the document of the fetch reply `ok`, asked for at `url` by the frame of runtime `rt`,
+        belongs in the runtime of the frame's embedder: it is of the origin of the window that embeds the frame.
+
+        One of another origin of that window's site stays in a runtime of its own: script of the embedder
+        reaches no more of it in either place, and there the frame can navigate itself again (B52) and
+        `contentWindow` stays the same object (B262)."""
+        embedder = self.frame_opener_origin.get(rt.id)
+        return not rt.sandboxed and embedder not in (None, "null") and document_global(document_url(ok["url"], url), ok.get("headers"))[0] == embedder
+
+    def move_home(self, rt, req, ok, url, initiator, document, controls, before):
+        """The frame of runtime `rt` navigated itself to a document of its embedder's origin, whose fetch
+        reply is `ok`: the embedder shows it (`home`, bridge.js showFrameHome), as Firefox runs it in the
+        embedder's process, where a page can use the frame of its origin (task 6ed4eeeb). `rt` ends.
+
+        `initiator`: the origin that navigated the frame. The embedder learns it only if it is of its own
+        site; any other is as opaque there as at a reload (kept_initiator). `document`: what the frame's old
+        document is loaded again from (_navigate_frame), with the states of its `controls`; it stays here
+        under the frame's id, which is all that the embedder gets for the frame's Back. `before`: rt.navigation."""
+        parent, fid = rt.parent, rt.id
+        kept = None
+        if not rt.inherited:
+            own = kept_controls(controls, rt.no_store)
+            kept = {"url": document["url"], "referrer": document["referrer"], "controls": own, "initiator": document["initiator"],
+                    "frames": self.kept_frames(rt, own, {})}
+            if document["state"] is not None:
+                kept["state"] = document["state"]
+            if document["posted"]:
+                kept["posted"] = document["posted"]
+        # (a reload whose answer came from elsewhere takes the entry's place too)
+        kind = 255 if req.get("reload") else 0 if req.get("kept") is not None else navigation_type(req)
+        answer = document_answer(ok, document_url(ok["url"], url))
+        answer["facts"]["type"] = kind
+        with self.serving:
+            if parent.done or self.frame_host.get(fid) is not rt:
+                return {"err": "the frame is gone"}
+            if kept:
+                parent.kept_frames[fid] = kept
+            parent.queue.append({"kind": "home", "from": fid, "time": 0, "answer": answer, "kept": fid if kept else None,
+                                 "name": req["name"] if isinstance(req.get("name"), str) else before.get("name") or "",
+                                 "replaces": kind == 255 or bool(req.get("replace")), "by": self.kept_initiator(parent, initiator)})
+        # (after the lock: it calls the API process)
+        self.close_frame(parent, {"to": fid})
+        return None
+
     def navigate_frame(self, rt, req):
         """_navigate_frame; when a traversal of the tab's history does not load, the history is told."""
         reply = self._navigate_frame(rt, req)
@@ -3513,7 +3563,7 @@ class Frames:
         old one, as for the page.
 
         Returns the refusal, which answers `navigate`, or `navigateDone` if the document has unloaded; None
-        when the runtime was replaced. The page's runtime then gets the new entry of the tab's history, unless
+        when the runtime was replaced, or ended because its embedder runs the new document (move_home). The page's runtime then gets the new entry of the tab's history, unless
         this was a reload or a replace. `kept`: the number of an earlier document of the frame, which the tab's
         history went to (tab_history)."""
         url, parent = str(req.get("url") or ""), rt.parent
@@ -3593,6 +3643,8 @@ class Frames:
             # (as many as Firefox keeps entries)
             for old in sorted(documents["docs"])[:-50]:
                 del documents["docs"][old]
+        if not inherits and self.runs_in_embedder(rt, ok, url):
+            return self.move_home(rt, req, ok, url, by["origin"], documents["docs"][rt.tab_document], left["controls"], before)
         # (the frame element's sandbox attribute, as it was when the embedder last loaded a document in it)
         new = self.frame_runtime(parent, fid, ok, document_url(ok["url"], url), rt.sandboxed)
         if inherits:
@@ -3815,7 +3867,7 @@ class Frames:
                     rt.reply({"ok": {"go": True, "messages": self.take_messages(rt)}})
                 elif self.viewer:
                     reply = self.handle(rt, req)
-                    if rt.successor is not None:
+                    if rt.successor is not None or reply is None:
                         break
                     rt.reply(reply)
                 else:
@@ -4674,8 +4726,8 @@ class Frames:
     def kept_initiator(self, rt, by):
         """The origin `by` that runtime `rt` kept with a frame's document as the one that navigated the
         frame there, if it is of the runtime's own site, else "null". A runtime can open windows of every
-        origin of its site and make the request from them, so this gives it nothing more; it holds no
-        document that a window of another site could have navigated the frame to."""
+        origin of its site and make the request from them, so this gives it nothing more. A document that a
+        window of another site navigated the frame to has "null" there from the start (move_home)."""
         if not isinstance(by, str) or not re.fullmatch(r"https?://[^\s/?#@\\]+", by):
             return "null"
         own = rt.site or self.site(rt.origin + "/")

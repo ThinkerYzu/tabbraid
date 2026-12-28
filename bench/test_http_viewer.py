@@ -2260,6 +2260,9 @@ class Runtime(unittest.TestCase):
                              for kind, more in (("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("unset", ""))
                              ] if query.get("step") == ["doc"] else ()
                     send(200, (HERE / "http-viewer" / "nav-frame-jar.html").read_bytes(), extra=extra)
+                elif url.path == "/nav-frame-home":
+                    # (no-store: so that Back asks the server)
+                    send(200, (HERE / "http-viewer" / "nav-frame-home.html").read_bytes(), extra=[("Cache-Control", "no-store")])
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
                     send(200, b"<!doctype html><meta charset=utf-8><!--" + b"x" * (4 << 20) +
@@ -2803,13 +2806,15 @@ class Runtime(unittest.TestCase):
             page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener", "test_redirect_referer"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener", "test_redirect_referer", "test_frame_home"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
             page = f"nav-win-navigate?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigated_requests":
                 page = f"nav-win-initiator?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_frame_home":
+                page = f"nav-frame-home?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_redirect_referer":
                 page = f"nav-redirect-referer?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
@@ -11053,6 +11058,47 @@ onmessage = e => {{
         saw = json.loads(parse_qs(urlsplit(self.requests_for("report")[0]["path"]).query)["entry"][0])
         self.assertEqual({key: letter(referrer) for key, referrer in saw.items()},
                          {key: sent[-1] for key, sent in expected.items() if key.endswith((" frame", " window"))})
+
+    def test_frame_home(self):
+        """Task 6ed4eeeb: a frame of another site that navigates itself to the page's origin has its document in
+        the page's runtime, so the page reaches the window and document of one of its origin, in the window
+        object that it had before. What nav-frame-home.html's page sees after each step, and the requests of the
+        documents, are Firefox 162's"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+        end = time.monotonic() + 60
+        while not self.requests_for("report"):
+            self.assertLess(time.monotonic(), end, [r["path"] for r in self.nav_requests])
+            time.sleep(0.05)
+        saw = json.loads(self.requests_for("report")[0]["body"])
+        reached = lambda step, name="": {"step": step, "text": f"{step} sees its parent", "call": f"answer of {step}", "name": name,
+                                         "element": True, "document": True, "same": True}
+        denied = lambda: {**dict.fromkeys(("step", "text", "call", "name", "element"), "SecurityError"), "document": None, "same": True}
+        expected = {"at-load": reached("home"), "before": denied(),
+                    **{step: ["load", look] for step, look in {
+                        "location": reached("home", "given"), "reload": reached("home", "given"), "next": reached("next", "given"),
+                        "next-back": reached("home", "given"), "back": denied(), "again": reached("home", "given"),
+                        "replace": reached("home"), "post": reached("posted"), "port": denied(), "sandboxed": denied(),
+                        "returned": reached("home"), "returned-back": denied(), "nested": reached("home")}.items()}}
+        # (B262: a reload in the page's runtime gives any frame another window object, and that one does not
+        # last when the frame goes to another site)
+        for step in ("reload", "back"):
+            expected[step][1]["same"] = False
+        self.maxDiff = None
+        self.assertEqual(saw, expected)
+        third = f"http://127.0.0.2:{port}/"
+        moved = [(r["method"], r["host"], r["Sec-Fetch-Site"], r["Referer"]) for r in self.nav_requests
+                 if parse_qs(urlsplit(r["path"]).query).get("step", [""])[0] in ("home", "posted")]
+        own = ("GET", f"localhost:{port}", "cross-site", third)
+        # (none is asked for twice: the first, then location, reload, Back, again and replace; the POST; the other
+        # port's; the sandboxed one, whose Referer is not Firefox's yet; returned and nested)
+        moved[8] = moved[8][:3]
+        self.assertEqual(moved, [own] * 6 + [("POST", *own[1:]), ("GET", f"localhost:{port2}", *own[2:]), own[:3], own, own])
 
     def test_frame_redirect_jar(self):
         """Task 0982b872: a frame's document has the cookie jar of its final URL, whatever sites redirected to

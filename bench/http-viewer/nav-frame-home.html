@@ -1,0 +1,124 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A frame of another site that navigates itself to the page's site</title>
+<body>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// A page (localhost) has frames of a third site (127.0.0.2), whose documents navigate themselves to the page's
+// origin, or to its host on another port (`port2`). After each step the page notes what it reaches of the frame
+// (`look`), then reports all of it. The server records the requests.
+const query = new URL(location.href).searchParams, step = query.get("step"), port = query.get("port1") || location.port, port2 = query.get("port2");
+const hosts = { own: `localhost:${port}`, port: `localhost:${port2}`, third: `127.0.0.2:${port}` };
+const at = (name, next, more = "") => `http://${hosts[name]}/nav-frame-home?step=${next}&port1=${port}&port2=${port2}${more}`;
+// (the same window can have a later document: only the listeners of the one that it shows act)
+const shown = document;
+const attempt = read => { try { return read(); } catch (e) { return e.name; } };
+
+const steps = {
+  async page() {
+    const log = {};
+    const frame = (src, more = {}) => {
+      const el = Object.assign(document.createElement("iframe"), more);
+      if (more.sandbox) el.setAttribute("sandbox", more.sandbox);
+      if (src) el.src = src;
+      return el;
+    };
+    // Runs `change`, and waits for the frame element's load event, and for its end: a navigation of the frame
+    // in the event would replace the history entry
+    const load = (el, change) => new Promise(done => {
+      const timer = setTimeout(done, 5000, "no load");
+      el.onload = () => { clearTimeout(timer); setTimeout(done, 50, "load"); };
+      change();
+    });
+    // (`same`: whether the window object is the one from before the step)
+    const look = (was, el, win = el.contentWindow) => ({
+      step: attempt(() => new URL(win.location.href).searchParams.get("step")),
+      text: attempt(() => win.document.querySelector("p").textContent),
+      call: attempt(() => win.answer()),
+      name: attempt(() => win.name),
+      element: attempt(() => win.frameElement === el),
+      document: attempt(() => (el.contentDocument === null ? null : el.contentDocument === win.document)),
+      same: win === was,
+    });
+    const tell = (el, data) => load(el, () => el.contentWindow.postMessage(data, "*"));
+    const open = async (src, more) => {
+      const el = frame(src, more);
+      await load(el, () => document.body.append(el));
+      return [el, el.contentWindow];
+    };
+
+    // a frame that goes there while its first document loads
+    const early = document.getElementById("early");
+    for (let i = 0; i < 100 && attempt(() => early.contentWindow.answer()) !== "answer of home"; i++) await new Promise(done => setTimeout(done, 50));
+    log["at-load"] = look(early.contentWindow, early);
+
+    let [el, win] = await open(at("third", "third"), { name: "given" });
+    log.before = look(win, el);
+    log.location = [await tell(el, { go: at("own", "home") }), look(win, el)];
+    log.reload = [await load(el, () => attempt(() => win.location.reload())), look(win, el)];
+    win = el.contentWindow;
+    log.next = [await load(el, () => attempt(() => { win.location.href = at("own", "next"); })), look(win, el)];
+    log["next-back"] = [await load(el, () => attempt(() => win.history.back())), look(win, el)];
+    log.back = [await load(el, () => attempt(() => win.history.back())), look(win, el)];
+    log.again = [await tell(el, { go: at("own", "home") }), look(win, el)];
+
+    [el, win] = await open(at("third", "third"));
+    log.replace = [await tell(el, { replace: at("own", "home") }), look(win, el)];
+    [el, win] = await open(at("third", "third"));
+    log.post = [await tell(el, { post: at("own", "posted") }), look(win, el)];
+    [el, win] = await open(at("third", "third"));
+    log.port = [await tell(el, { go: at("port", "home") }), look(win, el)];
+    [el, win] = await open(at("third", "third"), { sandbox: "allow-scripts" });
+    log.sandboxed = [await tell(el, { go: at("own", "home") }), look(win, el)];
+
+    // a frame that had a document of the page's origin first
+    [el, win] = await open(at("own", "next"));
+    await load(el, () => { el.src = at("third", "third"); });
+    log.returned = [await tell(el, { go: at("own", "home") }), look(win, el)];
+    log["returned-back"] = [await load(el, () => attempt(() => win.history.back())), look(win, el)];
+
+    // a frame in a frame of the page's origin
+    [el, win] = await open(at("own", "nest"));
+    const inner = attempt(() => win.document.querySelector("iframe"));
+    const innerWindow = win[0];
+    log.nested = [await tell(inner, { go: at("own", "home") }), look(innerWindow, inner)];
+
+    fetch("/nav-frame-home?step=report", { method: "POST", body: JSON.stringify(log) });
+  },
+  third() {
+    if (query.get("go")) { location = query.get("go"); return; }
+    addEventListener("message", ({ data }) => {
+      if (document !== shown) return;
+      if (data.go) location = data.go;
+      else if (data.replace) location.replace(data.replace);
+      else if (data.post) {
+        const form = document.createElement("form");
+        form.method = "POST";
+        form.action = data.post;
+        document.body.append(form);
+        form.submit();
+      }
+    });
+  },
+  nest() {
+    const el = document.createElement("iframe");
+    el.src = at("third", "third");
+    document.body.append(el);
+  },
+};
+if (step === "page") {
+  const el = document.createElement("iframe");
+  el.id = "early";
+  el.src = at("third", "third", "&go=" + encodeURIComponent(at("own", "home")));
+  document.body.append(el);
+  addEventListener("load", () => steps.page());
+} else {
+  const p = document.createElement("p");
+  p.textContent = `${step} ${attempt(() => (parent.document.title ? "sees its parent" : ""))}`;
+  document.body.append(p);
+  window.answer = () => "answer of " + step;
+  if (steps[step]) steps[step]();
+}
+}
+</script>
