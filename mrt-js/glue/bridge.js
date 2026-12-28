@@ -24900,6 +24900,13 @@
   const windowOfFace = id => { const face = crossOriginFaces.get(id); return viewTargets.get(face) || face; };
   // each proxy's target (an id, or "parent")
   const crossOriginTargets = new WeakMap();
+  // The Location that this window made with each proxy or view of a window of another origin, and back: a
+  // checkpoint saves a Location that the page holds as its window's
+  const windowLocations = new WeakMap(), locationWindows = new WeakMap();
+  function pairLocation(win, location) {
+    windowLocations.set(win, location);
+    locationWindows.set(location, win);
+  }
   // a window of another runtime as this window's script sees it
   const faceOf = win => {
     const face = crossOriginWindowsHeld.has(win) ? crossOriginFaces.get(crossOriginTargets.get(win)) : undefined;
@@ -25135,7 +25142,7 @@
       }
       navigateRemoteWindow(remoteTarget, u, caller, replace);
     };
-    const location = crossOriginLocation(navigate);
+    const remoteLocation = crossOriginLocation(navigate);
     // (the page's window is its own parent)
     const parentWindow = caller => { const up = parentOf(remoteTarget); return up === null ? remoteProxy : windowFromDriver(caller, ...up); };
     const access = {
@@ -25147,7 +25154,7 @@
         if (name === "top") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : global.top;
         if (name === "parent") return isEmbedder ? remoteProxy : isSibling ? crossOriginWindow("parent") : isFar ? parentWindow(caller) : global;
         if (name === "opener") return openerFor(caller);
-        if (name === "location") return location;
+        if (name === "location") return remoteLocation;
         // (a same-origin window's script gets the proxy that this window has too, but its own one for a frame of it)
         if (typeof remoteTarget === "number") {
           const frame = hereFor(caller).frameOfRemoteFrame(remoteTarget, name);
@@ -25181,6 +25188,7 @@
     crossOriginWindowsHeld.add(remoteProxy);
     remoteWindows.add(remoteProxy);
     crossOriginTargets.set(remoteProxy, remoteTarget);
+    pairLocation(remoteProxy, remoteLocation);
     return remoteProxy;
   }
   // ---- top-level windows of other runtimes (DESIGN "Top-level windows in the HTTP viewer", GAPS B188) ----
@@ -25576,6 +25584,13 @@
     if (!top && !__mrtWindows(5, win)) mrt.checkMayNavigate(caller);
     mrt.navigateFromElsewhere(nav.url, nav.referrer, replace, nav.activated, hereFor(caller).locationInitiator());
   }
+  // The frame with `number` (windowNumber) whose document runs in another runtime now, as the `__mrt` of the
+  // window that has it and the driver's id, or undefined
+  function remoteFrameNumbered(number) {
+    let remote;
+    if (shared.crossFrameOwners) shared.crossFrameOwners.forEach(({ mrt }, id) => { if (mrt.showsRemoteFrame(id, number)) remote = { mrt, id }; });
+    return remote;
+  }
   // The script of window `caller` uses a Location that it kept from an earlier document of the frame with
   // `number` (windowNumber): the frame navigates as it is now. Returns false if it is gone.
   //
@@ -25584,8 +25599,7 @@
   // It leads to the frame without holding its element. `opts` and `member` are locationNavigate's.
   function navigateFrameNow(number, u, caller, opts, member) {
     if (number === undefined) return false;
-    let remote;
-    if (shared.crossFrameOwners) shared.crossFrameOwners.forEach(({ mrt }, id) => { if (mrt.showsRemoteFrame(id, number)) remote = { mrt, id }; });
+    const remote = remoteFrameNumbered(number);
     if (remote) { remote.mrt.navigateRemoteFrame(remote.id, u, caller, !!opts.replace); return true; }
     const win = windowNumbered(number);
     if (!win) return false;
@@ -25619,7 +25633,7 @@
       if (__mrtWindows(5, viewedWindow) && navigateFrameNow(viewedWindow.__mrt.windowNumber(), u, caller || global, { replace })) return;
       navigateViewedWindow(viewedWindow, u, caller || global, replace);
     };
-    const location = crossOriginLocation(navigate);
+    const viewLocation = crossOriginLocation(navigate);
     // the window itself, once both set document.domain to one domain (Gecko recomputes its wrappers
     // then): a view taken before forwards to it
     const reachable = () => __mrtWindows(12, viewedWindow) !== crossView;
@@ -25637,7 +25651,7 @@
         if (name === "top") return __mrtWindows(11, viewedWindow, true);
         if (name === "parent") return __mrtWindows(11, viewedWindow, false);
         if (name === "opener") return viewedWindow.__mrt.hasPageOpener() ? hereFor(caller).pageOpener() : null;
-        if (name === "location") return location;
+        if (name === "location") return viewLocation;
         const remote = remoteFrameOwner(viewedWindow);
         if (name === "length") return remote ? hereFor(caller).lengthOfRemoteFrame(remote.id) : viewedWindow.length;
         // its frames by index, while the index is below its length (CrossOriginGetOwnPropertyHelper)
@@ -25668,6 +25682,7 @@
     });
     inProcessViews.set(viewedWindow, crossView);
     viewTargets.set(crossView, viewedWindow);
+    pairLocation(crossView, viewLocation);
     // (each window's own WeakRef, read by its own deref: the list is shared by windows of other
     // compartments)
     const ref = new MakeWeakRef(crossView);
@@ -26030,6 +26045,24 @@
     for (const [id, el] of crossFrames) list.push([id, el, crossFrameSizes.get(id) || [0, 0, false]]);
     return list;
   }
+  // For the checkpoint writer: the number of the frame that showed document `target` of another runtime,
+  // which is gone, or undefined. One of a removed frame is not saved: the restored runtime counts on from
+  // the windows there are, so a new frame could get it.
+  function numberOfGoneDocument(target) {
+    const number = crossFrames.has(target) ? undefined : remoteFrameNumbers.get(target);
+    return number !== undefined && (remoteFrameNumbered(number) || windowNumbered(number)) ? number : undefined;
+  }
+  // For the loader: this window's proxy of the window `target` of another runtime, with that number
+  function restoreRemoteWindow(target, number) {
+    if (number !== undefined) remoteFrameNumbers.set(target, number);
+    return crossOriginWindow(target);
+  }
+  // For the loader: this window's Location of `win`, a proxy or view of a window of another origin.
+  // Windows with one embedder share its proxy, and each has a Location of its own for it (`isEmbedder`).
+  function restoreLocation(win, isEmbedder) {
+    if (isEmbedder) crossOriginWindow("parent");
+    return windowLocations.get(win);
+  }
   function restoreRemoteFrame(id, el, size) {
     crossFrames.set(id, el);
     crossFrameSizes.set(id, size);
@@ -26059,6 +26092,10 @@
     remoteWindowTargets: () => Array.from(crossOriginWindows.keys()),
     remoteWindow: target => crossOriginWindow(target),
     remoteWindowTarget: proxy => crossOriginTargets.get(proxy),
+    numberOfGoneDocument,
+    restoreRemoteWindow,
+    windowOfLocation: location => locationWindows.get(location),
+    restoreLocation,
   });
   objectAssign(global.__mrt, {
     // (the C++ layer's RemoveChildNode, B249) a frame element left its document: its browsing

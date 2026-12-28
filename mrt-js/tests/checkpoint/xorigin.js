@@ -33,6 +33,7 @@ globalThis.xorigin = (() => {
     fixture.byName = window.alpha;
     fixture.opaque = opaque.contentWindow;
     fixture.views = [fixture.alpha, fixture.opaque];
+    fixture.locations = [fixture.alpha.location, fixture.opaque.location];
   };
   fixture.ask = n => {
     fixture.alpha.postMessage(n, "http://localhost:8001");
@@ -43,6 +44,7 @@ globalThis.xorigin = (() => {
     const fail = what => { throw new Error("xorigin: " + what); };
     if (alpha.contentWindow !== fixture.alpha || window.alpha !== fixture.alpha || fixture.byName !== fixture.alpha) fail("alpha identity");
     if (opaque.contentWindow !== fixture.opaque || fixture.views[1] !== fixture.opaque) fail("opaque identity");
+    if (fixture.alpha.location !== fixture.locations[0] || fixture.opaque.location !== fixture.locations[1]) fail("locations");
     if (fixture.alpha === window || fixture.alpha.window !== fixture.alpha || fixture.alpha.parent !== window) fail("alpha's own view");
     if (fixture.alpha.closed || fixture.opaque.closed || frames.length !== 2 || frames[0] !== fixture.alpha) fail("frames");
     for (const [name, win] of [["alpha", fixture.alpha], ["opaque", fixture.opaque]]) {

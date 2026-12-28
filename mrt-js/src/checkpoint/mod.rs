@@ -66,7 +66,7 @@ pub const FORMAT: &str = "tabbraid-checkpoint";
 /// The image layout's version. Bump on any change to the header or the record encoding.
 pub const FORMAT_VERSION: u64 = 44;
 /// The [`REGISTRY`]'s version. Bump when a type ID, a policy or a record's fields change.
-pub const REGISTRY_VERSION: u64 = 58;
+pub const REGISTRY_VERSION: u64 = 59;
 /// The task that adds the JS classes and function forms the writer refuses (since task 602f2
 /// closed the ones it listed).
 pub const JS_TASK: &str = "a5339";
@@ -300,11 +300,17 @@ pub const RUNTIME_RULES: &[(&str, &str)] = &[
     ("bridge.js crossFrames", "remote"),
     ("bridge.js crossFrameSizes", "remote"),
     ("bridge.js crossFrameOf", "remote"),
-    // (restoreRemoteFrame gives it the frames there are; an id whose document was gone at the save is not in it)
+    // (restoreRemoteFrame gives it the frames there are, and the RemoteWindow records the ids whose document
+    // was gone at the save, if their frame was not)
     ("bridge.js remoteFrameNumbers", "remote"),
     ("bridge.js crossOriginFaces", "remote"),
     ("bridge.js crossOriginWindows", "remote"),
     ("bridge.js crossOriginTargets", "remote"),
+    // (each window's Location with its proxy or view of another origin's window: made with that)
+    ("bridge.js windowLocations", "remote"),
+    ("bridge.js locationWindows", "remote"),
+    ("bridge.js remoteLocation", "remote"),
+    ("bridge.js viewLocation", "rebuild"),
     ("bridge.js crossOriginWindowsHeld", "remote"),
     ("bridge.js remoteWindows", "remote"),
     ("bridge.js shared.remoteWindows", "remote"),
@@ -1418,8 +1424,14 @@ pub mod types {
     /// `target` the driver's id of the frame, "parent" (a frame runtime's embedder), "sibling:N"
     /// (the embedder's frame of number N, when it runs in another runtime too) or "window:R:N" (the frame of
     /// number N that the runtime of the driver's id R embeds, 0 the page's). Made again by
-    /// the record realm's bridge.js (remoteWindow).
+    /// the record realm's bridge.js (restoreRemoteWindow). `number`, for a frame's document that is gone:
+    /// the number of the window that the frame has (bridge.js's windowNumber), by which a Location
+    /// that the page kept navigates it.
     pub const REMOTE_WINDOW: u16 = 76;
+    /// The Location of a window of another origin (bridge.js's crossOriginLocation): `window` the record
+    /// of its window, a CROSS_ORIGIN_VIEW or REMOTE_WINDOW before this one. Made again with that by the
+    /// record realm's bridge.js (restoreLocation).
+    pub const CROSS_ORIGIN_LOCATION: u16 = 83;
     /// (task 06b7b) A promise's resolve or reject function: `kind` and its pending promise's record,
     /// made by `new Promise` (the loader's pair), or null once either of the pair ran; object fields.
     pub const RESOLVER: u16 = 77;
@@ -1495,6 +1507,8 @@ pub const REGISTRY: &[TypeEntry] = &[
     entry(types::CROSS_ORIGIN_VIEW, "CrossOriginView", false, Policy::Save),
     // (task 64af4) a proxy of a window of another runtime, a scripted Proxy of the runtime's
     entry(types::REMOTE_WINDOW, "RemoteWindow", false, Policy::Save),
+    // the Location of one of the two above, a scripted Proxy of the runtime's
+    entry(types::CROSS_ORIGIN_LOCATION, "CrossOriginLocation", false, Policy::Save),
     // (task 06b7b) a promise's resolve or reject function
     entry(types::RESOLVER, "ResolvingFunction", false, Policy::Save),
     // (task 11b1a) a stream's step, a runtime closure saved as its kind and args
@@ -1929,6 +1943,7 @@ fn record_types() -> Value {
         "proxy": types::PROXY,
         "view": types::CROSS_ORIGIN_VIEW,
         "remote": types::REMOTE_WINDOW,
+        "location": types::CROSS_ORIGIN_LOCATION,
         "symbol": types::SYMBOL,
         "typed": types::TYPED_ARRAY,
         "dataView": types::DATA_VIEW,
@@ -4381,7 +4396,23 @@ fn validate_graph(graph: &Value, slots: Option<&[Slot]>) -> Result<Checked, Erro
                     Some(rest) => rest.split_once(':').is_some_and(|(id, n)| digits(id) && id.parse().is_ok_and(|id: u64| id <= MAX_FRAME_ID) && digits(n)),
                     None => t.strip_prefix("sibling:").is_some_and(digits),
                 });
-                if record["target"] != "parent" && !frame_of_remote && !record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID) {
+                let frame = record["target"].as_u64().is_some_and(|id| id <= MAX_FRAME_ID);
+                if record["target"] != "parent" && !frame_of_remote && !frame {
+                    return Err(invalid());
+                }
+                if let Some(number) = record.get("number") {
+                    if !frame || !number.as_u64().is_some_and(|n| (1..=1 << 53).contains(&n)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            // the Location of one of the two above, made before it: of the same window, but for the
+            // embedder's proxy, which windows share
+            types::CROSS_ORIGIN_LOCATION => {
+                let window = reference(&record["window"], &|t| t == types::CROSS_ORIGIN_VIEW || t == types::REMOTE_WINDOW)?;
+                let realm = realm_of(&record["realm"])?;
+                let shared = records[window]["target"] == "parent";
+                if window >= id || (!shared && realm != realm_of(&records[window]["realm"])?) {
                     return Err(invalid());
                 }
             }

@@ -4064,6 +4064,19 @@ mod linux {
             assert_eq!(changed("/graph/remoteFrames/0/2", json!([-1, 0, false])), "invalid graph");
             // a proxy of no frame id, and a message that is no object
             assert_eq!(changed(&format!("/graph/records/{window}/target"), json!("top")), "invalid graph");
+            // (task c12f87a6) the frame's Location: of an object that is no window, of itself, of another window's
+            // proxy; and a number that no window has, on the proxy of a frame and on the embedder's
+            let location = records.iter().position(|r| r["type"] == checkpoint::types::CROSS_ORIGIN_LOCATION).unwrap();
+            assert_eq!(records[location]["window"], json!(window), "the location's window");
+            assert_eq!(changed(&format!("/graph/records/{location}/window"), json!(object)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{location}/window"), json!(location)), "invalid graph");
+            assert_eq!(changed(&format!("/graph/records/{location}"),
+                json!({"type": checkpoint::types::CROSS_ORIGIN_LOCATION, "window": window, "realm": 1})), "invalid graph");
+            let numbered = |target: Value, number: Value| changed(&format!("/graph/records/{window}"),
+                json!({"type": checkpoint::types::REMOTE_WINDOW, "target": target, "number": number}));
+            assert_eq!(numbered(json!(REMOTE_ID), json!(0)), "invalid graph");
+            assert_eq!(numbered(json!(REMOTE_ID), json!("1")), "invalid graph");
+            assert_eq!(numbered(json!("parent"), json!(1)), "invalid graph");
             // a root window listed twice, of the page's realm, with no viewport
             let root = roots[0].clone();
             assert_eq!(changed("/graph/rootWindows", json!([root, root])), "invalid graph");
@@ -4108,6 +4121,10 @@ mod linux {
             for pair in [(0, 3), (0, 4), (3, 0), (4, 0)] {
                 assert!(views.contains(&pair), "view {pair:?}");
             }
+            // (task c12f87a6) the Locations of the two that the page holds
+            let locations: Vec<u64> = records.iter().filter(|r| r["type"] == checkpoint::types::CROSS_ORIGIN_LOCATION)
+                .map(|r| records[r["window"].as_u64().unwrap() as usize]["target"].as_u64().unwrap()).collect();
+            assert_eq!(locations, [3, 4], "locations of views");
             // the two messages not delivered at the save, one in each frame
             let timers = image["graph"]["timers"]["list"].as_array().unwrap();
             let mut messages: Vec<u64> = timers.iter().filter(|t| t[1]["kind"] == "windowMessage").map(|t| t[1]["realm"].as_u64().unwrap()).collect();

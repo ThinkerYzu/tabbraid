@@ -202,7 +202,9 @@
     // (task 64af4) a window's cross-origin view of another window, as its bridge.js makes it
     case types.view: return g.__mrt.windowView(realmGlobals[entry.target]);
     // (task 64af4) a window's proxy of a window of another runtime
-    case types.remote: return g.__mrt.remoteWindow(entry.target);
+    case types.remote: return g.__mrt.restoreRemoteWindow(entry.target, entry.number);
+    // the Location of one of the two above, whose record comes first
+    case types.location: return g.__mrt.restoreLocation(cells[entry.window], records[entry.window].target === "parent");
     case types.array: return new g.Array();
     case types.node: return natives.node(entry.node, entry.legacy);
     case types.buffer: {

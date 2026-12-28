@@ -521,7 +521,7 @@
         routes: hook("portRoutes"), shippedOut: hook("portsShippedOut"), remote: hook("remotePortIds") };
       // (task 64af4) its frames whose documents run in other runtimes, and its proxies of their windows
       realm.remote = { frames: hook("remoteFrameState"), targets: hook("remoteWindowTargets"), window: hook("remoteWindow"),
-        target: hook("remoteWindowTarget"), roots: hook("rootWindowState") };
+        target: hook("remoteWindowTarget"), number: hook("numberOfGoneDocument"), locationWindow: hook("windowOfLocation"), roots: hook("rootWindowState") };
       // (task 80601) its compression streams' state; looked up once per walk (task 1868e: no page code
       // runs during it), not once per plain object
       realm.compressionState = hook("compressionState");
@@ -699,9 +699,25 @@
           // (and its cross-origin Location, a proxy its closures hold)
           counted("Proxy");
           counted("Proxy");
-          const id = add({ type: types.remote, target });
+          // (a document that its frame shows no more: a Location that the page kept navigates the frame)
+          const number = typeof target === "number" ? hooks.number(target) : undefined;
+          const id = add(number === undefined ? { type: types.remote, target } : { type: types.remote, target, number });
           ids.set(object, id);
           const realm = realmOf(object);
+          if (realm.index) records[id].realm = realm.index;
+          return ["r", id];
+        }
+      }
+      // The Location of such a window, or of a view below: saved as its window's, whose record comes first
+      // and counts both proxies
+      if (isProxy) {
+        const realm = realmOf(object), hooks = realm.remote;
+        const win = hooks && hooks.locationWindow ? hooks.locationWindow(object.unsafeDereference()) : undefined;
+        if (win !== undefined) {
+          const ref = reference(debuggee(win));
+          if (ref[0] !== "r") throw new Error("location of another origin's window");
+          const id = add({ type: types.location, window: ref[1] });
+          ids.set(object, id);
           if (realm.index) records[id].realm = realm.index;
           return ["r", id];
         }

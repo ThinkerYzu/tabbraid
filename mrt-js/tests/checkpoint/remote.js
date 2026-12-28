@@ -17,6 +17,7 @@ globalThis.remote = (() => {
   fixture.arm = () => {
     fixture.held = frame.contentWindow;
     fixture.byName = window.far;
+    fixture.location = fixture.held.location;
     // a channel whose second port goes to the frame: its messages come back over the first
     fixture.channel = new MessageChannel();
     fixture.channel.port1.onmessage = e => log.push("port " + JSON.stringify(e.data));
@@ -30,6 +31,7 @@ globalThis.remote = (() => {
     const fail = what => { throw new Error("remote: " + what); };
     if (frame.contentWindow !== fixture.held || window.far !== fixture.held || fixture.byName !== fixture.held || frames[0] !== fixture.held) fail("identity");
     if (fixture.held.closed || fixture.held.window !== fixture.held || fixture.held.parent !== window) fail("WindowProxy members");
+    if (fixture.held.location !== fixture.location || !("replace" in fixture.location)) fail("location");
     let threw = null;
     try { fixture.held.document; } catch (e) { threw = e.name; }
     if (threw !== "SecurityError") fail("document: " + threw);

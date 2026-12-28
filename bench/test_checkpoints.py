@@ -593,6 +593,51 @@ class Driver(unittest.TestCase):
         self.assertIn(" 1 SecurityError unread 42px", top[0])
         self.assertIn("rules 61 1 SecurityError SecurityError 42px", top)
 
+    def test_location_of_a_frame(self):
+        """Task c12f87a6: a Location that the page holds is the same object after two restores, and navigates its
+        frame, also if the frame has shown another document since: of another site (O) or the page's own (S).
+        One of a removed frame does not navigate a frame that is added after the restore"""
+        port = self.server.server_port
+        for name in ("one", "two", "three"):
+            (self.root / "site" / f"{name}.html").write_text(f"<!doctype html><script>parent.postMessage('{name}', '*')</script>")
+        # a frame of another site that holds the Location of its parent
+        (self.root / "site" / "child.html").write_text("""<!doctype html><script>const held = parent.location; let n = 0;
+          setInterval(() => { let error; try { held.href; } catch (e) { error = e.name; }
+            console.log("child " + ++n + " " + (held === parent.location) + " " + error); }, 100);</script>""")
+        (self.root / "site" / "top.html").write_text(f"""<!doctype html><body><script>
+          const url = (site, page) => "http://" + (site === "O" ? "127.0.0.1" : "localhost") + ":{port}/" + page + ".html";
+          const add = src => {{ const el = document.createElement("iframe"); el.src = src; document.body.append(el); return el; }};
+          const child = add(url("O", "child")), frames = {{ OO: 0, OS: 0, SO: 0, SS: 0, "O-": 0, removed: 0 }}, held = {{}};
+          for (const kind in frames) frames[kind] = add(url(kind === "removed" ? "O" : kind[0], "one"));
+          let n = 0, late;
+          onmessage = e => {{ if (e.data !== "three") return; // (which frame loaded it)
+            for (const kind in frames) if (frames[kind].contentWindow === e.source) console.log("loaded " + kind);
+            if (late && late.contentWindow === e.source) console.log("loaded late"); }};
+          onload = () => {{
+            for (const kind in frames) {{
+              held[kind] = frames[kind].contentWindow.location;
+              if (kind === "removed") frames[kind].remove();
+              else if (kind[1] !== "-") frames[kind].src = url(kind[1], "two");
+            }}
+            setInterval(() => {{
+              if (++n === 80) late = add(url("O", "two"));
+              if (n === 90) {{ console.log("same " + (held["O-"] === frames["O-"].contentWindow.location)); for (const kind in held) held[kind].href = url("O", "three"); }}
+              if (n % 10 === 0) console.log("tick " + n);
+            }}, 100);
+          }};
+        </script>""")
+        first, second = self.root / "first", self.root / "second"
+        logs = []
+        for run, saved, extra in (("source", first, {}), ("again", second, {"CHECKPOINT_RESTORE": str(first)})):
+            out, top, _ = self.drive(run, CHECKPOINT_SAVE=str(saved), CHECKPOINT_SAVE_AFTER="2", CHECKPOINT_EXIT="1", **extra)
+            self.assertTrue((saved / "manifest.json").exists(), out[-3000:])
+            logs += top
+        self.assertNotIn("tick 80", logs)
+        out, top, child = self.drive("restored", CHECKPOINT_RESTORE=str(second), RUN_SECONDS="12")
+        self.assertIn("same true", top, out[-3000:])
+        self.assertEqual(sorted(l for l in top if l.startswith("loaded ")), ["loaded O-", "loaded OO", "loaded OS", "loaded SO", "loaded SS"], (top, out[-3000:]))
+        self.assertEqual({l.split(" ", 2)[2] for l in child if l.startswith("child ")}, {"true SecurityError"}, child[:5])
+
     def test_pending_worker_import(self):
         """B556: the same for a script that a worker's importScripts waits for"""
         self.pending_module("""const code = `importScripts("${location.origin}/leaf.js"); postMessage(leaf);`;
