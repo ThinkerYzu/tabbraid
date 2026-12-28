@@ -17,7 +17,15 @@
 //   frame-parent    by the location of a frame that has a document of the third site
 //   frame-redirect  by the src of a new frame, a URL of the page's origin that redirects to the third site and back
 // The button "port" opens a window of the page's site on another port (`port2`), which moves the page to a
-// document of the page's origin ("opener"). The server records the requests, which have step=moved. Every
+// document of the page's origin ("opener"). Its button "again" loads a document in a new frame, from
+//   self         a frame of the third site, which navigates itself to the page's origin
+//   self-third   a frame of the third site, which navigates itself to its own origin
+//   self-own     a frame of the page's origin, which navigates itself there
+//   src, src-third  the page, by the src
+//   nested       the page, which navigates a frame in a frame, both of its site on another port
+// (a frame navigates itself by a link) and has each document reload itself, go on to another document (to=next) and come back, and reload itself
+// again; these requests have step=again. "again-port" does so for self-port and src-port, whose frame is of the
+// page's site on another port and navigates itself, which TabBraid does not do yet. The server records the requests, which have step=moved. Every
 // document sets cookies for its host, so that the requests show which SameSite cookies are sent. The answers
 // to them set cookies named after the call; the buttons "third" and "own" report the ones that were stored.
 const query = new URL(location.href).searchParams;
@@ -30,6 +38,14 @@ document.cookie = "lax=1; SameSite=Lax; Path=/";
 const message = test => new Promise(done => addEventListener("message", function got(e) {
   if (test(e.data)) { removeEventListener("message", got); done(e); }
 }));
+// (and the same window, with its listeners: only those of the document that it shows act)
+const shown = document;
+const follow = href => {
+  const a = document.createElement("a");
+  a.href = href;
+  document.body.append(a);
+  a.click();
+};
 const button = (id, click) => {
   const el = document.createElement("button");
   el.id = el.textContent = id;
@@ -88,10 +104,53 @@ const steps = {
       await move("named", () => window.open(moved("third", "named"), "w"));
       report({ done: "named" });
     });
+    const again = async (done, cases) => {
+      for (const [call, from, to] of cases) {
+        const el = document.createElement("iframe"), url = at(to, "again", `&call=${call}`), inner = from === "nest";
+        // Runs `change`, and waits for the load of the document that it brings
+        const load = async change => {
+          const done = inner ? message(data => data.loaded) : new Promise(done => { el.onload = done; });
+          change();
+          await done;
+        };
+        const tell = data => load(() => (inner ? el.contentWindow[0] : el.contentWindow).postMessage(data, "*"));
+        await load(() => { el.src = inner ? at("port", "nest") : from ? at(from, "frame") : url; document.body.append(el); });
+        if (inner) await load(() => { el.contentWindow[0].location = url; });
+        else if (from) await tell({ link: url });
+        await tell({ reload: true });
+        await tell({ link: url + "&to=next" });
+        await tell({ back: true });
+        await tell({ reload: true });
+      }
+      report({ done });
+    };
+    button("again", () => again("again", [["self", "third", "own"], ["self-third", "third", "third"], ["self-own", "own", "own"],
+                                          ["src", null, "own"], ["src-third", null, "third"], ["nested", "nest", "port"]]));
+    button("again-port", () => again("again-port", [["self-port", "port", "own"], ["src-port", null, "port"]]));
     button("port", () => { window.open(at("port", "window", "&opener=1"), "_blank"); });
     report({ done: "page" });
   },
-  frame() { addEventListener("message", e => { if (e.data.go) location = e.data.go; }); },
+  frame() {
+    addEventListener("message", e => {
+      if (document !== shown) return;
+      if (e.data.go) location = e.data.go;
+      else if (e.data.link) follow(e.data.link);
+    });
+  },
+  nest() {
+    const el = document.createElement("iframe");
+    el.addEventListener("load", () => parent.postMessage({ loaded: true }, "*"));
+    el.src = at("port", "frame");
+    document.body.append(el);
+  },
+  again() {
+    addEventListener("message", e => {
+      if (document !== shown) return;
+      if (e.data.link) follow(e.data.link);
+      else if (e.data.reload) location.reload();
+      else if (e.data.back) history.back();
+    });
+  },
   window() {
     if (query.get("opener")) { opener.location = moved("own", "opener"); return; }
     addEventListener("message", e => { if (e.data.go) opener[0].location = e.data.go; });

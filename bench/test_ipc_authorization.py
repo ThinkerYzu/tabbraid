@@ -945,6 +945,25 @@ class Authorization(unittest.TestCase):
         for bad in (req("mrt-frame-1"), req("mrt-ctx-9"), req(None, frame=False), req(None, op="cookie")):
             self.assertIsNotNone(f.authorize(self.page, bad), bad)
 
+    def test_kept_initiator(self):
+        # (task 67d2ce47) a reload or a Back of a frame names the origin that navigated it before: any of the
+        # runtime's own site, and no other
+        f = self.frames
+        def origin(rt, by, op="fetch", **more):
+            req = {"op": op, "url": "http://a.test/", "navigate": True, "frame": True, "initiator": {"ctx": None, "origin": rt.origin, "by": by, "referrer": ""}, **more}
+            self.assertIsNone(f.authorize(rt, req))
+            self.assertNotIn("by", req["initiator"])
+            return req["initiator"]["origin"]
+        for by in ("http://a.test", "http://y.a.test", "http://a.test:81"):
+            self.assertEqual(origin(self.page, by), by)
+            self.assertEqual(origin(self.page, by, op="frameContext", call="start"), by)
+            self.assertEqual(origin(self.b, by), "null")
+        for by in ("http://b.test", "https://a.test", "null", "", "a.test", "http://a.test/", "http://b.test/.a.test", "http://b.test@a.test", 1, True, [], {}):
+            self.assertEqual(origin(self.page, by), "null", by)
+        self.assertEqual(origin(self.page, None), "http://a.test")
+        other = {"op": "fetch", "url": "http://a.test/", "navigate": True, "frame": True, "initiator": {"ctx": "mrt-frame-1", "by": "http://a.test"}}
+        self.assertIsNotNone(f.authorize(self.page, other))
+
     def test_location_of_an_embedded_frame(self):
         # (task 1225d030) the embedder loads the document that it sets its frame's location to; only a change of
         # the fragment goes to the frame, with the origin of the window that asked
@@ -1028,21 +1047,22 @@ class Authorization(unittest.TestCase):
                    2: {"url": "http://c.test/x", "controls": {"=input:>d0>": {"value": "c"}}}}
         self.b.navigation = {"referrer": "http://a.test/"}
         self.b.url = "http://b.test/opened"
-        b = {"url": "http://b.test/x", "referrer": "http://a.test/", "controls": answers[1]["controls"], "frames": {}}
+        self.b.initiator = "http://x.a.test"
+        b = {"url": "http://b.test/x", "referrer": "http://a.test/", "initiator": "http://x.a.test", "controls": answers[1]["controls"], "frames": {}}
         kept = lambda owner, *ids: f.kept_frames(owner, {f"=frame>{i}": {"remote": fid} for i, fid in enumerate(ids)}, answers)
         self.assertEqual(kept(self.page, 1), {1: b})            # (frame 2 is the page's, not B's)
         self.assertEqual(kept(self.c, 1, 2), {})
         self.assertEqual(kept(self.page, "1", None, 9, [1]), {})
         self.assertEqual(f.kept_frames(self.page, {"=frame>0": {"url": "http://a.test/", "controls": {"=frame>0": {"remote": 1}}}}, answers), {1: b})
         f.frame_parent[2] = self.b
-        self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "referrer": "", "controls": answers[2]["controls"], "frames": {}}})
+        self.assertEqual(kept(self.page, 1)[1]["frames"], {2: {"url": "http://c.test/x", "referrer": "", "initiator": None, "controls": answers[2]["controls"], "frames": {}}})
         # its document's history.state goes with it (B527), also of a no-store one
         answers[1]["state"] = ["o", 0, {"n": 1}]
         self.b.no_store = True
         self.assertEqual(list(kept(self.page, 1)[1]["controls"]), ["=frame>0"])
         self.assertEqual(kept(self.page, 1)[1]["state"], ["o", 0, {"n": 1}])
         # without a good answer, the document as it was opened, with no states (B496)
-        opened = {1: {"url": "http://b.test/opened", "referrer": "http://a.test/", "controls": {}, "frames": {}}}
+        opened = {1: {"url": "http://b.test/opened", "referrer": "http://a.test/", "initiator": "http://x.a.test", "controls": {}, "frames": {}}}
         answers[1]["url"] = "http://c.test/x"
         self.assertEqual(kept(self.page, 1), opened)
         del answers[1]

@@ -99,6 +99,7 @@
     await step("location.replace", () => { win().location.replace(url("f")); });
     await step("reload", () => { win().location.reload(); });
     await step("navigate() replace", () => { win().navigation.navigate(url("g"), { history: "replace", state: 2 }); });
+    await step("reload after navigate()", () => { win().location.reload(); });
     await step("the same URL", () => { win().location.href = win().location.href; });
     await step("a new src", () => { frame.src = url("h"); });
     await step("srcdoc", () => { frame.srcdoc = "<p>srcdoc"; });

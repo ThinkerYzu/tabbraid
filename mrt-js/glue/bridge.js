@@ -986,6 +986,9 @@
   // (a navigated document's: the referrer its request sent, mini_realsites.py's env `navigation`)
   let documentReferrer = (!isFrameWindow && env.navigation && env.navigation.referrer) || "";
   if (!isWorker) getter(Document.prototype, "referrer", () => documentReferrer);
+  // The origin of the window that navigated this frame to its document, for a reload and a Back
+  // (keptInitiator); null if the document came from no request
+  let documentInitiator = null;
   let readyState = "loading";
   if (!isWorker) getter(Document.prototype, "readyState", () => readyState);
 
@@ -11156,7 +11159,7 @@
   };
   // this window's document's URL, referrer, history.state and states, as JSON: another window's __mrt is
   // asked for them
-  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, state: encodedState(), controls: controlStates(), srcdoc: documentSource ?? undefined, answer: keptAnswer() });
+  if (!isWorker) global.__mrt.windowStates = () => jsonStringify({ url: pageURL.href, referrer: documentReferrer, by: documentInitiator, state: encodedState(), controls: controlStates(), srcdoc: documentSource ?? undefined, answer: keptAnswer() });
   // whether a document was loaded into this frame's window: false at its initial about:blank, also while
   // its src loads or waits, or when that failed
   if (!isWorker) global.__mrt.holdsDocument = () => loadGeneration > 0;
@@ -13503,8 +13506,8 @@
       const el = ownFrame();
       global.__mrt.keepDocumentSource(el && readAttribute(el, "srcdoc"));
     }
-    const { referrer, controls, srcdoc, answer } = jsonParse(global.__mrt.windowStates());
-    return `${global.origin} ${jsonStringify({ id: entryId(historyEntries()[historyState.index]), referrer, controls, srcdoc, answer, base: blankBase,
+    const { referrer, by, controls, srcdoc, answer } = jsonParse(global.__mrt.windowStates());
+    return `${global.origin} ${jsonStringify({ id: entryId(historyEntries()[historyState.index]), referrer, by, controls, srcdoc, answer, base: blankBase,
       scrollRestoration: historyState.scrollRestoration })}`;
   };
   // Whether the Navigation API may tell this document of `entry`: one of its own, or of a document of its
@@ -15153,7 +15156,7 @@
       if (nav.reload) {
         parentMrt.keepFrameStates(el, global.__mrt.windowStates());
         parentMrt.loadFrame(el, blank ? "" : srcdoc ? documentSource ?? readAttribute(el, "srcdoc") ?? "" : null, nav.frame,
-          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend }, nav.base, nav.type);
+          parentMrt.blockOnload("frame " + nav.frame), { reload: true, resend: nav.resend, by: documentInitiator, referrer: documentReferrer }, nav.base, nav.type);
         return;
       }
       parentMrt.loadFrame(el, blank ? "" : null, nav.frame, parentMrt.blockOnload("frame " + nav.frame), nav.request, nav.base, nav.type, false, nav.replaces);
@@ -23810,6 +23813,7 @@
         objectAssign(closeWatchers, { allowed: 1, grows: true, seen: navigation.gestures, used: navigation.gestures });
       }
       documentReferrer = referrer;
+      documentInitiator = facts.by ?? null;
       documentNoStore = noStore;
       documentSource = source;
       blankBase = base ?? (/^about:blank([?#]|$)/i.test(url) ? parentBase() : null);
@@ -24459,6 +24463,7 @@
     redirects: r.crossOriginRedirect ? 0 : r.redirects ?? (r.redirected ? 1 : 0), decoded: length, encoded: r.encodedLength ?? length, crossed: !!r.crossOriginRedirect });
   // For the navigation entries of each frame's documents: the `type` of the load that goes on, its
   // response's `facts`, and the `origin` of the document that a server sent before, if the frame has it.
+  // `by`: the origin of the window that the load comes from (documentInitiator).
   // Also what frameEntered takes: `replaces`, `to`, and `left` and `past` from leaveFrameDocument. Before a
   // load of the element's attributes, `replaces` is what frameNavigationStarts found.
   const frameLoads = new WeakMap();
@@ -24466,7 +24471,7 @@
   const frameFacts = global.__mrt.frameFacts = (el, url) => {
     const load = frameLoads.get(el) || {}, facts = load.facts || {}, origin = /^https?:/i.test(url) ? parseURL(url).origin : null;
     frameLoads.set(el, { origin });
-    return objectAssign({}, facts, { type: load.type || 0, replaces: !!load.replaces, to: load.to ?? null, left: load.left ?? null, past: load.past ?? null, unloads: origin !== null && load.origin === origin && !facts.crossed });
+    return objectAssign({}, facts, { by: load.by ?? null, type: load.type || 0, replaces: !!load.replaces, to: load.to ?? null, left: load.left ?? null, past: load.past ?? null, unloads: origin !== null && load.origin === origin && !facts.crossed });
   };
   const loadFrameHere = global.__mrt.loadFrame;
   const loadFrameDocument = (el, html, url, unblock, type, sameOrigin, referrer, noStore, answer, language, base = null, again = false) => {
@@ -24509,6 +24514,8 @@
     frameLoads.set(el, load);
     let submission, unblock = loaded;
     if (request) ({ submission, to: load.to, ...request } = request);
+    if (request && request.reload && request.by !== null) request.initiator = keptInitiator(request.by, request.referrer);
+    if (html === null) load.by = !request || (!request.reload && !request.initiator) ? global.origin : request.initiator ? request.initiator.by ?? request.initiator.origin : null;
     frameSubmission(el, submission);
     // (at the answer; at the latest when the load ends)
     const answered = () => { if (submission) submission.end(); };
@@ -24527,8 +24534,10 @@
       // creator's process)
       if (/^data:/i.test(abs)) { answered(); openDataFrame(el, abs, unblock); return; }
       // (a submission's or link's own referrer policy, not the frame element's)
-      // (a reload asks the server, with the frame element's policy)
-      const sent = !request ? {} : request.reload ? { cache: "reload", ...(request.resend === undefined ? {} : { resend: request.resend }) } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
+      // (a reload asks the server, as the window that navigated the frame did; without a record of that
+      // window, with the frame element's policy)
+      const sent = !request ? {} : request.reload ? { cache: "reload", ...(request.resend === undefined ? {} : { resend: request.resend }),
+        ...(request.initiator ? { initiator: request.initiator, referrerPolicy: request.initiator.referrerPolicy } : {}) } : { ...request, referrerPolicy: request.initiator.referrerPolicy };
       if (parseURL(abs).origin !== global.origin) {
         // of this runtime's site: a window in this runtime, as Firefox keeps a site's frames in one
         // process (SPEC decision 19); of another site: a runtime of its own
@@ -24644,14 +24653,21 @@
     if (kept.answer) keptFrames[key] = kept;
     loadKeptDocument(el, kept, unblock, undefined, null, 0, true);
   };
-  // Loads a document that frame element `el` had: `kept` has its URL, the referrer, a srcdoc's text, the form's
+  // The initiator of a request that loads a frame's document again: `by`, the origin of the window that
+  // navigated the frame to it, and the referrer it had (nsDocShell keeps both in the history entry).
+  //
+  // The driver takes `by` only if it is of this runtime's site, which every window that navigates a frame
+  // of this runtime is; any other counts as an opaque origin (Frames.authorize). The referrer has been
+  // through the first load's policy already.
+  const keptInitiator = (by, referrer) => ({ ctx: bridgeContext, origin: global.origin, by, referrer,
+    referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" });
+  // Loads a document that frame element `el` had: `kept` has its URL, the referrer, who navigated to it, a srcdoc's text, the form's
   // answer it was, and the states. `to`: the id of its history entry, if the frame's own list has it.
   function loadKeptDocument(el, kept, unblock, to, base, type, attributes) {
     reloadedFrames.set(el, { url: kept.url, controls: kept.controls, state: kept.state, traversed: true });
     const srcdoc = isSrcdocURL(kept.url), fetched = /^https?:/i.test(kept.url), referrer = kept.referrer || "";
     global.__mrt.loadFrame(el, srcdoc ? kept.srcdoc ?? readAttribute(el, "srcdoc") ?? "" : /^about:/i.test(kept.url) ? "" : null, kept.url, unblock,
-      fetched ? { to, method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: { ctx: bridgeContext, origin: global.origin, referrer,
-        referrerPolicy: referrer ? "unsafe-url" : "no-referrer", metaReferrer: "" } } : to === undefined ? undefined : { to }, base, type, attributes);
+      fetched ? { to, method: "GET", body: null, headers: [], user: false, postedAnswer: kept.answer, initiator: keptInitiator(kept.by, referrer) } : to === undefined ? undefined : { to }, base, type, attributes);
   }
   // Loads the document of `entry`, one of the entries that the window of frame element `el` has of the
   // frame's earlier documents (GAPS B673)

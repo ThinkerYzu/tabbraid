@@ -2252,6 +2252,8 @@ class Runtime(unittest.TestCase):
                     extra = [("Set-Cookie", f"set-{query['call'][0]}-{kind}=1; Path=/{more}")
                              for kind, more in (("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("unset", ""))
                              ] if url.path == "/nav-win-initiator" and query.get("step") == ["moved"] else ()
+                    if url.path == "/nav-win-initiator" and query.get("step") == ["again"]:
+                        extra = [("Cache-Control", "no-store")]    # (so that Back asks the server)
                     send(200, (HERE / "http-viewer" / (url.path[1:] + ".html")).read_bytes(), extra=extra)
                 elif url.path == "/nav-big":
                     # (task b8ab4) a 4 MiB document, mostly one comment: its bytes, not its parse, cost
@@ -10932,7 +10934,8 @@ onmessage = e => {{
         """Task 896cb634: the request of a window or frame that a window of another tab navigates has the
         Sec-Fetch-Site and the SameSite cookies that the origin of that one gives. Task defa3f3d: so has a
         frame that a window of its own tab navigates; a redirect over another site takes the cookies too,
-        and the answer to a window of another site sets no SameSite cookie in a frame. The requests of
+        and the answer to a window of another site sets no SameSite cookie in a frame. Task 67d2ce47: a frame's
+        reload and Back send what the document's first request did. The requests of
         nav-win-initiator.html's documents and the cookies they set are Firefox 162's"""
         port, port2 = self.server.server_port, self.second.server_port
         far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
@@ -10948,7 +10951,7 @@ onmessage = e => {{
                 self.assertLess(time.monotonic(), end, (name, [r["path"] for r in self.nav_requests]))
                 time.sleep(0.05)
         wait("page")
-        for name in ("third", "own", "named", "port"):
+        for name in ("third", "own", "named", "again", "port"):
             a, seq, el = self.document()
             self.send_input(a, seq, el[name])
             wait(name)
@@ -10974,6 +10977,22 @@ onmessage = e => {{
         third_set = cookies(["home"], ["strict", "lax", "unset"]) | cookies(["frame", "frame-self"], ["unset"])
         self.assertEqual(stored, {"third": third_set, "own": third_set | cookies(
             ["frame-src", "frame-link", "frame-parent", "frame-redirect"], ["strict", "lax", "unset"])})
+        near = f"http://localhost:{port2}"
+        doc = lambda at, step: f"{at}/nav-win-initiator?step={step}&port1={port}&port2={port2}"
+        # each: where the document is, and its request, which a reload, a Back and a reload after that repeat
+        again = {"self": (local, "cross-site", set(), third + "/"), "self-third": (third, "same-origin", set(), doc(third, "frame")),
+                 "self-own": (local, "same-origin", both, doc(local, "frame")),
+                 "src": (local, "same-origin", both, page), "src-third": (third, "cross-site", set(), local + "/"),
+                 "nested": (near, "same-site", both, local + "/")}
+        got = {}
+        for r in self.requests_for("again"):
+            query = parse_qs(urlsplit(r["path"]).query)
+            got.setdefault(query["call"][0], []).append(("to" in query, r["Sec-Fetch-Site"], set((r["Cookie"] or "").split("; ")) & both, r["Referer"]))
+        for call, (at, *first) in again.items():
+            with self.subTest(call):
+                first = (False, *first)
+                following = (True, "same-origin", set() if at == third else both, doc(at, "again") + f"&call={call}")
+                self.assertEqual(got.get(call), [first, first, following, first, first])
 
     def test_windows_navigated_history(self):
         """Task 7e24cb52: a window of another tab that sets the location of the page, or of a window that it

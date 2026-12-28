@@ -994,6 +994,8 @@ pub const FRAME_RULES: &[(&str, &str)] = &[
     // (task d9459) whether that answer came after a redirect; the document's referrer
     ("bridge.js answerRedirected", "save"),
     ("bridge.js documentReferrer", "save"),
+    // (task 67d2ce47) the origin of the window that navigated the frame to it
+    ("bridge.js documentInitiator", "save"),
 ];
 
 /// The slots of a frame window that a save writes even when they equal the window's baseline (task

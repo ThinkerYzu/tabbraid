@@ -2692,6 +2692,9 @@ class Runtime:
         # site is (`ancestor` for the document it navigates to); and the runtime its own navigation
         # replaced it with (navigate_frame)
         self.under_other_site = False
+        # a standalone frame runtime: the origin of the window that navigated the frame to its document,
+        # which a reload and a Back are requested from
+        self.initiator = None
         self.sandboxed = False      # its frame element's sandbox lacks allow-same-origin: its origin is opaque
         self.successor = None
         # The tab's history and the frames of other sites (GAPS B616). Of a page's runtime: the documents
@@ -3193,7 +3196,7 @@ class Frames:
                 kept = parent.kept_frames.pop(req["states"], None) if isinstance(req["states"], int) else None
                 if kept is None:
                     return {"ok": {"missing": True}}
-                req = dict(req, url=kept["url"], initiator={"origin": req.get("origin") or parent.origin, "referrer": kept["referrer"],
+                req = dict(req, url=kept["url"], initiator={"origin": kept.get("initiator") or req.get("origin") or parent.origin, "referrer": kept["referrer"],
                            "referrerPolicy": "unsafe-url" if kept["referrer"] else "no-referrer", "metaReferrer": ""}, postedAnswer=kept.get("posted"))
             fid = self.next_frame
             self.next_frame += 1
@@ -3269,6 +3272,7 @@ class Frames:
         url = document_url(doc["ok"]["url"], req["url"])
         rt = self.frame_runtime(parent, fid, doc["ok"], url, site, ancestor, bool(req.get("sandboxed")))
         rt.under_other_site = bool(req.get("ancestor")) or parent is not self.page
+        rt.initiator = (req.get("initiator") or {}).get("origin") or req.get("origin") or parent.origin
         # its browsing context's name, from its embedder: Google's SafeFrame reads its ad from it (B390)
         rt.navigation = {"name": str(req.get("name") or ""), "referrer": doc["ok"].get("referrer") or "", "sandboxed": rt.sandboxed}
         rt.facts = document_facts(doc["ok"], req.get("type") or 0)
@@ -3540,7 +3544,7 @@ class Frames:
             url = url if not rt.inherited and same_origin(url, rt.url) else rt.url
             ok = {"url": url, "headers": [["content-type", "text/html;charset=utf-8"]], "body": raw.decode("utf-8"), "raw": raw, "referrer": ""}
         else:
-            by = {"origin": req.get("origin") or rt.origin, **{k: str(req.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
+            by = {"origin": (kept["initiator"] if kept else rt.initiator if reload else None) or req.get("origin") or rt.origin, **{k: str(req.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
             if reload or kept:
                 # (what is kept has been through the first load's policy already)
                 referrer = (kept or before).get("referrer") or ""
@@ -3580,7 +3584,7 @@ class Frames:
             self.next_frame += 1
             # what the frame's document is loaded again from when the tab goes back to it
             documents["docs"][rt.tab_document] = {"url": shown, "referrer": before.get("referrer") or "", "state": left["state"] if "state" in left else state,
-                                                  "posted": answer_at(rt.posted, shown), "inherited": rt.inherited}
+                                                  "posted": answer_at(rt.posted, shown), "inherited": rt.inherited, "initiator": rt.initiator}
             # (as many as Firefox keeps entries)
             for old in sorted(documents["docs"])[:-50]:
                 del documents["docs"][old]
@@ -3591,6 +3595,9 @@ class Frames:
                 setattr(new, k, v)
             # (a javascript: URL's document is loaded again from its URL)
             new.inherited = inherited if blank or data else rt.inherited
+            new.initiator = rt.initiator
+        else:
+            new.initiator = by["origin"]
         new.tab_frame, pushes = rt.tab_frame, not (reload or kept or req.get("replace"))
         if kept:
             new.tab_document = req["kept"]
@@ -4007,7 +4014,7 @@ class Frames:
                  "windowOrigins": sorted(rt.window_origins.items())}
             if rt.id is not None:
                 parent = self.frame_parent.get(rt.id)
-                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store, sandboxed=rt.sandboxed,
+                e.update(parent=None if parent is None or parent.id is None else parent.id, frames=rt.frames, ancestor=rt.ancestor, noStore=rt.no_store, sandboxed=rt.sandboxed, initiator=rt.initiator,
                          navigation=rt.navigation, csp=rt.csp, doc=rt.doc, loaded=rt.id in self.frame_loaded,
                          openerOrigin=self.frame_opener_origin.get(rt.id))
             return e
@@ -4089,6 +4096,7 @@ class Frames:
             rt.navigation, rt.csp, rt.doc = e["navigation"], e["csp"], e["doc"]
             rt.no_store = bool(e.get("noStore"))
             rt.sandboxed = bool(e.get("sandboxed"))
+            rt.initiator = e.get("initiator")
             rt.posted = tuple(e["posted"]) if e.get("posted") else None
             rt.queue = list(e["queue"])
             rt.window_frames = dict(e.get("windowFrames") or [])
@@ -4206,7 +4214,7 @@ class Frames:
 
     def kept_frames(self, owner, controls, answers):
         """What to keep of the frames that `controls`, the states of runtime `owner`'s document, names by
-        id: {id: {url, referrer, controls, state: its history.state if it has one (bridge.js
+        id: {id: {url, referrer, initiator, controls, state: its history.state if it has one (bridge.js
         encodedState), frames: the same for the frames in it, and `posted` when the document is the
         answer to a form: its kept answer's id}}.
 
@@ -4236,7 +4244,7 @@ class Frames:
             if answer is None or document_global(str(answer.get("url") or ""), [])[0] != host.origin:
                 answer = {"url": host.url}
             own = kept_controls(answer.get("controls"), host.no_store)
-            kept[fid] = {"url": answer["url"], "referrer": (host.navigation or {}).get("referrer") or "", "controls": own,
+            kept[fid] = {"url": answer["url"], "referrer": (host.navigation or {}).get("referrer") or "", "controls": own, "initiator": host.initiator,
                          "frames": self.kept_frames(host, own, answers)}
             if "state" in answer:
                 # (no-store drops the controls' states only)
@@ -4571,7 +4579,8 @@ class Frames:
             opaque origin has none;
           - the window a frame's navigation comes from (`initiator`) must be one of `rt`'s, and the
             request is rewritten to carry that window's origin; for a location change that a window of
-            another tab made, the origin is the one recorded then (sent_navigation).
+            another tab made, the origin is the one recorded then (sent_navigation). For a reload or a
+            Back it is the one that the runtime kept with the document (`by`), if that is of its site.
         frameClose and framePort check their frame and port ownership themselves."""
         ctx = req.get("ctx")
         origin = self.window_origin(rt, ctx)
@@ -4602,7 +4611,11 @@ class Frames:
                 by = self.window_origin(rt, initiator.get("ctx")) if isinstance(initiator, dict) else None
             if by is None or not (op_ in ("frameOpen", "frameContext") or (op_ == "fetch" and req.get("navigate") and req.get("frame"))):
                 return "the request's initiator is not a window of this runtime"
-            req["initiator"] = {"origin": "null" if initiator.get("origin") == "null" else by,
+            if initiator.get("by") is not None:
+                by = self.kept_initiator(rt, initiator["by"])
+            elif initiator.get("origin") == "null":
+                by = "null"
+            req["initiator"] = {"origin": by,
                                 **{k: str(initiator.get(k) or "") for k in ("referrer", "referrerPolicy", "metaReferrer")}}
         if op_ in ("frameMessage", "frameLoaded", "frameNavigate", "frameSiblings", "frameChildren", "frameParent", "frameOpener", "frameEmbedder", "frameAncestors", "frameName", "frameURL", "userActivation"):
             sender = req.get("frame")
@@ -4652,6 +4665,16 @@ class Frames:
             return "null"
         entry[2] = True
         return entry[1]
+
+    def kept_initiator(self, rt, by):
+        """The origin `by` that runtime `rt` kept with a frame's document as the one that navigated the
+        frame there, if it is of the runtime's own site, else "null". A runtime can open windows of every
+        origin of its site and make the request from them, so this gives it nothing more; it holds no
+        document that a window of another site could have navigated the frame to."""
+        if not isinstance(by, str) or not re.fullmatch(r"https?://[^\s/?#@\\]+", by):
+            return "null"
+        own = rt.site or self.site(rt.origin + "/")
+        return by if own is not None and self.site(by + "/") == own else "null"
 
     def agreed_form(self, rt, req):
         """The form that `req` sends again, as its `postedForm` (the answer's id): only for a reload with

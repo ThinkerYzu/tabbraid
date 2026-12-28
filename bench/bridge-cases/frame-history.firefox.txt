@@ -15,6 +15,8 @@ reload: loads 1 ?f [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5
     activation reload [4 ?f k8 i10 true null] true
 navigate() replace: loads 1 ?g [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i11 true 2] at 4 true,false length 4 state null type 255 referrer ?f
     activation replace [-1 ?f k8 i10 false null] true
+reload after navigate(): loads 1 ?g [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i11 true 2] at 4 true,false length 4 state null type 1 referrer ?f
+    activation reload [4 ?g k8 i11 true 2] true
 the same URL: loads 1 ?g [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 true null] at 4 true,false length 4 state null type 255 referrer ?top
     activation replace [-1 ?g k8 i11 false 2] true
 a new src: loads 1 ?h [0 ?a k0 i1 false "of a"] [1 ?b k2 i3 false null] [2 ?c k4 i5 false null] [3 ?q=1 k6 i7 false null] [4 ?g k8 i12 false null] [5 ?h k13 i14 true null] at 5 true,false length 5 state null type 0 referrer ?top
