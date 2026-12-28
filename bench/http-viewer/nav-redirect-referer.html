@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The Referer of each request in a chain of redirects</title>
+<body>
+<button id="go">Go</button>
+<script>
+// (in a block: a frame's next document of the same origin has the same global scope in TabBraid)
+{
+// The page (localhost) requests URLs that redirect from site to site: "own" is the page's origin, "port" the
+// page's site on another port (`port2`), "third" another site (127.0.0.2). Each case is requested by fetch(), by
+// an image, by a link whose target is a frame, and by a link in a window that navigates that window (a document
+// of the page's origin, with step=window), with the same referrer policy. The redirect's answer can have a Referrer-Policy header of its own.
+// The server records the Referer of the requests: each has the case (`call`), who asked (`by`) and its place in the
+// chain (`hop`). The documents tell the page their document.referrer, which the page reports.
+const query = new URL(location.href).searchParams, step = query.get("step");
+const port1 = query.get("port1") || location.port, port2 = query.get("port2");
+const hosts = { own: `localhost:${port1}`, port: `localhost:${port2}`, third: `127.0.0.2:${port1}` };
+// [the case, the referrer policy, the sites of the chain, each with the Referrer-Policy header of its redirect]
+const cases = [
+  ["round", "", ["own", "third", "own"]],
+  ["round-port", "", ["own", "port", "own"]],
+  ["back", "", ["third", "own"]],
+  ["unsafe", "unsafe-url", ["own", "third", "own"]],
+  ["unsafe-port", "unsafe-url", ["own", "port", "own"]],
+  ["when-cross", "origin-when-cross-origin", ["own", "third", "own"]],
+  ["when-cross-port", "origin-when-cross-origin", ["own", "port", "own"]],
+  ["same", "same-origin", ["own", "third", "own"]],
+  ["header", "", ["own unsafe-url", "third", "own"]],
+  ["header-back", "", ["third unsafe-url", "own"]],
+  ["header-none", "", ["own no-referrer", "third unsafe-url", "own"]],
+  ["header-late", "unsafe-url", ["own", "third unsafe-url", "own"]],
+];
+// The URL of the first of `sites`, which leads to the last
+const chain = (call, by, sites) => sites.reduceRight((to, site, hop) => {
+  const [name, policy] = site.split(" "), id = `call=${call}&by=${by}&hop=${hop}&port1=${port1}&port2=${port2}`;
+  return `http://${hosts[name]}` + (to === null ? `/nav-redirect-referer?step=doc&${id}`
+    : `/nav-redirect?step=hop&${id}${policy ? "&policy=" + policy : ""}&to=${encodeURIComponent(to)}`);
+}, null);
+// Follows a link to `href` in the window or frame `target`
+const follow = (href, target, policy) => {
+  const a = document.createElement("a");
+  a.href = href;
+  a.target = target;
+  a.referrerPolicy = policy;
+  document.body.append(a);
+  a.click();
+};
+const message = test => new Promise(resolve => {
+  const end = value => { removeEventListener("message", got); resolve(value); };
+  const got = e => { if (test(e.data)) end(e.data); };
+  addEventListener("message", got);
+  setTimeout(end, 5000, { referrer: "no document" });
+});
+const steps = {
+  page() {
+    const el = document.createElement("iframe");
+    el.name = "frame";
+    document.body.append(el);
+    document.getElementById("go").onclick = async () => {
+      const start = `http://${hosts.own}/nav-redirect-referer?step=window`, referrers = {};
+      let ready = message(data => data.ready);
+      const w = window.open(start, "window");
+      for (const [call, policy, sites] of cases) {
+        await fetch(chain(call, "fetch", sites), { mode: "no-cors", ...(policy && { referrerPolicy: policy }) });
+        const image = new Image();
+        const answered = new Promise(resolve => { image.onload = image.onerror = resolve; });
+        image.referrerPolicy = policy;
+        image.src = chain(call, "image", sites);
+        await answered;
+        for (const by of ["frame", "window"]) {
+          const shown = message(data => data.call === call && data.by === by), url = chain(call, by, sites);
+          if (by === "window") {
+            await ready;
+            w.postMessage({ url, policy }, "*");
+          } else follow(url, by, policy);
+          referrers[`${call} ${by}`] = (await shown).referrer;
+        }
+        ready = message(data => data.ready);
+        w.location = start;
+      }
+      fetch("/nav-redirect-referer?step=report&entry=" + encodeURIComponent(JSON.stringify(referrers)));
+    };
+  },
+  window() {
+    addEventListener("message", e => follow(e.data.url, "_self", e.data.policy));
+    opener.postMessage({ ready: true }, "*");
+  },
+  doc() {
+    (parent === self ? opener : parent)?.postMessage({ call: query.get("call"), by: query.get("by"), referrer: document.referrer }, "*");
+  },
+};
+document.getElementById("go").hidden = step !== "page";
+steps[step]();
+}
+</script>

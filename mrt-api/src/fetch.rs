@@ -339,6 +339,57 @@ fn referrer_for(policy: &str, referrer: Option<&Url>, target: &Url) -> Option<St
     }
 }
 
+/// What a request carries from hop to hop of its redirects to compute the next Referer (Gecko's
+/// ReferrerInfo, which each redirected channel takes over from the one before)
+struct ReferrerChain {
+    /// the document's URL, or what the last hop sent if its redirect had a Referrer-Policy header
+    original: Option<Url>,
+    /// what the hop before sent (None inside: no Referer), which the next hop only shortens further;
+    /// None if the next hop starts from `original`
+    last: Option<Option<Url>>,
+    /// whether the hop before had the default policy
+    defaulted: bool,
+}
+
+impl ReferrerChain {
+    fn new(original: Option<Url>) -> Self {
+        ReferrerChain { original, last: None, defaulted: false }
+    }
+
+    /// The Referer of the hop to `target` (ReferrerInfo::ComputeReferrer). `refuse_relaxed`: a policy
+    /// that relaxes the default gives way to the default here (ShouldIgnoreLessRestrictedPolicies)
+    fn next(&mut self, policy: &str, refuse_relaxed: bool, target: &Url) -> Option<String> {
+        if self.last == Some(None) {
+            return None;
+        }
+        let defaulted = policy.is_empty() || (refuse_relaxed && relaxes_default(policy));
+        // a policy that the hop before did not get applies to the whole URL again
+        if self.defaulted && !defaulted {
+            self.last = None;
+        }
+        self.defaulted = defaulted;
+        let from = self.last.take().flatten().or_else(|| self.original.clone());
+        let sent = referrer_for(if defaulted { "" } else { policy }, from.as_ref(), target);
+        self.last = Some(sent.as_deref().and_then(|s| Url::parse(s).ok()));
+        sent
+    }
+
+    /// The hop's redirect has a Referrer-Policy header: its policy applies to what that hop sent
+    fn new_policy(&mut self) {
+        *self = ReferrerChain::new(self.last.take().flatten());
+    }
+
+    /// The hop's URL was upgraded to https: it starts from the original referrer
+    fn upgraded(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Whether the referrer policy can send more to another site than the default does
+fn relaxes_default(policy: &str) -> bool {
+    matches!(policy, "unsafe-url" | "no-referrer-when-downgrade" | "origin-when-cross-origin")
+}
+
 // ---- bodies ----
 
 /// The body with its Content-Encoding taken off, as Firefox's channel decodes it (the last coding
@@ -960,6 +1011,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
     let mut nav_same_site = true;
     // (and the Referer its last hop sent: the new document's document.referrer)
     let mut sent_referrer: Option<String>;
+    let mut referrers = ReferrerChain::new(r.referrer.clone());
     loop {
         if !crate::origins::permits(&r.url) {
             return Err(network("blocked by session origin policy"));
@@ -984,9 +1036,15 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         if !upgraded && r.navigation.is_none() && policy::mixed_content(&r.origin, &r.url) {
             // display content is upgraded (security.mixed_content.upgrade_display_content), the rest refused
             match policy::upgraded(&r.url).filter(|_| matches!(r.destination.as_str(), "image" | "video" | "audio")) {
-                Some(u) => r.url = u,
+                Some(u) => {
+                    r.url = u;
+                    upgraded = true;
+                }
                 None => return Err(network("blocked mixed content")),
             }
+        }
+        if upgraded {
+            referrers.upgraded();
         }
         let url = r.url.clone();
         url_list.push(url.clone());
@@ -1054,14 +1112,15 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
         }
         // ReferrerInfo::ShouldIgnoreLessRestrictedPolicies (network.http.referer.
         // disallowCrossSiteRelaxingDefault): a cross-site request does not take a policy that relaxes
-        // the default; it gets the default
+        // the default; it gets the default. A top-level navigation takes it (its .top_navigation)
         let cross_site = request_origin_url.as_ref().is_none_or(|o| base_domain(o) != base_domain(&url));
-        let policy = if cross_site && matches!(r.referrer_policy.as_str(), "unsafe-url" | "no-referrer-when-downgrade" | "origin-when-cross-origin") {
-            ""
-        } else {
-            r.referrer_policy.as_str()
-        };
-        let referrer = referrer_for(policy, r.referrer.as_ref(), &url);
+        let top_navigation = r.navigation.is_some() && r.destination != "iframe";
+        let referrer = referrers.next(&r.referrer_policy, cross_site && !top_navigation, &url);
+        // (a frame's document does not get that policy back on a later hop, as other requests do:
+        // nsHttpChannel::ReEvaluateReferrerAfterTrackingStatusIsKnown makes the default its policy)
+        if referrers.defaulted && r.navigation.is_some() {
+            r.referrer_policy.clear();
+        }
         sent_referrer = referrer.clone();
         {
             // HttpBaseChannel::SetOriginHeader and the CORS listener: a CORS request, and any request
@@ -1294,6 +1353,7 @@ fn main_fetch(mut r: Request, net: &mut Net, stores: &mut impl CookieStores, sit
             if let Some(p) = header(&answer.headers, "referrer-policy") {
                 if let Some(last) = p.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| is_policy(s)).last() {
                     r.referrer_policy = last;
+                    referrers.new_policy();
                 }
             }
             let mut next = next;
@@ -1438,7 +1498,7 @@ fn opaque(no_body: bool, took: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range, data_url, handle, Net};
+    use super::{byte_range, data_url, handle, Net, ReferrerChain};
     use crate::store::Stores;
     use serde_json::json;
     use std::io::{Read, Write};
@@ -1498,6 +1558,39 @@ mod tests {
         is(true, "303 See Other", "OPTIONS /, POST /, GET /next", true);
         is(false, "401 Unauthorized", "POST /", true);
         is(true, "401 Unauthorized", "OPTIONS /, POST /", false);
+    }
+
+    #[test]
+    fn referrer_across_redirects() {
+        // The Referer of each hop to `to` from https://a.test/page#x, "-" for none; "a.test/" stands for
+        // https://a.test/. Runtime.test_redirect_referer has more, with Firefox's answers.
+        let url = |u: &str| url::Url::parse(&format!("https://{u}")).unwrap();
+        let is = |policy: &str, to: &[&str], sent: &str| {
+            let mut chain = ReferrerChain::new(Some(url("a.test/page#x")));
+            let got: Vec<_> = to.iter().map(|t| {
+                let target = t.strip_prefix("http:").map_or_else(|| url(t), |t| url::Url::parse(&format!("http:{t}")).unwrap());
+                chain.next(policy, target.host_str() != Some("a.test"), &target).map_or("-".into(), |s| s.replace("https://", ""))
+            }).collect();
+            assert_eq!(got.join(" "), sent, "{policy} {to:?}");
+        };
+        is("", &["a.test", "b.test", "a.test"], "a.test/page a.test/ a.test/");
+        is("unsafe-url", &["a.test", "b.test", "a.test"], "a.test/page a.test/ a.test/page");
+        is("same-origin", &["b.test", "a.test"], "- -");
+        is("no-referrer", &["a.test"], "-");
+        // no Referer to an http URL, and none after it
+        is("", &["a.test", "http://b.test", "a.test"], "a.test/page - -");
+
+        // (the http URL is upgraded: the whole URL again for the page's origin)
+        let mut chain = ReferrerChain::new(Some(url("a.test/page")));
+        assert_eq!(chain.next("", true, &url("b.test")).as_deref(), Some("https://a.test/"));
+        chain.upgraded();
+        assert_eq!(chain.next("", false, &url("a.test")).as_deref(), Some("https://a.test/page"));
+
+        // (the redirect's own policy applies to what was sent)
+        let mut chain = ReferrerChain::new(Some(url("a.test/page")));
+        assert_eq!(chain.next("", true, &url("b.test")).as_deref(), Some("https://a.test/"));
+        chain.new_policy();
+        assert_eq!(chain.next("unsafe-url", false, &url("a.test")).as_deref(), Some("https://a.test/"));
     }
 
     #[test]

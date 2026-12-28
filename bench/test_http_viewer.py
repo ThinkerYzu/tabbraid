@@ -2243,7 +2243,7 @@ class Runtime(unittest.TestCase):
                     """.encode("cp1252"), "text/html; charset=windows-1252")
                 elif url.path == "/nav-encoded-res":
                     send(200, b"", "text/css")
-                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener", "/nav-win-name"):
+                elif url.path in ("/nav-win-start", "/nav-win-child", "/nav-win-frame", "/nav-win-far", "/nav-win-navigate", "/nav-win-initiator", "/nav-win-disown", "/nav-win-opener", "/nav-win-chain", "/nav-win-history", "/nav-win-named", "/nav-win-noopener", "/nav-win-name", "/nav-redirect-referer"):
                     if query.get("step") == ["hold"]:
                         # (an image that keeps its document loading, until the test ends)
                         runtime.release_held.wait()
@@ -2265,7 +2265,7 @@ class Runtime(unittest.TestCase):
                     send(200, b"<!doctype html><meta charset=utf-8><!--" + b"x" * (4 << 20) +
                          b"--><p id=state>big</p><a id=again href=/nav-big>Again</a>")
                 elif url.path == "/nav-redirect":
-                    send(302, extra=[("Location", query["to"][0])])
+                    send(302, extra=[("Location", query["to"][0])] + [("Referrer-Policy", p) for p in query.get("policy", ())])
                 elif url.path == "/nav-nocontent":
                     send(204)
                 elif url.path == "/nav-json":
@@ -2803,13 +2803,15 @@ class Runtime(unittest.TestCase):
             page = f"nav-win-chain?step=A&port2={self.second.server_port}"
         if self._testMethodName == "test_windows_noopener_names":
             page = "nav-win-noopener?step=page"
-        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener"):
+        if self._testMethodName in ("test_windows_navigate_frames", "test_windows_navigated_requests", "test_windows_navigate_disowned", "test_windows_navigated_history", "test_windows_named_activation", "test_windows_name", "test_windows_name_opener", "test_redirect_referer"):
             # (the other port of the page's host; the test serves it)
             self.second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
             self.addCleanup(self.second.server_close)
             page = f"nav-win-navigate?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigated_requests":
                 page = f"nav-win-initiator?step=page&port2={self.second.server_port}"
+            if self._testMethodName == "test_redirect_referer":
+                page = f"nav-redirect-referer?step=page&port2={self.second.server_port}"
             if self._testMethodName == "test_windows_navigate_disowned":
                 page = f"nav-win-disown?step=page&port2={self.second.server_port}"
             if self._testMethodName.startswith("test_windows_name") and self._testMethodName != "test_windows_named_activation":
@@ -10980,15 +10982,13 @@ onmessage = e => {{
         expected = {"frame": ("cross-site", set(), third + "/"), "frame-self": ("cross-site", set(), third + "/"),
                     "home": ("same-origin", both, page),
                     "frame-src": ("same-origin", both, page), "frame-link": ("same-origin", both, page),
-                    "frame-parent": ("same-origin", both, page), "frame-redirect": ("cross-site", set(), None),
+                    "frame-parent": ("same-origin", both, page), "frame-redirect": ("cross-site", set(), local + "/"),
                     "away": ("cross-site", lax, local + "/"), "named": ("cross-site", lax, local + "/"),
                     "opener": ("same-site", both, f"http://localhost:{port2}/")}
         got = {}
         for r in self.requests_for("moved"):
             call = parse_qs(urlsplit(r["path"]).query)["call"][0]
-            # (Firefox's Referer after the redirects is the page's origin alone, TabBraid's its whole URL)
-            referer = None if call == "frame-redirect" else r["Referer"]
-            got[call] = (r["Sec-Fetch-Site"], set((r["Cookie"] or "").split("; ")) & both, referer)
+            got[call] = (r["Sec-Fetch-Site"], set((r["Cookie"] or "").split("; ")) & both, r["Referer"])
         self.assertEqual(got, expected)
         stored = {e["done"]: set(e["stored"]) for r in self.requests_for("report")
                   for e in [json.loads(parse_qs(urlsplit(r["path"]).query)["entry"][0])] if "stored" in e}
@@ -11012,6 +11012,47 @@ onmessage = e => {{
                 first = (False, *first)
                 following = (True, "same-origin", set() if at == third else both, doc(at, "again") + f"&call={call}")
                 self.assertEqual(got.get(call), [first, first, following, first, first])
+
+    def test_redirect_referer(self):
+        """Task 9bf5d647: after a redirect, a request goes on from the Referer that the hop before sent, so
+        one that was cut to the origin or left out stays so, but for a policy that only a cross-site hop did
+        not get. The Referer of each request of nav-redirect-referer.html, and document.referrer, are
+        Firefox 162's"""
+        port, port2 = self.server.server_port, self.second.server_port
+        far = http.server.ThreadingHTTPServer(("127.0.0.2", port), self.server.RequestHandlerClass)
+        self.addCleanup(far.server_close)
+        self.second.RequestHandlerClass = self.server.RequestHandlerClass
+        for server in (far, self.second):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+        a, seq, el = self.document()
+        self.send_input(a, seq, el["go"])
+        end = time.monotonic() + 60
+        while not self.requests_for("report"):
+            self.assertLess(time.monotonic(), end, [r["path"] for r in self.nav_requests])
+            time.sleep(0.05)
+        origin = f"http://localhost:{port}/"
+        page, window = f"{origin}nav-redirect-referer?step=page&port2={port2}", f"{origin}nav-redirect-referer?step=window"
+        # each: the hops' Referer (P the URL of the page or window, O its origin, - none) by fetch and image, by a frame, by a window
+        expected = {"round": ("POO", "POO", "POO"), "round-port": ("POO", "POO", "POO"), "back": ("OO", "OO", "OO"),
+                    "unsafe": ("POP", "POO", "PPP"), "unsafe-port": ("PPP", "PPP", "PPP"),
+                    "when-cross": ("POP", "POO", "POO"), "when-cross-port": ("POO", "POO", "POO"),
+                    "same": ("P--", "P--", "P--"), "header": ("POP", "POO", "PPP"), "header-back": ("OO", "OO", "OO"),
+                    "header-none": ("P--", "P--", "P--"), "header-late": ("POO", "POO", "PPP")}
+        expected = {f"{call} {by}": sent for call, (other, frame, window) in expected.items()
+                    for by, sent in (("fetch", other), ("image", other), ("frame", frame), ("window", window))}
+        letter = lambda referrer: {page: "P", window: "P", origin: "O", "": "-"}.get(referrer or "", referrer)
+        got = {}
+        for r in self.nav_requests:
+            query = parse_qs(urlsplit(r["path"]).query)
+            if "hop" in query:
+                key = f"{query['call'][0]} {query['by'][0]}"
+                got[key] = got.get(key, "") + letter(r["Referer"])
+        self.maxDiff = None
+        self.assertEqual(got, expected)
+        saw = json.loads(parse_qs(urlsplit(self.requests_for("report")[0]["path"]).query)["entry"][0])
+        self.assertEqual({key: letter(referrer) for key, referrer in saw.items()},
+                         {key: sent[-1] for key, sent in expected.items() if key.endswith((" frame", " window"))})
 
     def test_frame_redirect_jar(self):
         """Task 0982b872: a frame's document has the cookie jar of its final URL, whatever sites redirected to
